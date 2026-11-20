@@ -13,7 +13,7 @@ public:
     ClientResult<Reply<Page<Node>>> search(SpaceId, std::string query, PageRequest page = {});
     ClientResult<Reply<Page<Trash>>> listTrash(SpaceId, std::optional<NodeId> root = {}, PageRequest page = {});
     ClientResult<Reply<Trash>> showTrash(TrashId);
-    ClientResult<Reply<Node>> restore(TrashId, std::optional<NodeId> parent, std::optional<std::string> name, const ConditionTag&);
+    ClientResult<Reply<Node>> restore(TrashId, const ConditionTag&);
     ClientResult<Reply<Done>> purge(TrashId, const ConditionTag&);
 
 private:

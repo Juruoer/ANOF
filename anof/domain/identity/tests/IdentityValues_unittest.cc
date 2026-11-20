@@ -30,19 +30,29 @@ BOOST_AUTO_TEST_CASE(login_and_display_validation) {
                                      std::string("\xe4\xb8"), std::string("\xc2\x85") }) BOOST_CHECK(!DisplayName::parse(value));
 }
 BOOST_AUTO_TEST_CASE(password_bytes_and_move_ownership) {
-    BOOST_CHECK(!PasswordInput::parse(std::string(11, 'x')));
-    BOOST_CHECK(PasswordInput::parse(std::string(1024, 'x')));
-    BOOST_CHECK(!PasswordInput::parse(std::string(1025, 'x')));
+    BOOST_CHECK(!PasswordInput::parse(std::string(7, 'x')));
+    BOOST_CHECK(PasswordInput::parse(std::string(64, 'x')));
+    BOOST_CHECK(!PasswordInput::parse(std::string(65, 'x')));
     BOOST_CHECK(!PasswordInput::parse(std::string(12, '\0')));
     BOOST_CHECK(!PasswordInput::parse(std::string(12, '\xff')));
-    BOOST_CHECK(PasswordInput::parse("密码密码"));  // 12 UTF-8 字节。
-    auto first = PasswordInput::parse("  Password\n ").value();
+    BOOST_CHECK(!PasswordInput::parse("密码密码"));
+    BOOST_CHECK(PasswordInput::parse("12345678"));
+    BOOST_CHECK(PasswordInput::parse("abcdefgh"));
+    BOOST_CHECK(PasswordInput::parse("ABCDEFGH"));
+    BOOST_CHECK(PasswordInput::parse(kPasswordSymbols));
+    for (unsigned value = 0; value < 256; ++value) {
+        const char ch = static_cast<char>(value);
+        const bool allowed = (value >= 48 && value <= 57) || (value >= 65 && value <= 90) ||
+                             (value >= 97 && value <= 122) || kPasswordSymbols.find(ch) != std::string_view::npos;
+        BOOST_CHECK_EQUAL(bool(PasswordInput::parse(std::string(8, ch))), allowed);
+    }
+    auto first = PasswordInput::parse("TestPassword").value();
     const auto original = first.view().data();
     auto second = std::move(first);
     BOOST_CHECK(first.view().empty());
     BOOST_CHECK(second.view().data() == original);
-    BOOST_CHECK_EQUAL(second.view(), "  Password\n ");
-    auto third = PasswordInput::parse("another password").value();
+    BOOST_CHECK_EQUAL(second.view(), "TestPassword");
+    auto third = PasswordInput::parse("another-password").value();
     third = std::move(second);
     BOOST_CHECK(second.view().empty());
     BOOST_CHECK(third.view().data() == original);

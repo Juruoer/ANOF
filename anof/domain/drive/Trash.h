@@ -2,6 +2,8 @@
 #include <anof/domain/drive/NodeDetails.h>
 #include <anof/domain/drive/Quota.h>
 
+#include <variant>
+
 namespace anof {
 struct NodeCondition {
     NodeId id;
@@ -11,6 +13,7 @@ struct TrashCondition {
     TrashId id;
     Revision revision;
 };
+using DriveCondition = std::variant<NodeCondition, TrashCondition>;
 enum class NodeKind { Directory,
                       File };
 struct TrashEntry {

@@ -213,7 +213,8 @@ BOOST_AUTO_TEST_CASE(value_decoding_rejects_corrupt_persistent_values) {
 
 BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
     const std::pair<const char*, ErrorCode> changes[] = {
-        { "UPDATE schema_info SET version=6", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=7", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=5", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=4", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=1", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET definition='changed'", ErrorCode::IntegrityError },
@@ -294,6 +295,7 @@ BOOST_AUTO_TEST_CASE(active_names_share_namespace_and_preserve_bytes) {
     BOOST_REQUIRE(connection->beginWrite());
     BOOST_REQUIRE(insertNode(*connection, kChild, "child"));
     BOOST_REQUIRE(connection->execute("INSERT INTO trash_entries VALUES(" + quoted(kChild) + "," + quoted(kSpace) + "," + quoted(kChild) + "," + quoted(kRoot) + ",'child',0," + quoted(kUser) + ",0,2592000000000,1,1,0," + quoted(kUser) + ")"));
+    BOOST_REQUIRE(connection->execute("INSERT INTO trash_paths VALUES(" + quoted(kChild) + ",json_array('child'))"));
     BOOST_REQUIRE(connection->execute("UPDATE nodes SET trashed=1,trash_entry_id=id,parent_id=NULL WHERE id=" + quoted(kChild)));
     BOOST_REQUIRE(connection->commit());
     BOOST_REQUIRE(insertNode(*connection, kOther, "child"));
@@ -393,7 +395,7 @@ BOOST_AUTO_TEST_CASE(schema2_identity_values_reject_invalid_encodings_and_ranges
     Database database;
     auto connection = database.current();
     seed(*connection);
-    BOOST_TEST(scalar(*connection, "SELECT version FROM schema_info") == 5);
+    BOOST_TEST(scalar(*connection, "SELECT version FROM schema_info") == kSqliteSchemaVersion);
     BOOST_TEST(scalar(*connection, "SELECT count(*) FROM instance_settings") == 0);
     // 未引导库仅供 schema 层测试；没有管理员空间完整性的生产通过结论。
     for (const char* change : {

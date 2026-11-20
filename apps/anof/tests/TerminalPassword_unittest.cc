@@ -36,7 +36,7 @@ struct TerminalChild {
             if (::setsid() < 0 || ::ioctl(slave, TIOCSCTTY, 0) != 0) ::_exit(90);
             if (arguments) ::_exit(anof::app::initialize(*arguments));
             auto result = anof::app::readConfirmedPassword();
-            ::_exit(result && result.value().view() == "a secret password" ? 0 : 2);
+            ::_exit(result && result.value().view() == "a-secret-password" ? 0 : 2);
         }
     }
     ~TerminalChild() {
@@ -82,7 +82,7 @@ struct TerminalChild {
         char bytes[256];
         ssize_t n;
         while ((n = ::read(master, bytes, sizeof bytes)) > 0) output.append(bytes, static_cast<std::size_t>(n));
-        BOOST_CHECK(output.find("a secret password") == std::string::npos);
+        BOOST_CHECK(output.find("a-secret-password") == std::string::npos);
     }
 };
 }  // namespace
@@ -90,19 +90,19 @@ BOOST_AUTO_TEST_CASE(confirm_without_echo_and_restore) {
     TerminalChild child;
     child.until("Administrator password: ");
     child.hidden();
-    child.send("a secret password\n");
+    child.send("a-secret-password\n");
     child.until("Confirm password: ");
     child.hidden();
-    child.send("a secret password\n");
+    child.send("a-secret-password\n");
     child.finish(0);
 }
 BOOST_AUTO_TEST_CASE(mismatch_and_interrupt_restore_terminal) {
     {
         TerminalChild child;
         child.until("Administrator password: ");
-        child.send("a secret password\n");
+        child.send("a-secret-password\n");
         child.until("Confirm password: ");
-        child.send("another password\n");
+        child.send("another-password\n");
         child.finish(2);
     }
     {
@@ -142,9 +142,9 @@ BOOST_AUTO_TEST_CASE(init_command_creates_real_instance_from_terminal_input) {
     TerminalChild child(&arguments);
     child.until("Administrator password: ");
     child.hidden();
-    child.send("a secret password\n");
+    child.send("a-secret-password\n");
     child.until("Confirm password: ");
-    child.send("a secret password\n");
+    child.send("a-secret-password\n");
     child.finish(0);
     BOOST_CHECK(std::filesystem::exists(cleanup.root / ".anof/instance.json"));
     BOOST_CHECK(std::filesystem::exists(cleanup.root / ".anof/metadata.sqlite3"));

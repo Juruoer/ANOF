@@ -14,7 +14,7 @@ T id(char c = '1') { return T::parse(std::string(8, c) + "-1111-1111-1111-111111
 ByteCount bytes(std::int64_t n) { return ByteCount::from(n).value(); }
 Sha256 hash(char c = 'a') { return Sha256::parse(std::string(64, c)).value(); }
 Blob blob(char c = '1') { return { id<BlobId>(c), FileLength::from(3).value(), hash() }; }
-MaintenancePlan plan() { return { id<MaintenancePlanId>(), id<InstanceId>(), 5, 5, 1, { hash(), hash() }, InspectionMode::Full, {}, { { id<MaintenanceActionId>(), RecomputeAccounting{ hash() }, hash() } } }; }
+MaintenancePlan plan() { return { id<MaintenancePlanId>(), id<InstanceId>(), kInstanceSchemaVersion, kInstanceFormatVersion, 1, { hash(), hash() }, InspectionMode::Full, {}, { { id<MaintenanceActionId>(), RecomputeAccounting{ hash() }, hash() } } }; }
 }  // namespace
 BOOST_AUTO_TEST_CASE(report_and_plan_never_hide_incomplete_checks) {
     MaintenanceReport r;
@@ -146,11 +146,11 @@ BOOST_AUTO_TEST_CASE(storage_subsets_are_disjoint_checked_counts_not_extra_charg
     BOOST_CHECK(!validateStorageStatistics(s, bytes(INT64_MAX)));
 }
 BOOST_AUTO_TEST_CASE(backup_manifest_rejects_old_formats_and_unbounded_index) {
-    BackupManifest m{ 1, "sqlite", "0.1.0", 5, 5, id<BackupId>(), id<InstanceId>(), UtcTime{}, { bytes(4096), hash() }, { bytes(100), hash() }, { { bytes(0), hash() }, {}, {} }, {} };
+    BackupManifest m{ 1, "sqlite", "0.1.0", kInstanceSchemaVersion, kInstanceFormatVersion, id<BackupId>(), id<InstanceId>(), UtcTime{}, { bytes(4096), hash() }, { bytes(100), hash() }, { { bytes(0), hash() }, {}, {} }, {} };
     BOOST_REQUIRE(validateBackupManifest(m));
     m.schemaVersion = 4;
     BOOST_CHECK(!validateBackupManifest(m));
-    m.schemaVersion = 5;
+    m.schemaVersion = kInstanceSchemaVersion;
     m.configuration.size = bytes(65537);
     BOOST_CHECK(!validateBackupManifest(m));
     m.configuration.size = bytes(100);

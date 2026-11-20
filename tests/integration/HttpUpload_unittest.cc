@@ -124,6 +124,18 @@ BOOST_AUTO_TEST_CASE(upload_http_isolation_pagination_cancel_and_storage_conditi
     auto next = f.call("GET", "/api/v1/uploads?limit=1&cursor=" + cursor, 200, nullptr, alice);
     BOOST_CHECK(next["items"][0]["id"] != page["items"][0]["id"]);
     f.call("GET", "/api/v1/uploads?cursor=" + cursor, 400, nullptr, admin);
+    auto tampered = cursor;
+    auto tagIndex = tampered.find('.') + 1;
+    BOOST_REQUIRE(tagIndex > 0 && tagIndex < tampered.size());
+    tampered[tagIndex] = tampered[tagIndex] == 'a' ? 'b' : 'a';
+    f.call("GET", "/api/v1/uploads?limit=1&cursor=" + tampered, 400, nullptr, alice);
+    f.call("GET", "/api/v1/uploads?limit=2&cursor=" + cursor, 400, nullptr, alice);
+    f.call("GET", "/api/v1/uploads?limit=1&sort_by=name&cursor=" + cursor, 400, nullptr, alice);
+    auto sorted = f.call("GET", "/api/v1/uploads?limit=1&sort_by=name&sort_order=asc", 200, nullptr, alice);
+    BOOST_CHECK(sorted["items"][0]["id"] == first["id"]);
+    f.call("PUT", path(first) + "/history", 409, { { "hidden", true } }, alice);
+    f.call("PUT", path(first) + "/history", 404, { { "hidden", true } }, admin);
+
     auto filtered = f.call("GET", "/api/v1/uploads?client_upload_id=" + first["client_upload_id"].get<std::string>(), 200, nullptr, alice);
     BOOST_REQUIRE_EQUAL(filtered["items"].size(), 1);
     BOOST_CHECK(filtered["items"][0]["id"] == first["id"]);
@@ -141,6 +153,18 @@ BOOST_AUTO_TEST_CASE(upload_http_isolation_pagination_cancel_and_storage_conditi
     f.call("DELETE", path(first), 204, nullptr, alice);
     f.call("DELETE", path(first), 204, nullptr, alice);
     f.call("DELETE", path(second), 204, nullptr, alice);
+    auto concealed = f.call("PUT", path(first) + "/history", 200, { { "hidden", true } }, alice);
+    BOOST_CHECK(f.call("PUT", path(first) + "/history", 200, { { "hidden", true } }, alice) == concealed);
+    auto visible = f.call("GET", "/api/v1/uploads", 200, nullptr, alice);
+    BOOST_REQUIRE_EQUAL(visible["items"].size(), 1);
+    BOOST_CHECK(visible["items"][0]["id"] == second["id"]);
+    auto lookup = f.call("GET", "/api/v1/uploads?client_upload_id=" + first["client_upload_id"].get<std::string>(), 200, nullptr, alice);
+    BOOST_CHECK(lookup["items"][0]["history_hidden_at"] == concealed["hidden_at"]);
+    auto replay = f.call("POST", "/api/v1/uploads", 200, creation(space, 1, 3), alice);
+    BOOST_CHECK(replay["id"] == first["id"]);
+    BOOST_CHECK(replay["original_parent_id"] == first["parent_id"]);
+    BOOST_CHECK(replay["history_hidden_at"] == concealed["hidden_at"]);
+
     f.stop();
     f.start();
     BOOST_CHECK_EQUAL(f.call("GET", "/api/v1/admin/storage", 200, nullptr, admin)["reserved_bytes"].get<std::string>(), "0");

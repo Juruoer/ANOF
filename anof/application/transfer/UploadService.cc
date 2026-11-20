@@ -1,6 +1,8 @@
-#include <anof/application/transfer/UploadService.h>
+#include <anof/application/browse/BrowseService.h>
 #include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/transfer/UploadService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -11,19 +13,20 @@ void traceFailure(const char* stage, Error error, const Upload& before, const Up
                   std::optional<UtcTime> attemptedProgress = {}) noexcept {
     const auto* enabled = std::getenv("ANOF_TRANSFER_DIAGNOSTICS");
     if (!enabled || enabled[0] != '1' || enabled[1] != '\0') return;
-    const char* code = error.code == ErrorCode::IntegrityError ? "IntegrityError" :
-                       error.code == ErrorCode::CommitOutcomeUnknown ? "CommitOutcomeUnknown" :
-                       error.code == ErrorCode::Retryable ? "Retryable" : "Other";
+    const char* code = error.code == ErrorCode::IntegrityError ? "IntegrityError" : error.code == ErrorCode::CommitOutcomeUnknown ? "CommitOutcomeUnknown"
+                                                                                : error.code == ErrorCode::Retryable              ? "Retryable"
+                                                                                                                                  : "Other";
     try {
         const auto id = before.id.toString();
         std::fprintf(stderr, "ANOF_TRANSFER_DIAGNOSTIC upload_id=%s stage=%s error=%s error_value=%d created_us=%lld previous_progress_us=%lld attempted_progress_us=%lld terminal_us=%lld generation=%lld offset=%lld\n",
-            id.c_str(), stage, code, static_cast<int>(error.code),
-            static_cast<long long>(before.createdAt.time_since_epoch().count()),
-            static_cast<long long>(before.lastProgressAt.time_since_epoch().count()),
-            static_cast<long long>(attemptedProgress.value_or(after.lastProgressAt).time_since_epoch().count()),
-            static_cast<long long>(after.terminalAt ? after.terminalAt->time_since_epoch().count() : -1),
-            static_cast<long long>(before.generation.value()), static_cast<long long>(after.durableOffset.value()));
-    } catch (...) {} // 诊断分配失败不得替换原始业务错误。
+                     id.c_str(), stage, code, static_cast<int>(error.code),
+                     static_cast<long long>(before.createdAt.time_since_epoch().count()),
+                     static_cast<long long>(before.lastProgressAt.time_since_epoch().count()),
+                     static_cast<long long>(attemptedProgress.value_or(after.lastProgressAt).time_since_epoch().count()),
+                     static_cast<long long>(after.terminalAt ? after.terminalAt->time_since_epoch().count() : -1),
+                     static_cast<long long>(before.generation.value()), static_cast<long long>(after.durableOffset.value()));
+    } catch (...) {
+    }  // 诊断分配失败不得替换原始业务错误。
 }
 Result<Upload> require(UploadReader& rows, UploadId id, std::optional<UserId> owner = {}) {
     auto row = rows.find(id);
@@ -100,13 +103,19 @@ Result<Upload> save(TransferTransaction& tx, const Upload& old, Upload next, con
     if (!generation) return generation.error();
     next.generation = generation.value();
     auto changed = tx.uploads().replace(old.id, { old.state, old.generation, old.durableOffset }, next);
-    if (!changed) { traceFailure("save.replace", changed.error(), old, next); return changed.error(); }
+    if (!changed) {
+        traceFailure("save.replace", changed.error(), old, next);
+        return changed.error();
+    }
     if (ctx) {
         auto valid = authenticate(tx.authorization(), *ctx, *clock);
         if (!valid) return valid.error();
     }
     auto committed = tx.commit();
-    if (!committed) { traceFailure("save.commit", committed.error(), old, next); return committed.error(); }
+    if (!committed) {
+        traceFailure("save.commit", committed.error(), old, next);
+        return committed.error();
+    }
     return next;
 }
 Result<void> active(const Upload& u, UtcTime now) {
@@ -116,7 +125,7 @@ Result<void> active(const Upload& u, UtcTime now) {
         return ErrorCode::UploadTerminated;
     return {};
 }
-UploadView wire(InstanceId instance, const Upload& u) {
+UploadView wire(InstanceId instance, const Upload& u, UploadPresentation presentation) {
     return { instance, u.id,
              u.clientUploadId, u.original.spaceId,
              u.target, u.original.length,
@@ -124,7 +133,7 @@ UploadView wire(InstanceId instance, const Upload& u) {
              u.actualSha256, u.state,
              u.resultNodeId, u.createdAt,
              u.lastProgressAt, u.expiresAt,
-             u.terminalAt, u.lastError, u.resultDeletedAt };
+             u.terminalAt, u.lastError, std::move(presentation), u.resultDeletedAt };
 }
 Result<InstanceId> instance(SettingsReader& settings) {
     auto value = settings.get();
@@ -221,12 +230,14 @@ Result<Upload> UploadService::read(UploadId id) {
     if (!read) return read.error();
     return require(read.value()->uploads(), id);
 }
-Result<UploadView> UploadService::view(const Upload& u) {
-    auto read = store_.beginTransferRead();
-    if (!read) return read.error();
-    auto id = instance(read.value()->settings());
-    if (!id) return id.error();
-    return wire(id.value(), u);
+Result<UploadView> UploadService::view(const RequestContext& ctx, UploadId id) {
+    auto* browse = dynamic_cast<BrowseMetadataStore*>(&store_);
+    if (!browse) return ErrorCode::InternalError;
+    BrowseService service(*browse, clock_, nodes_);
+    auto result = service.execute(ctx, GetUploadHistoryCommand{ id });
+    if (!result) return result.error();
+    auto& h = result.value();
+    return wire(h.instance, h.upload, { h.upload.original.target, h.visibility.hiddenAt, std::move(h.targetPath) });
 }
 Result<Upload> UploadService::refresh(const RequestContext& ctx, UploadId id) {
     auto begun = store_.beginTransferWrite();
@@ -259,15 +270,7 @@ Result<Upload> UploadService::refresh(const RequestContext& ctx, UploadId id) {
 Result<UploadView> UploadService::get(const RequestContext& ctx, UploadId id) {
     auto refreshed = refresh(ctx, id);
     if (!refreshed) return refreshed.error();
-    auto read = store_.beginTransferRead();
-    if (!read) return read.error();
-    auto actor = authenticate(read.value()->authorization(), ctx, clock_);
-    if (!actor) return actor.error();
-    auto u = require(read.value()->uploads(), id, actor.value().userId);
-    if (!u) return u.error();
-    auto identity = instance(read.value()->settings());
-    if (!identity) return identity.error();
-    return wire(identity.value(), u.value());
+    return view(ctx, id);
 }
 Result<Page<UploadView, UploadCursor>> UploadService::list(const RequestContext& ctx,
                                                            const ListUploadsCommand& command) {
@@ -495,8 +498,14 @@ Result<Upload> UploadService::commitPublish(UploadId id, UploadGeneration genera
     if (!valid) return valid.error();
     const auto publishedAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
     auto inserted = tx.blobs().insert({ { *u.pendingBlobId, u.original.length, *u.actualSha256 },
-        BlobState::Available, publishedAt, publishedAt, Revision{}, {}, {},
-        ByteCount::from(u.original.length.value()).value(), {} });
+                                        BlobState::Available,
+                                        publishedAt,
+                                        publishedAt,
+                                        Revision{},
+                                        {},
+                                        {},
+                                        ByteCount::from(u.original.length.value()).value(),
+                                        {} });
     if (!inserted) return inserted.error();
     auto file = tx.nodes().insertFile(
         { { node.value(), u.original.spaceId, u.target.parentId, u.target.name, u.userId, publishedAt },
@@ -639,8 +648,10 @@ Result<StorageView> UploadService::storage(const RequestContext& ctx) {
     if (!accounting) return accounting.error();
     auto* drive = dynamic_cast<DriveReadSnapshot*>(read.value().get());
     if (!drive) return ErrorCode::InternalError;
-    auto gc = drive->blobLifecycle().gcStatistics(); if (!gc) return gc.error();
-    auto nodes = drive->nodeAccounting().get(); if (!nodes) return nodes.error();
+    auto gc = drive->blobLifecycle().gcStatistics();
+    if (!gc) return gc.error();
+    auto nodes = drive->nodeAccounting().get();
+    if (!nodes) return nodes.error();
     if (!validateStorageStatistics(gc.value(), accounting.value().retained) || !validateNodeAccounting(nodes.value()))
         return ErrorCode::IntegrityError;
     return StorageView{ id.value(), accounting.value(), {}, gc.value(), nodes.value() };
@@ -668,8 +679,10 @@ Result<StorageView> UploadService::setBudget(const RequestContext& ctx, const Se
     if (!final) return final.error();
     auto* drive = dynamic_cast<DriveTransaction*>(&tx);
     if (!drive) return ErrorCode::InternalError;
-    auto gc = drive->blobs().gcStatistics(); if (!gc) return gc.error();
-    auto nodes = drive->nodeAccounting().get(); if (!nodes) return nodes.error();
+    auto gc = drive->blobs().gcStatistics();
+    if (!gc) return gc.error();
+    auto nodes = drive->nodeAccounting().get();
+    if (!nodes) return nodes.error();
     if (!validateStorageStatistics(gc.value(), changed.value().retained) || !validateNodeAccounting(nodes.value()))
         return ErrorCode::IntegrityError;
     auto committed = tx.commit();

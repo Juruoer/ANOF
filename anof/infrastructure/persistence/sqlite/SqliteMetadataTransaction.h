@@ -1,9 +1,10 @@
 #pragma once
 
-#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteDriveAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentityAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInviteRepository.h>
@@ -23,7 +24,7 @@
 namespace anof::infrastructure::sqlite {
 
 // 内部事务实现；生产代码由 MetadataStore 创建，构造本身不启动 SQL 事务。
-class SqliteMetadataTransaction final : public DriveTransaction {
+class SqliteMetadataTransaction final : public BrowseTransaction {
 public:
     SqliteMetadataTransaction(SqliteConnection& connection, bool& storeActive, PasswordHashLimits limits);
     ~SqliteMetadataTransaction() override;
@@ -46,6 +47,9 @@ public:
     TrashRepository& trash() override { return trash_; }
     NodeAccountingRepository& nodeAccounting() override { return nodeAccounting_; }
     DriveAuditRepository& driveAudit() override { return driveAudit_; }
+    UploadHistoryRepository& uploadHistory() override { return uploadHistory_; }
+    TrashPathRepository& trashPaths() override { return trashPaths_; }
+    BrowseAuditRepository& browseAudit() override { return browseAudit_; }
     Result<void> commit() override { return context_.commit(); }
 
 private:
@@ -68,6 +72,9 @@ private:
     SqliteBlobRepository blobs_;
     SqliteStorageRepository storage_;
     SqliteTransferAuditRepository transferAudit_;
+    SqliteUploadHistoryRepository uploadHistory_;
+    SqliteTrashPathRepository trashPaths_;
+    SqliteBrowseAuditRepository browseAudit_;
 };
 
 }  // namespace anof::infrastructure::sqlite

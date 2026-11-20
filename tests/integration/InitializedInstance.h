@@ -14,6 +14,6 @@ inline TransferInitOptions testInitOptions(const std::filesystem::path& root) {
 }
 inline InitResult<InitReceipt> initializeTestInstance(const std::filesystem::path& root) {
     // 仅测试输入；生产入口从终端读取，不提供这个密码或默认账户。
-    return runtime::initializeInstance(testInitOptions(root), PasswordInput::parse("fixture password only").value());
+    return runtime::initializeInstance(testInitOptions(root), PasswordInput::parse("fixture-password-only").value());
 }
 }  // namespace anof::testing

@@ -45,7 +45,7 @@ export function validateDisplayName(name: string): void {
   try { text(name, 128, 1); if (/\p{Cc}/u.test(name)) invalid(); } catch { throw new ApiError('local'); }
 }
 export function validatePassword(password: string): void {
-  try { text(password, 1024, 12); if (password.includes('\0')) invalid(); } catch { throw new ApiError('local'); }
+  try { text(password, 64, 8); if (!/^[A-Za-z0-9.:@$!%*#_~?&^\-]+$/u.test(password)) invalid(); } catch { throw new ApiError('local'); }
 }
 export function validateInvite(invite: string): void {
   if (!/^anof_invite_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u.test(invite)) throw new ApiError('local');

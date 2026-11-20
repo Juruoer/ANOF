@@ -9,6 +9,7 @@ enum class TransferOperation {
     List,
     Complete,
     Cancel,
+    HideHistory,
     Storage,
     SetStorage,
     Patch,

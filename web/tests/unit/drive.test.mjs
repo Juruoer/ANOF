@@ -13,7 +13,7 @@ const spaceList = { items: [privateSpace, publicSpace] };
 const root = { id: uuid(2), space_id: uuid(1), parent_id: null, name: '', kind: 'directory', created_by: ID, created_at: profile.created_at, updated_at: profile.updated_at, etag: `"node-${uuid(2)}-1"` };
 const child = { ...root, id: uuid(5), parent_id: root.id, name: '%_literal', etag: `"node-${uuid(5)}-1"` };
 const file = { ...child, kind: 'file', size: '1099511627776', sha256: 'a'.repeat(64) };
-const entry = { id: uuid(6), instance_id: INSTANCE, space_id: uuid(1), root_node_id: child.id, original_parent_id: root.id, name: child.name, kind: 'directory', deleted_at: '2026-10-27T00:00:00.000001Z', expires_at: '2026-11-26T00:00:00.000001Z', revision: '1', etag: `"trash-${uuid(6)}-1"`, node_count: '2', logical_bytes: '9007199254740993' };
+const entry = { id: uuid(6), instance_id: INSTANCE, space_id: uuid(1), root_node_id: child.id, original_parent_id: root.id, original_path_segments:[child.name], name: child.name, kind: 'directory', deleted_at: '2026-10-27T00:00:00.000001Z', expires_at: '2026-11-26T00:00:00.000001Z', revision: '1', etag: `"trash-${uuid(6)}-1"`, node_count: '2', logical_bytes: '9007199254740993' };
 const user = { ...profile, instance_id: INSTANCE, etag: 'unused' };
 const reply = value => json(value, 200, { etag: value.etag });
 const directoryRoute = { kind: 'directory', space: root.space_id, node: root.id };
@@ -143,4 +143,28 @@ test('late writes after identity destruction do not trigger reconciliation or re
   const pending = store.mutate(() => new Promise(done => { release = done; }), [async () => { reads++; }], 'confirmed', directoryRoute);
   store.destroy(); release(); await pending;
   assert.equal(reads, 0); assert.deepEqual(store.spaces, []); assert.deepEqual(store.nodes, []);
+});
+
+test('batch operations preserve individual unknown outcomes and reject duplicate or foreign selections',async()=>{
+ const {ApiError}=await import('../../src/api/errors.ts');
+ const second={...child,id:uuid(90),name:'second'};
+ const api={spaces:async()=>spaceList.items,node:async()=>root,children:async()=>({items:[child,second],next_cursor:null})};
+ const store=new DriveStore(api);await store.go(directoryRoute);
+ await assert.rejects(store.batch([child,child],async()=>{}));
+ await assert.rejects(store.batch([root],async()=>{}));
+ let calls=0;
+ await store.batch([...store.nodes],async item=>{calls++;if(item.id===second.id)throw new ApiError('unknown');});
+ assert.equal(calls,2);assert.equal(store.batchResults.length,2);assert.match(store.batchResults[0].message,/已确认/u);assert.match(store.batchResults[1].message,/结果未知/u);
+ await store.go(directoryRoute);assert.equal(store.batchResults.length,0);
+});
+
+test('batch admission loss stops remaining writes and directory ancestors reject cycles',async()=>{
+ const {ApiError}=await import('../../src/api/errors.ts');
+ const second={...child,id:uuid(91),name:'second'};
+ const api={spaces:async()=>spaceList.items,node:async()=>root,children:async()=>({items:[child,second],next_cursor:null})};
+ const store=new DriveStore(api);await store.go(directoryRoute);let calls=0;
+ await store.batch([...store.nodes],async()=>{calls++;throw new ApiError('busy');});
+ assert.equal(calls,1);assert.match(store.batchResults[1].message,/未发送/u);
+ let reads=0;api.node=async()=>{reads++;return {...child,parent_id:child.id};};
+ await store.go({kind:'directory',space:root.space_id,node:child.id});assert.equal(store.error,true);assert.equal(reads,1);
 });

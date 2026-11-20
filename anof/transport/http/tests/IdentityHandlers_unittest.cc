@@ -21,15 +21,15 @@ using RegisterJob = Fake::TypedJob<RegisterCommand, UserProfile, RequestId>;
 using LoginJob = Fake::TypedJob<LoginCommand, LoginResult, RequestId>;
 using LogoutJob = Fake::TypedJob<LogoutCommand, void>;
 using CreateJob = Fake::TypedJob<CreateInviteCommand, CreatedInvite>;
-using ListJob = Fake::TypedJob<ListInvitesCommand, Page<InviteInfo, InviteCursor>>;
+using ListJob = Fake::TypedJob<BrowseInvitesCommand, InviteListingPage>;
 using RevokeJob = Fake::TypedJob<RevokeInviteCommand, void>;
 const auto uid = UserId::parse("40000000-0000-4000-8000-000000000001").value();
 const auto iid = InviteId::parse("50000000-0000-4000-8000-000000000001").value();
 const std::string token(43, 'A');
 const std::string inviteToken = "anof_invite_" + token;
 const std::string auth = "Authorization: Bearer test-token\r\n";
-const std::string registration = Json{ { "login", "Alice" }, { "display_name", "家庭" }, { "password", "  password  " }, { "invite_token", inviteToken } }.dump();
-const std::string login = R"({"login":"Alice","password":"  password  ","credential_mode":"bearer"})";
+const std::string registration = Json{ { "login", "Alice" }, { "display_name", "家庭" }, { "password", "..password.." }, { "invite_token", inviteToken } }.dump();
+const std::string login = R"({"login":"Alice","password":"..password..","credential_mode":"bearer"})";
 const std::string registerPath = "/api/v1/auth/register";
 const std::string loginPath = "/api/v1/auth/sessions";
 const std::string logoutPath = "/api/v1/auth/session";
@@ -69,12 +69,14 @@ public:
     std::vector<HttpTraceRecord> finished;
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "http-identity-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -124,7 +126,7 @@ BOOST_AUTO_TEST_CASE(registerUsesAnonymousContextTrustedPeerAndCreatesNoSession)
     BOOST_CHECK(client.bytes.empty());
     auto job = f.job<RegisterJob>();
     BOOST_CHECK(job->command->source == AuthenticationSource::ipv4({ 127, 0, 0, 1 }));
-    BOOST_CHECK_EQUAL(job->command->password.view(), "  password  ");
+    BOOST_CHECK_EQUAL(job->command->password.view(), "..password..");
     BOOST_CHECK_EQUAL(job->command->invite.view(), inviteToken);
     job->result.emplace(user());
     f.dispatcher.release(job);
@@ -146,7 +148,7 @@ BOOST_AUTO_TEST_CASE(loginReturnsBearerSecretOnlyAfterCompletion) {
     auto job = f.job<LoginJob>();
     BOOST_CHECK(job->command->source == AuthenticationSource::ipv4({ 127, 0, 0, 1 }));
     BOOST_CHECK(job->command->mode == CredentialMode::Bearer);
-    BOOST_CHECK_EQUAL(job->command->password.view(), "  password  ");
+    BOOST_CHECK_EQUAL(job->command->password.view(), "..password..");
     client.read();
     BOOST_CHECK(client.bytes.empty());
     job->result.emplace(loggedIn());
@@ -205,8 +207,8 @@ BOOST_AUTO_TEST_CASE(inviteListRoundTripsBoundCursorAndIncludesRevokedMetadata) 
     Fixture f;
     auto info = invite();
     info.revokedAt = UtcTime{};
-    const InviteCursor cursor{ uid, { info.createdAt, iid } };
-    auto wire = f.success<ListJob>(request("GET", invitesPath), Page<InviteInfo, InviteCursor>{ { info }, cursor });
+    const auto cursor = listingCursor(uid, ListingScope::Invites, kInviteOrder, std::int64_t{ 0 }, iid, {}, {}, {}, {}, UtcTime{});
+    auto wire = f.success<ListJob>(request("GET", invitesPath), InviteListingPage{ UtcTime{}, { { info }, cursor } });
     status(wire, "200 OK");
     noSecret(wire);
     const auto json = body(wire);
@@ -214,14 +216,14 @@ BOOST_AUTO_TEST_CASE(inviteListRoundTripsBoundCursorAndIncludesRevokedMetadata) 
     BOOST_CHECK(json["items"][0]["revoked_at"].is_string());
     const auto encoded = json["next_cursor"].get<std::string>();
     Client client(f.server.listenAddress());
-    client.send(request("GET", invitesPath + "?limit=200&cursor=" + encoded));
+    client.send(request("GET", invitesPath + "?limit=100&cursor=" + encoded));
     f.until([&] { return f.dispatcher.jobs.size() == 2; });
     auto job = f.job<ListJob>(1);
-    BOOST_CHECK_EQUAL(job->command->size.value(), 200);
+    BOOST_CHECK_EQUAL(job->command->size.value(), 100);
     BOOST_REQUIRE(job->command->after);
-    BOOST_CHECK(job->command->after->userId == uid);
+    BOOST_CHECK(job->command->after->binding.user == uid);
     BOOST_CHECK(job->command->after->position.id == iid);
-    job->result.emplace(Page<InviteInfo, InviteCursor>{});
+    job->result.emplace(InviteListingPage{});
     f.dispatcher.release(job);
     f.until([&] { client.read(); return client.eof; });
     BOOST_CHECK(body(client.bytes)["items"].empty());
@@ -318,8 +320,8 @@ BOOST_AUTO_TEST_CASE(applicationErrorsRemainSecretFreeAndSessionLimitIs409) {
 }
 BOOST_AUTO_TEST_CASE(inviteCursorBindingIsCheckedByApplication) {
     Fixture f;
-    const InviteCursor cursor{ uid, { UtcTime{}, iid } };
-    const auto wire = f.success<ListJob>(request("GET", invitesPath + "?cursor=" + encodeCursor(cursor).value()), ErrorCode::InvalidArgument);
+    const auto cursor = listingCursor(uid, ListingScope::Invites, kInviteOrder, std::int64_t{ 0 }, iid, {}, {}, {}, {}, UtcTime{});
+    const auto wire = f.success<ListJob>(request("GET", invitesPath + "?cursor=" + encodeListingCursor(cursor, f.cursors).value()), ErrorCode::InvalidArgument);
     status(wire, "400 Bad Request");
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1);
 }
@@ -407,7 +409,7 @@ BOOST_AUTO_TEST_CASE(bodyTimeoutAndLateInviteCreationDoNotReleaseSecrets) {
     BOOST_CHECK_EQUAL(client.bytes, before);
     noSecret(client.bytes);
     // 后续交换使用自己的结果，不可能收到前一次的邀请明文。
-    auto next = f.success<ListJob>(request("GET", invitesPath), Page<InviteInfo, InviteCursor>{});
+    auto next = f.success<ListJob>(request("GET", invitesPath), InviteListingPage{});
     status(next, "200 OK");
     noSecret(next);
 }

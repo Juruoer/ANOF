@@ -204,6 +204,10 @@ BOOST_AUTO_TEST_CASE(unknown_patch_queries_server_offset_and_never_replays_confi
                        { "space_id", sid },
                        { "parent_id", nid },
                        { "name", "file" },
+                       { "original_parent_id", nid },
+                       { "original_name", "file" },
+                       { "history_hidden_at", nullptr },
+                       { "target_path", { { "status", "available" }, { "segments", Json::array({ "file" }) } } },
                        { "length", "3" },
                        { "offset", "0" },
                        { "expected_sha256", sha },
@@ -262,6 +266,34 @@ BOOST_AUTO_TEST_CASE(unknown_patch_queries_server_offset_and_never_replays_confi
     BOOST_CHECK(resumed.value().data["published"] == true);
     BOOST_CHECK_EQUAL(creates, 1);
     BOOST_CHECK_EQUAL(patches, 1);
+    // 创建责任仍绑定首次目标；后续改投和隐藏不能使同一创建键核对失败。
+    upload["parent_id"] = uid;
+    upload["name"] = "retargeted";
+    upload["target_path"] = { { "status", "available" }, { "segments", Json::array({ "retargeted" }) } };
+    upload["history_hidden_at"] = timestamp;
+    auto retargeted = f.client().resume(*first.error().transferId, false);
+    BOOST_REQUIRE(retargeted);
+    BOOST_CHECK(retargeted.value().data["published"] == true);
+    BOOST_CHECK_EQUAL(creates, 1);
+    BOOST_CHECK_EQUAL(patches, 1);
+    for (const auto* key : { "original_parent_id", "original_name", "history_hidden_at", "target_path" }) {
+        auto incomplete = upload;
+        incomplete.erase(key);
+        auto badRead = decodeTransfer(TransferOperation::Show, response(200, incomplete));
+        BOOST_REQUIRE(!badRead);
+        BOOST_CHECK(badRead.error().kind == ErrorKind::Protocol);
+        auto badWrite = decodeTransfer(TransferOperation::Complete, response(200, incomplete));
+        BOOST_REQUIRE(!badWrite);
+        BOOST_CHECK(badWrite.error().kind == ErrorKind::OutcomeUnknown);
+    }
+    for (const auto& badPath : { Json{ { "status", "available" }, { "segments", Json::array({ "wrong" }) } }, Json{ { "status", "unavailable" }, { "segments", Json::array() } }, Json{ { "status", "available" }, { "segments", Json::array({ "..", "retargeted" }) } } }) {
+        auto malformedPath = upload;
+        malformedPath["target_path"] = badPath;
+        BOOST_CHECK(!decodeTransfer(TransferOperation::Show, response(200, malformedPath)));
+    }
+    auto unavailable = upload;
+    unavailable["target_path"] = { { "status", "unavailable" }, { "segments", nullptr } };
+    BOOST_CHECK(decodeTransfer(TransferOperation::Show, response(200, unavailable)));
     upload["result_deleted_at"] = "2026-10-11T10:00:01.000000Z";
     std::filesystem::remove(source);
     auto deleted = f.client().resume(*first.error().transferId, false);
@@ -351,4 +383,28 @@ BOOST_AUTO_TEST_CASE(record_permissions_locks_and_capacity_precede_remote_writes
     BOOST_REQUIRE(!result);
     BOOST_CHECK_EQUAL(result.error().code, "TRANSFER_LIMIT_REACHED");
     BOOST_CHECK_EQUAL(f.http.calls, 0);
+}
+
+BOOST_AUTO_TEST_CASE(history_hide_is_single_request_and_preserves_unknown_outcomes) {
+    Fixture f;
+    const auto id = UploadId::parse(rid).value();
+    f.http.reply = [&](const auto&, const HttpRequest& r) -> ClientResult<HttpResponse> {
+        BOOST_CHECK(r.method == Method::Put);
+        BOOST_CHECK_EQUAL(r.path, "/api/v1/uploads/" + rid + "/history");
+        BOOST_CHECK(Json::parse(r.body.view()) == Json({ { "hidden", true } }));
+        BOOST_CHECK(!r.ifMatch);
+        return response(200, { { "id", rid }, { "hidden_at", timestamp } });
+    };
+    auto result = f.client().hideHistory(id);
+    BOOST_REQUIRE(result);
+    BOOST_CHECK_EQUAL(result.value().data()["hidden_at"].get<std::string>(), timestamp);
+    f.http.reply = [&](const auto&, const auto&) -> ClientResult<HttpResponse> {
+        return response(500, { { "error", { { "code", "COMMIT_OUTCOME_UNKNOWN" }, { "message", "unknown" }, { "details", Json::object() }, { "request_id", rid } } } });
+    };
+    result = f.client().hideHistory(id);
+    BOOST_REQUIRE(!result);
+    BOOST_CHECK(result.error().kind == ErrorKind::OutcomeUnknown);
+    BOOST_CHECK_EQUAL(f.http.calls, 2);
+    BOOST_CHECK(!f.client().list({ 1, {}, "name", "asc" }, OperationId::parse(rid).value()));
+    BOOST_CHECK_EQUAL(f.http.calls, 2);
 }

@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {defineConfig} from 'vite';
+import vue from '@vitejs/plugin-vue';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 
@@ -39,7 +40,7 @@ export default defineConfig({
     publicDir: false,
     envDir: false,
     appType: 'mpa',
-    plugins: [backendBoundary(), {
+    plugins: [vue(), backendBoundary(), {
         name: 'runtime-notices', generateBundle() {
             this.emitFile({
                 type: 'asset',

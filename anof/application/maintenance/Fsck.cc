@@ -1,3 +1,4 @@
+#include <anof/application/maintenance/Initialization.h>
 #include <anof/application/maintenance/internal/FsckSupport.h>
 
 #include <algorithm>
@@ -182,7 +183,7 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
         auto after = take(access_.captureInspection(c, lease, request.workDirectory));
         if (!same(capture->fingerprint(), after->fingerprint())) throw failure(c, MaintenanceError::StalePlan);
         FsckResult result{ identity, capture->fingerprint(), report, {} };
-        if (request.plan && safePlan && !pending && report.status() != MaintenanceReportStatus::Incomplete && identity.instance && identity.schemaVersion == 5 && identity.formatVersion == 5) {
+        if (request.plan && safePlan && !pending && report.status() != MaintenanceReportStatus::Incomplete && identity.instance && identity.schemaVersion == InitializationIdentity::schemaVersion && identity.formatVersion == InitializationIdentity::formatVersion) {
             auto order = [](const MaintenanceAction& a) {
                 return std::to_string(a.payload.index()) + std::visit([](const auto& p) -> std::string {
                            using T = std::decay_t<decltype(p)>;
@@ -196,7 +197,7 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                                                                       a.payload);
             };
             std::sort(actions.begin(), actions.end(), [&](const auto& a, const auto& b) { return order(a) < order(b); });
-            result.plan = MaintenancePlan{ checked(c, ids_.nextPlan()), *identity.instance, 5, 5, kMaintenancePlanFormat, result.source, request.mode, report, std::move(actions), {} };
+            result.plan = MaintenancePlan{ checked(c, ids_.nextPlan()), *identity.instance, InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, kMaintenancePlanFormat, result.source, request.mode, report, std::move(actions), {} };
             auto proofReader = take(inspection_.open(c, *capture));
             result.plan->continuation = continuation(c, *proofReader, files_, lease, digest_, *result.plan, capture->configurationFingerprint());
             if (!validateMaintenancePlan(*result.plan) || maintenancePlanBytes(*result.plan).size() > kMaintenancePlanBytes) throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Plan);

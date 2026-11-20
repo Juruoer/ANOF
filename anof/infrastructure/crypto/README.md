@@ -32,3 +32,5 @@ crypto 使用 libsodium 实现应用需要的密码哈希、随机凭据、摘�
 [密码测试](tests/PasswordHasher_unittest.cc)覆盖真实算法往返、预算预检、错误密码与计算失败的区分；[凭据测试](tests/M2Credentials_unittest.cc)和 [Session codec 测试](tests/SessionTokenCodec_unittest.cc)覆盖已知摘要、规范编码及秘密移动。[请求 ID 测试](tests/RequestIdentity_unittest.cc)核对精确输入布局与失败路径；[节点 ID](tests/NodeIdGenerator_unittest.cc)和[维护 ID 测试](tests/MaintenanceId_unittest.cc)检查类型和 UUID 位布局。
 
 测试中的固定输入只进入内部接缝，不给生产工厂增加固定种子或替代随机源。有限样本检查不能证明绝对无碰撞。测试注册见 [tests/CMakeLists.txt](tests/CMakeLists.txt)，构建运行方式见 [BUILDING](../../../BUILDING.md#测试)。
+
+列表游标使用 [SodiumCursorAuthenticator](SodiumCursorAuthenticator.h) 的独立随机密钥，具体边界见 [游标认证契约](CONTRACTS.md#列表游标认证)。HTTP 编解码和实例生命周期由调用层负责。

@@ -40,7 +40,7 @@ BOOST_AUTO_TEST_CASE(all_plan_actions_round_trip_without_quantity_or_identity_co
     auto upload = UploadId::parse(uuid).value();
     auto blob = BlobId::parse(uuid).value();
     FileEvidence file{ UINT64_MAX, UINT64_MAX, ByteCount::from(3).value(), INT64_MIN, INT64_MAX };
-    MaintenancePlan p{ MaintenancePlanId::parse(uuid).value(), InstanceId::parse(uuid).value(), 5, 5, 1, { h, h }, InspectionMode::Full, {}, {}, MaintenanceFingerprint{ h, h } };
+    MaintenancePlan p{ MaintenancePlanId::parse(uuid).value(), InstanceId::parse(uuid).value(), kInstanceSchemaVersion, kInstanceFormatVersion, 1, { h, h }, InspectionMode::Full, {}, {}, MaintenanceFingerprint{ h, h } };
     std::vector<MaintenanceActionPayload> values{ RecomputeAccounting{ h }, TruncateUnconfirmedTail{ upload, {}, UploadOffset::from(2).value(), file }, ResumeUpload{ upload, {}, h }, ResumeDeletingBlob{ blob, {}, h }, QuarantineOrphan{ upload, QuarantineId::parse(uuid).value(), file, h }, MarkBlobUnavailable{ blob, {}, { UnavailableReason::Length, file, {} } }, VerifyRestoredBlob{ blob, {}, file, h } };
     for (std::size_t i = 0; i < values.size(); ++i) {
         auto a = uuid;

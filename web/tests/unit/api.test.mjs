@@ -5,7 +5,7 @@ import { ApiError } from '../../src/api/errors.ts';
 import { decimal, etag, INT64_MAX, page, timestamp } from '../../src/api/decode.ts';
 import { PageWindow, pageQuery } from '../../src/api/pagination.ts';
 import { currentUser, cookieLogin, user } from '../../src/auth/protocol.ts';
-import { parseRoute } from '../../src/ui/router.ts';
+import { parseRoute } from '../../src/router.ts';
 
 import { ID, INSTANCE, profile, tag, json, fault } from './support.mjs';
 const options = { status: 200, decode: (value) => value };

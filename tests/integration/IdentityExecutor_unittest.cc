@@ -51,7 +51,7 @@ struct GatedHasher : PasswordHasher {
 };
 RequestId request() { return RequestId::parse("12345678-1234-4234-8234-123456789abc").value(); }
 LoginCommand command(std::string name = "administrator") {
-    return { LoginName::parse(name).value(), PasswordInput::parse("fixture password only").value(),
+    return { LoginName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(),
              CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
 }
 struct Fixture {
@@ -167,7 +167,7 @@ BOOST_AUTO_TEST_CASE(real_login_invite_register_read_and_dummy_verify) {
     auto invite = f.execute<CreatedInvite>(context, CreateInviteCommand{ InviteUseLimit::from(1).value(), InviteLifetimeSeconds::from(3600).value() });
     BOOST_REQUIRE(invite);
     auto member = f.execute<UserProfile>(request(), RegisterCommand{ LoginName::parse("new_member").value(), DisplayName::parse("Member").value(),
-                                                                     PasswordInput::parse("fixture password only").value(), InviteTokenText::parse(invite.value().token.view()).value(),
+                                                                     PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.value().token.view()).value(),
                                                                      AuthenticationSource::ipv4({ 127, 0, 0, 2 }) });
     BOOST_REQUIRE(member);
     BOOST_CHECK(member.value().role == UserRole::Member);
@@ -216,8 +216,8 @@ RequestContext accountContext(const LoginResult& login) {
     return { { digest.value(), CredentialMode::Bearer }, request() };
 }
 ChangePasswordCommand changeCommand(const UserProfile& user, bool correct = true, unsigned char address = 1) {
-    return { UserCondition{ user.id, user.revision }, PasswordInput::parse(correct ? "fixture password only" : "incorrect password only").value(),
-             PasswordInput::parse("replacement password only").value(), AuthenticationSource::ipv4({ 127, 0, 0, address }) };
+    return { UserCondition{ user.id, user.revision }, PasswordInput::parse(correct ? "fixture-password-only" : "incorrect-password-only").value(),
+             PasswordInput::parse("replacement-password-only").value(), AuthenticationSource::ipv4({ 127, 0, 0, address }) };
 }
 }  // namespace
 BOOST_AUTO_TEST_CASE(account_dispatch_and_password_change_use_existing_workers) {
@@ -245,7 +245,7 @@ BOOST_AUTO_TEST_CASE(account_dispatch_and_password_change_use_existing_workers) 
     BOOST_REQUIRE(!stale);
     BOOST_CHECK(stale.error().code == ErrorCode::Unauthenticated);
     auto next = command();
-    next.password = PasswordInput::parse("replacement password only").value();
+    next.password = PasswordInput::parse("replacement-password-only").value();
     auto loggedIn = f.execute<LoginResult>(request(), std::move(next));
     BOOST_REQUIRE(loggedIn);
     BOOST_CHECK_EQUAL(loggedIn.value().user.revision.value(), 3);

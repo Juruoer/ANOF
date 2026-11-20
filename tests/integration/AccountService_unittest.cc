@@ -16,7 +16,7 @@ namespace {
 RequestId request() { return RequestId::parse("12345678-1234-4234-8234-123456789abc").value(); }
 AuthenticationSource source() { return AuthenticationSource::ipv4({ 127, 0, 0, 1 }); }
 LoginCommand loginCommand(std::string name = "administrator") {
-    return { LoginName::parse(name).value(), PasswordInput::parse("fixture password only").value(), CredentialMode::Bearer, source() };
+    return { LoginName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, source() };
 }
 // 模拟真实提交成功后确认丢失；证明应用不会返回 token，也不自动重试。
 struct UnknownTransaction : TransferTransaction {
@@ -145,7 +145,7 @@ struct Fixture {
     }
     Result<UserProfile> registerUser(std::string name, const CreatedInvite& invite) {
         RegisterCommand command{ LoginName::parse(name).value(), DisplayName::parse(name).value(),
-                                 PasswordInput::parse("fixture password only").value(), InviteTokenText::parse(invite.token.view()).value(), source() };
+                                 PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.token.view()).value(), source() };
         auto hash = password->hasher->hash(command.password);
         BOOST_REQUIRE(hash);
         return service->registerUser(request(), command, std::move(hash).value());
@@ -159,7 +159,7 @@ void errorIs(const Result<T>& result, ErrorCode code) {
     BOOST_CHECK(result.error().code == code);
 }
 EncodedPasswordHash newHash(Fixture& f) {
-    auto input = PasswordInput::parse("replacement password only").value();
+    auto input = PasswordInput::parse("replacement-password-only").value();
     auto result = f.password->hasher->hash(input);
     BOOST_REQUIRE(result);
     return std::move(result).value();
@@ -303,7 +303,7 @@ BOOST_AUTO_TEST_CASE(password_change_commits_then_invalidates_all_sessions_and_s
     errorIs(f.service->completeLogin(request(), loginCommandValue, oldLogin.value(), true), ErrorCode::Unauthenticated);
     auto now = f.service->prepareLogin(loginCommandValue.login);
     BOOST_REQUIRE(now && now.value());
-    auto password = PasswordInput::parse("replacement password only").value();
+    auto password = PasswordInput::parse("replacement-password-only").value();
     auto verified = f.password->hasher->verify(password, now.value()->encodedHash);
     BOOST_REQUIRE(verified && verified.value());
     auto fresh = f.service->completeLogin(request(), loginCommandValue, now.value(), true);

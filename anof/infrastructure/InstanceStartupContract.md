@@ -71,13 +71,13 @@ schema 创建和业务引导是两个事务。引导失败保留文件和 pendin
 `initialization.pending` 最多 4096 字节，精确包含五个字段。下例仅说明格式，不应手工写入运行中的实例：
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":5,"target_format":5}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":6,"target_format":6}
 ```
 
 `instance.json` 同样最多 4096 字节，只有两个字段：
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":5}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":6}
 ```
 
 解析要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复/未知字段、嵌套字段值、错误类型、越界数字和尾随 JSON；允许前后 JSON 空白。初始化解析区分 `UnsupportedFormat` 与格式损坏；普通启动把不支持或不一致的格式归为 `IntegrityError`。标记只标识实例与格式，不证明数据库已经引导或内容文件完整。

@@ -1,12 +1,12 @@
 import { ApiClient } from '../api/client.ts';
 import { id, invalid } from '../api/decode.ts';
 import { ApiError } from '../api/errors.ts';
-import { pageQuery } from '../api/pagination.ts';
+import { pageQuery, sortQuery, type Sort } from '../api/pagination.ts';
 import { empty, user } from '../auth/protocol.ts';
 import type { CurrentUser } from '../auth/protocol.ts';
 import { DriveApi } from '../drive/api.ts';
 import { boundedPage } from '../drive/protocol.ts';
-import { adminUser, createdInvite, inputQuantity, invite, managedQuota, storage } from './protocol.ts';
+import { adminUser, createdInvite, inputQuantity, invitePage, managedQuota, storage } from './protocol.ts';
 import type { AdminUser, ManagedQuota, QuotaTarget, Storage } from './protocol.ts';
 export class AdminApi {
   readonly client: ApiClient;
@@ -15,7 +15,7 @@ export class AdminApi {
     if (identity.role !== 'administrator' || !identity.enabled) throw new ApiError('local');
     this.client = client; this.identity = identity;
   }
-  users(cursor?: string, signal?: AbortSignal) { return this.client.request(`/api/v1/admin/users?${pageQuery(100, cursor)}`, { status: 200, ...(signal ? { signal } : {}), decode: v => boundedPage(v, user) }); }
+  users(cursor?: string, signal?: AbortSignal, sort?: Sort) { return this.client.request(`/api/v1/admin/users?${pageQuery(100, cursor)}${sortQuery('users',sort)}`, { status: 200, ...(signal ? { signal } : {}), decode: v => boundedPage(v, user) }); }
   user(userId: string, signal?: AbortSignal) {
     return this.client.request(`/api/v1/admin/users/${id(userId)}`, { status: 200, ...(signal ? { signal } : {}), decode: (v, h) => {
       const result = adminUser(v, h); if (result.user.id !== userId) invalid(); return result;
@@ -46,7 +46,7 @@ export class AdminApi {
       const result = managedQuota(v, h, target); if (result.quota.limit.bytes !== bytes || result.quota.limit.nodes !== nodes) invalid(); return result;
     } });
   }
-  invites(cursor?: string, signal?: AbortSignal) { return this.client.request(`/api/v1/admin/invites?${pageQuery(100, cursor)}`, { status: 200, ...(signal ? { signal } : {}), decode: v => boundedPage(v, invite) }); }
+  invites(cursor?: string, signal?: AbortSignal, sort?: Sort) { return this.client.request(`/api/v1/admin/invites?${pageQuery(100, cursor)}${sortQuery('invites',sort)}`, { status: 200, ...(signal ? { signal } : {}), decode: invitePage }); }
   createInvite(maxUses: number, seconds: number) {
     if (!Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 10000 || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 2592000) throw new ApiError('local');
     return this.client.request('/api/v1/admin/invites', { method: 'POST', status: 201, body: { max_uses: maxUses, valid_for_seconds: seconds }, decode: v => {

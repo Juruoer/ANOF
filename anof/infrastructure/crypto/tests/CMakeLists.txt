@@ -37,3 +37,8 @@ target_sources(anof_maintenance_id_unittest PRIVATE
 )
 target_link_libraries(anof_maintenance_id_unittest PRIVATE anof_application PkgConfig::Sodium)
 target_compile_options(anof_maintenance_id_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_cursor_authenticator_unittest CursorAuthenticator_unittest.cc)
+set_tests_properties(anof_cursor_authenticator_unittest PROPERTIES TIMEOUT 15 LABELS "unit;crypto")
+target_link_libraries(anof_cursor_authenticator_unittest PRIVATE anof_infrastructure PkgConfig::Sodium)
+target_compile_options(anof_cursor_authenticator_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

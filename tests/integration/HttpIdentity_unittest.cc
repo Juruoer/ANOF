@@ -66,7 +66,7 @@ BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
         auto p = makeInstancePasswordResources();
         BOOST_REQUIRE(r && p);
         IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids, *r.value().identity->issuer, *r.value().identity->invites);
-        LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture password only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
+        LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
         auto snapshot = service.prepareLogin(command.login);
         BOOST_REQUIRE(snapshot && snapshot.value());
         auto verified = p.value().hasher->verify(command.password, snapshot.value()->encodedHash);
@@ -148,7 +148,7 @@ BOOST_AUTO_TEST_CASE(committed_login_with_unknown_confirmation_returns_no_token_
 
 namespace {
 std::string condition(const Json& user) { return "If-Match: \"user-" + user["id"].get<std::string>() + "-" + user["revision"].get<std::string>() + "\"\r\n"; }
-Json passwordChange() { return { { "current_password", "fixture password only" }, { "new_password", "new fixture password" } }; }
+Json passwordChange() { return { { "current_password", "fixture-password-only" }, { "new_password", "new-fixture-password" } }; }
 }  // namespace
 BOOST_AUTO_TEST_CASE(account_http_password_gate_rechecks_revision_and_shutdown_keeps_lease) {
     Fixture f;
@@ -213,7 +213,7 @@ BOOST_AUTO_TEST_CASE(account_http_authorization_before_binding_and_unknown_passw
     f.stop();
     f.start();
     auto login = loginBody("alice");
-    login["password"] = "new fixture password";
+    login["password"] = "new-fixture-password";
     auto confirmed = f.call("POST", "/api/v1/auth/sessions", 201, login);
     BOOST_CHECK(confirmed.contains("access_token"));
     auto after = f.call("GET", "/api/v1/users/me", 200, nullptr, confirmed["access_token"].get<std::string>());

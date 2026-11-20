@@ -19,7 +19,7 @@ import termios
 import time
 import uuid
 
-PASSWORD = "isolated TLS fixture password"
+PASSWORD = "isolated-TLS-fixture-password"
 
 
 def require(ok, label):

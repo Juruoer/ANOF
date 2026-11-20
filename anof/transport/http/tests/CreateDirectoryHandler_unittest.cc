@@ -122,6 +122,8 @@ public:
         if (throwTaskObserver) throw std::runtime_error("injected task observer failure"); } };
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "directory-test" };
     bool stopping = false;
@@ -129,7 +131,7 @@ public:
     explicit Fixture(HttpApiOptions options = {}, bool failHeaders = false)
         : api(codec, identity, [this] { return ready; }, [this, stream = handler.stream()](auto context, const auto& request, const auto& writer) {
                   writers.push_back(writer);
-                  return stream(context, request, writer); }, identityDispatcher, uploadDispatcher, driveDispatcher, developmentConfiguration(), { {}, [this](auto record) {
+                  return stream(context, request, writer); }, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, cursors, developmentConfiguration(), { {}, [this](auto record) {
                   exchanges.push_back(std::move(record));
                   if (throwHttpObserver) throw std::runtime_error("injected HTTP observer failure"); } }, options) {
         api.configure(server);

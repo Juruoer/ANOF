@@ -1,3 +1,8 @@
+anof_add_unit_test(anof_http_browse_protocol_unittest BrowseProtocol_unittest.cc)
+set_tests_properties(anof_http_browse_protocol_unittest PROPERTIES TIMEOUT 30 LABELS "unit;http;security")
+target_link_libraries(anof_http_browse_protocol_unittest PRIVATE anof_http nlohmann_json::nlohmann_json)
+target_compile_options(anof_http_browse_protocol_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
 anof_add_unit_test(anof_http_transfer_protocol_unittest TransferProtocol_unittest.cc)
 set_tests_properties(anof_http_transfer_protocol_unittest PROPERTIES TIMEOUT 30 LABELS "unit;http")
 target_link_libraries(anof_http_transfer_protocol_unittest PRIVATE anof_http nlohmann_json::nlohmann_json)
@@ -59,6 +64,9 @@ target_compile_options(anof_http_create_directory_unittest PRIVATE -Wall -Wextra
 
 # 每个公开头独立编译，避免调用方依赖偶然的 include 顺序。
 set(http_public_headers
+        BrowseProtocol.h
+        BrowseResponse.h
+        BrowseHandlers.h
         DriveRequest.h
         DriveResponse.h
         DriveHandlers.h

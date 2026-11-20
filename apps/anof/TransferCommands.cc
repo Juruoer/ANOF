@@ -6,9 +6,9 @@
 namespace anof::app {
 using namespace client;
 struct TransferCommands::State {
-    std::string file, space, parent, name, id, output, cursor, limit = "100", budget, tag;
+    std::string file, space, parent, name, id, output, cursor, limit = "100", budget, tag, sortBy, sortOrder;
     CLI::App *upload, *download, *storage, *uploadResume, *downloadResume, *show, *list, *complete, *cancel,
-        *storageShow, *storageSet;
+        *storageShow, *storageSet, *hide;
     explicit State(CLI::App& app) {
         upload = app.add_subcommand("upload",
                                     "Upload a regular absolute-path file; uncertain writes require explicit resume");
@@ -23,6 +23,10 @@ struct TransferCommands::State {
         list = upload->add_subcommand("list", "Read one page of your uploads");
         list->add_option("--limit", limit);
         list->add_option("--cursor", cursor);
+        list->add_option("--sort-by", sortBy)->check(CLI::Validator([](std::string& v) { return v.empty() ? std::string("Value must not be empty") : std::string{}; }, "nonempty"));
+        list->add_option("--sort-order", sortOrder)->check(CLI::IsMember({ "asc", "desc" }));
+        hide = upload->add_subcommand("hide", "Hide a terminal upload from history without deleting its content");
+        hide->add_option("UPLOAD_ID", id)->required();
         complete =
             upload->add_subcommand("complete", "Accept publication once; 202 does not promise published content");
         complete->add_option("UPLOAD_ID", id)->required();
@@ -87,13 +91,14 @@ std::optional<int> TransferCommands::run(const std::string& directory, LockedPro
         auto n = parseTransferDecimal(s.limit);
         if (!n || n.value().value() < 1 || n.value().value() > 200) return invalid();
         return emit(client.list({ static_cast<unsigned>(n.value().value()),
-                                  s.cursor.empty() ? std::nullopt : std::optional<std::string>(s.cursor) }));
+                                  s.cursor.empty() ? std::nullopt : std::optional<std::string>(s.cursor), s.sortBy.empty() ? std::nullopt : std::optional<std::string>(s.sortBy), s.sortOrder.empty() ? std::nullopt : std::optional<std::string>(s.sortOrder) }));
     }
-    if (*s.show || *s.complete || *s.cancel) {
+    if (*s.show || *s.complete || *s.cancel || *s.hide) {
         auto id = UploadId::parse(s.id);
         if (!id || id.value().toString() != s.id) return invalid();
         if (*s.show) return emit(client.show(id.value()));
         if (*s.cancel) return emit(client.cancel(id.value()));
+        if (*s.hide) return emit(client.hideHistory(id.value()));
         if (s.parent.empty() != s.name.empty()) return invalid();
         std::optional<std::pair<NodeId, std::string>> target;
         if (!s.parent.empty()) {

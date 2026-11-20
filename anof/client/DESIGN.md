@@ -83,9 +83,9 @@ else {
 
 ## 文件管理请求
 
-[DriveClient](DriveClient.h) 以类型化 NodeId/SpaceId/TrashId 和显式 ConditionTag 提供 update、copy、remove、 search、listTrash、showTrash、restore、purge。update 合并移动/重命名，restore 允许两个目标字段均省略。 调用者持有 LockedProfile 并保证 HttpTransport 及取消标志活过同步调用；每次只发送一个请求，不预读资源、 替换条件、重试写入或自动取下一页。路径参数始终是服务端 ID，不是文件路径。查询按 UTF-8 字节转义， SearchText 和名称复用领域校验；分页默认 100、上限 200，游标最长 2048 字节。
+[DriveClient](DriveClient.h) 以类型化 NodeId/SpaceId/TrashId 和显式 ConditionTag 提供 update、copy、remove、 search、listTrash、showTrash、restore、purge。update 合并移动/重命名，restore 只接受条目 ID 和条件标签，发送空对象，由服务端按历史路径恢复。 调用者持有 LockedProfile 并保证 HttpTransport 及取消标志活过同步调用；每次只发送一个请求，不预读资源、 替换条件、重试写入或自动取下一页。路径参数始终是服务端 ID，不是文件路径。查询按 UTF-8 字节转义， SearchText 和名称复用领域校验；分页默认 100、上限 200，游标最长 2048 字节。
 
-[DriveProtocol](DriveProtocol.h) 返回`Reply<variant<Node, Trash, Page<Node>, Page<Trash>, Done>>`。 Trash 是公开条目的类型化表示，包含历史原父、删除/到期时间、版本、ETag、节点数及逻辑字节数。 解析检查重复键、512KiB/深度 32 限制、规范 ID/数量/时间、ETag 与 ID/版本及响应头一致性、Location、 分页排序/重复项及请求关联；节点解析复用原有协议实现。错误只保留受检 code、状态和 request ID，不使用远端 message。合法异类 Node/Trash 条件保留后交服务端鉴权，语法错误在网络前拒绝。 读取坏响应退出 4，写入坏响应及 COMMIT_OUTCOME_UNKNOWN 退出 6；未知响应不自动变为成功。
+[DriveProtocol](DriveProtocol.h) 返回`Reply<variant<Node, Trash, Page<Node>, Page<Trash>, Done>>`。 Trash 是公开条目的类型化表示，包含删除时的完整路径分段、历史原父、删除/到期时间、版本、ETag、节点数及逻辑字节数。 解析检查重复键、512KiB/深度 32 限制、规范 ID/数量/时间、ETag 与 ID/版本及响应头一致性、Location、 分页数量、重复项及请求关联；节点解析复用原有协议实现。错误只保留受检 code、状态和 request ID，不使用远端 message。合法异类 Node/Trash 条件保留后交服务端鉴权，语法错误在网络前拒绝。 读取坏响应退出 4，写入坏响应及 COMMIT_OUTCOME_UNKNOWN 退出 6；未知响应不自动变为成功。
 
 TransferReply 中的 Upload 必有 nullable result_deleted_at，非空仅允许 COMPLETED 且不早于 terminal_at。 Storage 必有 pending_gc_bytes/objects、deleting_bytes/objects、used_nodes、reserved_nodes 和 node_limit；校验 GC 子集、节点名额及 64 位数量，不把 GC 统计再加到 retained 中。Storage ETag 不绑定派生计数。 上传 resume 始终查询服务端，即使本地已缓存 COMPLETED；永久删除结果返回 UPLOAD_RESULT_DELETED（退出 3），保留历史完成事实及本地记录，不要求原文件仍存在、不重新上传。show/complete 仍可正常读取删除证据。
 
@@ -94,6 +94,15 @@ TransferReply 中的 Upload 必有 nullable result_deleted_at，非空仅允许 
 ### 存储统计
 
 Storage 解码要求隔离与不可用四项统计字段，严格解析十进制字符串，并校验 GC/隔离/不可用子集及求和溢出；缺少必需字段的响应会被拒绝。实际占用超出预算仍可读取，以支持后续检查与释放。
+
+## 排序与上传历史
+
+`PageRequest` 接受可选 `sortBy` 和 `sortOrder`，各入口按自己的字段白名单校验。客户端保留服务器返回的顺序，不用旧的 ID 或时间顺序否定合法结果。游标按不透明字符串传回；下一页须保持查询、排序和 limit。服务重启或条件改变导致游标失效时，由调用者重新读取首页，库不会悄悄重试。邀请页的 `asOf` 从必需的响应字段读取，并保留给调用方。
+
+上传查询、创建和完成响应均检查首次目标、隐藏时间及目标路径；可用路径必须通过分段校验并与当前目标名称一致。缺字段或格式错误不能转成 unavailable。续传用首次目标核对持久化创建责任，因此服务端后来确认的改投目标不会被误判为创建键错配。
+
+`TransferClient::hideHistory` 只发送一次幂等的隐藏请求。隐藏成功不代表取消、删除内容或清理完成；返回结果未知时仍交给调用者核对。按创建键查询禁止分页游标和排序参数，且结果必须与指定创建键一致。普通列表排除隐藏项，ID 和创建键查询继续用于核对保留中的记录。
+
 
 ## 测试
 

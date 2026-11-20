@@ -1,5 +1,9 @@
 #define BOOST_TEST_MODULE TransferProtocol
+#include <anof/transport/http/BrowseResponse.h>
 #include <anof/transport/http/Pagination.h>
+
+#include "HttpTestSupport.h"
+using namespace anof::http::testing;
 #include <anof/transport/http/TransferRequest.h>
 #include <anof/transport/http/TransferResponse.h>
 
@@ -12,6 +16,7 @@ using namespace anof::http;
 using namespace anof::http::testing;
 using Json = nlohmann::json;
 namespace {
+CursorFixture cursors;
 const auto rid = Identity{}.forExchange(1, 1);
 template <typename T>
 void invalid(const Parsed<T>& value, ProtocolError code = ProtocolError::InvalidArgument) {
@@ -103,23 +108,6 @@ BOOST_AUTO_TEST_CASE(patchHeaderClassification) {
     h.append("Content-Encoding", "gzip");
     invalid(parsePatchHeaders(h, uploadId), ProtocolError::UnsupportedMediaType);
 }
-BOOST_AUTO_TEST_CASE(uploadCursorRoundTripAndQueryIsolation) {
-    auto user = UserId::parse("40000000-0000-4000-8000-000000000001").value();
-    UploadCursor c{ user, { UtcTime{}, uploadId } };
-    auto encoded = encodeCursor(c);
-    BOOST_REQUIRE(encoded);
-    auto decoded = decodeUploadCursor(encoded.value());
-    BOOST_REQUIRE(std::holds_alternative<UploadCursor>(decoded));
-    BOOST_CHECK(std::get<UploadCursor>(decoded).userId == user);
-    auto query = parseListUploads("?limit=200&cursor=" + encoded.value());
-    BOOST_REQUIRE(std::holds_alternative<ListUploadsCommand>(query));
-    BOOST_CHECK(std::get<ListUploadsCommand>(query).size.value() == 200);
-    for (auto q : { "?limit=0", "?limit=201", "?limit=01", "?state=OPEN", "?limit=1&limit=1", "?cursor=bad", "?client_upload_id=bad" }) invalid(parseListUploads(q));
-    invalid(parseListUploads("?client_upload_id=" + operationId.toString() + "&cursor=" + encoded.value()));
-    BOOST_CHECK(std::get<ListUploadsCommand>(parseListUploads("?client_upload_id=" + operationId.toString())).clientUploadId == operationId);
-    invalid(decodeUploadCursor(encoded.value() + "="));
-    invalid(decodeUploadCursor(std::string(2049, 'a')));
-}
 BOOST_AUTO_TEST_CASE(uploadDtoNullsStatesAndDispositions) {
     auto u = uploadView();
     auto wire = uploadResponse(u, rid);
@@ -172,22 +160,22 @@ BOOST_AUTO_TEST_CASE(storageSampleAndOperationErrors) {
 }
 BOOST_AUTO_TEST_CASE(uploadPageBoundariesAndCursorBindings) {
     const auto user = UserId::parse("40000000-0000-4000-8000-000000000001").value();
-    Page<UploadView, UploadCursor> page{ { uploadView() }, UploadCursor{ user, { UtcTime{}, uploadId } } };
-    auto wire = uploadsResponse(page, rid);
+    BrowseUploadPage page{ { historyView() }, listingCursor(user, ListingScope::Uploads, kUploadOrder, std::int64_t{ 0 }, uploadId) };
+    auto wire = browseUploadsResponse(page, rid, cursors);
     BOOST_REQUIRE(wire);
-    auto cursor = decodeUploadCursor(Json::parse(wire.value().body)["next_cursor"].get<std::string>());
-    BOOST_CHECK(std::get<UploadCursor>(cursor).userId == user);
+    auto cursor = decodeListingCursor<UploadSort, UploadId>(Json::parse(wire.value().body)["next_cursor"].get<std::string>(), cursors);
+    BOOST_CHECK(cursor.value().binding.user == user);
     page.items.clear();
-    BOOST_CHECK(!uploadsResponse(page, rid));
+    BOOST_CHECK(!browseUploadsResponse(page, rid, cursors));
     page.next.reset();
-    BOOST_CHECK(uploadsResponse(page, rid));
-    page.items.assign(200, uploadView());
-    BOOST_CHECK(uploadsResponse(page, rid));
-    page.items.push_back(uploadView());
-    BOOST_CHECK(!uploadsResponse(page, rid));
-    const auto wrong = encodeCursor(UserCursor{ user, { user } });
+    BOOST_CHECK(browseUploadsResponse(page, rid, cursors));
+    page.items.assign(200, historyView());
+    BOOST_CHECK(browseUploadsResponse(page, rid, cursors));
+    page.items.push_back(historyView());
+    BOOST_CHECK(!browseUploadsResponse(page, rid, cursors));
+    const auto wrong = encodeListingCursor(listingCursor(user, ListingScope::Users, kUserOrder, std::string("alice"), user), cursors);
     BOOST_REQUIRE(wrong);
-    invalid(decodeUploadCursor(wrong.value()));
+    BOOST_CHECK((!decodeListingCursor<UploadSort, UploadId>(wrong.value(), cursors)));
 }
 BOOST_AUTO_TEST_CASE(decodedDuplicateFieldsAndCanonicalIdentifiersAreRejected) {
     const auto base = createUploadJson();

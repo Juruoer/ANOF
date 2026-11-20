@@ -176,9 +176,12 @@ template <class T>
 struct Page {
     std::vector<T> items;
     std::optional<std::string> nextCursor;
+    std::optional<std::string> asOf{};
 };
 struct PageRequest {
     unsigned limit = 100;
     std::optional<std::string> cursor;
+    std::optional<std::string> sortBy{};
+    std::optional<std::string> sortOrder{};
 };
 }  // namespace anof::client

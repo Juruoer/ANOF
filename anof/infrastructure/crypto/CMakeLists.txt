@@ -1,4 +1,5 @@
 target_sources(anof_infrastructure PRIVATE
+        SodiumCursorAuthenticator.cc
         SodiumMaintenanceDigest.cc
         SodiumPasswordPolicy.cc
         SodiumPasswordHasher.cc
@@ -26,6 +27,7 @@ target_link_libraries(anof_infrastructure PRIVATE PkgConfig::Sodium)
 
 if (ANOF_BUILD_TESTS)
     set(crypto_headers
+            SodiumCursorAuthenticator.h
             SodiumMaintenanceDigest.h
             SodiumPasswordPolicy.h
             SodiumPasswordHasher.h

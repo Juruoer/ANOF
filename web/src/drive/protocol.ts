@@ -5,7 +5,7 @@ export interface Amount { bytes: string; nodes: string }
 export interface Quota { limit: Amount; used: Amount; reserved: Amount; revision: string }
 export interface Space { id: string; kind: 'private' | 'public'; owner_id: string | null; root_node_id: string; quota: Quota; my_contribution_quota: Quota | null }
 export interface Node { id: string; space_id: string; parent_id: string | null; name: string; kind: 'file' | 'directory'; created_by: string; created_at: string; updated_at: string; etag: string; size?: string; sha256?: string }
-export interface Trash { id: string; instance_id: string; space_id: string; root_node_id: string; original_parent_id: string; name: string; kind: 'file' | 'directory'; deleted_at: string; expires_at: string; revision: string; etag: string; node_count: string; logical_bytes: string }
+export interface Trash { id: string; instance_id: string; space_id: string; root_node_id: string; original_parent_id: string; original_path_segments: string[]; name: string; kind: 'file' | 'directory'; deleted_at: string; expires_at: string; revision: string; etag: string; node_count: string; logical_bytes: string }
 function name(value: unknown): string {
   const result = text(value, 255, 1);
   if (result === '.' || result === '..' || /[\/\\\p{Cc}]/u.test(result)) invalid();
@@ -64,11 +64,12 @@ export function createdDirectory(value: unknown, headers: Headers): Node {
 }
 export function locationHeader(nodeId: string, headers: Headers): void { if (headers.get('location') !== `/api/v1/nodes/${nodeId}`) invalid(); }
 export function trash(value: unknown): Trash {
-  const r = object(value); keys(r, ['id', 'instance_id', 'space_id', 'root_node_id', 'original_parent_id', 'name', 'kind', 'deleted_at', 'expires_at', 'revision', 'etag', 'node_count', 'logical_bytes']);
+  const r = object(value); keys(r, ['id', 'instance_id', 'space_id', 'root_node_id', 'original_parent_id', 'original_path_segments', 'name', 'kind', 'deleted_at', 'expires_at', 'revision', 'etag', 'node_count', 'logical_bytes']);
   if (r.kind !== 'file' && r.kind !== 'directory') return invalid();
-  const result: Trash = { id: id(r.id), instance_id: id(r.instance_id), space_id: id(r.space_id), root_node_id: id(r.root_node_id), original_parent_id: id(r.original_parent_id), name: name(r.name), kind: r.kind,
+  const result: Trash = { id: id(r.id), instance_id: id(r.instance_id), space_id: id(r.space_id), root_node_id: id(r.root_node_id), original_parent_id: id(r.original_parent_id), original_path_segments: pathSegments(r.original_path_segments), name: name(r.name), kind: r.kind,
     deleted_at: timestamp(r.deleted_at), expires_at: timestamp(r.expires_at), revision: decimal(r.revision, INT64_MAX, 1n), etag: '', node_count: decimal(r.node_count, 1000n, 1n), logical_bytes: decimal(r.logical_bytes, INT64_MAX) };
   result.etag = etag(r.etag, 'trash', [result.id], result.revision);
+  if (result.original_path_segments.at(-1) !== result.name) invalid();
   if (result.root_node_id === result.original_parent_id || (result.kind === 'file' && result.node_count !== '1') ||
     Date.parse(result.expires_at) - Date.parse(result.deleted_at) !== 30 * 86400000 || result.expires_at.slice(20) !== result.deleted_at.slice(20)) invalid();
   return result;
@@ -83,4 +84,9 @@ export function boundedPage<T extends { id: string }>(value: unknown, decode: (v
 }
 export function canEdit(node: Node, space: Space, user: { id: string; role: string }): boolean {
   return node.parent_id !== null && (space.kind === 'private' ? space.owner_id === user.id : user.role === 'administrator' || node.created_by === user.id);
+}
+
+export function pathSegments(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 128) return invalid();
+  return value.map(name);
 }

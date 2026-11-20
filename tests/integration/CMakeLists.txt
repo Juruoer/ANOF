@@ -188,3 +188,13 @@ target_link_libraries(anof_http_browser_security_integration_unittest PRIVATE
         nlohmann_json::nlohmann_json)
 
 target_compile_options(anof_http_browser_security_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_browse_service_integration_unittest BrowseService_unittest.cc)
+set_tests_properties(anof_browse_service_integration_unittest PROPERTIES TIMEOUT 45 LABELS "browse;integration;sqlite")
+target_link_libraries(anof_browse_service_integration_unittest PRIVATE anof_instance_setup anof_identity_resources anof_infrastructure anof_offline_maintenance)
+target_compile_options(anof_browse_service_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_browse_executor_integration_unittest BrowseExecutor_unittest.cc)
+set_tests_properties(anof_browse_executor_integration_unittest PROPERTIES TIMEOUT 45 LABELS "browse;integration;runtime;sqlite")
+target_link_libraries(anof_browse_executor_integration_unittest PRIVATE anof_instance_setup anof_identity_resources anof_infrastructure)
+target_compile_options(anof_browse_executor_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

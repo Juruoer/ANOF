@@ -1,7 +1,11 @@
 #define BOOST_TEST_MODULE IdentityProtocol
+#include <anof/transport/http/BrowseResponse.h>
 #include <anof/transport/http/IdentityRequest.h>
 #include <anof/transport/http/IdentityResponse.h>
 #include <anof/transport/http/Pagination.h>
+
+#include "HttpTestSupport.h"
+using namespace anof::http::testing;
 #include <muduox/net/Buffer.h>
 
 #include <boost/test/unit_test.hpp>
@@ -14,6 +18,7 @@ using namespace anof::http;
 using namespace muduox::net;
 using Json = nlohmann::json;
 namespace {
+CursorFixture cursors;
 const std::string userId = "40000000-0000-4000-8000-000000000001";
 const std::string spaceId = "10000000-0000-4000-8000-000000000001";
 const std::string parentId = "20000000-0000-4000-8000-000000000001";
@@ -35,31 +40,10 @@ InviteInfo invite() {
 NodeDetails node() {
     return { { NodeId::parse(nodeId).value(), SpaceId::parse(spaceId).value(), NodeId::parse(parentId).value(), "家庭", UserId::parse(userId).value(), Revision::from(9).value(), timeValue(), timeValue() }, DirectoryContent{} };
 }
-ChildrenCursor childrenCursor() {
-    return { UserId::parse(userId).value(), SpaceId::parse(spaceId).value(), NodeId::parse(parentId).value(), { "家庭", NodeId::parse(nodeId).value() } };
-}
-InviteCursor inviteCursor() { return { UserId::parse(userId).value(), { timeValue(), InviteId::parse(inviteId).value() } }; }
+auto childrenCursor() { return listingCursor(UserId::parse(userId).value(), ListingScope::Children, kNodeOrder, std::string("家庭"), NodeId::parse(nodeId).value(), SpaceId::parse(spaceId).value(), NodeId::parse(parentId).value()); }
+auto inviteCursor() { return listingCursor(UserId::parse(userId).value(), ListingScope::Invites, kInviteOrder, timeValue().time_since_epoch().count(), InviteId::parse(inviteId).value(), {}, {}, {}, {}, timeValue()); }
 Json registerBody() { return { { "login", "Alice" }, { "display_name", "家庭" }, { "password", "example-only-password" }, { "invite_token", inviteToken } }; }
 Json loginBody() { return { { "login", "Alice" }, { "password", "example-only-password" }, { "credential_mode", "bearer" } }; }
-Json childCursorJson() {
-    return { { "v", 1 }, { "kind", "children" }, { "user_id", userId }, { "space_id", spaceId }, { "parent_id", parentId }, { "after_name", "家庭" }, { "after_id", nodeId } };
-}
-Json inviteCursorJson() { return { { "v", 1 }, { "kind", "invites" }, { "user_id", userId }, { "after_created_at", timestamp }, { "after_id", inviteId } }; }
-// 测试用三字节分组编码，用于构造不合法的内部 JSON；另有固定 wire 向量验证生产编码。
-std::string encoded(std::string_view bytes) {
-    constexpr char chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    for (std::size_t i = 0; i < bytes.size(); i += 3) {
-        unsigned word = static_cast<unsigned char>(bytes[i]) << 16;
-        if (i + 1 < bytes.size()) word |= static_cast<unsigned char>(bytes[i + 1]) << 8;
-        if (i + 2 < bytes.size()) word |= static_cast<unsigned char>(bytes[i + 2]);
-        out += chars[(word >> 18) & 63];
-        out += chars[(word >> 12) & 63];
-        if (i + 1 < bytes.size()) out += chars[(word >> 6) & 63];
-        if (i + 2 < bytes.size()) out += chars[word & 63];
-    }
-    return out;
-}
 template <typename T>
 void invalid(const Parsed<T>& result, ProtocolError expected = ProtocolError::InvalidArgument) {
     BOOST_REQUIRE(std::holds_alternative<ProtocolError>(result));
@@ -84,7 +68,7 @@ BOOST_AUTO_TEST_CASE(commandsOwnSecretsAndNormalizeLoginOnly) {
     static_assert(!std::is_copy_constructible_v<LoginCommand>);
     auto input = registerBody();
     input["display_name"] = " 家庭 ";
-    input["password"] = "  password  ";
+    input["password"] = "..password..";
     auto text = input.dump();
     auto parsed = parseRegisterJson(text, source());
     text.assign(text.size(), 'x');
@@ -92,7 +76,7 @@ BOOST_AUTO_TEST_CASE(commandsOwnSecretsAndNormalizeLoginOnly) {
     const auto& command = std::get<RegistrationRequest>(parsed).command;
     BOOST_CHECK_EQUAL(command.login.value(), "alice");
     BOOST_CHECK_EQUAL(command.displayName.value(), " 家庭 ");
-    BOOST_CHECK_EQUAL(command.password.view(), "  password  ");
+    BOOST_CHECK_EQUAL(command.password.view(), "..password..");
     BOOST_CHECK_EQUAL(command.invite.view(), inviteToken);
     BOOST_CHECK(command.source == source());
     auto login = parseLoginJson(loginBody().dump(), source());
@@ -136,11 +120,11 @@ BOOST_AUTO_TEST_CASE(identityJsonStructureAndFieldTypes) {
     }
 }
 BOOST_AUTO_TEST_CASE(decodedByteLimitsAndInvalidUnicode) {
-    for (std::size_t size : { 11U, 12U, 1024U, 1025U }) {
+    for (std::size_t size : { 7U, 8U, 64U, 65U }) {
         auto input = loginBody();
         input["password"] = std::string(size, 'p');
         const auto result = parseLoginJson(input.dump(), source());
-        BOOST_CHECK_EQUAL(std::holds_alternative<LoginCommand>(result), size >= 12 && size <= 1024);
+        BOOST_CHECK_EQUAL(std::holds_alternative<LoginCommand>(result), size >= 8 && size <= 64);
     }
     auto input = registerBody();
     std::string display;
@@ -149,14 +133,14 @@ BOOST_AUTO_TEST_CASE(decodedByteLimitsAndInvalidUnicode) {
     BOOST_CHECK(std::holds_alternative<RegistrationRequest>(parseRegisterJson(input.dump(), source())));
     input["display_name"] = display + "中";
     invalid(parseRegisterJson(input.dump(), source()));
-    for (const auto& password : { std::string("12345678901\0", 12), std::string(11, 'p') }) {
+    for (const auto& password : { std::string("12345678901\0", 12), std::string(7, 'p') }) {
         input = registerBody();
         input["password"] = password;
         invalid(parseRegisterJson(input.dump(), source()));
     }
     input = registerBody();
     input["password"] = "中文中文";
-    BOOST_CHECK(std::holds_alternative<RegistrationRequest>(parseRegisterJson(input.dump(), source())));
+    invalid(parseRegisterJson(input.dump(), source()));
     input["password"] = "中文中";
     invalid(parseRegisterJson(input.dump(), source()));
     for (const auto& login : { "ab", "1alice", " alice", "álîce", "alice!" }) {
@@ -174,7 +158,7 @@ BOOST_AUTO_TEST_CASE(decodedByteLimitsAndInvalidUnicode) {
     }
     auto escaped = loginBody().dump();
     const auto position = escaped.find("example-only-password");
-    escaped.replace(position, 21, "\\u4e2d\\u6587\\u4e2d\\u6587");
+    escaped.replace(position, 21, "\\u0070assword");
     BOOST_CHECK(std::holds_alternative<LoginCommand>(parseLoginJson(escaped, source())));
 }
 BOOST_AUTO_TEST_CASE(jsonSizeAndNestingAreBounded) {
@@ -282,125 +266,6 @@ BOOST_AUTO_TEST_CASE(authenticationSourceUsesDeclaredPeerFamilyOnly) {
     invalid(readAuthenticationSource(metadata), ProtocolError::InternalError);
 }
 
-BOOST_AUTO_TEST_CASE(cursorRoundTripsAndFixedWireVector) {
-    // 独立固定向量，字段顺序不影响解码。
-    const std::string wire = "eyJ2IjoxLCJraW5kIjoiaW52aXRlcyIsInVzZXJfaWQiOiI0MDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJhZnRlcl9jcmVhdGVkX2F0IjoiMjAyNi0xMC0wOFQwODowMDowMC4wMDAwMDBaIiwiYWZ0ZXJfaWQiOiI1MDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifQ";
-    auto decoded = decodeInviteCursor(wire);
-    BOOST_REQUIRE(std::holds_alternative<InviteCursor>(decoded));
-    BOOST_CHECK(std::get<InviteCursor>(decoded).position.createdAt == timeValue());
-    BOOST_CHECK_EQUAL(std::get<InviteCursor>(decoded).position.id.toString(), inviteId);
-    const auto child = encodeCursor(childrenCursor());
-    BOOST_REQUIRE(child);
-    BOOST_CHECK_EQUAL(child.value(), encoded(childCursorJson().dump()));
-    auto childDecoded = decodeChildrenCursor(child.value());
-    BOOST_REQUIRE(std::holds_alternative<ChildrenCursor>(childDecoded));
-    const auto& value = std::get<ChildrenCursor>(childDecoded);
-    BOOST_CHECK_EQUAL(value.userId.toString(), userId);
-    BOOST_CHECK_EQUAL(value.spaceId.toString(), spaceId);
-    BOOST_CHECK_EQUAL(value.parent.toString(), parentId);
-    BOOST_CHECK_EQUAL(value.position.id.toString(), nodeId);
-    BOOST_CHECK_EQUAL(value.position.name, "家庭");
-    const auto next = encodeCursor(inviteCursor());
-    BOOST_REQUIRE(next);
-    BOOST_CHECK_EQUAL(next.value(), encoded(inviteCursorJson().dump()));
-    BOOST_CHECK(std::holds_alternative<InviteCursor>(decodeInviteCursor(next.value())));
-    invalid(decodeChildrenCursor(next.value()));
-    invalid(decodeInviteCursor(child.value()));
-}
-BOOST_AUTO_TEST_CASE(cursorBase64BoundsAndCanonicalTailBits) {
-    auto decoded = childCursorJson().dump();
-    decoded.resize(kMaxDecodedCursorBytes, ' ');
-    auto wire = encoded(decoded);
-    BOOST_CHECK_EQUAL(wire.size(), kMaxCursorBytes);
-    BOOST_CHECK(std::holds_alternative<ChildrenCursor>(decodeChildrenCursor(wire)));
-    decoded += ' ';
-    invalid(decodeChildrenCursor(encoded(decoded)));
-    for (const auto& bad : { std::string{}, std::string("A"), std::string("AA="), std::string("AA+"), std::string("AA/"), std::string("AA\n"), std::string(2049, 'A') }) invalid(decodeChildrenCursor(bad));
-    // 固定最后一个字符的低位必须为零；解码字节相同也不能接受别名编码。
-    decoded = inviteCursorJson().dump() + " ";
-    while (decoded.size() % 3 != 1) decoded += ' ';
-    wire = encoded(decoded);
-    BOOST_REQUIRE_EQUAL(wire.back(), 'A');  // 最后一字节是空格，尾部四位为零。
-    wire.back() = 'B';
-    invalid(decodeInviteCursor(wire));
-}
-BOOST_AUTO_TEST_CASE(cursorStructureAndCanonicalValues) {
-    auto json = childCursorJson();
-    for (const auto& name : { "v", "kind", "user_id", "space_id", "parent_id", "after_name", "after_id" }) {
-        auto changed = json;
-        changed.erase(name);
-        invalid(decodeChildrenCursor(encoded(changed.dump())));
-        changed = json;
-        changed[name] = nullptr;
-        invalid(decodeChildrenCursor(encoded(changed.dump())));
-    }
-    for (const Json& version : { Json(0), Json(2), Json("1"), Json(1.0), Json(true) }) {
-        auto changed = json;
-        changed["v"] = version;
-        invalid(decodeChildrenCursor(encoded(changed.dump())));
-    }
-    for (const auto& name : { "user_id", "space_id", "parent_id", "after_id" }) {
-        auto changed = json;
-        changed[name] = "AAAAAAAA-0000-4000-8000-000000000001";
-        invalid(decodeChildrenCursor(encoded(changed.dump())));
-        changed[name] = "00000000-0000-0000-0000-000000000000";
-        invalid(decodeChildrenCursor(encoded(changed.dump())));
-    }
-    for (const auto& name : { "", ".", "..", "a/b" }) {
-        auto changed = json;
-        changed["after_name"] = name;
-        invalid(decodeChildrenCursor(encoded(changed.dump())));
-    }
-    auto changed = json;
-    changed["after_name"] = std::string(256, 'x');
-    invalid(decodeChildrenCursor(encoded(changed.dump())));
-    changed = json;
-    changed["extra"] = 1;
-    invalid(decodeChildrenCursor(encoded(changed.dump())));
-    auto text = json.dump();
-    text.pop_back();
-    invalid(decodeChildrenCursor(encoded(text + ",\"v\":1}")));
-    invalid(decodeChildrenCursor(encoded(text + ",\"k\\u0069nd\":\"children\"}")));
-    invalid(decodeChildrenCursor(encoded(json.dump() + "{}")));
-    invalid(decodeChildrenCursor(encoded("{\"after_name\":\"\xc0\xaf\"}")));
-    invalid(decodeInviteCursor(encoded("{\"v\":1,\"v\":1}")));
-    auto inviteJson = inviteCursorJson();
-    inviteJson["after_created_at"] = "2026-02-30T00:00:00.000000Z";
-    invalid(decodeInviteCursor(encoded(inviteJson.dump())));
-    auto invalidCursor = childrenCursor();
-    invalidCursor.position.name.clear();
-    BOOST_CHECK(!encodeCursor(invalidCursor));
-    auto invalidInvite = inviteCursor();
-    invalidInvite.position.createdAt = UtcTime(std::chrono::microseconds(std::numeric_limits<std::int64_t>::max()));
-    BOOST_CHECK(!encodeCursor(invalidInvite));
-}
-BOOST_AUTO_TEST_CASE(paginationQueryLimitsAndBindingAreSeparated) {
-    auto result = parseListChildren(parentId, "");
-    BOOST_REQUIRE(std::holds_alternative<ListChildrenCommand>(result));
-    BOOST_CHECK_EQUAL(std::get<ListChildrenCommand>(result).size.value(), 100);
-    BOOST_CHECK(!std::get<ListChildrenCommand>(result).after);
-    for (const auto& limit : { "1", "100", "200" }) {
-        BOOST_CHECK(std::holds_alternative<ListChildrenCommand>(parseListChildren(parentId, "limit=" + std::string(limit))));
-        BOOST_CHECK(std::holds_alternative<ListInvitesCommand>(parseListInvites("limit=" + std::string(limit))));
-    }
-    for (const auto& query : { "limit", "limit=", "limit=0", "limit=201", "limit=01", "limit=+1", "limit=%201", "limit=1.0", "limit=1e2", "limit=-1", "limit=999999999999999999999999", "limit=1&limit=2", "limit=1&%6cimit=2", "cursor=", "cursor=x&cursor=y", "filter=x", "Limit=1", "limit=%XX", "limit=1#x" }) {
-        invalid(parseListInvites(query));
-        invalid(parseListChildren(parentId, query));
-    }
-    auto cursor = childrenCursor();
-    cursor.parent = NodeId::parse(nodeId).value();
-    auto query = "?limit=2&cursor=" + encodeCursor(cursor).value();
-    result = parseListChildren(parentId, query);
-    BOOST_REQUIRE(std::holds_alternative<ListChildrenCommand>(result));
-    const auto& command = std::get<ListChildrenCommand>(result);
-    BOOST_REQUIRE(command.after);
-    BOOST_CHECK(command.parent != command.after->parent);  // 绑定留给授权后的 application。
-    BOOST_CHECK_EQUAL(command.size.value(), 2);
-    invalid(parseListChildren("bad", query));
-    const auto invites = parseListInvites("cursor=" + encodeCursor(inviteCursor()).value());
-    BOOST_REQUIRE(std::holds_alternative<ListInvitesCommand>(invites));
-    BOOST_CHECK(std::get<ListInvitesCommand>(invites).after.has_value());
-}
 BOOST_AUTO_TEST_CASE(utcParsingIsExactAndCalendarChecked) {
     for (const auto& valid : { "0001-01-01T00:00:00.000000Z", "1969-12-31T23:59:59.999999Z", "1970-01-01T00:00:00.000000Z", "2000-02-29T00:00:00.123456Z", "9999-12-31T23:59:59.999999Z" }) {
         auto parsed = parseUtcTimestamp(valid);
@@ -456,21 +321,21 @@ BOOST_AUTO_TEST_CASE(inviteCreationListingAndEmptyResponses) {
     BOOST_CHECK(json["invite"]["revoked_at"].is_null());
     auto info = invite();
     info.revokedAt = timeValue();
-    auto page = invitesResponse({ { info }, inviteCursor() }, requestId());
+    auto page = browseInvitesResponse({ timeValue(), { { info }, inviteCursor() } }, requestId(), cursors);
     const auto listed = body(page);
     headers(page.value(), 200);
     BOOST_CHECK_EQUAL(listed["items"][0]["revoked_at"].get<std::string>(), timestamp);
     BOOST_CHECK(page.value().body.find(inviteToken) == std::string::npos);
     BOOST_CHECK(!listed["items"][0].contains("token"));
     BOOST_CHECK(!listed["items"][0].contains("digest"));
-    BOOST_CHECK(std::holds_alternative<InviteCursor>(decodeInviteCursor(listed["next_cursor"].get<std::string>())));
-    const auto empty = body(invitesResponse({}, requestId()));
+    BOOST_CHECK((decodeListingCursor<InviteSort, InviteId>(listed["next_cursor"].get<std::string>(), cursors)));
+    const auto empty = body(browseInvitesResponse({}, requestId(), cursors));
     BOOST_CHECK(empty["items"].is_array() && empty["items"].empty());
     BOOST_CHECK(empty["next_cursor"].is_null());
-    BOOST_CHECK(!invitesResponse({ {}, inviteCursor() }, requestId()));
+    BOOST_CHECK(!browseInvitesResponse({ timeValue(), { {}, inviteCursor() } }, requestId(), cursors));
     auto mismatched = inviteCursor();
-    mismatched.position.createdAt += std::chrono::seconds(1);
-    BOOST_CHECK(!invitesResponse({ { info }, mismatched }, requestId()));
+    mismatched.binding.inviteAsOf = timeValue() + std::chrono::seconds(1);
+    BOOST_CHECK(!browseInvitesResponse({ timeValue(), { { info }, mismatched } }, requestId(), cursors));
     BOOST_CHECK(!createdInviteResponse({ info, SecretToken::session(token).value() }, requestId()));
     auto output = noContentResponse(requestId());
     headers(output, 204);
@@ -543,16 +408,16 @@ BOOST_AUTO_TEST_CASE(spaceQuotasAreDecimalAndOwnershipShapeIsChecked) {
     BOOST_CHECK(!spacesResponse(spaces, requestId()));
 }
 BOOST_AUTO_TEST_CASE(pageSizeAndResponseStorageBounds) {
-    const auto empty = body(childrenResponse({}, requestId()));
+    const auto empty = body(browseNodesResponse({}, requestId(), cursors));
     BOOST_CHECK(empty["items"].is_array() && empty["items"].empty());
     BOOST_CHECK(empty["next_cursor"].is_null());
-    auto page = Page<NodeDetails, ChildrenCursor>{ { node() }, childrenCursor() };
-    auto output = childrenResponse(page, requestId());
+    auto page = BrowseNodePage{ { node() }, childrenCursor() };
+    auto output = browseNodesResponse(page, requestId(), cursors);
     auto json = body(output);
-    BOOST_CHECK(std::holds_alternative<ChildrenCursor>(decodeChildrenCursor(json["next_cursor"].get<std::string>())));
+    BOOST_CHECK((decodeListingCursor<NodeSort, NodeId>(json["next_cursor"].get<std::string>(), cursors)));
     BOOST_CHECK(!output.value().headers.headers().contains("ETag"));
-    page.next->parent = NodeId::parse(nodeId).value();
-    BOOST_CHECK(!childrenResponse(page, requestId()));
+    page.next->binding.parent = NodeId::parse(nodeId).value();
+    BOOST_CHECK(!browseNodesResponse(page, requestId(), cursors));
     page.next.reset();
     page.items.clear();
     for (unsigned i = 0; i < 200; ++i) {
@@ -561,18 +426,18 @@ BOOST_AUTO_TEST_CASE(pageSizeAndResponseStorageBounds) {
         value.content = FileContentMetadata{ ByteCount::from(1099511627776LL).value(), {} };
         page.items.push_back(std::move(value));
     }
-    output = childrenResponse(page, requestId());
+    output = browseNodesResponse(page, requestId(), cursors);
     BOOST_REQUIRE(output);
     BOOST_CHECK(output.value().body.size() > kMaxJsonBytes);
     BOOST_CHECK(output.value().body.size() < kMaxIdentityResponseBytes);
     BOOST_CHECK_EQUAL(body(output)["items"].size(), 200);
     page.items.push_back(node());
-    BOOST_CHECK(!childrenResponse(page, requestId()));
-    Page<InviteInfo, InviteCursor> invites;
-    invites.items.assign(200, invite());
-    BOOST_CHECK(invitesResponse(invites, requestId()));
-    invites.items.push_back(invite());
-    BOOST_CHECK(!invitesResponse(invites, requestId()));
+    BOOST_CHECK(!browseNodesResponse(page, requestId(), cursors));
+    InviteListingPage invites;
+    invites.page.items.assign(200, invite());
+    BOOST_CHECK(browseInvitesResponse(invites, requestId(), cursors));
+    invites.page.items.push_back(invite());
+    BOOST_CHECK(!browseInvitesResponse(invites, requestId(), cursors));
 }
 BOOST_AUTO_TEST_CASE(newErrorsAndSubmissionRejectionsRemainDistinct) {
     struct Case {
@@ -606,4 +471,29 @@ BOOST_AUTO_TEST_CASE(newErrorsAndSubmissionRejectionsRemainDistinct) {
     }
     const auto unauthenticated = errorResponse(protocolError(ErrorCode::Unauthenticated), requestId());
     BOOST_CHECK_EQUAL(unauthenticated.headers.headers().getSingle("WWW-Authenticate").value, "Bearer realm=\"anof\"");
+}
+BOOST_AUTO_TEST_CASE(passwordPolicyAllBytesAndRegistrationBoundaries) {
+    const std::string allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.:@$!%*#_-~?&^";
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        auto input = loginBody();
+        std::string password(8, 'a');
+        password[3] = static_cast<char>(byte);
+        // JSON can only carry valid UTF-8; encode disallowed high bytes as Unicode code points.
+        if (byte >= 128) {
+            password = std::string("aaaaaaa") + char(0xc0 | (byte >> 6)) + char(0x80 | (byte & 63));
+        }
+        input["password"] = password;
+        auto parsed = parseLoginJson(input.dump(), source());
+        BOOST_CHECK_EQUAL(std::holds_alternative<LoginCommand>(parsed), allowed.find(static_cast<char>(byte)) != std::string::npos);
+    }
+    for (std::size_t n : { 7U, 8U, 64U, 65U }) {
+        auto input = registerBody();
+        input["password"] = std::string(n, 'a');
+        BOOST_CHECK_EQUAL(std::holds_alternative<RegistrationRequest>(parseRegisterJson(input.dump(), source())), n >= 8 && n <= 64);
+    }
+    for (auto password : { " password", "password ", "pass word", "pass\tword", "pass\\word", "pass\"word" }) {
+        auto input = loginBody();
+        input["password"] = password;
+        invalid(parseLoginJson(input.dump(), source()));
+    }
 }

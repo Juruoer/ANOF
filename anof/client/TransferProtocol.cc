@@ -1,7 +1,9 @@
+#include <anof/client/Protocol.h>
 #include <anof/client/TransferProtocol.h>
-#include <anof/domain/drive/NodeAccounting.h>
 #include <anof/client/internal/Json.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
+#include <anof/domain/drive/NodeAccounting.h>
+#include <anof/domain/drive/SpacePath.h>
 #include <anof/domain/transfer/TransferValues.h>
 namespace anof::client {
 namespace {
@@ -13,7 +15,7 @@ std::string header(const HttpResponse& r, const char* name) {
 }
 bool writes(TransferOperation op) {
     return op == TransferOperation::Create || op == TransferOperation::Complete || op == TransferOperation::Cancel ||
-           op == TransferOperation::SetStorage || op == TransferOperation::Patch;
+           op == TransferOperation::HideHistory || op == TransferOperation::SetStorage || op == TransferOperation::Patch;
 }
 Json upload(const Json& j) {
     Json out;
@@ -22,6 +24,21 @@ Json upload(const Json& j) {
     const auto name = string(j, "name");
     require(bool(validateDirectoryName(name)));
     out["name"] = name;
+    out["original_parent_id"] = id<NodeId>(field(j, "original_parent_id")).toString();
+    out["original_name"] = string(j, "original_name");
+    require(bool(validateDirectoryName(out["original_name"].get<std::string>())));
+    const auto& path = field(j, "target_path");
+    exactKeys(path, { "status", "segments" });
+    auto status = string(path, "status");
+    require(status == "available" || status == "unavailable");
+    if (status == "available") {
+        const auto segments = field(path, "segments").get<std::vector<std::string>>();
+        require(!segments.empty() && bool(SpacePath::parse(segments)) && segments.back() == name);
+        out["target_path"] = { { "status", status }, { "segments", segments } };
+    } else {
+        require(field(path, "segments").is_null());
+        out["target_path"] = { { "status", status }, { "segments", nullptr } };
+    }
     const auto length = decimal(string(j, "length")), offset = decimal(string(j, "offset"));
     require(length <= kMaxFileBytes && offset <= length);
     out["length"] = std::to_string(length);
@@ -52,11 +69,16 @@ Json upload(const Json& j) {
     require((state == "COMPLETED" || state == "CANCELLED" || state == "EXPIRED" || state == "FAILED") ==
             !out["terminal_at"].is_null());
     require(out["created_at"] <= out["last_progress_at"] && out["created_at"] < out["expires_at"]);
-    if(!out["terminal_at"].is_null()) require(out["terminal_at"] >= out["last_progress_at"]);
+    if (!out["terminal_at"].is_null()) require(out["terminal_at"] >= out["last_progress_at"]);
+    out["history_hidden_at"] = nullptr;
+    if (!field(j, "history_hidden_at").is_null()) {
+        out["history_hidden_at"] = time(field(j, "history_hidden_at"));
+        require(!out["terminal_at"].is_null() && out["history_hidden_at"] >= out["terminal_at"]);
+    }
     out["result_deleted_at"] = nullptr;
-    if(!field(j,"result_deleted_at").is_null()) {
-        out["result_deleted_at"] = time(field(j,"result_deleted_at"));
-        require(state=="COMPLETED" && out["result_deleted_at"] >= out["terminal_at"]);
+    if (!field(j, "result_deleted_at").is_null()) {
+        out["result_deleted_at"] = time(field(j, "result_deleted_at"));
+        require(state == "COMPLETED" && out["result_deleted_at"] >= out["terminal_at"]);
     }
     out["last_error"] = nullptr;
     if (!field(j, "last_error").is_null()) {
@@ -74,15 +96,18 @@ Json upload(const Json& j) {
 }  // namespace
 ClientResult<TransferReply> decodeTransfer(TransferOperation op, const HttpResponse& r, unsigned limit) {
     try {
-        if((op==TransferOperation::UploadHead||op==TransferOperation::ContentHead)&&r.status>=400&&r.status<=599) {
-            auto error=failure(ErrorKind::Application,"HTTP_REJECTED");error.httpStatus=r.status;error.remote=RemoteOutcome::Rejected;
-            if(auto it=r.headers.find("x-request-id");it!=r.headers.end()) {
-                auto parsed=RequestId::parse(it->second);if(parsed&&parsed.value().toString()==it->second)error.requestId=parsed.value();
+        if ((op == TransferOperation::UploadHead || op == TransferOperation::ContentHead) && r.status >= 400 && r.status <= 599) {
+            auto error = failure(ErrorKind::Application, "HTTP_REJECTED");
+            error.httpStatus = r.status;
+            error.remote = RemoteOutcome::Rejected;
+            if (auto it = r.headers.find("x-request-id"); it != r.headers.end()) {
+                auto parsed = RequestId::parse(it->second);
+                if (parsed && parsed.value().toString() == it->second) error.requestId = parsed.value();
             }
             return error;
         }
         auto rid = RequestId::parse(header(r, "x-request-id"));
-        require(bool(rid) && rid.value().toString()==header(r,"x-request-id"));
+        require(bool(rid) && rid.value().toString() == header(r, "x-request-id"));
         ResponseMeta meta{ r.status, rid.value(), {} };
         if (r.headers.count("etag")) meta.etag = header(r, "etag");
         require(!r.headers.count("content-encoding") || header(r, "content-encoding") == "identity");
@@ -97,38 +122,7 @@ ClientResult<TransferReply> decodeTransfer(TransferOperation op, const HttpRespo
             doc.parse(r.body.view());
             const auto& e = field(doc.root, "error");
             auto code = string(e, "code");
-            static const std::map<std::string, int> codes{ { "REQUEST_ORIGIN_REJECTED", 403 }, { "CSRF_REQUIRED", 403 }, { "COOKIE_MODE_DISABLED", 403 }, { "INVALID_ARGUMENT", 400 },
-                                                           { "INVALID_NAME", 400 },
-                                                           { "REQUEST_TOO_LARGE", 413 },
-                                                           { "LENGTH_REQUIRED", 411 },
-                                                           { "UNSUPPORTED_MEDIA_TYPE", 415 },
-                                                           { "CONCURRENT_MODIFICATION", 409 },
-                                                           { "UNAUTHENTICATED", 401 },
-                                                           { "FORBIDDEN", 403 },
-                                                           { "NOT_FOUND", 404 },
-                                                           { "PRECONDITION_FAILED", 412 },
-                                                           { "PRECONDITION_REQUIRED", 428 },
-                                                           { "RATE_LIMITED", 429 },
-                                                           { "INTERNAL_ERROR", 500 },
-                                                           { "COMMIT_OUTCOME_UNKNOWN", 500 },
-                                                           { "TEMPORARILY_UNAVAILABLE", 503 },
-                                                           { "STORAGE_FULL", 503 },
-                                                           { "NAME_CONFLICT", 409 },
-                                                           { "PARENT_NOT_DIRECTORY", 409 },
-                                                           { "DEPTH_LIMIT_EXCEEDED", 409 },
-                                                           { "QUOTA_EXCEEDED", 403 },
-                                                           { "NOT_A_FILE", 409 },
-                                                           { "NODE_LIMIT_REACHED", 409 },
-                                                           { "UPLOAD_KEY_CONFLICT", 409 },
-                                                           { "UPLOAD_OFFSET_MISMATCH", 409 },
-                                                           { "UPLOAD_LENGTH_MISMATCH", 409 },
-                                                           { "UPLOAD_BUSY", 409 },
-                                                           { "UPLOAD_INCOMPLETE", 409 },
-                                                           { "UPLOAD_STATE_CONFLICT", 409 },
-                                                           { "UPLOAD_COMMIT_IN_PROGRESS", 409 },
-                                                           { "STORAGE_BUDGET_EXCEEDED", 409 },
-                                                           { "UPLOAD_TERMINATED", 410 },
-                                                           { "UPLOAD_LIMIT_REACHED", 429 } };
+            static const std::map<std::string, int> codes{ { "REQUEST_ORIGIN_REJECTED", 403 }, { "CSRF_REQUIRED", 403 }, { "COOKIE_MODE_DISABLED", 403 }, { "INVALID_ARGUMENT", 400 }, { "INVALID_NAME", 400 }, { "REQUEST_TOO_LARGE", 413 }, { "LENGTH_REQUIRED", 411 }, { "UNSUPPORTED_MEDIA_TYPE", 415 }, { "CONCURRENT_MODIFICATION", 409 }, { "UNAUTHENTICATED", 401 }, { "FORBIDDEN", 403 }, { "NOT_FOUND", 404 }, { "PRECONDITION_FAILED", 412 }, { "PRECONDITION_REQUIRED", 428 }, { "RATE_LIMITED", 429 }, { "INTERNAL_ERROR", 500 }, { "COMMIT_OUTCOME_UNKNOWN", 500 }, { "TEMPORARILY_UNAVAILABLE", 503 }, { "QUERY_LIMIT_EXCEEDED", 503 }, { "STORAGE_FULL", 503 }, { "NAME_CONFLICT", 409 }, { "PARENT_NOT_DIRECTORY", 409 }, { "DEPTH_LIMIT_EXCEEDED", 409 }, { "QUOTA_EXCEEDED", 403 }, { "NOT_A_FILE", 409 }, { "NODE_LIMIT_REACHED", 409 }, { "UPLOAD_KEY_CONFLICT", 409 }, { "UPLOAD_OFFSET_MISMATCH", 409 }, { "UPLOAD_LENGTH_MISMATCH", 409 }, { "UPLOAD_BUSY", 409 }, { "UPLOAD_INCOMPLETE", 409 }, { "UPLOAD_STATE_CONFLICT", 409 }, { "UPLOAD_COMMIT_IN_PROGRESS", 409 }, { "STORAGE_BUDGET_EXCEEDED", 409 }, { "UPLOAD_TERMINATED", 410 }, { "UPLOAD_LIMIT_REACHED", 429 } };
             auto known = codes.find(code);
             require(known != codes.end() && known->second == r.status &&
                     id<RequestId>(field(e, "request_id")) == rid.value());
@@ -139,7 +133,7 @@ ClientResult<TransferReply> decodeTransfer(TransferOperation op, const HttpRespo
             }
             return error;
         }
-        require(!meta.etag || op==TransferOperation::Storage || op==TransferOperation::SetStorage || op==TransferOperation::ContentHead);
+        require(!meta.etag || op == TransferOperation::Storage || op == TransferOperation::SetStorage || op == TransferOperation::ContentHead);
         Json data = Json::object();
         if (head) {
             require(r.status == 200 && r.body.view().empty());
@@ -173,35 +167,41 @@ ClientResult<TransferReply> decodeTransfer(TransferOperation op, const HttpRespo
             Document doc;
             doc.parse(r.body.view());
             const auto& j = doc.root;
-            if (op == TransferOperation::List) {
+            if (op == TransferOperation::HideHistory) {
+                exactKeys(j, { "id", "hidden_at" });
+                data = { { "id", id<UploadId>(field(j, "id")).toString() }, { "hidden_at", time(field(j, "hidden_at")) } };
+            } else if (op == TransferOperation::List) {
                 const auto& items = field(j, "items");
                 require(items.is_array() && items.size() <= limit && limit <= 200);
                 data["items"] = Json::array();
-                for (const auto& item : items) data["items"].push_back(upload(item));
+                std::set<std::string> ids;
+                for (const auto& item : items) {
+                    auto value = upload(item);
+                    require(ids.insert(value["id"].get<std::string>()).second);
+                    data["items"].push_back(std::move(value));
+                }
                 data["next_cursor"] = nullptr;
                 if (!field(j, "next_cursor").is_null()) {
                     auto cursor = string(j, "next_cursor");
                     require(
-                        !items.empty() && !cursor.empty() && cursor.size() <= 2048 &&
-                        cursor.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") ==
-                            std::string::npos);
+                        !items.empty() && validListingCursor(cursor));
                     data["next_cursor"] = cursor;
                 }
             } else if (op == TransferOperation::Storage || op == TransferOperation::SetStorage) {
                 data["instance_id"] = id<InstanceId>(field(j, "instance_id")).toString();
                 for (auto key : { "content_budget_bytes", "retained_bytes", "reserved_bytes" })
                     data[key] = std::to_string(decimal(string(j, key)));
-                for(auto key:{"pending_gc_bytes","pending_gc_objects","deleting_bytes","deleting_objects","quarantined_bytes","quarantined_objects","unavailable_bytes","unavailable_objects","used_nodes","reserved_nodes","node_limit"})
-                    data[key]=std::to_string(decimal(string(j,key)));
-                const auto used=decimal(string(j,"used_nodes")), reserved=decimal(string(j,"reserved_nodes"));
-                require(decimal(string(j,"node_limit"))==kInstanceNodeLimit && used<=kInstanceNodeLimit && reserved<=kInstanceNodeLimit-used);
-                require(decimal(string(j,"deleting_bytes"))<=decimal(string(j,"pending_gc_bytes")) && decimal(string(j,"pending_gc_bytes"))<=decimal(string(j,"retained_bytes")));
-                require(decimal(string(j,"deleting_objects"))<=decimal(string(j,"pending_gc_objects")));
-                GcStatistics statistics{ByteCount::from(decimal(string(j,"pending_gc_bytes"))).value(),NodeCount::from(decimal(string(j,"pending_gc_objects"))).value(),
-                    ByteCount::from(decimal(string(j,"deleting_bytes"))).value(),NodeCount::from(decimal(string(j,"deleting_objects"))).value(),
-                    ByteCount::from(decimal(string(j,"quarantined_bytes"))).value(),NodeCount::from(decimal(string(j,"quarantined_objects"))).value(),
-                    ByteCount::from(decimal(string(j,"unavailable_bytes"))).value(),NodeCount::from(decimal(string(j,"unavailable_objects"))).value()};
-                require(bool(validateStorageStatistics(statistics,ByteCount::from(decimal(string(j,"retained_bytes"))).value())));
+                for (auto key : { "pending_gc_bytes", "pending_gc_objects", "deleting_bytes", "deleting_objects", "quarantined_bytes", "quarantined_objects", "unavailable_bytes", "unavailable_objects", "used_nodes", "reserved_nodes", "node_limit" })
+                    data[key] = std::to_string(decimal(string(j, key)));
+                const auto used = decimal(string(j, "used_nodes")), reserved = decimal(string(j, "reserved_nodes"));
+                require(decimal(string(j, "node_limit")) == kInstanceNodeLimit && used <= kInstanceNodeLimit && reserved <= kInstanceNodeLimit - used);
+                require(decimal(string(j, "deleting_bytes")) <= decimal(string(j, "pending_gc_bytes")) && decimal(string(j, "pending_gc_bytes")) <= decimal(string(j, "retained_bytes")));
+                require(decimal(string(j, "deleting_objects")) <= decimal(string(j, "pending_gc_objects")));
+                GcStatistics statistics{ ByteCount::from(decimal(string(j, "pending_gc_bytes"))).value(), NodeCount::from(decimal(string(j, "pending_gc_objects"))).value(),
+                                         ByteCount::from(decimal(string(j, "deleting_bytes"))).value(), NodeCount::from(decimal(string(j, "deleting_objects"))).value(),
+                                         ByteCount::from(decimal(string(j, "quarantined_bytes"))).value(), NodeCount::from(decimal(string(j, "quarantined_objects"))).value(),
+                                         ByteCount::from(decimal(string(j, "unavailable_bytes"))).value(), NodeCount::from(decimal(string(j, "unavailable_objects"))).value() };
+                require(bool(validateStorageStatistics(statistics, ByteCount::from(decimal(string(j, "retained_bytes"))).value())));
                 auto prefix = "\"storage-" + data["instance_id"].get<std::string>() + "-";
                 require(meta.etag && meta.etag->compare(0, prefix.size(), prefix) == 0 && meta.etag->back() == '"');
                 decimal(std::string_view(*meta.etag).substr(prefix.size(), meta.etag->size() - prefix.size() - 1), 1);

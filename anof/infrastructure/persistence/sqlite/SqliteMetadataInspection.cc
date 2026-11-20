@@ -1,17 +1,18 @@
-#include <sqlite3.h>
-#include <anof/infrastructure/persistence/sqlite/internal/RepairInvariant.h>
+#include <anof/application/maintenance/Initialization.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataInspection.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeAccountingRepository.h>
-#include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCall.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCall.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
+#include <anof/infrastructure/persistence/sqlite/internal/RepairInvariant.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
+#include <sqlite3.h>
 namespace anof::infrastructure::sqlite {
 namespace {
 using namespace maintenance;
@@ -47,7 +48,7 @@ class Reader final : public MetadataInspectionReader {
     }
 
     void inspectIdentity(const MaintenanceContext& call, const CallProgress& progress) {
-        if (formatIdentity_) identity_.formatVersion = 5;
+        if (formatIdentity_) identity_.formatVersion = InitializationIdentity::formatVersion;
         auto q = detail::query(*ctx_, "SELECT instance_id,(SELECT version FROM schema_info WHERE singleton=1) FROM instance_settings WHERE singleton=1");
         if (!q) {
             (void)bad(call, progress);
@@ -70,14 +71,15 @@ class Reader final : public MetadataInspectionReader {
     // 检查副本是独占私有文件；逐调用只读事务，不跨后续文件检查保留SQL事务。
     struct ReadCall {
         Reader& reader;
-        bool ready=false;
-        explicit ReadCall(Reader& r):reader(r) {
-            if(!reader.db_)return;
-            reader.ctx_=std::make_unique<SqliteTransactionContext>(*reader.db_,reader.active_);
-            ready=bool(reader.ctx_->beginRead());
+        bool ready = false;
+        explicit ReadCall(Reader& r) : reader(r) {
+            if (!reader.db_) return;
+            reader.ctx_ = std::make_unique<SqliteTransactionContext>(*reader.db_, reader.active_);
+            ready = bool(reader.ctx_->beginRead());
         }
-        ~ReadCall(){reader.ctx_.reset();}
+        ~ReadCall() { reader.ctx_.reset(); }
     };
+
 public:
     Reader(const MaintenanceContext& call, system::detail::OwnedFd held, std::unique_ptr<SqliteConnection> db, std::optional<InstanceId> format) : operation_(call.operationId), held_(std::move(held)), db_(std::move(db)), formatIdentity_(format) {}
     MaintenanceResult<void> initialize(const MaintenanceContext& call) {
@@ -400,13 +402,14 @@ public:
         return AccountingFacts{ s.value(), total.value(), reserved.value(), n.value(), { used.value(), nr.value(), n.value().revision }, h.value(), report_.complete };
     }
     MaintenanceResult<Sha256> repairInvariant(const MaintenanceContext& call, const MaintenancePlan& plan) override {
-        auto valid=validateMaintenanceCall(call,operation_,MaintenanceStage::Inspect);if(!valid)return valid.error();
-        if(invalidated_)return failure(call,ErrorCode::IntegrityError,MaintenanceStage::Inspect);
+        auto valid = validateMaintenanceCall(call, operation_, MaintenanceStage::Inspect);
+        if (!valid) return valid.error();
+        if (invalidated_) return failure(call, ErrorCode::IntegrityError, MaintenanceStage::Inspect);
         ReadCall read(*this);
-        CallProgress progress(db_.get(),call);
-        if(!read.ready)return bad(call,progress);
-        auto result=maintenance::repairInvariant(*ctx_,plan);
-        if(!result)return bad(call,progress);
+        CallProgress progress(db_.get(), call);
+        if (!read.ready) return bad(call, progress);
+        auto result = maintenance::repairInvariant(*ctx_, plan);
+        if (!result) return bad(call, progress);
         return result.value();
     }
     MaintenanceResult<MaintenanceReport> summary(const MaintenanceContext& call) override {

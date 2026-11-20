@@ -1,7 +1,7 @@
+#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/transfer/UploadService.h>
-#include <anof/application/transfer/DownloadService.h>
-#include <anof/application/ports/DriveMetadataStore.h>
 #include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 
@@ -14,7 +14,7 @@
 namespace anof::runtime {
 namespace {
 bool sameEvidence(const FileEvidence& a, const FileEvidence& b) {
-    return a.device==b.device && a.inode==b.inode && a.size==b.size && a.mtimeNs==b.mtimeNs && a.ctimeNs==b.ctimeNs;
+    return a.device == b.device && a.inode == b.inode && a.size == b.size && a.mtimeNs == b.mtimeNs && a.ctimeNs == b.ctimeNs;
 }
 ErrorCode fileError(TransferFileError error) {
     switch (error) {
@@ -730,12 +730,12 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                         auto* drive = dynamic_cast<DriveReadSnapshot*>(&view);
                         if (!drive) return ErrorCode::InternalError;
                         if (area == InventoryArea::Quarantine) {
-                            auto id=QuarantineId::parse(entry.relativeName);
-                            if (!id || id.value().toString()!=entry.relativeName) return ErrorCode::IntegrityError;
-                            auto held=drive->maintenanceState().findQuarantine(id.value());
+                            auto id = QuarantineId::parse(entry.relativeName);
+                            if (!id || id.value().toString() != entry.relativeName) return ErrorCode::IntegrityError;
+                            auto held = drive->maintenanceState().findQuarantine(id.value());
                             if (!held) return held.error();
-                            if (!held.value() || held.value()->state!=QuarantineState::Held ||
-                                !sameEvidence(held.value()->evidence,entry.evidence)) return ErrorCode::IntegrityError;
+                            if (!held.value() || held.value()->state != QuarantineState::Held ||
+                                !sameEvidence(held.value()->evidence, entry.evidence)) return ErrorCode::IntegrityError;
                             continue;
                         }
                         if (!entry.knownKey) return ErrorCode::IntegrityError;
@@ -751,13 +751,14 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                             auto blob = view.blobs().find(id);
                             if (!blob) return blob.error();
                             if (blob.value()) {
-                                auto record=drive->blobLifecycle().record(id);
+                                auto record = drive->blobLifecycle().record(id);
                                 if (!record) return record.error();
                                 if (!record.value()) return ErrorCode::IntegrityError;
-                                if (record.value()->state==BlobState::Unavailable) {
-                                    const auto& evidence=record.value()->unavailable;
-                                    if (!evidence || !evidence->file || !sameEvidence(*evidence->file,entry.evidence)) return ErrorCode::IntegrityError;
-                                } else if (entry.size.value()!=blob.value()->size.value()) return ErrorCode::IntegrityError;
+                                if (record.value()->state == BlobState::Unavailable) {
+                                    const auto& evidence = record.value()->unavailable;
+                                    if (!evidence || !evidence->file || !sameEvidence(*evidence->file, entry.evidence)) return ErrorCode::IntegrityError;
+                                } else if (entry.size.value() != blob.value()->size.value())
+                                    return ErrorCode::IntegrityError;
                             }
                             if (!blob.value()) {
                                 bool owned = false;
@@ -789,10 +790,13 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                         cb(valid);
                         return;
                     }
-                    if (area==InventoryArea::Quarantine) {
-                        auto count=self->quarantineSeen.add(static_cast<std::int64_t>(page->value().items.size()));
-                        if (!count) { cb(ErrorCode::IntegrityError); return; }
-                        self->quarantineSeen=count.value();
+                    if (area == InventoryArea::Quarantine) {
+                        auto count = self->quarantineSeen.add(static_cast<std::int64_t>(page->value().items.size()));
+                        if (!count) {
+                            cb(ErrorCode::IntegrityError);
+                            return;
+                        }
+                        self->quarantineSeen = count.value();
                     }
                     if (page->value().next)
                         self->inventory(area, page->value().next, cb);
@@ -801,14 +805,17 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                     else if (area == InventoryArea::Objects)
                         self->inventory(InventoryArea::Quarantine, {}, cb);
                     else {
-                        const auto seen=self->quarantineSeen;
-                        self->meta([seen](auto& resources)->Result<void> {
-                            auto* store=dynamic_cast<DriveMetadataStore*>(resources.metadata.get());
+                        const auto seen = self->quarantineSeen;
+                        self->meta([seen](auto& resources) -> Result<void> {
+                            auto* store = dynamic_cast<DriveMetadataStore*>(resources.metadata.get());
                             if (!store) return ErrorCode::InternalError;
-                            auto snapshot=store->beginDriveRead(); if (!snapshot) return snapshot.error();
-                            auto stats=snapshot.value()->blobLifecycle().gcStatistics(); if (!stats) return stats.error();
-                            return stats.value().quarantinedObjects==seen ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
-                        },cb);
+                            auto snapshot = store->beginDriveRead();
+                            if (!snapshot) return snapshot.error();
+                            auto stats = snapshot.value()->blobLifecycle().gcStatistics();
+                            if (!stats) return stats.error();
+                            return stats.value().quarantinedObjects == seen ? Result<void>{} : Result<void>{ ErrorCode::IntegrityError };
+                        },
+                                   cb);
                     }
                 });
         });
@@ -837,7 +844,7 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
                 if (!row.value()) return ErrorCode::IntegrityError;
                 if (row.value()->state != BlobState::Deleting) available.push_back(*row.value());
             }
-            *page = Page<BlobRecord,BlobId>{std::move(available),listed.value().next};
+            *page = Page<BlobRecord, BlobId>{ std::move(available), listed.value().next };
             return {};
         },
         [self, page, cb](auto read) {
@@ -859,8 +866,8 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
                     return;
                 }
                 const auto b = page->value().items[(*index)++];
-                if (b.state==BlobState::Unavailable) {
-                    self->io([b](auto& fs)->Result<void> {
+                if (b.state == BlobState::Unavailable) {
+                    self->io([b](auto& fs) -> Result<void> {
                         if (!validateBlobRecord(b) || !b.unavailable) return ErrorCode::IntegrityError;
                         auto opened=unwrap(fs.open(ObjectFile{b.content.id},false));
                         if (b.unavailable->reason==UnavailableReason::Missing) {
@@ -874,14 +881,13 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
                         auto actual=unwrap(fs.stat(*opened.value()));
                         if (!actual) return actual.error();
                         return b.unavailable->file && sameEvidence(*b.unavailable->file,actual.value().evidence)
-                            ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
-                    },[next](auto r){ auto invoke=*next; invoke(r); });
+                            ? Result<void>{} : Result<void>{ErrorCode::IntegrityError}; }, [next](auto r) { auto invoke=*next; invoke(r); });
                     return;
                 }
                 self->verifyFile(ObjectFile{ b.content.id }, b.content.size, {}, [next](auto r) {
                     auto invoke = *next;
                     // AVAILABLE包含无引用宽限对象；缺文件是损坏，不能由GC补成功。
-                    invoke(!r && r.error().code == ErrorCode::NotFound ? Result<void>{ErrorCode::IntegrityError} : r);
+                    invoke(!r && r.error().code == ErrorCode::NotFound ? Result<void>{ ErrorCode::IntegrityError } : r);
                 });
             };
             auto invoke = *next;
@@ -1352,7 +1358,10 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
         if (!inFlight) close();
         if (first) {
             auto notify = std::move(onCancelled);
-            try { if (notify) notify(); } catch (...) {}
+            try {
+                if (notify) notify();
+            } catch (...) {
+            }
         }
     }
 };
@@ -1403,7 +1412,10 @@ public:
     void cancel() noexcept override { state_->cancel(); }
     void setCancellationCallback(std::function<void()> cb) override {
         state_->owner->loop.assertInLoopThread();
-        if (state_->cancelled) { if (cb) cb(); return; }
+        if (state_->cancelled) {
+            if (cb) cb();
+            return;
+        }
         state_->onCancelled = std::move(cb);
     }
     void consumed(std::size_t bytes) noexcept override {
@@ -1471,7 +1483,10 @@ bool UploadExecutor::blobPinned(BlobId id) const {
     impl_->loop.assertInLoopThread();
     return impl_->access.pinned(id);
 }
-BlobAccessRegistry& UploadExecutor::blobAccess() { impl_->loop.assertInLoopThread(); return impl_->access; }
+BlobAccessRegistry& UploadExecutor::blobAccess() {
+    impl_->loop.assertInLoopThread();
+    return impl_->access;
+}
 TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadCommand command,
                                       Completion<OpenedDownload> cb) {
     auto s = impl_;
@@ -1505,7 +1520,10 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     return;
                 }
                 auto lease = s->access.tryAcquireRead(grant->value().descriptor.blob.id);
-                if (!lease) { done(ErrorCode::Retryable); return; }
+                if (!lease) {
+                    done(ErrorCode::Retryable);
+                    return;
+                }
                 auto read = std::make_shared<Impl::Read>(s, grant->value(), s->nextRead++, !command.metadataOnly);
                 read->lease = std::move(lease);
                 s->reads.emplace(read->id, read);  // pin在磁盘open前取得，close退休后释放。
@@ -1516,8 +1534,7 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     auto current = prepareDownload(*store, *r.clock, context, command.id);
                     if (!current) return current.error();
                     if (current.value().descriptor.blob.id != read->grant.descriptor.blob.id) return ErrorCode::Conflict;
-                    return {};
-                }, [s, read, command, done](auto checked) {
+                    return {}; }, [s, read, command, done](auto checked) {
                     if (!checked || read->cancelled || s->stopping) {
                         read->inFlight = false;
                         read->close([done, checked] { done(checked ? Error{ErrorCode::Retryable} : checked.error()); });
@@ -1553,8 +1570,7 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                             if (auto r = weak.lock()) r->cancel();
                         });
                         done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read) });
-                    });
-                });
+                    }); });
             });
     });
 }
@@ -1599,13 +1615,14 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, CreateUploadCommand cm
                 if (replay.value()) {
                     const auto row = *replay.value();
                     s->clean(row);
+                    // 已确认存在的操作不能因展示读取失败而宣称可安全重试。
                     s->use<UploadView>(
-                        [row](auto& service) { return service.view(row); },
-                        [done, row](auto view) {
+                        [ctx, row](auto& service) { return service.view(ctx, row.id); },
+                        [done](auto view) {
                             if (!view)
-                                done(view.error());
+                                done(ErrorCode::CommitOutcomeUnknown);
                             else
-                                done(UploadCreated{ view.value(), row.state == UploadState::Creating
+                                done(UploadCreated{ view.value(), view.value().state == UploadState::Creating
                                                                       ? UploadCreateDisposition::Creating
                                                                       : UploadCreateDisposition::Existing });
                         });
@@ -1631,17 +1648,17 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, CreateUploadCommand cm
                             [ctx, cmd, capacity, margin](auto& service) {
                                 return service.create(ctx, cmd, capacity->value().free, margin.value());
                             },
-                            [s, done](auto created) {
+                            [s, ctx, done](auto created) {
                                 if (!created) {
                                     done(created.error());
                                     return;
                                 }
                                 auto u = created.value().upload;
-                                auto respond = [s, done](Upload row, UploadCreateDisposition disposition) {
-                                    s->use<UploadView>([row](auto& service) { return service.view(row); },
+                                auto respond = [s, ctx, done](Upload row, UploadCreateDisposition disposition) {
+                                    s->use<UploadView>([ctx, row](auto& service) { return service.view(ctx, row.id); },
                                                        [done, disposition](auto view) {
                                                            if (!view)
-                                                               done(view.error());
+                                                               done(ErrorCode::CommitOutcomeUnknown);
                                                            else
                                                                done(UploadCreated{ view.value(), disposition });
                                                        });
@@ -1769,13 +1786,13 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, CompleteUploadCommand 
                                    auto row = accepted.value();
                                    s->advance(row, ctx.requestId);
                                    s->use<UploadView>(
-                                       [row](auto& service) { return service.view(row); },
-                                       [done, row](auto view) {
+                                       [ctx, row](auto& service) { return service.view(ctx, row.id); },
+                                       [done](auto view) {
                                            if (!view)
-                                               done(view.error());
+                                               done(ErrorCode::CommitOutcomeUnknown);
                                            else
                                                done(UploadCompletionAccepted{
-                                                   view.value(), row.state == UploadState::Completed
+                                                   view.value(), view.value().state == UploadState::Completed
                                                                      ? UploadCompleteDisposition::Completed
                                                                      : UploadCompleteDisposition::Accepted });
                                        });

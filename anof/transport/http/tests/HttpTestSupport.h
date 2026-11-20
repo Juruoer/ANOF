@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/HttpApi.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -6,6 +7,7 @@
 #include <boost/test/unit_test.hpp>
 #include <cerrno>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 
 namespace anof::http::testing {
@@ -175,6 +177,80 @@ public:
     }
     TaskSubmission submit(RequestContext, ListTrashCommand, Completion<Page<TrashView, TrashCursor>>) override {
         BOOST_ERROR("Unexpected drive submission: ListTrashCommand");
+        return SubmitError::InternalError;
+    }
+};
+inline const auto browseInstance = InstanceId::parse("70000000-0000-4000-8000-000000000001").value();
+template <class F, class Id>
+BoundListingCursor<F, Id> listingCursor(UserId user, ListingScope scope, ListingOrder<F> order, ListingKey key, Id id,
+                                        std::optional<SpaceId> space = {}, std::optional<NodeId> parent = {}, std::optional<NodeId> root = {}, std::optional<SearchText> search = {}, std::optional<UtcTime> asOf = {}) {
+    return { { browseInstance, user, scope, space, parent, root, search, asOf }, order, PageSize::from(100).value(), { std::move(key), id } };
+}
+// 仅测试使用：保留原始payload映射，模拟签名失效、密钥轮换和运行错误；不提供生产密码学。
+class CursorFixture final : public CursorAuthenticator {
+public:
+    mutable std::map<std::string, CursorTag> tags;
+    mutable std::size_t serial = 0;
+    std::optional<ErrorCode> error;
+    Result<CursorTag> sign(std::string_view p) const override {
+        if (error) return *error;
+        auto [it, inserted] = tags.emplace(std::string(p), CursorTag{});
+        if (inserted) {
+            auto n = ++serial;
+            for (std::size_t i = 0; i < sizeof(n); ++i) it->second[i] = static_cast<std::uint8_t>(n >> (8 * i));
+        }
+        return it->second;
+    }
+    Result<bool> verify(std::string_view p, const CursorTag& tag) const override {
+        if (error) return *error;
+        auto it = tags.find(std::string(p));
+        return it != tags.end() && it->second == tag;
+    }
+};
+class UnexpectedBrowseDispatcher final : public BrowseDispatcher {
+public:
+    TaskSubmission submit(RequestContext, BrowseChildrenCommand, Completion<BrowseNodePage>) override {
+        BOOST_ERROR("Unexpected browse submission: BrowseChildrenCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, BrowseSearchCommand, Completion<BrowseNodePage>) override {
+        BOOST_ERROR("Unexpected browse submission: BrowseSearchCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, BrowseTrashCommand, Completion<BrowseTrashPage>) override {
+        BOOST_ERROR("Unexpected browse submission: BrowseTrashCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, BrowseUsersCommand, Completion<BrowseUserPage>) override {
+        BOOST_ERROR("Unexpected browse submission: BrowseUsersCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, BrowseInvitesCommand, Completion<InviteListingPage>) override {
+        BOOST_ERROR("Unexpected browse submission: BrowseInvitesCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, BrowseUploadsCommand, Completion<BrowseUploadPage>) override {
+        BOOST_ERROR("Unexpected browse submission: BrowseUploadsCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, GetUploadHistoryCommand, Completion<UploadHistoryView>) override {
+        BOOST_ERROR("Unexpected browse submission: GetUploadHistoryCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, FindUploadHistoryCommand, Completion<UploadHistoryView>) override {
+        BOOST_ERROR("Unexpected browse submission: FindUploadHistoryCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, GetHistoricalTrashCommand, Completion<HistoricalTrashView>) override {
+        BOOST_ERROR("Unexpected browse submission: GetHistoricalTrashCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, HideUploadHistoryCommand, Completion<UploadHistoryVisibility>) override {
+        BOOST_ERROR("Unexpected browse submission: HideUploadHistoryCommand");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, RestoreOriginalPathCommand, Completion<NodeDetails>) override {
+        BOOST_ERROR("Unexpected browse submission: RestoreOriginalPathCommand");
         return SubmitError::InternalError;
     }
 };

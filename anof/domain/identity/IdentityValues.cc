@@ -90,7 +90,12 @@ Result<DisplayName> DisplayName::parse(std::string_view text) {
     return DisplayName(std::string(text));
 }
 Result<PasswordInput> PasswordInput::parse(std::string_view text) {
-    if (text.size() < 12 || text.size() > 1024 || !validUtf8(text, false)) return ErrorCode::InvalidArgument;
+    if (text.size() < kMinPasswordBytes || text.size() > kMaxPasswordBytes) return ErrorCode::InvalidArgument;
+    for (const unsigned char byte : text) {
+        const bool letter = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z');
+        if (!letter && !(byte >= '0' && byte <= '9') &&
+            kPasswordSymbols.find(static_cast<char>(byte)) == std::string_view::npos) return ErrorCode::InvalidArgument;
+    }
     return PasswordInput(text);
 }
 Result<SecretToken> SecretToken::session(std::string_view text) {

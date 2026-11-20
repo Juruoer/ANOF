@@ -40,7 +40,7 @@ struct Fixture {
             IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids,
                                     *r.value().identity->issuer, *r.value().identity->invites);
             LoginCommand command{ LoginName::parse("administrator").value(),
-                                  PasswordInput::parse("fixture password only").value(), CredentialMode::Bearer,
+                                  PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer,
                                   AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
             auto snapshot = service.prepareLogin(command.login);
             BOOST_REQUIRE(snapshot && snapshot.value());
@@ -132,6 +132,10 @@ BOOST_AUTO_TEST_CASE(create_patch_complete_and_replay) {
     auto created = f.run<UploadCreated>(command);
     BOOST_REQUIRE(created);
     BOOST_CHECK(created.value().disposition == UploadCreateDisposition::Created);
+    BOOST_CHECK(created.value().upload.presentation.originalTarget == command.parameters.target);
+    BOOST_CHECK(!created.value().upload.presentation.historyHiddenAt);
+    BOOST_REQUIRE(std::holds_alternative<SpacePath>(created.value().upload.presentation.targetPath));
+    BOOST_CHECK_EQUAL(std::get<SpacePath>(created.value().upload.presentation.targetPath).display(), "/payload");
     auto id = created.value().upload.id;
     auto duplicate = f.run<UploadCreated>(command);
     BOOST_REQUIRE(duplicate);
@@ -166,6 +170,7 @@ BOOST_AUTO_TEST_CASE(create_patch_complete_and_replay) {
     stream.reset();
     auto completion = f.run<UploadCompletionAccepted>(CompleteUploadCommand{ id, {} });
     BOOST_REQUIRE(completion);
+    BOOST_CHECK(completion.value().upload.presentation.originalTarget == command.parameters.target);
     bool published = false;
     for (unsigned i = 0; i < 100 && !published; ++i) {
         auto state = f.run<UploadView>(GetUploadCommand{ id });
@@ -588,4 +593,40 @@ BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double
             }
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(mutation_presentation_failure_is_unknown_and_replay_recovers) {
+    test::CommitFault fault;
+    Fixture f({}, true, &fault);
+    fault.failBrowseAfterCommit = true;
+    auto command = f.command(0);
+    auto created = f.run<UploadCreated>(command);
+    BOOST_REQUIRE(!created);
+    BOOST_CHECK(created.error().code == ErrorCode::CommitOutcomeUnknown);
+    auto replay = f.run<UploadCreated>(command);
+    BOOST_REQUIRE(!replay);
+    BOOST_CHECK(replay.error().code == ErrorCode::CommitOutcomeUnknown);
+    fault.failBrowseReads = false;
+    replay = f.run<UploadCreated>(command);
+    BOOST_REQUIRE(replay);
+    BOOST_CHECK(replay.value().disposition == UploadCreateDisposition::Existing);
+    const auto id = replay.value().upload.id;
+    fault.failBrowseAfterCommit = true;
+    auto complete = f.run<UploadCompletionAccepted>(CompleteUploadCommand{ id, {} });
+    BOOST_REQUIRE(!complete);
+    BOOST_CHECK(complete.error().code == ErrorCode::CommitOutcomeUnknown);
+    fault.failBrowseReads = false;
+    auto observed = f.run<UploadView>(GetUploadCommand{ id });
+    BOOST_REQUIRE(observed);
+    bool published = observed.value().state == UploadState::Completed;
+    for (unsigned i = 0; i < 100 && !published; ++i) {
+        observed = f.run<UploadView>(GetUploadCommand{ id });
+        BOOST_REQUIRE(observed);
+        published = observed.value().state == UploadState::Completed;
+    }
+    BOOST_REQUIRE(published);
+    replay = f.run<UploadCreated>(command);
+    BOOST_REQUIRE(replay);
+    BOOST_CHECK(replay.value().upload.id == id);
+    BOOST_CHECK(replay.value().upload.state == UploadState::Completed);
 }

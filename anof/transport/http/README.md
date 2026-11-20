@@ -24,20 +24,22 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 CreateDirectoryHandler handler(directoryDispatcher, ready, taskObserver);
 HttpApi api(codec, requestIdentity, ready, handler.stream(),
             identityDispatcher, transferDispatcher, driveDispatcher,
-            instanceConfiguration, httpObservation);
+            browseDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
 
 随后由调用方启动监听。生产服务的监听失败处理与停止顺序由 [InstanceServer](../../runtime/InstanceServer.cc) 负责。`HttpApi::configure` 只能在启动前调用一次；它安装组合选择器、响应头策略和交换观察器，并设置额外 I/O 线程数为 0。装配后不要再用其他 setter 覆盖这些策略。HttpApi 自身不启动、停止 server，也不退出事件循环。
 
-`InstanceConfiguration` 的安全值被复制到策略中，配置对象不必随请求存活。dispatcher、codec、请求 ID 生成器和回调引用的其他资源则必须活过 HTTP 清理与所有外部任务的完成处理。`handler.stream()` 及 server 安装的回调不借用 handler 或 HttpApi 对象本身。
+`InstanceConfiguration` 的安全值被复制到策略中，配置对象不必随请求存活。dispatcher、游标签名器、codec、请求 ID 生成器和回调引用的其他资源则必须活过 HTTP 清理与所有外部任务的完成处理。`handler.stream()` 及 server 安装的回调不借用 handler 或 HttpApi 对象本身。
 
 停止时先关闭新业务准入，再调用 `HttpServer::stop`。继续驱动事件循环，等待 HTTP 清理通知和外部任务完成，最后销毁依赖。如何处理运行中的事务、迟到结果和文件缓冲，见[停止与取消](STREAMS.md#停止与取消)；整个服务的 worker 退出及实例锁寿命见 [runtime 设计](../../runtime/DESIGN.md#停止顺序和锁的寿命)。
 
 ## 代码如何分工
 
-[HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
+[HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest`、`BrowseProtocol` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
 
 大多数控制请求使用 [makeIdentityStream](IdentityStream.h)，由一份每请求状态负责收体、提交和发送。创建目录保留 [CreateDirectoryHandler](CreateDirectoryHandler.h) 的事务诊断接口。大块数据走 [UploadStream](UploadStream.h) 和 [DownloadStream](DownloadStream.h)，让网络与文件任务之间始终只有有限缓冲。
 
 [RequestTrace](RequestTrace.h) 把交换与服务端请求 ID 关联，向调用方提供提交和结束事件。它只输出静态路由模板，不输出原始路径、查询、凭据或正文；观测回调必须快速返回且限制存储量。日志队列和业务审计由其他模块负责。
+
+列表和历史记录通过 [BrowseHandlers](BrowseHandlers.cc) 提交给 `BrowseDispatcher`。[BrowseProtocol](BrowseProtocol.h) 负责排序参数和签名游标，[BrowseResponse](BrowseResponse.h) 只序列化应用返回的页面和路径。签名器由实例提供，不能用默认密钥或未签名游标替代。

@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/domain/instance/InstanceFormat.h>
 
 #include <anof/core/Clock.h>
 #include <anof/core/Id.h>
@@ -124,7 +125,7 @@ struct MaintenanceAction {
 struct MaintenancePlan {
     MaintenancePlanId id;
     InstanceId instance;
-    std::int64_t schemaVersion = 5, formatVersion = 5;
+    std::int64_t schemaVersion = kInstanceSchemaVersion, formatVersion = kInstanceFormatVersion;
     int planFormat = kMaintenancePlanFormat;
     MaintenanceFingerprint source;
     InspectionMode mode;
@@ -216,7 +217,7 @@ struct BackupManifest {
     int backupFormat = kBackupFormat;
     std::string backend = "sqlite";
     std::string applicationVersion;
-    std::int64_t schemaVersion = 5, formatVersion = 5;
+    std::int64_t schemaVersion = kInstanceSchemaVersion, formatVersion = kInstanceFormatVersion;
     BackupId id;
     InstanceId instance;
     UtcTime createdAt;

@@ -10,6 +10,7 @@ runtime 把应用用例、具体适配器和 HTTP 入口装配为可启动、可
 | --- | --- |
 | [InstanceServer](InstanceServer.h) | 实例准备后的服务装配、监听与停止协调 |
 | [MetadataExecutor](MetadataExecutor.h)、[IdentityExecutor](IdentityExecutor.h)、[DriveExecutor](DriveExecutor.h) | 元数据、身份和文件管理调度 |
+| [BrowseExecutor](BrowseExecutor.h) | 复用元数据队列执行浏览、历史隐藏和原路径恢复 |
 | [DiskExecutor](DiskExecutor.h)、[UploadExecutor](UploadExecutor.h) | 上传、下载、文件工作及取消后的清理 |
 | [MaintenanceExecutor](MaintenanceExecutor.h)、[BlobAccessRegistry](BlobAccessRegistry.h) | 有界过期清理与内容读删互斥 |
 | [InstanceMaintenance](InstanceMaintenance.h)、[OfflineRecovery](OfflineRecovery.h) | 离线维护装配与单项恢复 |

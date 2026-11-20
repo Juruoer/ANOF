@@ -73,8 +73,8 @@ std::string request(std::string method, std::string path, const Json& body = nul
     auto json = body.dump();
     return text + "Content-Type: application/json\r\nContent-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json;
 }
-Json loginBody(std::string name = "administrator") { return { { "login", name }, { "password", "fixture password only" }, { "credential_mode", "bearer" } }; }
-Json registration(std::string name, std::string token) { return { { "login", name }, { "display_name", name }, { "password", "fixture password only" }, { "invite_token", token } }; }
+Json loginBody(std::string name = "administrator") { return { { "login", name }, { "password", "fixture-password-only" }, { "credential_mode", "bearer" } }; }
+Json registration(std::string name, std::string token) { return { { "login", name }, { "display_name", name }, { "password", "fixture-password-only" }, { "invite_token", token } }; }
 struct Gate {
     std::mutex mutex;
     std::condition_variable cv;
@@ -184,14 +184,17 @@ struct Fixture {
     Gate gate;
     std::shared_ptr<std::atomic<std::int64_t>> controlledUtc;
     anof::test::CommitFault transferFault;
+    std::function<void(MetadataWorkerResources&)> configureMetadata;
     std::unique_ptr<InstanceServer> server;
-    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1") {
+    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1", std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue) {
         char pattern[] = "/tmp/anof-http-identity-XXXXXX";
         auto* path = ::mkdtemp(pattern);
         BOOST_REQUIRE(path);
         root = path;
         auto options = anof::testing::testInitOptions(root);
         options.instance.configuration.shutdownGraceSeconds = 0;
+        // 功能测试采用正常配置；容量1的拒绝语义由显式过载用例覆盖。
+        options.instance.configuration.metadataQueue = metadataQueue;
         options.instance.configuration.listenAddress = std::move(listenAddress);
         options.contentBudget = ByteCount::from(budget).value();
         if (browser) {
@@ -201,7 +204,7 @@ struct Fixture {
             c.publicOrigin = "https://cloud.test";
             c.trustedProxies = { "127.0.0.1" };
         }
-        BOOST_REQUIRE(initializeInstance(options, PasswordInput::parse("fixture password only").value()));
+        BOOST_REQUIRE(initializeInstance(options, PasswordInput::parse("fixture-password-only").value()));
     }
     ~Fixture() {
         gate.release();
@@ -223,7 +226,7 @@ struct Fixture {
         auto prepared = prepareInstance(root, *locks.value(), *config.value(), *maintenance.value());
         BOOST_REQUIRE(prepared);
         prepared.value().configuration.shutdownGraceSeconds = grace;
-        if (!password && !uncertain && !transferFaults && !controlledUtc) {
+        if (!password && !uncertain && !transferFaults && !controlledUtc && !configureMetadata) {
             auto created = makeInstanceServer(loop, std::move(prepared).value());
             BOOST_REQUIRE(created);
             server = std::move(created).value();
@@ -234,6 +237,7 @@ struct Fixture {
             server = std::make_unique<InstanceServer>(loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() }, [this, uncertain, transferFaults]() -> Result<MetadataWorkerResources> {
                     auto resources = makeInstanceMetadataResources(root / ".anof/metadata.sqlite3");
                     if (!resources) return resources.error();
+                    if (configureMetadata) configureMetadata(resources.value());
                     if (controlledUtc) resources.value().clock = std::make_unique<ControlledClock>(controlledUtc);
                     if (transferFaults) {
                         auto* store = dynamic_cast<TransferMetadataStore*>(resources.value().metadata.get());

@@ -2,6 +2,7 @@
 #include <anof/infrastructure/crypto/internal/PasswordWork.h>
 #include <anof/infrastructure/crypto/internal/SecretBuffer.h>
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
+
 #include <algorithm>
 #include <new>
 
@@ -20,7 +21,8 @@ Result<void> decode(std::string_view text, unsigned char* output, std::size_t si
     std::size_t written = 0;
     const char* end = nullptr;
     if (sodium_base642bin(output, size, text.data(), text.size(), nullptr, &written, &end,
-                         sodium_base64_VARIANT_ORIGINAL_NO_PADDING) != 0 || written != size || end != text.data() + text.size()) return ErrorCode::InvalidArgument;
+                          sodium_base64_VARIANT_ORIGINAL_NO_PADDING) != 0 ||
+        written != size || end != text.data() + text.size()) return ErrorCode::InvalidArgument;
     return {};
 }
 class SodiumPasswordHasher final : public PasswordHasher {
@@ -32,6 +34,7 @@ public:
     Result<bool> verify(const PasswordInput& password, const EncodedPasswordHash& encoded) override {
         return detail::verifyPasswordWith(password, encoded, policy_, crypto_pwhash_argon2id);
     }
+
 private:
     const SodiumPasswordPolicy policy_;
 };
@@ -41,7 +44,7 @@ Result<EncodedPasswordHash> detail::hashPasswordWith(const PasswordInput& passwo
     auto valid = validateSodiumPasswordPolicy(policy);
     if (!valid) return valid.error();
     const auto input = password.view();
-    if (input.size() < 12 || input.size() > 1024) return ErrorCode::InvalidArgument;
+    if (input.size() < kMinPasswordBytes || input.size() > kMaxPasswordBytes) return ErrorCode::InvalidArgument;
     if (!hash) return ErrorCode::InternalError;
     try {
         SecretBuffer<char, crypto_pwhash_argon2id_STRBYTES> output;
@@ -54,15 +57,17 @@ Result<EncodedPasswordHash> detail::hashPasswordWith(const PasswordInput& passwo
         const auto parameters = encoded.value().parameters();
         if (parameters.memoryKiB != policy.hashing.memoryKiB || parameters.iterations != policy.hashing.iterations || parameters.parallelism != 1) return ErrorCode::InternalError;
         return std::move(encoded).value();
-    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 
 Result<bool> detail::verifyPasswordWith(const PasswordInput& password, const EncodedPasswordHash& encoded,
-                                       const SodiumPasswordPolicy& policy, DerivePassword derive) {
+                                        const SodiumPasswordPolicy& policy, DerivePassword derive) {
     auto valid = validateSodiumPasswordPolicy(policy);
     if (!valid) return valid.error();
     const auto input = password.view();
-    if (input.size() < 12 || input.size() > 1024) return ErrorCode::InvalidArgument;
+    if (input.size() < kMinPasswordBytes || input.size() > kMaxPasswordBytes) return ErrorCode::InvalidArgument;
     try {
         auto parsed = checkedEncoding(encoded.view(), policy.verification);
         if (!parsed) return parsed.error();
@@ -82,7 +87,9 @@ Result<bool> detail::verifyPasswordWith(const PasswordInput& password, const Enc
                    parameters.iterations, static_cast<std::size_t>(parameters.memoryKiB) * 1024,
                    crypto_pwhash_argon2id_ALG_ARGON2ID13) != 0) return ErrorCode::InternalError;
         return sodium_memcmp(actual.bytes.data(), expected.bytes.data(), actual.bytes.size()) == 0;
-    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 
 Result<std::unique_ptr<PasswordHasher>> makeSodiumPasswordHasher(const SodiumPasswordPolicy& policy) {
@@ -90,7 +97,10 @@ Result<std::unique_ptr<PasswordHasher>> makeSodiumPasswordHasher(const SodiumPas
     if (!valid) return valid.error();
     auto initialized = detail::initializeSodium();
     if (!initialized) return initialized.error();
-    try { return std::unique_ptr<PasswordHasher>(new SodiumPasswordHasher(policy)); }
-    catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    try {
+        return std::unique_ptr<PasswordHasher>(new SodiumPasswordHasher(policy));
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 }  // namespace anof::infrastructure::crypto

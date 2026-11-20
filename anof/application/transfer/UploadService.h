@@ -23,7 +23,8 @@ public:
     Result<UploadView> get(const RequestContext&, UploadId);
     Result<Page<UploadView, UploadCursor>> list(const RequestContext&, const ListUploadsCommand&);
     Result<Upload> read(UploadId);  // 内部权威重读；不直接暴露给 HTTP。
-    Result<UploadView> view(const Upload&);
+    // 同一授权快照重读上传及展示字段，不刷新生命周期；写后调用失败由runtime保留未知结果语义。
+    Result<UploadView> view(const RequestContext&, UploadId);
     Result<Upload> refresh(const RequestContext&, UploadId);
     Result<Upload> opened(UploadId, UploadGeneration);
     Result<UploadPatch> preparePatch(const RequestContext&, const PreparePatchCommand&);

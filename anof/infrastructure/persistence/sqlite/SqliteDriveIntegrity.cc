@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteDriveIntegrity.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
 namespace anof::infrastructure::sqlite {
@@ -37,6 +38,6 @@ Result<void> verifyDriveMembership(SqliteConnection& c) {
     if (!r.value()) return ErrorCode::IntegrityError;
     ok = evidence.value()->integer(0);
     if (!ok || ok.value() != 1) return ErrorCode::IntegrityError;
-    return {};
+    return verifySqliteBrowseEvidence(c);
 }
 }  // namespace anof::infrastructure::sqlite

@@ -16,6 +16,4 @@ Result<JsonResponse> createdInviteResponse(CreatedInvite result, RequestId reque
 JsonResponse noContentResponse(RequestId requestId);
 Result<JsonResponse> spacesResponse(const std::vector<SpaceView>& spaces, RequestId requestId);
 Result<JsonResponse> nodeResponse(const NodeDetails& node, RequestId requestId);
-Result<JsonResponse> childrenResponse(const Page<NodeDetails, ChildrenCursor>& page, RequestId requestId);
-Result<JsonResponse> invitesResponse(const Page<InviteInfo, InviteCursor>& page, RequestId requestId);
 }  // namespace anof::http

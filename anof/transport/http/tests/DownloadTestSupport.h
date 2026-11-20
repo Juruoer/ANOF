@@ -102,9 +102,11 @@ public:
     std::vector<std::shared_ptr<ReadGate>> gates;
     std::weak_ptr<internal::DownloadState> state;
     UnexpectedDriveDispatcher drives;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "download-test" };
-    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, dispatcher, drives, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, dispatcher, drives, unexpectedBrowse, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {

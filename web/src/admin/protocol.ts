@@ -2,7 +2,7 @@ import { decimal, etag, id, INT64_MAX, invalid, keys, object, timestamp } from '
 import { ApiError } from '../api/errors.ts';
 import { user, validateInvite } from '../auth/protocol.ts';
 import type { User } from '../auth/protocol.ts';
-import { quota } from '../drive/protocol.ts';
+import { boundedPage, quota } from '../drive/protocol.ts';
 import type { Quota } from '../drive/protocol.ts';
 export interface AdminUser { user: User; private_space_id: string; etag: string }
 export interface QuotaTarget { space: string; user: string | null }
@@ -64,3 +64,11 @@ export function storage(value: unknown, headers: Headers, instance: string): Sto
     sampled_at: r.disk_status === 'AVAILABLE' ? timestamp(r.sampled_at) : null };
 }
 export function committedUsage(value: Storage): string { return (BigInt(value.retained_bytes) + BigInt(value.reserved_bytes)).toString(); }
+
+export function invitePage(value: unknown) {
+  const r=object(value); keys(r,['items','next_cursor','as_of']);
+  return {...boundedPage({items:r.items,next_cursor:r.next_cursor},invite),as_of:timestamp(r.as_of)};
+}
+export function inviteStatus(value: Invite, asOf: string): string {
+  return value.revoked_at ? '已撤销' : value.expires_at <= asOf ? '已过期' : value.used_count >= value.max_uses ? '已用完' : '有效';
+}

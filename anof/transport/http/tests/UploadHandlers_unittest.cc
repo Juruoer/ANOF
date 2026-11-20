@@ -34,12 +34,12 @@ BOOST_AUTO_TEST_CASE(controlRoutesAndHeadRepresentations) {
                                                                                                                               : 200);
         BOOST_CHECK_EQUAL(Json::parse(body(wire))["id"], uploadId.toString());
     }
-    auto wire = complete<ListUploadsCommand, Page<UploadView, UploadCursor>>(f, uploadRequest("GET", "/api/v1/uploads?limit=1&client_upload_id=" + operationId.toString()), Page<UploadView, UploadCursor>{ { uploadView() }, {} });
+    auto wire = complete<FindUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", "/api/v1/uploads?limit=1&client_upload_id=" + operationId.toString()), historyView());
     status(wire, 200);
     BOOST_CHECK_EQUAL(Json::parse(body(wire))["items"].size(), 1);
-    auto list = f.job<ListUploadsCommand, Page<UploadView, UploadCursor>>(3);
+    auto list = f.job<FindUploadHistoryCommand, UploadHistoryView>(3);
     BOOST_CHECK(list->command.clientUploadId == operationId);
-    status(complete<GetUploadCommand, UploadView>(f, uploadRequest("GET", uploadPath), uploadView()), 200);
+    status(complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), historyView()), 200);
     wire = complete<GetUploadCommand, UploadView>(f, uploadRequest("HEAD", uploadPath), uploadView());
     status(wire, 200);
     BOOST_CHECK(body(wire).empty());
@@ -134,8 +134,8 @@ BOOST_AUTO_TEST_CASE(fragmentedPatchAndKeepAliveIsolation) {
     const auto boundary = client.bytes.size();
     client.send(uploadRequest("GET", uploadPath));
     f.until([&] { return f.dispatcher.jobs.size() == 2; });
-    auto job = f.job<GetUploadCommand, UploadView>(1);
-    job->result.emplace(uploadView());
+    auto job = f.job<GetUploadHistoryCommand, UploadHistoryView>(1);
+    job->result.emplace(historyView());
     f.dispatcher.release(job);
     f.until([&] {client.read();return client.eof; });
     status(client.bytes.substr(boundary), 200);
@@ -328,7 +328,7 @@ BOOST_AUTO_TEST_CASE(disconnectedPeerAndLateTasksRetireWithoutAnotherExchange) {
         f.until([&] { return gate->destroyed && (!gate->task || gate->task->delivered); });
         BOOST_CHECK(gate->cancelled);
         BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), 1);
-        status(complete<GetUploadCommand, UploadView>(f, uploadRequest("GET", uploadPath), uploadView()), 200);
+        status(complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), historyView()), 200);
     }
 }
 BOOST_AUTO_TEST_CASE(controlErrorsHeadSuppressionAndStorageBindingPassThrough) {
@@ -370,4 +370,158 @@ BOOST_AUTO_TEST_CASE(newPatchRequiresReadyButAcceptedPreparationSurvivesGrace) {
     gate->deliverFinish(UploadOffset::from(3).value());
     f.until([&] {client.read();return client.eof&&f.stopped; });
     status(client.bytes, 204);
+}
+
+BOOST_AUTO_TEST_CASE(historyHideIsStrictAndDoesNotCancelUpload) {
+    UploadFixture f;
+    const auto path = uploadPath + "/history";
+    for (auto invalid : { "{}", "{\"hidden\":false}", "{\"hidden\":true,\"hidden\":true}", "{\"hidden\":true,\"unknown\":1}" })
+        status(f.exchange(uploadRequest("PUT", path, invalid, "Content-Type: application/json\r\n")), 400);
+    status(f.exchange(uploadRequest("PUT", path, "{\"hidden\":true}", "Content-Type: application/json\r\nIf-Match: *\r\n")), 400);
+    status(f.exchange(uploadRequest("PUT", path + "?limit=1", "{\"hidden\":true}", "Content-Type: application/json\r\n")), 400);
+    BOOST_CHECK(f.dispatcher.jobs.empty());
+    auto wire = complete<HideUploadHistoryCommand, UploadHistoryVisibility>(f, uploadRequest("PUT", path, "{\"hidden\":true}", "Content-Type: application/json\r\n"), UploadHistoryVisibility{ uploadId, UtcTime{} });
+    status(wire, 200);
+    auto json = Json::parse(body(wire));
+    BOOST_CHECK_EQUAL(json.size(), 2);
+    BOOST_CHECK_EQUAL(json["id"], uploadId.toString());
+    BOOST_CHECK_EQUAL(json["hidden_at"], "1970-01-01T00:00:00.000000Z");
+    BOOST_CHECK((f.job<HideUploadHistoryCommand, UploadHistoryVisibility>()->command.id == uploadId));
+    for (auto entry : { std::pair{ ErrorCode::NotFound, 404 }, std::pair{ ErrorCode::UploadStateConflict, 409 }, std::pair{ ErrorCode::CommitOutcomeUnknown, 500 }, std::pair{ ErrorCode::QueryLimitExceeded, 503 } }) {
+        wire = complete<HideUploadHistoryCommand, UploadHistoryVisibility>(f, uploadRequest("PUT", path, "{\"hidden\":true}", "Content-Type: application/json\r\n"), entry.first);
+        status(wire, entry.second);
+    }
+}
+BOOST_AUTO_TEST_CASE(hiddenUploadLookupAndOrdinaryListUseDistinctCommands) {
+    UploadFixture f;
+    auto hidden = historyView();
+    hidden.visibility.hiddenAt = UtcTime{};
+    auto wire = complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), hidden);
+    status(wire, 200);
+    BOOST_CHECK(Json::parse(body(wire))["history_hidden_at"].is_string());
+    wire = complete<FindUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", "/api/v1/uploads?client_upload_id=" + operationId.toString()), hidden);
+    status(wire, 200);
+    BOOST_CHECK(Json::parse(body(wire))["items"][0]["history_hidden_at"].is_string());
+    wire = complete<BrowseUploadsCommand, BrowseUploadPage>(f, uploadRequest("GET", "/api/v1/uploads?sort_by=name&sort_order=desc"), BrowseUploadPage{});
+    status(wire, 200);
+    BOOST_CHECK(Json::parse(body(wire))["items"].empty());
+    auto job = f.job<BrowseUploadsCommand, BrowseUploadPage>(2);
+    BOOST_CHECK(job->command.order.field == UploadSort::Name);
+    BOOST_CHECK(job->command.order.direction == SortDirection::Descending);
+    BOOST_CHECK_EQUAL(job->command.size.value(), 100);
+}
+BOOST_AUTO_TEST_CASE(historyHideQueueRejectionTimeoutAndLateCompletion) {
+    UploadFixture f({ 128, 0.1, 0.03 });
+    const auto input = uploadRequest("PUT", uploadPath + "/history", "{\"hidden\":true}", "Content-Type: application/json\r\n");
+    f.dispatcher.rejection = SubmitError::QueueFull;
+    status(f.exchange(input), 503);
+    BOOST_CHECK(f.dispatcher.jobs.empty());
+    f.dispatcher.rejection.reset();
+    Client client(f.server.listenAddress());
+    client.send(input);
+    f.until([&] { return f.dispatcher.jobs.size() == 1; });
+    auto job = f.job<HideUploadHistoryCommand, UploadHistoryVisibility>();
+    job->running = true;
+    f.until([&] {client.read();return client.eof; });
+    const auto before = client.bytes;
+    job->result.emplace(ErrorCode::CommitOutcomeUnknown);
+    f.dispatcher.release(job);
+    f.until([&] { return f.dispatcher.deliveries == 1; });
+    client.read();
+    BOOST_CHECK_EQUAL(client.bytes, before);
+}
+BOOST_AUTO_TEST_CASE(browseRejectedQueriesAndSignerErrorsNeverDispatch) {
+    UploadFixture f;
+    const std::vector<std::string> paths{
+        "/api/v1/nodes/" + uploadParent.toString() + "/children?",
+        "/api/v1/search?space_id=" + uploadSpace.toString() + "&q=x&",
+        "/api/v1/trash?space_id=" + uploadSpace.toString() + "&",
+        "/api/v1/admin/users?", "/api/v1/admin/invites?", "/api/v1/uploads?"
+    };
+    for (const auto& path : paths)
+        for (auto query : { "sort_by=path", "sort_order=asc&sort_order=desc", "limit=201", "cursor=bad", "unknown=x" }) status(f.exchange(uploadRequest("GET", path + query)), 400);
+    BOOST_CHECK(f.dispatcher.jobs.empty());
+    const auto user = UserId::parse("40000000-0000-4000-8000-000000000001").value();
+    auto cursor = listingCursor(user, ListingScope::Uploads, kUploadOrder, std::int64_t{ 0 }, uploadId);
+    auto wire = encodeListingCursor(cursor, f.cursors);
+    BOOST_REQUIRE(wire);
+    f.cursors.error = ErrorCode::InternalError;
+    status(f.exchange(uploadRequest("GET", "/api/v1/uploads?cursor=" + wire.value())), 500);
+    BOOST_CHECK(f.dispatcher.jobs.empty());
+}
+
+BOOST_AUTO_TEST_CASE(uploadMutationPresentationUsesAuthoritativeResultWithoutRequery) {
+    UploadFixture f;
+    const auto original = uploadView().target;
+    const auto targetParent = NodeId::parse("20000000-0000-4000-8000-000000000002").value();
+    auto check = [&](const std::string& wire, const UploadView& value, bool unavailable, bool hidden) {
+        auto json = Json::parse(body(wire));
+        BOOST_CHECK_EQUAL(json["original_parent_id"], original.parentId.toString());
+        BOOST_CHECK_EQUAL(json["original_name"], original.name);
+        BOOST_CHECK_EQUAL(json["parent_id"], value.target.parentId.toString());
+        BOOST_CHECK_EQUAL(json["name"], value.target.name);
+        BOOST_CHECK_EQUAL(json["history_hidden_at"].is_string(), hidden);
+        BOOST_CHECK_EQUAL(json["target_path"]["status"], unavailable ? "unavailable" : "available");
+        if (unavailable)
+            BOOST_CHECK(json["target_path"]["segments"].is_null());
+        else
+            BOOST_CHECK(json["target_path"]["segments"] == Json::array({ "moved ancestor", value.target.name }));
+        for (auto key : { "generation", "cleanup_pending", "location", "pending_blob_id", "cancel_requested" }) BOOST_CHECK(!json.contains(key));
+    };
+    std::size_t submitted = 0;
+    for (auto disposition : { UploadCreateDisposition::Created, UploadCreateDisposition::Creating, UploadCreateDisposition::Existing }) {
+        for (bool unavailable : { false, true }) {
+            auto value = uploadView();
+            value.target = { targetParent, "changed.txt" };
+            value.presentation.targetPath = unavailable ? UploadTargetPath(TargetPathUnavailable{}) : UploadTargetPath(SpacePath::parse({ "moved ancestor", "changed.txt" }).value());
+            const bool hidden = disposition == UploadCreateDisposition::Existing;
+            if (hidden) {
+                value.state = UploadState::Cancelled;
+                value.terminalAt = UtcTime{};
+                value.presentation.historyHiddenAt = UtcTime{};
+            }
+            auto wire = complete<CreateUploadCommand, UploadCreated>(f, uploadRequest("POST", "/api/v1/uploads", createUploadJson(), "Content-Type: application/json\r\n"), UploadCreated{ value, disposition });
+            status(wire, disposition == UploadCreateDisposition::Created ? 201 : disposition == UploadCreateDisposition::Creating ? 202
+                                                                                                                                  : 200);
+            check(wire, value, unavailable, hidden);
+            BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), ++submitted);
+        }
+    }
+    for (auto disposition : { UploadCompleteDisposition::Accepted, UploadCompleteDisposition::Completed }) {
+        auto value = uploadView();
+        value.target = { targetParent, "changed.txt" };
+        value.presentation.targetPath = SpacePath::parse({ "moved ancestor", "changed.txt" }).value();
+        if (disposition == UploadCompleteDisposition::Completed) {
+            value.state = UploadState::Completed;
+            value.terminalAt = UtcTime{};
+            value.resultNodeId = targetParent;
+            value.actualSha256 = Sha256::parse(std::string(64, 'a')).value();
+        }
+        auto input = Json{ { "parent_id", targetParent.toString() }, { "name", "changed.txt" } }.dump();
+        auto wire = complete<CompleteUploadCommand, UploadCompletionAccepted>(f, uploadRequest("POST", uploadPath + "/complete", input, "Content-Type: application/json\r\n"), UploadCompletionAccepted{ value, disposition });
+        status(wire, disposition == UploadCompleteDisposition::Completed ? 200 : 202);
+        check(wire, value, false, false);
+        const auto job = f.job<CompleteUploadCommand, UploadCompletionAccepted>(submitted);
+        BOOST_REQUIRE(job->command.target);
+        BOOST_CHECK(job->command.target->parentId == targetParent);
+        BOOST_CHECK_EQUAL(job->command.target->name, "changed.txt");
+        BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), ++submitted);
+    }
+}
+BOOST_AUTO_TEST_CASE(uploadMutationPresentationFailurePreservesUnknownOutcome) {
+    UploadFixture f;
+    for (auto error : { ErrorCode::CommitOutcomeUnknown, ErrorCode::NameConflict, ErrorCode::Retryable }) {
+        auto created = complete<CreateUploadCommand, UploadCreated>(f, uploadRequest("POST", "/api/v1/uploads", createUploadJson(), "Content-Type: application/json\r\n"), error);
+        auto completed = complete<CompleteUploadCommand, UploadCompletionAccepted>(f, uploadRequest("POST", uploadPath + "/complete", "{}", "Content-Type: application/json\r\n"), error);
+        for (const auto& wire : { created, completed }) {
+            status(wire, error == ErrorCode::CommitOutcomeUnknown ? 500 : error == ErrorCode::NameConflict ? 409
+                                                                                                           : 503);
+            auto json = Json::parse(body(wire));
+            BOOST_CHECK_EQUAL(json["error"]["code"], error == ErrorCode::CommitOutcomeUnknown ? "COMMIT_OUTCOME_UNKNOWN" : error == ErrorCode::NameConflict ? "NAME_CONFLICT"
+                                                                                                                                                            : "TEMPORARILY_UNAVAILABLE");
+            BOOST_CHECK(!json.contains("target_path"));
+            BOOST_CHECK(wire.find("location:") == std::string::npos);
+        }
+    }
+    BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), 6);
 }

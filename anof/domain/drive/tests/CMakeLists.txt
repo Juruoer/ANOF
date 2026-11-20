@@ -6,3 +6,7 @@ set_tests_properties(anof_quota_unittest PROPERTIES TIMEOUT 30 LABELS "unit;doma
 anof_add_unit_test(anof_drive_policy_unittest DrivePolicy_unittest.cc)
 set_tests_properties(anof_drive_policy_unittest PROPERTIES TIMEOUT 30 LABELS "unit;domain;drive")
 target_link_libraries(anof_drive_policy_unittest PRIVATE anof_application)
+
+anof_add_unit_test(anof_browse_values_unittest BrowseValues_unittest.cc)
+set_tests_properties(anof_browse_values_unittest PROPERTIES TIMEOUT 30 LABELS "unit;domain;browse")
+target_link_libraries(anof_browse_values_unittest PRIVATE anof_application)

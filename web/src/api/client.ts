@@ -14,6 +14,7 @@ export interface RequestOptions<T> {
   decode: Decoder<T>;
   signal?: AbortSignal;
   identity?: boolean;
+  identityCheck?: boolean;
 }
 
 export async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {
@@ -50,6 +51,7 @@ export class ApiClient {
   readonly fetcher: typeof fetch;
   readonly timeoutMs: number;
   onUnauthenticated: () => void = () => {};
+  canRequest: (path: string, options: RequestOptions<unknown>) => boolean = () => true;
   #active = 0;
   #writing = false;
   #mutationRetired: Promise<void> = Promise.resolve();
@@ -72,6 +74,7 @@ export class ApiClient {
     for (const controller of this.#reads) controller.abort();
   }
   async request<T>(path: string, options: RequestOptions<T>): Promise<T> {
+    if (!this.canRequest(path, options)) throw new ApiError('busy');
     const method = options.method ?? 'GET';
     const writing = method !== 'GET' && method !== 'HEAD';
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
@@ -117,7 +120,7 @@ export class ApiClient {
       response = await fetcher(path, { method, headers, ...(body === undefined ? {} : { body }),
         // same-origin 模式配合 no-referrer 会使部分浏览器发送 Origin: null。
         credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal });
-      if (!writing && epoch !== this.#epoch) throw new ApiError('stale');
+      if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
       if (!response.ok) {
         if (method === 'HEAD') {
           if (response.status === 401 && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
@@ -130,13 +133,13 @@ export class ApiClient {
         id(error.request_id);
         object(error.details);
         if (!/^[A-Z][A-Z0-9_]*$/u.test(code)) invalid();
-        if (!writing && epoch !== this.#epoch) throw new ApiError('stale');
+        if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
         if (response.status === 401 && code === 'UNAUTHENTICATED' && options.identity !== false && epoch === this.#epoch) this.onUnauthenticated();
         throw new ApiError(writing && (response.status >= 500 || code === 'COMMIT_OUTCOME_UNKNOWN') ? 'unknown' : 'rejected', response.status, code);
       }
       if (!(typeof options.status === 'number' ? [options.status] : options.status).includes(response.status)) return invalid();
       const value: unknown = response.status === 204 || method === 'HEAD' ? undefined : await readJson(response, controller.signal);
-      if (!writing && epoch !== this.#epoch) throw new ApiError('stale');
+      if (epoch !== this.#epoch) throw new ApiError(writing ? 'unknown' : 'stale');
       controller.signal.throwIfAborted();
       return options.decode(value, response.headers, response.status);
     } catch (error) {

@@ -1,4 +1,7 @@
 add_library(anof_http STATIC
+        BrowseProtocol.cc
+        BrowseResponse.cc
+        BrowseHandlers.cc
         DriveRequest.cc
         DriveResponse.cc
         DriveHandlers.cc

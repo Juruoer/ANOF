@@ -204,7 +204,7 @@ BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) 
     BOOST_REQUIRE(configuration);
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
-    BackupManifest manifest{ 1, "sqlite", "test", 5, 5, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
+    BackupManifest manifest{ 1, "sqlite", "test", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     BOOST_REQUIRE(f.files->publish(f.call, *destination.value()));
     auto opened = f.files->openBackup(f.call, f.base / "backup");
@@ -548,7 +548,9 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
                                   id<NodeId>(10).toString() + "','" + space + "','" + parent + "','active',1,'" + owner + "','" + blob.toString() + "',1,NULL,0,123,123),('" + id<NodeId>(11).toString() + "','" + space + "',NULL,'trashed',1,'" + owner + "','" + blob.toString() + "',1,'" + trash + "',1,123,123);"
                                                                                                                                                                                                                                                                                                         "INSERT INTO trash_entries VALUES('" +
                                   trash + "','" + space + "','" + id<NodeId>(11).toString() + "','" + parent + "','trashed',1,'" + owner + "',123,2592000000123,1,1,4,'" + owner + "');"
-                                                                                                                                                                                   "INSERT INTO sessions VALUES(zeroblob(32),'" +
+                                                                                                                                                                                   "INSERT INTO trash_paths VALUES('" +
+                                  trash + "',json_array('trashed'));"
+                                          "INSERT INTO sessions VALUES(zeroblob(32),'" +
                                   owner + "',0,999999999,0,123,'cookie');"
                                           "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending) VALUES('" +
                                   id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" + parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,999999999,0,0);COMMIT"));
@@ -571,7 +573,7 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     config.developmentHttp = true;
     auto configuration = f.files->writeConfiguration(f.call, *destination.value(), config);
     BOOST_REQUIRE(configuration);
-    BackupManifest manifest{ 1, "sqlite", "test", 5, 5, id<BackupId>(15), seed.identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
+    BackupManifest manifest{ 1, "sqlite", "test", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(15), seed.identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     BOOST_REQUIRE(f.files->publish(f.call, *destination.value()));
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM sessions"), 1);
@@ -598,6 +600,10 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     BOOST_REQUIRE(q);
     BOOST_REQUIRE(q.value()->step().value());
     for (int col = 0; col < 6; ++col) BOOST_CHECK_EQUAL(q.value()->integer(col).value(), (std::array<int, 6>{ 0, 0, 1, 1, 4, 8 })[col]);
+    auto historical = SqliteStatement::prepare(*db.value(), "SELECT segments FROM trash_paths WHERE trash_id='" + id<TrashId>(9).toString() + "'");
+    BOOST_REQUIRE(historical);
+    BOOST_REQUIRE(historical.value()->step().value());
+    BOOST_CHECK_EQUAL(historical.value()->text(0).value(), "[\"trashed\"]");
 }
 
 BOOST_AUTO_TEST_CASE(corrupt_rows_and_format_are_incomplete_findings_not_healthy_results) {
@@ -684,7 +690,7 @@ BOOST_AUTO_TEST_CASE(publication_unknown_retains_target_and_raw_preservation_is_
     BOOST_REQUIRE(configuration);
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
-    BackupManifest manifest{ 1, "sqlite", "test", 5, 5, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), exclusions.value() };
+    BackupManifest manifest{ 1, "sqlite", "test", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), exclusions.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     auto io = std::make_shared<FaultIo>();
     auto files = storage::detail::makeLocalMaintenanceFileStore(io);
@@ -1337,4 +1343,25 @@ BOOST_AUTO_TEST_CASE(audit_budget_one_rotates_tables_instead_of_starving_newer_e
     auto rollback = retention.value()->eraseExpired({ UtcTime{ std::chrono::microseconds{ 0 } }, AuditBatchSize::from(10).value() });
     BOOST_REQUIRE(rollback);
     BOOST_CHECK_EQUAL(rollback.value().removed.value(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(browse_audit_participates_in_bounded_retention) {
+    Fixture f;
+    {
+        auto db = f.db();
+        BOOST_REQUIRE(db->execute("INSERT INTO browse_audit_events(request_id,actor_id,upload_id,occurred_at) VALUES('" +
+                                  id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" + id<UploadId>(1).toString() + "',124)"));
+    }
+    auto retention = openSqliteAuditRetention(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(retention);
+    auto first = retention.value()->eraseExpired({ now(), AuditBatchSize::from(1).value() });
+    BOOST_REQUIRE(first);
+    BOOST_CHECK_EQUAL(first.value().removed.value(), 1);
+    BOOST_CHECK(first.value().more);
+    auto second = retention.value()->eraseExpired({ now(), AuditBatchSize::from(1).value() });
+    BOOST_REQUIRE(second);
+    BOOST_CHECK_EQUAL(second.value().removed.value(), 1);
+    BOOST_CHECK(!second.value().more);
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM browse_audit_events"), 0);
+    BOOST_REQUIRE(openSqliteDriveMetadataStore(f.root / ".anof/metadata.sqlite3", { bootstrapBudget, {} }));
 }

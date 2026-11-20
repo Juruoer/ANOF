@@ -1,5 +1,6 @@
 #pragma once
 #include <anof/application/RequestContext.h>
+#include <anof/application/transfer/UploadPresentation.h>
 #include <anof/core/Page.h>
 #include <anof/domain/drive/Blob.h>
 #include <anof/domain/drive/NodeAccounting.h>
@@ -67,6 +68,7 @@ struct UploadView {
     UtcTime expiresAt;
     std::optional<UtcTime> terminalAt;
     std::optional<TransferFailure> lastError;
+    UploadPresentation presentation;
     std::optional<UtcTime> resultDeletedAt = {};
 };
 enum class UploadCreateDisposition { Created,

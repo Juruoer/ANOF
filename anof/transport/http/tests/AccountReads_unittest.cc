@@ -17,7 +17,7 @@ using namespace muduox::net;
 namespace {
 using Json = nlohmann::json;
 using Fake = IdentityDispatcherFixture;
-using UsersJob = Fake::TypedJob<ListUsersCommand, Page<UserProfile, UserCursor>>;
+using UsersJob = Fake::TypedJob<BrowseUsersCommand, BrowseUserPage>;
 using UserJob = Fake::TypedJob<GetUserCommand, AdminUserView>;
 using QuotaJob = Fake::TypedJob<GetQuotaCommand, ManagedQuota>;
 const auto uid = UserId::parse("40000000-0000-4000-8000-000000000001").value();
@@ -58,12 +58,14 @@ public:
     std::vector<HttpTraceRecord> finished;
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "account-read-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Read routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Read routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -137,23 +139,23 @@ BOOST_AUTO_TEST_CASE(userListRoundTripsApplicationBoundCursor) {
     auto first = f.job<UsersJob>();
     BOOST_CHECK_EQUAL(first->command->size.value(), 100);
     BOOST_CHECK(!first->command->after);
-    first->result.emplace(Page<UserProfile, UserCursor>{ { user() }, UserCursor{ caller, { uid } } });
+    first->result.emplace(BrowseUserPage{ { user() }, listingCursor(caller, ListingScope::Users, kUserOrder, std::string("alice"), uid) });
     f.dispatcher.release(first);
     f.until([&] { client.read(); return client.eof; });
     status(client.bytes, "200 OK");
     common(client.bytes, first->context.requestId);
     BOOST_CHECK(client.bytes.find("etag:") == std::string::npos);
     const auto cursor = body(client.bytes)["next_cursor"].get<std::string>();
-    BOOST_CHECK(std::get<UserCursor>(decodeUserCursor(cursor)).userId == caller);
+    BOOST_CHECK((decodeListingCursor<UserSort, UserId>(cursor, f.cursors).value().binding.user == caller));
     Client next(f.server.listenAddress());
-    next.send(request(usersPath + "?limit=200&cursor=" + cursor));
+    next.send(request(usersPath + "?limit=100&cursor=" + cursor));
     f.until([&] { return f.dispatcher.jobs.size() == 2; });
     auto second = f.job<UsersJob>(1);
-    BOOST_CHECK_EQUAL(second->command->size.value(), 200);
+    BOOST_CHECK_EQUAL(second->command->size.value(), 100);
     BOOST_REQUIRE(second->command->after);
-    BOOST_CHECK(second->command->after->userId == caller);
+    BOOST_CHECK(second->command->after->binding.user == caller);
     BOOST_CHECK(second->command->after->position.id == uid);
-    second->result.emplace(Page<UserProfile, UserCursor>{});
+    second->result.emplace(BrowseUserPage{});
     f.dispatcher.release(second);
     f.until([&] { next.read(); return next.eof; });
     BOOST_CHECK(body(next.bytes)["items"].empty());
@@ -232,7 +234,7 @@ BOOST_AUTO_TEST_CASE(methodsAreExplicitAndConditionalReadsStillReturnFullReprese
     status(f.success<UserJob>(request(userPath, headers), AdminUserView{ user(), sid }), "200 OK");
     status(f.success<QuotaJob>(request(quotaPath, headers), quota(SpaceQuota{ sid })), "200 OK");
     status(f.success<QuotaJob>(request(contributionPath, headers), quota(PublicContributionQuota{ sid, uid })), "200 OK");
-    status(f.success<UsersJob>(request(usersPath, headers), Page<UserProfile, UserCursor>{}), "200 OK");
+    status(f.success<UsersJob>(request(usersPath, headers), BrowseUserPage{}), "200 OK");
 }
 BOOST_AUTO_TEST_CASE(rejectionsAndApplicationErrorsRemainSeparate) {
     Fixture f;
@@ -258,7 +260,7 @@ BOOST_AUTO_TEST_CASE(rejectionsAndApplicationErrorsRemainSeparate) {
 }
 BOOST_AUTO_TEST_CASE(validCursorBindingReachesApplicationBeforeAuthorizationErrors) {
     Fixture f;
-    const auto cursor = encodeCursor(UserCursor{ UserId::parse(sid.toString()).value(), { uid } }).value();
+    const auto cursor = encodeListingCursor(listingCursor(UserId::parse(sid.toString()).value(), ListingScope::Users, kUserOrder, std::string("alice"), uid), f.cursors).value();
     for (const auto& entry : { std::pair{ ErrorCode::Forbidden, "403 Forbidden" }, { ErrorCode::InvalidArgument, "400 Bad Request" } }) {
         const auto index = f.dispatcher.jobs.size();
         Client client(f.server.listenAddress());
@@ -266,7 +268,7 @@ BOOST_AUTO_TEST_CASE(validCursorBindingReachesApplicationBeforeAuthorizationErro
         f.until([&] { return f.dispatcher.jobs.size() == index + 1; });
         auto job = f.job<UsersJob>(index);
         BOOST_REQUIRE(job->command->after);
-        BOOST_CHECK_EQUAL(job->command->after->userId.toString(), sid.toString());
+        BOOST_CHECK_EQUAL(job->command->after->binding.user.toString(), sid.toString());
         job->result.emplace(entry.first);
         f.dispatcher.release(job);
         f.until([&] { client.read(); return client.eof; });

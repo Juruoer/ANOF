@@ -13,8 +13,8 @@
 namespace anof::testing::drive {
 inline RequestId request() { return RequestId::parse("12345678-1234-4234-8234-123456789abc").value(); }
 template <class T>
-T take(Result<T> result) {
-    BOOST_REQUIRE(result);
+T take(Result<T> result, const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
+    BOOST_REQUIRE_MESSAGE(result, file << ":" << line << " error=" << (result ? -1 : static_cast<int>(result.error().code)));
     return std::move(result).value();
 }
 struct Fixture {
@@ -52,7 +52,7 @@ struct Fixture {
     UploadService uploads() { return { store(), *resources.clock, *resources.transferIds, *resources.nodeIds }; }
     RequestContext login(const std::string& name) {
         auto s = identity();
-        LoginCommand command{ LoginName::parse(name).value(), PasswordInput::parse("fixture password only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
+        LoginCommand command{ LoginName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
         auto snapshot = take(s.prepareLogin(command.login));
         BOOST_REQUIRE(snapshot);
         auto result = take(s.completeLogin(request(), command, snapshot, true));
@@ -63,7 +63,7 @@ struct Fixture {
     RequestContext member(const std::string& name) {
         auto s = identity();
         auto invite = take(s.execute(*admin, CreateInviteCommand{ InviteUseLimit::from(1).value(), InviteLifetimeSeconds::from(3600).value() }));
-        RegisterCommand c{ LoginName::parse(name).value(), DisplayName::parse(name).value(), PasswordInput::parse("fixture password only").value(), InviteTokenText::parse(invite.token.view()).value(), AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
+        RegisterCommand c{ LoginName::parse(name).value(), DisplayName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.token.view()).value(), AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
         auto hasher = take(infrastructure::crypto::makeSodiumPasswordHasher(runtime::instancePasswordPolicy()));
         auto hash = take(hasher->hash(c.password));
         take(s.registerUser(request(), c, std::move(hash)));

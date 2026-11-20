@@ -1,8 +1,10 @@
-#include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceStateReader.h>
-#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInviteRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteListingReader.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceStateReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeAccountingRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeRepository.h>
@@ -156,10 +158,27 @@ public:
     Result<Page<BlobRecord, BlobId>> deleting(PageSize s, std::optional<BlobId> p) override { return impl_.deleting(s, p); }
     Result<GcStatistics> gcStatistics() override { return impl_.gcStatistics(); }
 };
-class Snapshot final : public DriveReadSnapshot {
+class HistoryView final : public UploadHistoryReader {
+public:
+    explicit HistoryView(SqliteTransactionContext& c) : impl_(c) {}
+    Result<UploadHistoryVisibility> visibility(UserId u, UploadId id) override { return impl_.visibility(u, id); }
+
+private:
+    SqliteUploadHistoryRepository impl_;
+};
+class PathView final : public TrashPathReader {
+public:
+    explicit PathView(SqliteTransactionContext& c) : impl_(c) {}
+    Result<SpacePath> originalPath(TrashId id) override { return impl_.originalPath(id); }
+    Result<std::optional<NodeDetails>> activeChild(SpaceId s, NodeId p, std::string_view n) override { return impl_.activeChild(s, p, n); }
+
+private:
+    SqliteTrashPathRepository impl_;
+};
+class Snapshot final : public BrowseReadSnapshot {
 public:
     Snapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits)
-        : context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_) {}
+        : context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_), listings_(context_, limits), history_(context_), paths_(context_) {}
     Result<void> begin() { return context_.beginRead(); }
     AuthorizationReader& authorization() override { return authorization_; }
     UserReader& users() override { return users_; }
@@ -177,6 +196,9 @@ public:
     TrashReader& trash() override { return trash_; }
     BlobLifecycleReader& blobLifecycle() override { return lifecycle_; }
     NodeAccountingReader& nodeAccounting() override { return nodeAccounting_; }
+    ListingReader& listings() override { return listings_; }
+    UploadHistoryReader& uploadHistory() override { return history_; }
+    TrashPathReader& trashPaths() override { return paths_; }
     MaintenanceStateReader& maintenanceState() override { return maintenance_; }
 
 private:
@@ -197,17 +219,25 @@ private:
     BlobLifecycleView lifecycle_;
     NodeAccountingView nodeAccounting_;
     SqliteMaintenanceStateReader maintenance_;
+    SqliteListingReader listings_;
+    HistoryView history_;
+    PathView paths_;
 };
 }  // namespace
 
-Result<std::unique_ptr<DriveReadSnapshot>> makeSqliteDriveReadSnapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits) {
+Result<std::unique_ptr<BrowseReadSnapshot>> makeSqliteBrowseReadSnapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits) {
     auto snapshot = std::make_unique<Snapshot>(connection, active, limits);
     auto begun = snapshot->begin();
     if (!begun) return begun.error();
-    return std::unique_ptr<DriveReadSnapshot>(std::move(snapshot));
+    return std::unique_ptr<BrowseReadSnapshot>(std::move(snapshot));
+}
+Result<std::unique_ptr<DriveReadSnapshot>> makeSqliteDriveReadSnapshot(SqliteConnection& c, bool& active, PasswordHashLimits limits) {
+    auto s = makeSqliteBrowseReadSnapshot(c, active, limits);
+    if (!s) return s.error();
+    return std::unique_ptr<DriveReadSnapshot>(std::move(s).value());
 }
 Result<std::unique_ptr<TransferReadSnapshot>> makeSqliteTransferReadSnapshot(SqliteConnection& c, bool& active, PasswordHashLimits limits) {
-    auto s = makeSqliteDriveReadSnapshot(c, active, limits);
+    auto s = makeSqliteBrowseReadSnapshot(c, active, limits);
     if (!s) return s.error();
     return std::unique_ptr<TransferReadSnapshot>(std::move(s).value());
 }

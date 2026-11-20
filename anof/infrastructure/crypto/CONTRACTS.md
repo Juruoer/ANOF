@@ -15,7 +15,7 @@
 
 这些是单次操作的接纳范围，不是进程 RSS 硬上限，也不是推荐密码强度。线程数、排队与内存总预算由装配层控制；适配器不校准参数。SQLite 的 `passwordHashLimits` 应与 verification 一致，否则数据库能读出的编码可能无法验证，或有效编码被读取层拒绝。
 
-[hash](SodiumPasswordHasher.cc) 接受领域对象持有的 12～1024 字节原始 UTF-8 密码，不 trim、归一化或截断。它生成 Argon2id v19 的 PHC 编码，使用独立随机盐，固定 16 字节盐和 32 字节输出，再复验生成的编码和参数，返回 move-only `EncodedPasswordHash`。已经移走秘密的空对象不作为有效输入。
+[hash](SodiumPasswordHasher.cc) 接受领域对象持有的 8～64 字节密码（ASCII 允许字符由共享 PasswordInput 校验），不 trim、归一化或截断。它生成 Argon2id v19 的 PHC 编码，使用独立随机盐，固定 16 字节盐和 32 字节输出，再复验生成的编码和参数，返回 move-only `EncodedPasswordHash`。已经移走秘密的空对象不作为有效输入。
 
 `verify` 在计算前重新检查 PHC 结构、参数和固定盐/摘要长度，不因为编码曾在更宽预算下构造就直接接受。超预算、畸形或此适配器不支持的编码返回 `InvalidArgument`。计算完成后使用 `sodium_memcmp` 比较摘要：不匹配返回 false，算法失败返回 `InternalError`。实现没有把二者合并成“密码错误”。
 
@@ -61,3 +61,11 @@ SessionDigest 与 InviteDigest 是不同类型。相同原始字节的数学摘�
 适配器不记录密码、编码、token 或摘要。自有盐、原始 token、PHC 输出及计算临时缓冲由 RAII 清理；返回秘密由领域 move-only 对象持有并在析构清零。调用方输入、寄存器、分页及第三方库内部副本不在这一保证内，也没有 mlock 保证。
 
 内部故障接缝用来验证初始化、计算、编码和异常分类，不替换生产全局 RNG，也不是公开的认证替代入口。相关回归导航见 [README](README.md#修改时检查什么)。
+
+## 列表游标认证
+
+[makeSodiumCursorAuthenticator](SodiumCursorAuthenticator.h) 每次构造生成独立的 32 字节随机密钥，返回 CursorAuthenticator。工厂初始化 libsodium，初始化或分配失败返回 InternalError。调用者将一个对象供同一服务实例的各列表使用，并持有到所有调用和回调退出；密钥不进入配置、数据库、备份或日志。
+
+签名是 HMAC-SHA256，消息依次为共享 kCursorAuthenticationDomain（包含末尾 NUL）和原始 payload 字节。payload 长度必须为 1～1472 字节，空值或超限返回 InvalidArgument。适配器不解释 JSON，不做 Base64URL 编解码，不保存输入借用。签验同步完成，没有密码哈希、磁盘或网络工作。
+
+verify 使用常量时间比较，标签不匹配返回 false，计算失败返回 InternalError。对象析构清零密钥，局部 HMAC 状态也在退出时清零。独立工厂、重启后的对象不能验证此前游标。有效标签只证明字节未被改动，应用仍需在当前授权快照内核对实例、用户、查询和排序绑定。

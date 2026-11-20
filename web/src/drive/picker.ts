@@ -1,46 +1,55 @@
-import { button, element } from '../ui/dom.ts';
+import { createApp, h, shallowRef } from 'vue';
+import DestinationPickerView from './DestinationPicker.vue';
 import { describeFailure } from '../api/errors.ts';
 import type { DriveApi } from './api.ts';
 import type { Node, Space } from './protocol.ts';
-// 单页目标目录浏览器；读取消仅释放本地等待，不与文件写入的事务结果混同。
+
+export type PickerState = {kind:'spaces'} | {kind:'loading'} | {kind:'error'; message:string} |
+  {kind:'directory'; parent:Node; ancestors:Node[]; children:Node[]; cursor:string|undefined; next:string|null};
+
+// Read cancellation only releases this view; it never implies a file transaction rollback.
 export class DestinationPicker {
-  readonly root = element('fieldset');
+  readonly root = document.createElement('div');
   #api: DriveApi;
   #spaces: Space[];
   #select: (node: Node | null) => void;
   #epoch = 0;
   #controller = new AbortController();
+  #state = shallowRef<PickerState>({kind:'spaces'});
+  #app;
   constructor(api: DriveApi, spaces: Space[], selected: (node: Node | null) => void) {
-    this.#api = api; this.#spaces = spaces; this.#select = selected; this.showSpaces();
+    this.#api = api; this.#spaces = spaces; this.#select = selected;
+    this.#app=createApp({setup:()=>()=>h(DestinationPickerView,{state:this.#state.value,spaces:this.#spaces,onOpen:(id:string,cursor?:string)=>{void this.open(id,cursor);},onSpaces:()=>this.showSpaces()})});
+    this.#app.mount(this.root); this.#select(null);
   }
-  destroy(): void { this.#epoch++; this.#controller.abort(); this.#select(null); }
+  destroy(): void { this.#epoch++; this.#controller.abort(); this.#select(null); this.#app.unmount(); }
   showSpaces(): void {
-    this.#epoch++; this.#controller.abort(); this.#select(null);
-    this.root.replaceChildren(element('legend', '选择目标目录'));
-    for (const space of this.#spaces) this.root.append(button(space.kind === 'private' ? '目标：我的空间' : '目标：公共空间', () => { void this.open(space.root_node_id); }));
+    this.#epoch++; this.#controller.abort(); this.#select(null); this.#state.value={kind:'spaces'};
   }
   async open(id: string, cursor?: string): Promise<void> {
     const epoch = ++this.#epoch;
     this.#controller.abort(); this.#controller = new AbortController(); this.#select(null);
-    this.root.replaceChildren(element('legend', '选择目标目录'), element('p', '正在读取目标目录…'));
+    this.#state.value={kind:'loading'};
     try {
       const parent = await this.#api.node(id, this.#controller.signal);
-      if (parent.kind !== 'directory' || !this.#spaces.some(s => s.id === parent.space_id)) throw Error('Invalid destination');
+      if (parent.kind !== 'directory' || !this.#spaces.some(s => s.id === parent.space_id)) throw Error('目标目录无效。');
       const page = await this.#api.children(parent, cursor, this.#controller.signal);
+      const ancestors: Node[] = [parent], seen = new Set([parent.id]);
+      while (ancestors[0]!.parent_id) {
+        const id = ancestors[0]!.parent_id!;
+        if (seen.has(id) || ancestors.length >= 128) throw Error('目标目录路径无效。');
+        seen.add(id);
+        const ancestor = await this.#api.node(id, this.#controller.signal);
+        if (ancestor.space_id !== parent.space_id || ancestor.kind !== 'directory') throw Error('目标目录路径无效。');
+        ancestors.unshift(ancestor);
+      }
+      if (!this.#spaces.some(space => space.id === parent.space_id && space.root_node_id === ancestors[0]!.id)) throw Error('目标目录路径无效。');
       if (epoch !== this.#epoch) return;
-      this.root.replaceChildren(element('legend', '选择目标目录'), element('p', `当前目标：${parent.name || '空间根目录'}`));
-      this.root.append(button('返回目标空间选择', () => this.showSpaces()));
-      if (parent.parent_id) this.root.append(button('目标上级目录', () => { void this.open(parent.parent_id!); }));
-      this.root.append(button('选用此目录', () => { this.#select(parent); }));
-      const list = element('ul');
-      for (const item of page.items) if (item.kind === 'directory') { const li = element('li'); li.append(button(`进入目标目录：${item.name}`, () => { void this.open(item.id); })); list.append(li); }
-      this.root.append(list);
-      if (!list.children.length) this.root.append(element('p', '本页没有子目录。'));
-      if (cursor) this.root.append(button('目标列表首页', () => { void this.open(id); }));
-      if (page.next_cursor) this.root.append(button('目标列表下一页', () => { void this.open(id, page.next_cursor!); }));
+      this.#state.value={kind:'directory',parent,ancestors,children:page.items.filter(item=>item.kind==='directory'),cursor,next:page.next_cursor};
+      this.#select(parent);
     } catch (error) {
       if (epoch !== this.#epoch) return;
-      this.root.replaceChildren(element('legend', '选择目标目录'), element('p', describeFailure(error)), button('重新选择目标空间', () => this.showSpaces()));
+      this.#state.value={kind:'error',message:describeFailure(error)};
     }
   }
 }

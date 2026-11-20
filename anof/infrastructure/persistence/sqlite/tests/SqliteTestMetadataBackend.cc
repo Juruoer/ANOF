@@ -129,6 +129,14 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
             auto& n = root.metadata;
             auto saved = finish(q, { q.bindText(1, n.id.toString()), q.bindText(2, n.spaceId.toString()), q.bindText(3, n.id.toString()), q.bindText(4, n.parentId->toString()), q.bindText(5, n.name), q.bindInt64(6, root.blobId ? 1 : 0), q.bindText(7, n.createdBy.toString()), q.bindInt64(8, at.time_since_epoch().count()), q.bindInt64(9, expiry.value().time_since_epoch().count()), q.bindInt64(10, static_cast<std::int64_t>(members.size())), q.bindInt64(11, bytes.value()), sole ? q.bindText(12, sole->toString()) : q.bindNull(12) });
             if (!saved) return saved.error();
+            // 窄 Metadata 夹具仅模拟根直属节点在本事务入站，不加载历史 DriveSeed。
+            // 非直属节点没有显式历史路径，拒绝猜造；完整历史种子走 DriveSeed::trashPaths。
+            const auto space = std::find_if(seed.spaces.begin(), seed.spaces.end(), [&](const auto& item) { return item.id == n.spaceId; });
+            if (space == seed.spaces.end() || n.parentId != space->rootNodeId) return ErrorCode::IntegrityError;
+            auto path = SqliteStatement::prepare(connection, "INSERT INTO trash_paths VALUES(?1,json_array(?2))");
+            if (!path) return path.error();
+            saved = finish(*path.value(), { path.value()->bindText(1, n.id.toString()), path.value()->bindText(2, n.name) });
+            if (!saved) return saved.error();
             for (auto id : members) {
                 auto u = SqliteStatement::prepare(connection, "UPDATE nodes SET trashed=1,trash_entry_id=?1,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END WHERE id=?2");
                 if (!u) return u.error();

@@ -162,11 +162,11 @@ BOOST_AUTO_TEST_CASE(administrator_reset_is_terminal_only_and_audited) {
     rejected.finish(2);
     BOOST_CHECK(rejected.err.find("must-not-log") == std::string::npos);
     Process reset(f.cmd({ "admin", "reset-password" }), true);
-    reset.input("Administrator password: ", "new maintenance password");
-    reset.input("Confirm password: ", "new maintenance password");
+    reset.input("Administrator password: ", "new-maintenance-password");
+    reset.input("Confirm password: ", "new-maintenance-password");
     reset.finish(0);
-    BOOST_CHECK(reset.tty.find("new maintenance password") == std::string::npos);
-    BOOST_CHECK(reset.out.find("new maintenance password") == std::string::npos);
+    BOOST_CHECK(reset.tty.find("new-maintenance-password") == std::string::npos);
+    BOOST_CHECK(reset.out.find("new-maintenance-password") == std::string::npos);
     auto db = infrastructure::sqlite::openSqliteDatabase(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(db);
     auto q = infrastructure::sqlite::SqliteStatement::prepare(*db.value(), "SELECT count(*) FROM identity_audit_events WHERE action='administrator_password_reset' AND actor_id IS NULL");
@@ -317,7 +317,7 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     Process server({ "serve", "--root", restored.string() });
     auto port = server.port();
     anof::testing::cli::run(artifacts, "", { "profile", "add", "restored", "--server", "http://127.0.0.1:" + std::to_string(port), "--development-http" });
-    anof::testing::cli::login(artifacts, "restored", "administrator", "fixture password only");
+    anof::testing::cli::login(artifacts, "restored", "administrator", "fixture-password-only");
     anof::testing::cli::run(artifacts, "restored", { "stat", node.metadata.id.toString() });
     auto downloaded = artifacts.path / "downloaded";
     anof::testing::cli::run(artifacts, "restored", { "download", node.metadata.id.toString(), "--output", downloaded.string() });
@@ -325,12 +325,12 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     std::string downloadedBytes((std::istreambuf_iterator<char>(downloadedFile)), {});
     BOOST_CHECK_EQUAL(downloadedBytes, bytes);
     server.stop();
-    BOOST_CHECK(server.out.find("fixture password only") == std::string::npos);
+    BOOST_CHECK(server.out.find("fixture-password-only") == std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(local_reset_revokes_existing_session_and_replaces_hash) {
     anof::testing::drive::Fixture drive;
-    LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture password only").value(), CredentialMode::Cookie, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
+    LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Cookie, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
     auto snapshot = drive.identity().prepareLogin(command.login);
     BOOST_REQUIRE(snapshot && snapshot.value());
     auto cookie = drive.identity().completeLogin(anof::testing::drive::request(), command, snapshot.value(), true);
@@ -342,8 +342,8 @@ BOOST_AUTO_TEST_CASE(local_reset_revokes_existing_session_and_replaces_hash) {
     const SessionCredential cookieCredential{ digest.value(), CredentialMode::Cookie };
     drive.resources = {};
     Process reset({ "--json", "admin", "reset-password", "--root", drive.root.string() }, true);
-    reset.input("Administrator password: ", "replacement password");
-    reset.input("Confirm password: ", "replacement password");
+    reset.input("Administrator password: ", "replacement-password");
+    reset.input("Confirm password: ", "replacement-password");
     reset.finish(0);
     drive.reopen();
     auto read = drive.store().beginRead();
@@ -360,7 +360,7 @@ BOOST_AUTO_TEST_CASE(local_reset_revokes_existing_session_and_replaces_hash) {
     BOOST_REQUIRE(passwordSnapshot && passwordSnapshot.value());
     auto hasher = infrastructure::crypto::makeSodiumPasswordHasher(runtime::instancePasswordPolicy());
     BOOST_REQUIRE(hasher);
-    auto verified = hasher.value()->verify(PasswordInput::parse("replacement password").value(), passwordSnapshot.value()->encodedHash);
+    auto verified = hasher.value()->verify(PasswordInput::parse("replacement-password").value(), passwordSnapshot.value()->encodedHash);
     BOOST_REQUIRE(verified);
     BOOST_CHECK(verified.value());
 }

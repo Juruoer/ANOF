@@ -24,7 +24,9 @@ nlohmann::json clientData(const std::vector<T>& values) {
 }
 template <class T>
 nlohmann::json clientData(const client::Page<T>& page) {
-    return { { "items", clientData(page.items) }, { "next_cursor", page.nextCursor ? nlohmann::json(*page.nextCursor) : nlohmann::json(nullptr) } };
+    nlohmann::json result = { { "items", clientData(page.items) }, { "next_cursor", page.nextCursor ? nlohmann::json(*page.nextCursor) : nlohmann::json(nullptr) } };
+    if (page.asOf) result["as_of"] = *page.asOf;
+    return result;
 }
 class ClientOutput {
 public:

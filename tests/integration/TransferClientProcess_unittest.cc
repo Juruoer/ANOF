@@ -2,7 +2,7 @@
 #include <tests/integration/ClientProcess.h>
 using namespace anof::testing::cli;
 namespace {
-constexpr const char* password = "fixture secret password";
+constexpr const char* password = "fixture-secret-password";
 struct Fixture {
     Temp temp;
     std::filesystem::path root = temp.path / "instance";
@@ -264,7 +264,9 @@ BOOST_AUTO_TEST_CASE(real_cli_drive_management_two_users_and_deleted_upload_resu
     auto listed = f.call({ "trash", "list", "--space", space["id"], "--root-node", dir["id"] });
     BOOST_REQUIRE_EQUAL(listed["items"].size(), 1);
     BOOST_CHECK(f.call({ "trash", "show", t["id"] })["etag"] == t["etag"]);
-    auto restored = f.call({ "trash", "restore", t["id"], "--name", "restored", "--if-match", t["etag"] });
+    Process alternate(command(f.temp, "admin", { "trash", "restore", t["id"], "--name", "restored", "--if-match", t["etag"] }));
+    alternate.failure(2);
+    auto restored = f.call({ "trash", "restore", t["id"], "--if-match", t["etag"] });
     t = f.call({ "rm", restored["id"], "--if-match", restored["etag"] });
     Process noConfirm(command(f.temp, "admin", { "trash", "purge", t["id"], "--if-match", t["etag"] }));
     noConfirm.failure(2);
@@ -292,4 +294,63 @@ BOOST_AUTO_TEST_CASE(real_cli_drive_management_two_users_and_deleted_upload_resu
     f.server = std::make_unique<Process>(std::vector<std::string>{ "serve", "--root", f.root.string() });
     f.server->port();
     BOOST_CHECK(f.call({ "upload", "show", uploaded["upload_id"] })["result_deleted_at"] == deleted["result_deleted_at"]);
+}
+
+BOOST_AUTO_TEST_CASE(real_cli_sorted_pages_history_hiding_and_original_path_restore) {
+    Fixture f;
+    Json s;
+    const auto availableSpaces = f.call({ "spaces" });
+    for (const auto& item : availableSpaces["items"])
+        if (item["kind"] == "private") s = item;
+    const auto root = s["root_node_id"].get<std::string>();
+    for (const auto* name : { "a", "m", "z" }) f.call({ "mkdir", "--space", s["id"], "--parent", root, "--name", name });
+    BOOST_TEST_INFO_SCOPE("list first page");
+    auto page = f.call({ "ls", root, "--limit", "1", "--sort-by", "name", "--sort-order", "desc" });
+    BOOST_REQUIRE_EQUAL(page["items"].size(), 1);
+    BOOST_CHECK(page["items"][0]["name"] == "z");
+    BOOST_REQUIRE_MESSAGE(page["next_cursor"].is_string(), page.dump());
+    auto cursor = page["next_cursor"].get<std::string>();
+    BOOST_CHECK(cursor.find('.') != std::string::npos);
+    auto next = f.call({ "ls", root, "--limit", "1", "--sort-by", "name", "--sort-order", "desc", "--cursor", cursor });
+    BOOST_CHECK(next["items"][0]["name"] == "m");
+    Process rebound(command(f.temp, "admin", { "ls", root, "--limit", "2", "--sort-by", "name", "--sort-order", "desc", "--cursor", cursor }));
+    BOOST_CHECK(rebound.failure(3)["code"] == "INVALID_ARGUMENT");
+    BOOST_TEST_INFO_SCOPE("restore missing ancestor");
+    auto directory = page["items"][0];
+    auto child = f.call({ "mkdir", "--space", s["id"], "--parent", directory["id"], "--name", "child" });
+    child = f.call({ "stat", child["id"] });
+    auto trashed = f.call({ "rm", child["id"], "--if-match", child["etag"] });
+    BOOST_CHECK(trashed["original_path_segments"] == Json::array({ "z", "child" }));
+    directory = f.call({ "stat", directory["id"] });
+    f.call({ "rename", directory["id"], "--name", "elsewhere", "--if-match", directory["etag"] });
+    auto restored = f.call({ "trash", "restore", trashed["id"], "--if-match", trashed["etag"] });
+    BOOST_CHECK(restored["id"] == child["id"]);
+    auto parent = f.call({ "stat", restored["parent_id"] });
+    BOOST_CHECK(parent["name"] == "z");
+    BOOST_CHECK(parent["id"] != directory["id"]);
+    BOOST_TEST_INFO_SCOPE("upload and hide");
+    auto uploaded = f.upload("payload", "abc");
+    BOOST_REQUIRE_MESSAGE(uploaded["upload_id"].is_string(), uploaded.dump());
+    auto before = f.call({ "upload", "show", uploaded["upload_id"] });
+    BOOST_CHECK(before["original_name"] == "payload");
+    BOOST_CHECK(before["target_path"]["segments"] == Json::array({ "payload" }));
+    auto hidden = f.call({ "upload", "hide", uploaded["upload_id"] });
+    BOOST_CHECK(f.call({ "upload", "hide", uploaded["upload_id"] }) == hidden);
+    BOOST_CHECK(f.call({ "upload", "list", "--sort-by", "name", "--sort-order", "asc" })["items"].empty());
+    BOOST_CHECK(f.call({ "upload", "show", uploaded["upload_id"] })["history_hidden_at"] == hidden["hidden_at"]);
+    BOOST_CHECK(f.call({ "upload", "resume", uploaded["transfer_id"] })["published"] == true);
+    BOOST_TEST_INFO_SCOPE("invite pages");
+    f.call({ "invite", "create" });
+    f.call({ "invite", "create" });
+    auto invites = f.call({ "invite", "list", "--limit", "1", "--sort-by", "used_count", "--sort-order", "asc" });
+    BOOST_REQUIRE(invites["as_of"].is_string());
+    BOOST_REQUIRE_MESSAGE(invites["next_cursor"].is_string(), invites.dump());
+    auto more = f.call({ "invite", "list", "--limit", "1", "--sort-by", "used_count", "--sort-order", "asc", "--cursor", invites["next_cursor"] });
+    BOOST_CHECK(more["as_of"] == invites["as_of"]);
+    BOOST_TEST_INFO_SCOPE("restart invalidates cursor");
+    f.server->stop();
+    f.server = std::make_unique<Process>(std::vector<std::string>{ "serve", "--root", f.root.string() });
+    f.server->port();
+    Process expired(command(f.temp, "admin", { "ls", root, "--limit", "1", "--sort-by", "name", "--sort-order", "desc", "--cursor", cursor }));
+    BOOST_CHECK(expired.failure(3)["code"] == "INVALID_ARGUMENT");
 }

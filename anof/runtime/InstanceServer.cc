@@ -1,11 +1,11 @@
-#include <anof/runtime/internal/ShutdownTrace.h>
-#include <anof/runtime/internal/ListenerFailure.h>
+#include <anof/infrastructure/crypto/SodiumCursorAuthenticator.h>
+#include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
+#include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
+#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/InstanceServer.h>
-
-#include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
-#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
-#include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
+#include <anof/runtime/internal/ListenerFailure.h>
+#include <anof/runtime/internal/ShutdownTrace.h>
 #include <muduox/net/EventLoop.h>
 #include <muduox/net/InetAddress.h>
 
@@ -17,15 +17,12 @@ namespace anof::runtime {
 InstanceServer::InstanceServer(muduox::net::EventLoop& loop, PreparedInstance prepared, InstanceCrypto crypto,
                                MetadataExecutor::Factory worker, IdentityExecutor::Factory passwordWorker, http::HttpObservation httpObservation,
                                http::DirectoryTaskObserver taskObservation)
-    : loop_(loop), prepared_(std::move(prepared)), crypto_(std::move(crypto)), worker_(std::move(worker)),
-      passwordWorker_(std::move(passwordWorker)),
-      httpObservation_(std::move(httpObservation)), taskObservation_(std::move(taskObservation)),
-      runtime_(loop, { prepared_.configuration.metadataQueue, 32 }), identity_(loop, runtime_.metadataExecutor()), drive_(loop, runtime_.metadataExecutor()),
-      disk_(loop), uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety),
-      maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()),
-      auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
+    : loop_(loop), prepared_(std::move(prepared)), crypto_(std::move(crypto)), worker_(std::move(worker)), passwordWorker_(std::move(passwordWorker)), httpObservation_(std::move(httpObservation)), taskObservation_(std::move(taskObservation)), runtime_(loop, { prepared_.configuration.metadataQueue, 32 }), identity_(loop, runtime_.metadataExecutor()), drive_(loop, runtime_.metadataExecutor()), browse_(loop, runtime_.metadataExecutor()), disk_(loop), uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety), maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()), auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
     loop_.assertInLoopThread();
-    identity_.setUserDisabledObserver([this](UserId user, bool confirmed){uploads_.notifyUserDisabled(user, confirmed);});
+    auto cursors = infrastructure::crypto::makeSodiumCursorAuthenticator();
+    if (!cursors) throw std::runtime_error("Cursor authenticator initialization failed");
+    cursors_ = std::move(cursors).value();
+    identity_.setUserDisabledObserver([this](UserId user, bool confirmed) { uploads_.notifyUserDisabled(user, confirmed); });
     if (!prepared_.lease || !prepared_.lease->root().is_absolute() || !crypto_.tokens || !crypto_.requests || !worker_ || !passwordWorker_ ||
         !validateInstanceConfiguration(prepared_.configuration)) throw std::invalid_argument("Invalid instance dependencies");
 }
@@ -42,8 +39,7 @@ Result<void> InstanceServer::start(MetadataExecutor::Started readyCallback, Meta
     startCalled_ = true;
     onReady_ = std::move(readyCallback);
     onStopped_ = std::move(stopped);
-    auto result = runtime_.start(std::move(worker_), [this](auto initializedResult) { initialized(initializedResult); },
-                                 [this] { finishIfStopped(); });
+    auto result = runtime_.start(std::move(worker_), [this](auto initializedResult) { initialized(initializedResult); }, [this] { finishIfStopped(); });
     if (!result) {
         completed_ = true;
         onReady_ = {};
@@ -55,34 +51,50 @@ Result<void> InstanceServer::start(MetadataExecutor::Started readyCallback, Meta
 void InstanceServer::initialized(Result<void> result) {
     if (!result || stopCalled_) {
         requestStop();
-        notifyReady(result ? Result<void>{ErrorCode::Retryable} : result);
+        notifyReady(result ? Result<void>{ ErrorCode::Retryable } : result);
         return;
     }
-    auto started = identity_.start(std::move(passwordWorker_), [this](auto ready) { identityInitialized(ready); },
-                                   [this] { stopMetadata(); });
-    if (!started) { requestStop(); notifyReady(started); }
+    auto started = identity_.start(std::move(passwordWorker_), [this](auto ready) { identityInitialized(ready); }, [this] { stopMetadata(); });
+    if (!started) {
+        requestStop();
+        notifyReady(started);
+    }
 }
 
 void InstanceServer::identityInitialized(Result<void> result) {
     if (!result || stopCalled_) {
         requestStop();
-        notifyReady(result ? Result<void>{ErrorCode::Retryable} : result);
+        notifyReady(result ? Result<void>{ ErrorCode::Retryable } : result);
         return;
     }
-    const auto root=prepared_.lease->root();
-    auto started=disk_.start([root]()->Result<std::unique_ptr<TransferFileStore>> {
+    const auto root = prepared_.lease->root();
+    auto started = disk_.start([root]() -> Result<std::unique_ptr<TransferFileStore>> {
         auto opened=infrastructure::storage::openLocalTransferFileStore(root);
         if(auto* store=std::get_if<std::unique_ptr<TransferFileStore>>(&opened))return std::move(*store);
-        return ErrorCode::IntegrityError;
-    },[this](auto ready){transferInitialized(ready);},[this]{stopMetadata();});
-    if(!started){requestStop();notifyReady(started);}
+        return ErrorCode::IntegrityError; }, [this](auto ready) { transferInitialized(ready); }, [this] { stopMetadata(); });
+    if (!started) {
+        requestStop();
+        notifyReady(started);
+    }
 }
 void InstanceServer::transferInitialized(Result<void> result) {
-    if(!result || stopCalled_){requestStop();notifyReady(result?Result<void>{ErrorCode::Retryable}:result);return;}
-    uploads_.recover([this](auto recovered){
-        if(!recovered || stopCalled_){requestStop();notifyReady(recovered?Result<void>{ErrorCode::Retryable}:recovered);return;}
+    if (!result || stopCalled_) {
+        requestStop();
+        notifyReady(result ? Result<void>{ ErrorCode::Retryable } : result);
+        return;
+    }
+    uploads_.recover([this](auto recovered) {
+        if (!recovered || stopCalled_) {
+            requestStop();
+            notifyReady(recovered ? Result<void>{ ErrorCode::Retryable } : recovered);
+            return;
+        }
         maintenance_.recover([this](auto restored) {
-            if (!restored || stopCalled_) { requestStop(); notifyReady(restored ? Result<void>{ErrorCode::Retryable} : restored); return; }
+            if (!restored || stopCalled_) {
+                requestStop();
+                notifyReady(restored ? Result<void>{ ErrorCode::Retryable } : restored);
+                return;
+            }
             maintenance_.start();
             auditRetention_.start();
             listen();
@@ -92,16 +104,17 @@ void InstanceServer::transferInitialized(Result<void> result) {
 void InstanceServer::listen() {
     try {
         http::CreateDirectoryHandler handler(runtime_.dispatcher(), [this] { return ready(); }, taskObservation_);
-        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); },
-            handler.stream(), identityDispatcher(), transferDispatcher(), driveDispatcher(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(muduox::net::HttpServer::DeferredListen{}, &loop_,
-            muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port, prepared_.configuration.listenAddress == "::1"), "anof");
+                                                            muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port, prepared_.configuration.listenAddress == "::1"), "anof");
         api_->configure(*server_);
         const auto started = server_->tryStart();
         if (!started) {
             // 监听错误已同步释放库内资源；应用 worker 仍须退出，lease 留到实例析构。
-            if (started.status == muduox::net::HttpServer::StartStatus::ListenFailed) server_.reset();
-            else httpStopped_ = false;
+            if (started.status == muduox::net::HttpServer::StartStatus::ListenFailed)
+                server_.reset();
+            else
+                httpStopped_ = false;
             requestStop();
             notifyReady(internal::listenerFailure(started));
             return;
@@ -122,8 +135,12 @@ void InstanceServer::listen() {
 
 void InstanceServer::notifyReady(Result<void> result) {
     auto callback = std::move(onReady_);
-    try { if (callback) callback(result); }
-    catch (...) { ++notificationExceptions_; requestStop(); }
+    try {
+        if (callback) callback(result);
+    } catch (...) {
+        ++notificationExceptions_;
+        requestStop();
+    }
 }
 
 void InstanceServer::requestStop() {
@@ -133,6 +150,7 @@ void InstanceServer::requestStop() {
     internal::shutdownTrace("instance", "stop_requested", this);
     auditRetention_.requestStop([this] { stopMetadata(); });
     drive_.requestStop();
+    browse_.requestStop();
     maintenance_.requestStop([this] { stopDisk(); });
     identity_.requestStop();
     // ready() 已关闭新 HTTP 准入；现有 PATCH 在 HTTP grace 内仍可 feed/finish。
@@ -143,44 +161,58 @@ void InstanceServer::requestStop() {
             internal::shutdownTrace("http", "stopped", this);
             httpStopped_ = true;
             if (httpStarted_) (void)runtime_.markHttpStopped();
-            uploads_.requestStop([this]{stopDisk();});
+            uploads_.requestStop([this] { stopDisk(); });
             finishIfStopped();
         });
     } else {
-        uploads_.requestStop([this]{stopDisk();});
+        uploads_.requestStop([this] { stopDisk(); });
     }
     stopMetadata();
     finishIfStopped();
 }
 
 void InstanceServer::stopDisk() {
-    if (stopCalled_ && uploads_.stopped() && maintenance_.stopped()) { disk_.requestStop(); stopMetadata(); }
+    if (stopCalled_ && uploads_.stopped() && maintenance_.stopped()) {
+        disk_.requestStop();
+        stopMetadata();
+    }
 }
 void InstanceServer::stopMetadata() {
     // Drive任务由metadata停止流程退休，不能先等Drive再停止metadata形成循环等待。
-    if(!stopCalled_ || !identity_.stopped() || !uploads_.stopped() || !maintenance_.stopped() || !auditRetention_.stopped() || !disk_.snapshot().stopped)return;
+    if (!stopCalled_ || !identity_.stopped() || !uploads_.stopped() || !maintenance_.stopped() || !auditRetention_.stopped() || !disk_.snapshot().stopped) return;
     internal::shutdownTrace("instance", "identity_stopped_start_metadata_stop", this);
     runtime_.requestStop();
     if (httpStarted_ && httpStopped_) (void)runtime_.markHttpStopped();
     finishIfStopped();
 }
 
-bool InstanceServer::auditRetentionPaused() const { loop_.assertInLoopThread(); return auditRetention_.paused(); }
+bool InstanceServer::auditRetentionPaused() const {
+    loop_.assertInLoopThread();
+    return auditRetention_.paused();
+}
 
-TransferDispatcher& InstanceServer::transferDispatcher() { loop_.assertInLoopThread(); return uploads_; }
+TransferDispatcher& InstanceServer::transferDispatcher() {
+    loop_.assertInLoopThread();
+    return uploads_;
+}
 
-
-IdentityDispatcher& InstanceServer::identityDispatcher() { loop_.assertInLoopThread(); return identity_; }
+IdentityDispatcher& InstanceServer::identityDispatcher() {
+    loop_.assertInLoopThread();
+    return identity_;
+}
 
 void InstanceServer::finishIfStopped() {
     if (stopCalled_) internal::shutdownTrace("instance", "barriers", this,
-        runtime_.state() == RuntimeState::Stopped, identity_.stopped(), httpStopped_);
-    if (completed_ || runtime_.state() != RuntimeState::Stopped || !identity_.stopped() || !drive_.stopped() || !uploads_.stopped() || !maintenance_.stopped() || !auditRetention_.stopped() || !disk_.snapshot().stopped || !httpStopped_) return;
+                                             runtime_.state() == RuntimeState::Stopped, identity_.stopped(), httpStopped_);
+    if (completed_ || runtime_.state() != RuntimeState::Stopped || !identity_.stopped() || !drive_.stopped() || !browse_.stopped() || !uploads_.stopped() || !maintenance_.stopped() || !auditRetention_.stopped() || !disk_.snapshot().stopped || !httpStopped_) return;
     completed_ = true;
     internal::shutdownTrace("instance", "all_stopped", this);
     auto callback = std::move(onStopped_);
-    try { if (callback) callback(); }
-    catch (...) { ++notificationExceptions_; }
+    try {
+        if (callback) callback();
+    } catch (...) {
+        ++notificationExceptions_;
+    }
 }
 
 RuntimeState InstanceServer::state() const {
@@ -191,12 +223,18 @@ RuntimeState InstanceServer::state() const {
 }
 
 bool InstanceServer::ready() const { return state() == RuntimeState::Ready; }
-std::optional<std::uint16_t> InstanceServer::port() const { loop_.assertInLoopThread(); return port_; }
+std::optional<std::uint16_t> InstanceServer::port() const {
+    loop_.assertInLoopThread();
+    return port_;
+}
 MetadataExecutorSnapshot InstanceServer::metadataSnapshot() const { return runtime_.metadataSnapshot(); }
-std::size_t InstanceServer::notificationExceptions() const { loop_.assertInLoopThread(); return notificationExceptions_; }
+std::size_t InstanceServer::notificationExceptions() const {
+    loop_.assertInLoopThread();
+    return notificationExceptions_;
+}
 
 Result<std::unique_ptr<InstanceServer>> makeInstanceServer(muduox::net::EventLoop& loop, PreparedInstance prepared,
-    http::HttpObservation httpObservation, http::DirectoryTaskObserver taskObservation) {
+                                                           http::HttpObservation httpObservation, http::DirectoryTaskObserver taskObservation) {
     try {
         if (!prepared.lease || !prepared.lease->root().is_absolute()) return ErrorCode::InvalidArgument;
         auto valid = validateInstanceConfiguration(prepared.configuration);
@@ -208,10 +246,23 @@ Result<std::unique_ptr<InstanceServer>> makeInstanceServer(muduox::net::EventLoo
         const auto database = prepared.lease->root() / ".anof" / "metadata.sqlite3";
         auto worker = [database] { return makeInstanceMetadataResources(database); };
         return std::make_unique<InstanceServer>(loop, std::move(prepared),
-            InstanceCrypto{ std::move(tokens).value(), std::move(requests).value() }, std::move(worker), makeInstancePasswordResources,
-            std::move(httpObservation), std::move(taskObservation));
-    } catch (...) { return ErrorCode::InternalError; }
+                                                InstanceCrypto{ std::move(tokens).value(), std::move(requests).value() }, std::move(worker), makeInstancePasswordResources,
+                                                std::move(httpObservation), std::move(taskObservation));
+    } catch (...) {
+        return ErrorCode::InternalError;
+    }
 }
 
-DriveDispatcher& InstanceServer::driveDispatcher() { loop_.assertInLoopThread(); return drive_; }
+BrowseDispatcher& InstanceServer::browseDispatcher() {
+    loop_.assertInLoopThread();
+    return browse_;
+}
+const CursorAuthenticator& InstanceServer::cursorAuthenticator() const {
+    loop_.assertInLoopThread();
+    return *cursors_;
+}
+DriveDispatcher& InstanceServer::driveDispatcher() {
+    loop_.assertInLoopThread();
+    return drive_;
+}
 }  // namespace anof::runtime

@@ -4,6 +4,8 @@
 #include <anof/runtime/AnofRuntime.h>
 #include <anof/runtime/AuditRetentionExecutor.h>
 #include <anof/runtime/DriveExecutor.h>
+#include <anof/runtime/BrowseExecutor.h>
+#include <anof/application/ports/CursorAuthenticator.h>
 #include <anof/runtime/IdentityExecutor.h>
 #include <anof/runtime/MaintenanceExecutor.h>
 #include <anof/runtime/UploadExecutor.h>
@@ -44,6 +46,8 @@ public:
     IdentityDispatcher& identityDispatcher();
     TransferDispatcher& transferDispatcher();
     DriveDispatcher& driveDispatcher();
+    BrowseDispatcher& browseDispatcher();
+    const CursorAuthenticator& cursorAuthenticator() const;
 
 private:
     void initialized(Result<void> result);
@@ -57,6 +61,7 @@ private:
     muduox::net::EventLoop& loop_;
     PreparedInstance prepared_;
     InstanceCrypto crypto_;
+    std::unique_ptr<CursorAuthenticator> cursors_;
     MetadataExecutor::Factory worker_;
     IdentityExecutor::Factory passwordWorker_;
     http::HttpObservation httpObservation_;
@@ -64,6 +69,7 @@ private:
     AnofRuntime runtime_;
     IdentityExecutor identity_;
     DriveExecutor drive_;
+    BrowseExecutor browse_;
     DiskExecutor disk_;
     UploadExecutor uploads_;
     MaintenanceExecutor maintenance_;

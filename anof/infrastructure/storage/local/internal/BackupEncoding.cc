@@ -1,3 +1,4 @@
+#include <anof/application/maintenance/Initialization.h>
 #include <anof/infrastructure/storage/local/internal/BackupEncoding.h>
 
 #include <charconv>
@@ -71,7 +72,7 @@ Result<BackupManifest> manifest(const Json& j) {
         keys(e, { "quarantine_objects", "quarantine_bytes", "unreferenced_objects", "unreferenced_bytes", "uploads" });
         for (auto key : { "backup_format", "schema", "format" })
             if (!j.at(key).is_number_integer()) return ErrorCode::IntegrityError;
-        if (j.at("backup_format") != 1 || j.at("schema") != 5 || j.at("format") != 5) return ErrorCode::IntegrityError;
+        if (j.at("backup_format") != 1 || j.at("schema") != InitializationIdentity::schemaVersion || j.at("format") != InitializationIdentity::formatVersion) return ErrorCode::IntegrityError;
         BackupManifest m{ j.at("backup_format").get<int>(), j.at("backend").get<std::string>(), j.at("application_version").get<std::string>(), j.at("schema").get<std::int64_t>(), j.at("format").get<std::int64_t>(), id<BackupId>(j.at("backup_id")), id<InstanceId>(j.at("instance_id")), UtcTime{ std::chrono::microseconds{ number(j.at("created_at"), true) } }, digest(j.at("database")), digest(j.at("configuration")), { { ByteCount::from(number(i.at("size"))).value(), hash(i.at("sha256")) }, NodeCount::from(number(i.at("count"))).value(), ByteCount::from(number(i.at("total_bytes"))).value() }, { NodeCount::from(number(e.at("quarantine_objects"))).value(), ByteCount::from(number(e.at("quarantine_bytes"))).value(), NodeCount::from(number(e.at("unreferenced_objects"))).value(), ByteCount::from(number(e.at("unreferenced_bytes"))).value(), NodeCount::from(number(e.at("uploads"))).value() } };
         if (!validateBackupManifest(m)) return ErrorCode::IntegrityError;
         return m;

@@ -72,19 +72,18 @@ BOOST_AUTO_TEST_CASE(real_round_trip_wrong_password_and_sodium_interoperability)
 
 BOOST_AUTO_TEST_CASE(password_boundaries_are_exact_without_trimming_or_normalizing) {
     auto h = hasher();
-    for (const auto& text : { std::string("123456789012"), std::string(1024, 'x'), std::string("  密码 test  ") }) {
-        auto input = password(text);
+    for (const auto size : { 8, 11, 12, 64 }) {
+        auto input = password(std::string(size, 'x'));
         auto encoded = h->hash(input);
         BOOST_REQUIRE(encoded);
         auto checked = h->verify(input, encoded.value());
         BOOST_REQUIRE(checked && checked.value());
+        auto wrong = h->verify(password(std::string(size, 'y')), encoded.value());
+        BOOST_REQUIRE(wrong && !wrong.value());
     }
-    auto input = password("  padded-password  ");
-    auto encoded = h->hash(input);
-    BOOST_REQUIRE(encoded);
-    auto trimmed = h->verify(password("padded-password"), encoded.value());
-    BOOST_REQUIRE(trimmed);
-    BOOST_CHECK(!trimmed.value());
+    for (const auto& text : { std::string(7, 'x'), std::string(65, 'x'),
+                              std::string(1024, 'x'), std::string("  密码 test  ") })
+        errorIs(PasswordInput::parse(text), ErrorCode::InvalidArgument);
 }
 
 BOOST_AUTO_TEST_CASE(over_budget_phc_never_reaches_expensive_work) {
@@ -150,6 +149,7 @@ BOOST_AUTO_TEST_CASE(moved_from_secret_values_are_rejected_and_owned_results_sur
     errorIs(h->hash(input), ErrorCode::InvalidArgument);
     auto encoded = h->hash(moved);
     BOOST_REQUIRE(encoded);
+    errorIs(h->verify(input, encoded.value()), ErrorCode::InvalidArgument);
     auto owned = std::move(encoded).value();
     errorIs(h->verify(moved, encoded.value()), ErrorCode::InvalidArgument);
     h.reset();

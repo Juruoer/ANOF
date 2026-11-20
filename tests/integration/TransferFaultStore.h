@@ -1,5 +1,5 @@
 #pragma once
-#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/BrowseMetadataStore.h>
 
 #include <atomic>
 namespace anof::test {
@@ -7,12 +7,17 @@ struct CommitFault {
     std::atomic<bool> armed{ false };
     bool afterCommit = true;
     std::atomic<unsigned> calls{ 0 };
+    std::atomic<bool> failBrowseReads{ false };
+    std::atomic<bool> failBrowseAfterCommit{ false };
 };
-class TransferFaultStore final : public DriveMetadataStore {
-    struct Transaction final : DriveTransaction {
-        std::unique_ptr<DriveTransaction> tx;
+class TransferFaultStore final : public BrowseMetadataStore {
+    struct Transaction final : BrowseTransaction {
+        std::unique_ptr<BrowseTransaction> tx;
         CommitFault& fault;
-        Transaction(std::unique_ptr<DriveTransaction> t, CommitFault& f) : tx(std::move(t)), fault(f) {}
+        Transaction(std::unique_ptr<BrowseTransaction> t, CommitFault& f) : tx(std::move(t)), fault(f) {}
+        UploadHistoryRepository& uploadHistory() override { return tx->uploadHistory(); }
+        TrashPathRepository& trashPaths() override { return tx->trashPaths(); }
+        BrowseAuditRepository& browseAudit() override { return tx->browseAudit(); }
         TreeRepository& tree() override { return tx->tree(); }
         TrashRepository& trash() override { return tx->trash(); }
         DriveAuditRepository& driveAudit() override { return tx->driveAudit(); }
@@ -32,7 +37,11 @@ class TransferFaultStore final : public DriveMetadataStore {
         DriveStorageRepository& storage() override { return tx->storage(); }
         TransferAuditRepository& transferAudit() override { return tx->transferAudit(); }
         Result<void> commit() override {
-            if (!fault.armed.exchange(false)) return tx->commit();
+            if (!fault.armed.exchange(false)) {
+                auto result = tx->commit();
+                if (result && fault.failBrowseAfterCommit.exchange(false)) fault.failBrowseReads = true;
+                return result;
+            }
             ++fault.calls;
             if (fault.afterCommit) {
                 auto result = tx->commit();
@@ -53,12 +62,23 @@ public:
         if (!drive) return ErrorCode::InternalError;
         return drive->beginDriveRead();
     }
-    Result<std::unique_ptr<DriveTransaction>> beginDriveWrite() override {
-        auto* drive = dynamic_cast<DriveMetadataStore*>(store_.get());
-        if (!drive) return ErrorCode::InternalError;
-        auto tx = drive->beginDriveWrite();
+    Result<std::unique_ptr<BrowseReadSnapshot>> beginBrowseRead() override {
+        if (fault_.failBrowseReads) return ErrorCode::Retryable;
+        auto* browse = dynamic_cast<BrowseMetadataStore*>(store_.get());
+        if (!browse) return ErrorCode::InternalError;
+        return browse->beginBrowseRead();
+    }
+    Result<std::unique_ptr<BrowseTransaction>> beginBrowseWrite() override {
+        auto* browse = dynamic_cast<BrowseMetadataStore*>(store_.get());
+        if (!browse) return ErrorCode::InternalError;
+        auto tx = browse->beginBrowseWrite();
         if (!tx) return tx.error();
-        return std::unique_ptr<DriveTransaction>(new Transaction(std::move(tx).value(), fault_));
+        return std::unique_ptr<BrowseTransaction>(new Transaction(std::move(tx).value(), fault_));
+    }
+    Result<std::unique_ptr<DriveTransaction>> beginDriveWrite() override {
+        auto tx = beginBrowseWrite();
+        if (!tx) return tx.error();
+        return std::unique_ptr<DriveTransaction>(std::move(tx).value());
     }
     Result<std::unique_ptr<TransferTransaction>> beginTransferWrite() override {
         auto tx = beginDriveWrite();

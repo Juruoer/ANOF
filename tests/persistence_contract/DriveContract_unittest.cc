@@ -1,3 +1,4 @@
+#include <anof/application/ports/BrowseMetadataStore.h>
 #define BOOST_TEST_MODULE AnofDriveContract
 #include <tests/persistence_contract/TestDriveBackend.h>
 
@@ -113,6 +114,7 @@ BOOST_AUTO_TEST_CASE(trash_visibility_restore_conditions_and_transaction_rollbac
     s.blobRecords.push_back({ { id<BlobId>(), FileLength::from(7).value(), digest }, BlobState::Available, now, now, {}, {}, {}, bytes(7), {} });
     s.transfer.metadata.nodes.push_back({ { fileId, id<SpaceId>(), {}, "saved", owner, {}, now, now }, id<BlobId>(), true });
     s.memberships.emplace_back(fileId, id<TrashId>());
+    s.trashPaths.emplace_back(id<TrashId>(), SpacePath::parse({"saved"}).value());
     s.trashEntries.push_back({ id<TrashId>(), id<SpaceId>(), fileId, id<NodeId>(), "saved", NodeKind::File, owner, now, trashExpiry(now).value(), {}, nodes(1), bytes(7), owner });
     s.transfer.metadata.quotas[0].state.used = { bytes(7), nodes(2) };
     s.transfer.storage.retained = bytes(7);
@@ -193,6 +195,9 @@ BOOST_AUTO_TEST_CASE(whole_tree_purge_preserves_audit_and_releases_only_logical_
         auto tree = tx.value()->tree().activeSubtree(directory, {});
         BOOST_REQUIRE(tree);
         BOOST_REQUIRE(tx.value()->trash().insert(entry));
+        auto* browse = dynamic_cast<BrowseTransaction*>(tx.value().get());
+        BOOST_REQUIRE(browse);
+        BOOST_REQUIRE(browse->trashPaths().insert(entry.id, SpacePath::parse({"folder"}).value()));
         BOOST_REQUIRE(tx.value()->tree().detach(tree.value(), { directory, {} }, entry));
         BOOST_REQUIRE(tx.value()->driveAudit().append({ id<RequestId>(), now, id<UserId>(), TreeTrashed{ id<TrashId>(), directory } }));
         BOOST_REQUIRE(tx.value()->commit());

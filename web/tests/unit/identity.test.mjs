@@ -41,7 +41,8 @@ test('identity switch clears the protected view before fetching the new identity
   const resolvers = [];
   const store = new IdentityStore(new ApiClient('https://localhost', () => new Promise((resolve) => resolvers.push(resolve))));
   const first = store.refresh(); resolvers[0](me()); await first;
-  const second = store.refresh(); assert.equal(store.state.user, null);
+  const second = store.refresh(); assert.equal(store.state.verification, 'pending');
+  await assert.rejects(store.api.request('/api/v1/spaces', {status:200,decode:v=>v}), e=>e.kind==='busy');
   resolvers[1](me({ ...profile, id: INSTANCE, login: 'bob' })); await second;
   assert.equal(store.state.user.login, 'bob');
   assert.notEqual(store.state.binding, `https://localhost|${INSTANCE}|${ID}`);
@@ -172,4 +173,65 @@ test('automatic revalidation still works normally but a late read cannot undo lo
   await store.refreshAutomatically();
   assert.equal(reads, 3); assert.equal(store.state.phase, 'anonymous');
   assert.match(store.state.notice, /未确认服务端撤销/u);
+});
+
+test('revalidation retains the last identity but gates requests through pending and temporary failure', async () => {
+  let mode='ok',finish; let reads=0;
+  const api=new ApiClient('https://localhost',async path=>{
+    if(path!=='/api/v1/users/me')throw Error('Protected request escaped gate');
+    reads++;if(mode==='pending')return new Promise(resolve=>{finish=resolve;});
+    if(mode==='failure')throw Error('temporary');return me();
+  });
+  const store=new IdentityStore(api);await store.refresh();const epoch=store.state.epoch;
+  mode='pending';const pending=store.refreshAutomatically();await store.refreshAutomatically();
+  assert.equal(reads,2);assert.equal(store.state.user.id,ID);assert.equal(store.state.verification,'pending');
+  await assert.rejects(store.updateName('Draft'),e=>e.kind==='busy');
+  await assert.rejects(api.request('/api/v1/spaces',{status:200,decode:v=>v}),e=>e.kind==='busy');
+  finish(me());await pending;assert.equal(store.state.epoch,epoch);assert.equal(store.state.verification,'verified');
+  mode='failure';await store.refreshAutomatically();assert.equal(store.state.verification,'failed');assert.equal(store.state.epoch,epoch);assert.equal(store.state.user.id,ID);
+  await assert.rejects(api.request('/api/v1/nodes',{method:'POST',body:{},status:201,decode:v=>v}),e=>e.kind==='busy');
+  mode='ok';await store.refresh();assert.equal(store.state.verification,'verified');assert.equal(store.state.epoch,epoch);
+});
+
+test('anonymous checks retain form epoch; confirmed expiry and role changes invalidate it', async()=>{
+ let result=()=>fault(401,'UNAUTHENTICATED');
+ const store=new IdentityStore(new ApiClient('https://localhost',async()=>result()));
+ await store.refresh();const anonymous=store.state.epoch;await store.refreshAutomatically();assert.equal(store.state.epoch,anonymous);
+ result=()=>me();await store.refresh();const authenticated=store.state.epoch;
+ result=()=>me({...profile,role:'administrator'});await store.refreshAutomatically();assert.equal(store.state.epoch,authenticated+1);
+ result=()=>fault(401,'UNAUTHENTICATED');await store.refreshAutomatically();assert.equal(store.state.user,null);assert.equal(store.state.epoch,authenticated+2);
+});
+
+test('a protected write completed after revalidation began remains unknown',async()=>{
+ let finish;const api=new ApiClient('https://localhost',async(path,init)=>{
+  if(init.method==='PATCH')return new Promise(resolve=>{finish=resolve;});return me();
+ });const store=new IdentityStore(api);await store.refresh();
+ const pending=api.request('/api/v1/users/me',{method:'PATCH',status:200,body:{display_name:'New'},decode:v=>v});
+ await store.refreshAutomatically();finish(json(profile));await assert.rejects(pending,e=>e.kind==='unknown');
+});
+
+test('password mutation retains its explicit admission after clearing local identity',async()=>{
+ let writes=0;
+ const store=new IdentityStore(new ApiClient('https://localhost',async(path,init)=>{
+  if(path.endsWith('/password')){writes++;assert.equal(init.method,'POST');return new Response(null,{status:204});}return me();
+ }));await store.refresh();await store.changePassword(PASSWORD,PASSWORD+'-next');assert.equal(writes,1);assert.match(store.state.notice,/密码已更新/u);
+});
+
+test('persisted restoration coalesces a replacement for a suspended identity check', async () => {
+  let reads = 0, finish;
+  const store = new IdentityStore(new ApiClient('https://localhost', async () => {
+    if (++reads === 2) return new Promise(resolve => { finish = resolve; });
+    return me();
+  }));
+  await store.refresh(); const epoch = store.state.epoch;
+  const pending = store.refreshAutomatically();
+  store.suspend(); await store.refreshAutomatically(); await store.refreshAutomatically();
+  assert.equal(reads, 2);
+  finish(me()); await pending;
+  assert.equal(reads, 3); assert.equal(store.state.verification, 'verified'); assert.equal(store.state.epoch, epoch);
+});
+
+test('login rejection has one credential error message without disclosing account existence',async()=>{
+ const store=new IdentityStore(new ApiClient('https://localhost',async()=>fault(401,'UNAUTHENTICATED')));
+ await store.login('alice',PASSWORD);assert.equal(store.state.notice,'用户名或密码错误。');assert.equal(store.state.phase,'anonymous');
 });

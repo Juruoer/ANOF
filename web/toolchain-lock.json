@@ -50,6 +50,48 @@
       "tarball": "https://registry.npmjs.org/hash-wasm/-/hash-wasm-4.12.0.tgz",
       "integrity": "sha512-+/2B2rYLb48I/evdOIhP+K/DD2ca2fgBjp6O+GBEnCDk2e4rpeXIK8GvIyRPjTezgmWn9gmKwkQjjx6BtqDHVQ==",
       "runtime": true
+    },
+    {
+      "name": "vue",
+      "version": "3.5.45",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/vue/-/vue-3.5.45.tgz",
+      "integrity": "sha512-3cvsib8m9c0vB24+MDKsgcW4+Da4xaBl9Z/5Tbm2pmSIsRPxcil4cdXjXlVsmJ2g64XJo5h+IRd7rsdGT9pZaw==",
+      "runtime": true
+    },
+    {
+      "name": "element-plus",
+      "version": "2.14.7",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/element-plus/-/element-plus-2.14.7.tgz",
+      "integrity": "sha512-lrG7pZyCS+mpCNVpzxxyu5r35+T6V0hzkAeIwn7HA6to772XSTHKuYCZG51OfzlqaxGbNegLxs650zAF1j43gA==",
+      "runtime": true
+    },
+    {
+      "name": "@element-plus/icons-vue",
+      "version": "2.3.2",
+      "license": "MIT",
+      "tarball": "https://registry.npmjs.org/@element-plus/icons-vue/-/icons-vue-2.3.2.tgz",
+      "integrity": "sha512-OzIuTaIfC8QXEPmJvB4Y4kw34rSXdCJzxcD1kFStBvr8bK6X1zQAYDo0CNMjojnfTqRQCJ0I7prlErcoRiET2A==",
+      "runtime": true
+    },
+    {
+      "name": "@vitejs/plugin-vue",
+      "version": "6.0.11",
+      "license": "MIT",
+      "engines": {
+        "node": "^20.19.0 || >=22.12.0"
+      },
+      "tarball": "https://registry.npmjs.org/@vitejs/plugin-vue/-/plugin-vue-6.0.11.tgz",
+      "integrity": "sha512-m48lskIUJGlB6qUiYhDMI8nd2ngeidz2U4nKTjqI13cFMu5rH8JeEILPkDtK9Fk/TjBA2pkj8AlbenqDaKu+ww=="
+    },
+    {
+      "name": "vue-tsc",
+      "version": "3.3.14",
+      "license": "MIT",
+      "engines": {},
+      "tarball": "https://registry.npmjs.org/vue-tsc/-/vue-tsc-3.3.14.tgz",
+      "integrity": "sha512-URAu2H9AuMZMg9GCgnqbaHHHd8pBZRAwNV2e2yYS8VDsoTVXHiOSo663OS6DkEvauQ2yixn5TPFJ9WV9QIspkA=="
     }
   ],
   "browserManifest": "https://github.com/microsoft/playwright/blob/v1.64.1/packages/playwright-core/browsers.json",
@@ -161,5 +203,53 @@
       "https://github.com/Daninet/hash-wasm/blob/v4.12.0/src/sha256.c"
     ],
     "notes": "MIT wrapper; SHA-256 C notice retained. No engines declared. Upstream advisories page had no published advisories; not a guarantee of absence."
-  }
+  },
+  "runtimePackages": [
+    "node_modules/@babel/helper-string-parser",
+    "node_modules/@babel/helper-validator-identifier",
+    "node_modules/@babel/parser",
+    "node_modules/@babel/types",
+    "node_modules/@ctrl/tinycolor",
+    "node_modules/@element-plus/icons-vue",
+    "node_modules/@floating-ui/core",
+    "node_modules/@floating-ui/dom",
+    "node_modules/@floating-ui/utils",
+    "node_modules/@jridgewell/sourcemap-codec",
+    "node_modules/@popperjs/core",
+    "node_modules/@types/lodash",
+    "node_modules/@types/lodash-es",
+    "node_modules/@types/web-bluetooth",
+    "node_modules/@vue/compiler-core",
+    "node_modules/@vue/compiler-dom",
+    "node_modules/@vue/compiler-sfc",
+    "node_modules/@vue/compiler-ssr",
+    "node_modules/@vue/reactivity",
+    "node_modules/@vue/runtime-core",
+    "node_modules/@vue/runtime-dom",
+    "node_modules/@vue/server-renderer",
+    "node_modules/@vue/shared",
+    "node_modules/@vueuse/core",
+    "node_modules/@vueuse/metadata",
+    "node_modules/@vueuse/shared",
+    "node_modules/async-validator",
+    "node_modules/csstype",
+    "node_modules/dayjs",
+    "node_modules/element-plus",
+    "node_modules/entities",
+    "node_modules/estree-walker",
+    "node_modules/hash-wasm",
+    "node_modules/lodash",
+    "node_modules/lodash-es",
+    "node_modules/lodash-unified",
+    "node_modules/magic-string",
+    "node_modules/memoize-one",
+    "node_modules/nanoid",
+    "node_modules/normalize-wheel-es",
+    "node_modules/picocolors",
+    "node_modules/postcss",
+    "node_modules/source-map-js",
+    "node_modules/typescript",
+    "node_modules/vue",
+    "node_modules/vue-component-type-helpers"
+  ]
 }

@@ -1,3 +1,4 @@
+import type { Sort } from '../api/pagination.ts';
 import { ApiError, CONFLICT, describeFailure, RECONCILE } from '../api/errors.ts';
 import type { User } from '../auth/protocol.ts';
 import type { AdminApi } from './api.ts';
@@ -6,6 +7,9 @@ export type AdminRoute = { kind: 'users' } | { kind: 'invites' } | { kind: 'stor
 export class AdminStore {
   readonly api: AdminApi;
   route: AdminRoute = { kind: 'users' };
+  sort:Sort={by:'login',order:'asc'};
+  asOf='';
+  async setSort(sort:Sort):Promise<void>{this.sort=sort;await this.refresh();}
   users: User[] = [];
   invites: Invite[] = [];
   detail: AdminUser | null = null;
@@ -42,6 +46,7 @@ export class AdminStore {
   destroy(): void { this.#alive = false; this.#epoch++; this.#controller.abort(); this.clearSecret(false); this.#clearData(); this.previous = []; this.onChange = () => {}; }
   async go(route: AdminRoute): Promise<void> {
     if (this.writing || !this.#alive) return;
+    this.sort=route.kind==='invites'?{by:'created_at',order:'desc'}:{by:'login',order:'asc'};
     this.previous = []; this.notice = ''; await this.#read(route);
   }
   async refresh(): Promise<void> { if (!this.writing && this.#alive) { this.previous = []; this.notice = ''; await this.#read(this.route); } }
@@ -60,9 +65,10 @@ export class AdminStore {
     this.#controller.abort(); this.#controller = new AbortController(); const signal = this.#controller.signal;
     this.route = route; this.cursor = cursor; this.loading = true; this.error = false; this.#clearData(); this.onChange();
     try {
+      let asOf='';
       let users: User[] = [], invites: Invite[] = [], detail: AdminUser | null = null, quota: ManagedQuota | null = null, storage: Storage | null = null, next: string | null = null;
-      if (route.kind === 'users') { const page = await this.api.users(cursor, signal); users = page.items; next = page.next_cursor; }
-      else if (route.kind === 'invites') { const page = await this.api.invites(cursor, signal); invites = page.items; next = page.next_cursor; }
+      if (route.kind === 'users') { const page = await this.api.users(cursor, signal, this.sort); users = page.items; next = page.next_cursor; }
+      else if (route.kind === 'invites') { const page = await this.api.invites(cursor, signal, this.sort); invites = page.items; asOf=page.as_of; next = page.next_cursor; }
       else if (route.kind === 'storage') storage = await this.api.storage(signal);
       else if (route.kind === 'publicQuota') quota = await this.api.quota({ space: await this.api.publicSpace(signal), user: null }, signal);
       else {
@@ -71,7 +77,7 @@ export class AdminStore {
         if (route.kind === 'contributionQuota') quota = await this.api.quota({ space: await this.api.publicSpace(signal), user: detail.user.id }, signal);
       }
       if (!this.#alive || epoch !== this.#epoch) return;
-      this.users = users; this.invites = invites; this.detail = detail; this.quota = quota; this.storage = storage; this.next = next;
+      this.asOf=asOf;this.users = users; this.invites = invites; this.detail = detail; this.quota = quota; this.storage = storage; this.next = next;
     } catch (error) {
       if (!this.#alive || epoch !== this.#epoch) return;
       this.error = true; this.notice = describeFailure(error);

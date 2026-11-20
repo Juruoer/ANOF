@@ -1,4 +1,4 @@
-#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/BrowseMetadataStore.h>
 #define BOOST_TEST_MODULE AnofSqliteReadSnapshot
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -52,7 +52,7 @@ struct Fixture {
             BOOST_REQUIRE(tx->nodes().insertRoot({ id<NodeId>(n), id<SpaceId>(n), id<UserId>(1), now }));
             BOOST_REQUIRE(tx->quotas().insert(SpaceQuota{ id<SpaceId>(n) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
         }
-        BOOST_REQUIRE(dynamic_cast<DriveTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(2).value()));
+        BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(2).value()));
         BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(1) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
         BOOST_REQUIRE(tx->settings().insertBootstrap({ id<InstanceId>(1), id<OperationId>(1), now, UserLimit::from(10).value(), amount(100, 10), amount(100, 10), Revision{} }));
         BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(1), now, InstanceInitialized{ id<UserId>(1), id<InstanceId>(1) } }));
@@ -204,7 +204,7 @@ BOOST_AUTO_TEST_CASE(private_lookup_isolates_owners_and_includes_disabled_users)
     BOOST_REQUIRE(tx->users().insert(user(3)));
     BOOST_REQUIRE(tx->spaces().insert({ id<SpaceId>(3), SpaceKind::Private, id<UserId>(2), id<NodeId>(3) }));
     BOOST_REQUIRE(tx->nodes().insertRoot({ id<NodeId>(3), id<SpaceId>(3), id<UserId>(2), now }));
-    BOOST_REQUIRE(dynamic_cast<DriveTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
+    BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
     BOOST_REQUIRE(tx->users().setEnabled(id<UserId>(2), Revision{}, false, now));
     auto verify = [](SpaceReader& spaces) {
         auto admin = spaces.findPrivate(id<UserId>(1));
@@ -316,7 +316,7 @@ BOOST_AUTO_TEST_CASE(transaction_readers_see_own_writes_and_observers_see_only_c
         BOOST_REQUIRE(tx->users().insert(user(2)));
         BOOST_REQUIRE(tx->spaces().insert({ id<SpaceId>(3), SpaceKind::Private, id<UserId>(2), id<NodeId>(3) }));
         BOOST_REQUIRE(tx->nodes().insertRoot({ id<NodeId>(3), id<SpaceId>(3), id<UserId>(2), now }));
-        BOOST_REQUIRE(dynamic_cast<DriveTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
+        BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
         auto ownPage = tx->users().list(PageSize::from(2).value(), {});
         auto ownSpace = tx->spaces().findPrivate(id<UserId>(2));
         BOOST_REQUIRE(ownPage && ownSpace && ownSpace.value());
@@ -450,7 +450,7 @@ BOOST_AUTO_TEST_CASE(root_creation_and_quota_seed_are_atomic_and_bill_once) {
     BOOST_REQUIRE(tx->users().insert(user(2)));
     BOOST_REQUIRE(tx->spaces().insert({ id<SpaceId>(3), SpaceKind::Private, id<UserId>(2), id<NodeId>(3) }));
     BOOST_REQUIRE(tx->nodes().insertRoot({ id<NodeId>(3), id<SpaceId>(3), id<UserId>(2), now }));
-    BOOST_REQUIRE(dynamic_cast<DriveTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
+    BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
     BOOST_REQUIRE(tx->quotas().insert(SpaceQuota{ id<SpaceId>(3) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
     BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(2) }, { { amount(100, 10), amount(0, 0), amount(0, 0) }, Revision{} }));
     BOOST_REQUIRE(tx->commit());
@@ -521,12 +521,13 @@ BOOST_AUTO_TEST_CASE(hidden_ancestors_and_bad_parent_never_return_children) {
     }
     {
         auto tx = f.write();
-        auto* drive = dynamic_cast<DriveTransaction*>(tx.get());
+        auto* drive = dynamic_cast<BrowseTransaction*>(tx.get());
         BOOST_REQUIRE(drive);
         auto tree = drive->tree().activeSubtree(id<NodeId>(3), {}).value();
         auto summary = summarizeTree(tree).value();
         TrashEntry e{ id<TrashId>(1), id<SpaceId>(1), id<NodeId>(3), id<NodeId>(1), "hidden", NodeKind::Directory, id<UserId>(1), now, trashExpiry(now).value(), {}, summary.total.nodes, summary.total.bytes, id<UserId>(1) };
         BOOST_REQUIRE(drive->trash().insert(e));
+        BOOST_REQUIRE(drive->trashPaths().insert(e.id, SpacePath::parse({ "hidden" }).value()));
         BOOST_REQUIRE(drive->tree().detach(tree, { id<NodeId>(3), {} }, e));
         BOOST_REQUIRE(tx->commit());
     }

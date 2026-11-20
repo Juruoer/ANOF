@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/domain/instance/InstanceFormat.h>
 
 #include <anof/application/ports/InstancePreparation.h>
 #include <anof/domain/drive/NodeAccounting.h>
@@ -73,8 +74,8 @@ private:
 struct InitializationIdentity {
     InstanceId instanceId;
     OperationId operationId;
-    static constexpr std::int64_t schemaVersion = 5;
-    static constexpr std::int64_t formatVersion = 5;
+    static constexpr std::int64_t schemaVersion = kInstanceSchemaVersion;
+    static constexpr std::int64_t formatVersion = kInstanceFormatVersion;
 };
 struct InitReceipt {
     InitializationIdentity identity;

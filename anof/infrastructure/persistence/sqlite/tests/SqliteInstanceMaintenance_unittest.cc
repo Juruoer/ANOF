@@ -18,7 +18,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-constexpr const char* kFormat = R"({"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":5})";
+constexpr const char* kFormat = R"({"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":6})";
 
 template <typename T>
 void errorIs(const Result<T>& result, ErrorCode code) {
@@ -110,18 +110,18 @@ BOOST_AUTO_TEST_CASE(format_is_strict_and_precedes_database_open) {
     Instance instance;
     const std::string id = R"("12345678-1234-4234-8234-123456789abc")";
     const std::string prefix = "{\"instance_id\":" + id + ",\"format_version\":";
-    for (const char* value : { "0", "1", "-1", "true", "2.0", "2e0", "\"2\"", "null", "[]", "{}", "18446744073709551616" }) {
+    for (const char* value : { "0", "1", "5", "7", "-1", "true", "2.0", "2e0", "\"2\"", "null", "[]", "{}", "18446744073709551616" }) {
         instance.write("instance.json", prefix + value + "}");
         errorIs(instance.verify(), ErrorCode::IntegrityError);
     }
     for (const auto& text : {
              std::string(""), std::string("[]"), std::string("{}"),
-             prefix + "1,\"format_version\":1}", prefix + "1,\"instance_id\":" + id + "}",
-             prefix + "1,\"unknown\":0}", std::string(kFormat) + "{}", std::string("\xef\xbb\xbf") + kFormat,
-             std::string(R"({"instance_id":"00000000-0000-0000-0000-000000000000","format_version":5})"),
-             std::string(R"({"instance_id":"12345678-1234-4234-8234-123456789ABC","format_version":5})"),
-             std::string(R"({"instance_id":true,"format_version":5})"),
-             std::string(R"({"instance_id":{},"format_version":5})"),
+             prefix + "6,\"format_version\":6}", prefix + "6,\"instance_id\":" + id + "}",
+             prefix + "6,\"unknown\":0}", std::string(kFormat) + "{}", std::string("\xef\xbb\xbf") + kFormat,
+             std::string(R"({"instance_id":"00000000-0000-0000-0000-000000000000","format_version":6})"),
+             std::string(R"({"instance_id":"12345678-1234-4234-8234-123456789ABC","format_version":6})"),
+             std::string(R"({"instance_id":true,"format_version":6})"),
+             std::string(R"({"instance_id":{},"format_version":6})"),
              std::string("{\"instance_id\":\"\xff\",\"format_version\":1}"),
              std::string(R"({"instance_id":"12345678-1234-4234-8234-123456789abc"})") }) {
         instance.write("instance.json", text);
@@ -163,12 +163,12 @@ BOOST_AUTO_TEST_CASE(future_schema_is_not_migrated) {
     instance.database();
     {
         auto connection = instance.open();
-        BOOST_REQUIRE(connection->execute("UPDATE schema_info SET version=6"));
+        BOOST_REQUIRE(connection->execute("UPDATE schema_info SET version=7"));
     }
     errorIs(instance.verify(), ErrorCode::IntegrityError);
     auto raw = SqliteConnection::open(instance.path("metadata.sqlite3"));
     BOOST_REQUIRE(raw);
-    BOOST_CHECK_EQUAL(scalar(*raw.value(), "SELECT version FROM schema_info"), 6);
+    BOOST_CHECK_EQUAL(scalar(*raw.value(), "SELECT version FROM schema_info"), 7);
 }
 
 BOOST_AUTO_TEST_CASE(schema_and_foreign_key_damage_are_rejected) {

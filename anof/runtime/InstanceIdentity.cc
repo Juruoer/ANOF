@@ -13,7 +13,7 @@
 namespace anof::runtime {
 Result<MetadataWorkerResources> makeInstanceMetadataResources(const std::filesystem::path& database) {
     auto reopen = [database]() -> Result<std::unique_ptr<TransferMetadataStore>> {
-        auto store = infrastructure::sqlite::openSqliteDriveMetadataStore(database, {instancePasswordPolicy().verification, {}});
+        auto store = infrastructure::sqlite::openSqliteBrowseMetadataStore(database, {instancePasswordPolicy().verification, {}});
         if (!store) return store.error();
         return std::unique_ptr<TransferMetadataStore>(std::move(store).value());
     };
@@ -44,7 +44,7 @@ Result<PasswordWorkerResources> makeInstancePasswordResources() {
     auto hasher = infrastructure::crypto::makeSodiumPasswordHasher(instancePasswordPolicy());
     if (!hasher) return hasher.error();
     // 此值仅用于不存在账户的等成本验证，不创建账户、不生成凭证。每次启动生成新盐。
-    auto input = PasswordInput::parse("ANOF dummy verification input");
+    auto input = PasswordInput::parse("ANOF-dummy-verification-input");
     if (!input) return input.error();
     auto dummy = hasher.value()->hash(input.value());
     if (!dummy) return dummy.error();

@@ -18,11 +18,14 @@ test('private CA trust is required; Cookie bootstrap, text rendering and logout'
   await page.getByLabel('新的显示名称').fill(malicious);
   await page.getByRole('button', { name: '保存显示名称' }).click();
   await expect(page.locator('dd').filter({ hasText: malicious })).toBeVisible();
+  const savedNotice=page.locator('.el-notification').filter({hasText:'显示名称已更新。'});await expect(savedNotice).toBeVisible();
+  await expect(page.locator('.identity-feedback')).not.toContainText('显示名称已更新。');
+  await savedNotice.locator('.el-notification__closeBtn').click();await expect(savedNotice).toBeHidden();
   expect(await page.evaluate(() => !window.compromised && document.querySelectorAll('#app img').length === 0)).toBe(true);
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
   expect(await page.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);
   const logout = page.waitForResponse(response => response.url().endsWith('/api/v1/auth/session') && response.request().method() === 'DELETE');
-  await page.getByRole('button', { name: '登出', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText('已确认登出。');
   const clear = await (await logout).headerValue('set-cookie');
   expect(Boolean(clear?.includes('__Host-anof_session=;') && clear.includes('Max-Age=0'))).toBe(true);
@@ -39,16 +42,17 @@ test('invitation registration requires separate login; password revokes session'
   const password = 'member-password-fixture'; const next = 'changed-password-fixture';
   site.secrets.push(invite, password, next);
   const logout = page.waitForResponse(response => response.url().endsWith('/api/v1/auth/session') && response.request().method() === 'DELETE');
-  await page.getByRole('button', { name: '登出', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText('已确认登出。');
   const clear = await (await logout).headerValue('set-cookie');
   expect(Boolean(clear?.includes('__Host-anof_session=;') && clear.includes('Max-Age=0'))).toBe(true);
-  await page.getByRole('link', { name: '邀请注册' }).click();
+  await page.getByRole('link', { name: '创建账户' }).click();
   await expect(page.getByRole('heading', { name: '邀请注册' })).toBeVisible();
   await page.getByLabel('登录名', { exact: true }).fill('member_one');
   await page.getByLabel('显示名称', { exact: true }).fill('Member One');
   await page.getByLabel('邀请码').fill(invite);
-  await page.getByLabel('新密码', { exact: true }).fill(password);
+  await page.getByLabel('密码', { exact: true }).fill(password);
+  await page.getByLabel('确认密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '注册', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('注册成功');
   await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === '__Host-anof_session'), { timeout: 5000 }).toBe(false);
@@ -140,7 +144,7 @@ test('unknown logout stays anonymous through controlled lifecycle events until e
     await page.waitForTimeout(200);
     expect(reads).toBe(before);
   }
-  await page.getByRole('button', { name: '登出', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('未确认服务端撤销');
   await remainAnonymous(); expect(deletes).toBe(1);
   expect((await context.cookies()).some(c => c.value === old.value)).toBe(true);
@@ -148,11 +152,11 @@ test('unknown logout stays anonymous through controlled lifecycle events until e
   await expect(page.locator('.admin')).toBeVisible();
   await expect(page.getByRole('status').first()).toContainText('未确认服务端撤销');
   expect(deletes).toBe(1);
-  await page.getByRole('button', { name: '登出', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(page.getByRole('status')).toContainText('未确认服务端撤销');
   await remainAnonymous(); expect(deletes).toBe(2);
   await page.unroute('**/api/v1/auth/session');
-  await page.getByRole('button', { name: '再次发起登出', exact: true }).click();
+  await page.getByRole('button', { name: '再次发起登出', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText('已确认登出。');
   await lifecycle(page);
   await expect(page.getByRole('status')).toHaveText('已确认登出。');
@@ -193,4 +197,46 @@ test('browser rejects unmarked authentication and cross-origin fetch', async ({ 
     catch { return true; }
   }, site.origin);
   expect(blocked).toBe(true);
+});
+
+test('controlled unchanged and failed identity checks retain draft nodes and focus while gating writes',async({page,site})=>{
+ await login(page,site.origin);
+ const draft=page.getByLabel('新的显示名称',{exact:true});await draft.fill('Preserved draft');await draft.focus();
+ await draft.evaluate(node=>{window.draftNode=node;});
+ let release;let holding=true;const held=new Promise(resolve=>{release=resolve;});let reads=0,writes=0;
+ page.on('request',r=>{if(r.method()==='PATCH')writes++;});
+ await page.route('**/api/v1/users/me',async route=>{if(route.request().method()==='GET'&&holding){reads++;await held;}await route.continue();});
+ const visible=()=>page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});document.dispatchEvent(new Event('visibilitychange'));Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});document.dispatchEvent(new Event('visibilitychange'));Reflect.deleteProperty(document,'visibilityState');});
+ await visible();await expect(page.locator('.content-scroll > div')).toHaveAttribute('aria-busy','true');await visible();
+ expect(await draft.evaluate(node=>node===window.draftNode&&document.activeElement===node)).toBe(true);expect(reads).toBe(1);
+ await page.getByRole('button',{name:'保存显示名称'}).click();expect(writes).toBe(0);
+ await draft.focus();holding=false;release();await expect(page.getByRole('status')).not.toContainText('正在核对');await expect(draft).toHaveValue('Preserved draft');
+ expect(await draft.evaluate(node=>node===window.draftNode&&document.activeElement===node)).toBe(true);
+ await page.unroute('**/api/v1/users/me');
+ await page.route('**/api/v1/users/me',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:{code:'TEMPORARILY_UNAVAILABLE',message:'controlled',request_id:'10000000-0000-4000-8000-000000000001',details:{}}})}));
+ await visible();await expect(page.getByRole('button',{name:'重新核对身份',exact:true})).toBeVisible();await expect(draft).toHaveValue('Preserved draft');
+ expect(await draft.evaluate(node=>node===window.draftNode&&document.activeElement===node)).toBe(true);
+ await page.getByRole('button',{name:'保存显示名称'}).click();expect(writes).toBe(0);
+ await page.unroute('**/api/v1/users/me');await page.getByRole('button',{name:'重新核对身份',exact:true}).click();await expect(page.getByRole('button',{name:'重新核对身份',exact:true})).toBeHidden();await expect(draft).toHaveValue('Preserved draft');
+});
+
+test('anonymous form drafts survive controlled revalidation and navigation erases retained passwords',async({page,site})=>{
+ await page.goto(site.origin+'/#/login');const loginName=page.getByLabel('登录名',{exact:true});await loginName.fill('draft_login');
+ const password=page.getByLabel('密码',{exact:true});await password.fill('draft-password-in-memory');await password.focus();
+ await password.evaluate(node=>{window.secretDraft=node;});
+ const response=page.waitForResponse(r=>r.url().endsWith('/api/v1/users/me'));
+ await page.evaluate(()=>{window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}));window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));});
+ expect((await response).status()).toBe(401);await expect(page.getByRole('status')).not.toContainText('正在核对');
+ await expect(loginName).toHaveValue('draft_login');await expect(password).toHaveValue('draft-password-in-memory');expect(await password.evaluate(node=>node===window.secretDraft&&document.activeElement===node)).toBe(true);
+ await expect(page.getByRole('button',{name:'再次发起登出',exact:true})).toBeHidden();await page.getByRole('link',{name:'创建账户'}).click();
+ await expect(page.getByRole('heading',{name:'邀请注册'})).toBeVisible();expect(await page.evaluate(()=>window.secretDraft.value)).toBe('');await expect(page.getByLabel('密码',{exact:true})).toHaveValue('');
+});
+
+test('real session loss clears a partially filled security form on identity revalidation',async({page,context,site})=>{
+ await login(page,site.origin);await page.getByRole('link',{name:'修改密码',exact:true}).click();
+ const password=page.getByLabel('当前密码',{exact:true});await password.fill('discard-on-expiry');await password.evaluate(node=>{window.expiredDraft=node;});
+ await context.clearCookies();
+ await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});document.dispatchEvent(new Event('visibilitychange'));Reflect.deleteProperty(document,'visibilityState');});
+ await expect(page.getByRole('heading',{name:'登录',exact:true})).toBeVisible();expect(await page.evaluate(()=>window.expiredDraft.value)).toBe('');
+ await expect(page.getByRole('heading',{name:'修改密码',exact:true})).toHaveCount(0);
 });

@@ -21,5 +21,11 @@ enum class Operation { Register,
                        SetQuotaLimit };
 using Payload = std::variant<Done, User, CurrentUser, Login, CreatedInvite, Page<Invite>, std::vector<Space>, Page<Node>, Node, AdminUser, Page<User>, ManagedQuota>;
 ClientResult<Reply<Payload>> decodeResponse(Operation operation, const HttpResponse& response, unsigned pageLimit = 200);
-ClientResult<std::string> pageQuery(const PageRequest& page);
+enum class ListingScope { Nodes,
+                          Trash,
+                          Users,
+                          Invites,
+                          Uploads };
+bool validListingCursor(std::string_view);
+ClientResult<std::string> pageQuery(const PageRequest& page, ListingScope scope = ListingScope::Nodes);
 }  // namespace anof::client

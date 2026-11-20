@@ -36,23 +36,6 @@ Result<JsonResponse> managedQuotaResponse(const ManagedQuota& quota, RequestId i
     },
                       quota.scope);
 }
-Result<JsonResponse> usersResponse(const Page<UserProfile, UserCursor>& page, RequestId id) {
-    if (page.items.size() > 200 || (page.items.empty() && page.next)) return ErrorCode::InternalError;
-    Json items = Json::array();
-    for (const auto& user : page.items) {
-        auto json = internal::userJson(user);
-        if (!json) return json.error();
-        items.push_back(std::move(json).value());
-    }
-    Json next = nullptr;
-    if (page.next) {
-        if (page.next->position.id != page.items.back().id) return ErrorCode::InternalError;
-        auto cursor = encodeCursor(*page.next);
-        if (!cursor) return cursor.error();
-        next = std::move(cursor).value();
-    }
-    return response(id, { { "items", std::move(items) }, { "next_cursor", std::move(next) } });
-}
 ProtocolError quotaUpdateError(ErrorCode code) {
     return code == ErrorCode::QuotaExceeded ? ProtocolError::QuotaLimitExceeded : protocolError(code);
 }

@@ -1,3 +1,5 @@
+#include <anof/application/maintenance/BrowseInitialization.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
@@ -10,6 +12,17 @@
 #include <new>
 
 namespace anof::infrastructure::sqlite {
+namespace {
+Result<void> requireBrowseSchema(SqliteConnection& c) {
+    auto q = SqliteStatement::prepare(c, "SELECT version FROM schema_info WHERE singleton=1");
+    if (!q) return q.error();
+    auto row = q.value()->step();
+    if (!row || !row.value()) return ErrorCode::IntegrityError;
+    auto version = q.value()->integer(0);
+    if (!version || version.value() != BrowseInitializationContract::schemaVersion) return ErrorCode::IntegrityError;
+    return {};
+}
+}  // namespace
 Result<std::unique_ptr<MetadataTransaction>> detail::MetadataStoreImpl::beginWrite() {
     if (active_) return ErrorCode::InvalidArgument;
     try {
@@ -25,6 +38,30 @@ Result<std::unique_ptr<MetadataReadSnapshot>> detail::MetadataStoreImpl::beginRe
     if (active_) return ErrorCode::InvalidArgument;
     try {
         return makeSqliteReadSnapshot(*connection_, active_, limits_);
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
+}
+
+Result<std::unique_ptr<BrowseTransaction>> detail::MetadataStoreImpl::beginBrowseWrite() {
+    if (active_) return ErrorCode::InvalidArgument;
+    auto schema = requireBrowseSchema(*connection_);
+    if (!schema) return schema.error();
+    try {
+        auto tx = std::make_unique<SqliteMetadataTransaction>(*connection_, active_, limits_);
+        auto begun = tx->begin();
+        if (!begun) return begun.error();
+        return std::unique_ptr<BrowseTransaction>(std::move(tx));
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
+}
+Result<std::unique_ptr<BrowseReadSnapshot>> detail::MetadataStoreImpl::beginBrowseRead() {
+    if (active_) return ErrorCode::InvalidArgument;
+    auto schema = requireBrowseSchema(*connection_);
+    if (!schema) return schema.error();
+    try {
+        return makeSqliteBrowseReadSnapshot(*connection_, active_, limits_);
     } catch (const std::bad_alloc&) {
         return ErrorCode::InternalError;
     }
@@ -70,6 +107,22 @@ Result<std::unique_ptr<TransferReadSnapshot>> detail::MetadataStoreImpl::beginTr
     }
 }
 
+Result<std::unique_ptr<BrowseMetadataStore>> openSqliteBrowseMetadataStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
+    const auto limits = options.passwordHashLimits;
+    if (!detail::validPasswordLimits(limits)) return ErrorCode::InvalidArgument;
+    try {
+        auto connection = SqliteConnection::open(path, options.connection, SqliteOpenMode::Inspect);
+        if (!connection) return connection.error();
+        auto schema = verifySqliteBrowseSchema(*connection.value());
+        if (!schema) return schema.error();
+        auto valid = detail::verifyInitialized(*connection.value(), limits);
+        if (!valid) return valid.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError } : valid.error();
+        if (!connection.value()->usable() || connection.value()->inTransaction()) return ErrorCode::InternalError;
+        return std::unique_ptr<BrowseMetadataStore>(new detail::MetadataStoreImpl(std::move(connection).value(), limits));
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
+}
 Result<std::unique_ptr<DriveMetadataStore>> openSqliteDriveMetadataStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
     const auto limits = options.passwordHashLimits;
     if (!detail::validPasswordLimits(limits)) return ErrorCode::InvalidArgument;

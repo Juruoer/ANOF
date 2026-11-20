@@ -15,15 +15,16 @@ public:
         SqliteTransactionContext ctx(*db_, active_);
         auto begin = ctx.begin();
         if (!begin) return begin.error();
-        const char* sourceTables[] = { "identity_audit_events", "audit_events", "drive_audit_events", "transfer_audit_events", "maintenance_audit_events" };
+        const char* sourceTables[] = { "identity_audit_events", "audit_events", "drive_audit_events", "transfer_audit_events", "maintenance_audit_events", "browse_audit_events" };
+        constexpr int kinds = static_cast<int>(std::size(sourceTables));
         std::string candidates;
-        for (int kind = 0; kind < 5; ++kind) {
+        for (int kind = 0; kind < kinds; ++kind) {
             if (kind) candidates += " UNION ALL ";
             const std::string time = kind == 2 ? "observed_at" : "occurred_at";
             candidates += "SELECT * FROM (SELECT " + std::to_string(kind) + " kind,sequence id," + time +
                           " time FROM " + sourceTables[kind] + " WHERE " + time + "<?1 ORDER BY " + time + ",sequence LIMIT ?2)";
         }
-        auto q = detail::query(ctx, "SELECT kind,id FROM (SELECT kind,id,time,row_number() OVER(PARTITION BY kind ORDER BY time,id) ordinal FROM (" + candidates + ") WHERE time<?1) ORDER BY ordinal,((kind+5-?3)%5),time,id LIMIT ?2", { r.before.time_since_epoch().count(), r.totalLimit.value() + 1, nextKind_ });
+        auto q = detail::query(ctx, "SELECT kind,id FROM (SELECT kind,id,time,row_number() OVER(PARTITION BY kind ORDER BY time,id) ordinal FROM (" + candidates + ") WHERE time<?1) ORDER BY ordinal,((kind+" + std::to_string(kinds) + "-?3)%" + std::to_string(kinds) + "),time,id LIMIT ?2", { r.before.time_since_epoch().count(), r.totalLimit.value() + 1, nextKind_ });
         if (!q) return q.error();
         std::vector<std::pair<int, std::int64_t>> ids;
         bool more = false;
@@ -40,14 +41,13 @@ public:
             ids.emplace_back(static_cast<int>(kind.value()), id.value());
         }
         q.value().reset();
-        const char* tables[] = { "identity_audit_events", "audit_events", "drive_audit_events", "transfer_audit_events", "maintenance_audit_events" };
         for (auto [kind, id] : ids) {
-            auto del = detail::one(ctx, detail::write(ctx, "DELETE FROM " + std::string(tables[kind]) + " WHERE sequence=?1", { id }));
+            auto del = detail::one(ctx, detail::write(ctx, "DELETE FROM " + std::string(sourceTables[kind]) + " WHERE sequence=?1", { id }));
             if (!del) return del.error();
         }
         auto commit = ctx.commit();
         if (!commit) return commit.error();
-        if (!ids.empty()) nextKind_ = (ids.back().first + 1) % 5;
+        if (!ids.empty()) nextKind_ = (ids.back().first + 1) % kinds;
         return AuditRetentionResult{ NodeCount::from(static_cast<std::int64_t>(ids.size())).value(), more };
     }
     Result<AuditRetentionResult> eraseCompletedRuns(UtcTime now, AuditBatchSize limit) override {

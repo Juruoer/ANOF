@@ -1,4 +1,6 @@
 add_library(anof_domain STATIC
+        browse/Listing.cc
+        drive/SpacePath.cc
         maintenance/MaintenanceValues.cc
         identity/PublicOrigin.cc
         drive/DrivePolicy.cc

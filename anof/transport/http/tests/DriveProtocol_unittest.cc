@@ -1,3 +1,4 @@
+#include <anof/transport/http/BrowseResponse.h>
 #define BOOST_TEST_MODULE DriveProtocol
 #include <nlohmann/json.hpp>
 
@@ -7,6 +8,7 @@ using namespace anof::http;
 using namespace anof::http::testing;
 using Json = nlohmann::json;
 namespace {
+CursorFixture cursors;
 const auto rid = Identity{}.forExchange(1, 1);
 DriveCondition condition() { return NodeCondition{ driveNode, Revision::from(3).value() }; }
 }  // namespace
@@ -34,65 +36,35 @@ BOOST_AUTO_TEST_CASE(strictWriteJsonAndOptionalRestoreTarget) {
         BOOST_CHECK(std::holds_alternative<ProtocolError>(parseUpdateNode(text, driveNode, condition())));
     BOOST_CHECK(std::holds_alternative<UpdateNodeCommand>(parseUpdateNode("{\"name\":\"家庭\"}", driveNode, condition())));
     BOOST_CHECK(std::holds_alternative<ProtocolError>(parseUpdateNode(std::string(65537, ' '), driveNode, condition())));
-    auto restored = parseRestoreTrash("{}", driveTrash, condition());
-    BOOST_REQUIRE(std::holds_alternative<RestoreTrashCommand>(restored));
-    BOOST_CHECK(!std::get<RestoreTrashCommand>(restored).parent && !std::get<RestoreTrashCommand>(restored).name);
+    auto restored = parseRestoreOriginalPath("{}", driveTrash, TrashCondition{ driveTrash, Revision::from(3).value() });
+    BOOST_REQUIRE(std::holds_alternative<RestoreOriginalPathCommand>(restored));
+    BOOST_CHECK(std::get<TrashCondition>(std::get<RestoreOriginalPathCommand>(restored).expected).id == driveTrash);
     BOOST_CHECK(std::holds_alternative<ProtocolError>(parseCopyFile("{}", driveNode, condition())));
-    BOOST_CHECK(std::holds_alternative<RestoreTrashCommand>(parseRestoreTrash("{\"name\":\"new\"}", driveTrash, condition())));
-}
-BOOST_AUTO_TEST_CASE(strictQueriesPreserveLiteralTextAndCursorBindings) {
-    const auto prefix = "space_id=" + uploadSpace.toString();
-    auto parsed = parseSearchNodes(prefix + "&q=%20A%25_%5C%20");
-    BOOST_REQUIRE(std::holds_alternative<SearchNodesCommand>(parsed));
-    auto query = std::get<SearchNodesCommand>(parsed);
-    BOOST_CHECK_EQUAL(query.text.value(), " A%_\\ ");
-    BOOST_CHECK_EQUAL(query.limit.value(), 100);
-    for (auto suffix : { "", "&q=", "&q=x&q=y", "&q=x&limit=201", "&q=x&limit=01", "&q=x&unknown=y", "&q=%00", "&q=%1f", "&q=%C2%80", "&q=%FF", "&q=%xx" })
-        BOOST_CHECK(std::holds_alternative<ProtocolError>(parseSearchNodes(prefix + suffix)));
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseSearchNodes(prefix + "&q=" + std::string(129, 'a'))));
-    SearchCursor cursor{ driveUser, uploadSpace, SearchText::parse("different").value(), { "name", driveNode } };
-    auto encoded = encodeCursor(cursor);
-    BOOST_REQUIRE(encoded);
-    parsed = parseSearchNodes(prefix + "&q=x&cursor=" + encoded.value());
-    BOOST_REQUIRE(std::holds_alternative<SearchNodesCommand>(parsed));
-    BOOST_CHECK_EQUAL(std::get<SearchNodesCommand>(parsed).after->text.value(), "different");
-    for (auto invalid : { encoded.value() + "=", std::string(2049, 'a'), std::string("a"), std::string("ab") }) BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(invalid)));
-    TrashCursor trash{ driveUser, uploadSpace, driveNode, { UtcTime{}, driveTrash } };
-    auto tc = encodeCursor(trash);
-    BOOST_REQUIRE(tc);
-    auto decoded = decodeTrashCursor(tc.value());
-    BOOST_REQUIRE(std::holds_alternative<TrashCursor>(decoded));
-    BOOST_CHECK(std::get<TrashCursor>(decoded).root == driveNode);
-    auto listed = parseListTrash(prefix + "&cursor=" + tc.value());
-    BOOST_REQUIRE(std::holds_alternative<ListTrashCommand>(listed));
-    BOOST_CHECK(!std::get<ListTrashCommand>(listed).root);
-    BOOST_CHECK(std::get<ListTrashCommand>(listed).after->root == driveNode);
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseListTrash(prefix + "&q=x")));
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(tc.value())));
+    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseRestoreOriginalPath("{\"name\":\"new\"}", driveTrash, TrashCondition{ driveTrash, Revision::from(3).value() })));
 }
 BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
     auto value = driveTrashView();
     auto response = trashResponse(value, rid);
     BOOST_REQUIRE(response);
     auto json = Json::parse(response.value().body);
-    BOOST_CHECK_EQUAL(json.size(), 13);
+    BOOST_CHECK_EQUAL(json.size(), 14);
     BOOST_CHECK_EQUAL(json["node_count"], "2");
     BOOST_CHECK_EQUAL(json["logical_bytes"], "123");
     BOOST_CHECK_EQUAL(json["original_parent_id"], uploadParent.toString());
     BOOST_CHECK_EQUAL(json["etag"], trashTag);
     for (auto key : { "deleted_by", "sole_creator_id", "blob_id", "members" }) BOOST_CHECK(!json.contains(key));
-    Page<TrashView, TrashCursor> page{ { value }, TrashCursor{ driveUser, uploadSpace, driveNode, { UtcTime{}, driveTrash } } };
-    auto output = trashPageResponse(page, rid);
+    BrowseTrashPage page{ { historicalTrashView() }, listingCursor(driveUser, ListingScope::Trash, kTrashOrder, std::int64_t{ 0 }, driveTrash, uploadSpace, {}, driveNode) };
+    auto output = browseTrashResponse(page, rid, cursors);
     BOOST_REQUIRE(output);
     BOOST_CHECK_EQUAL(Json::parse(output.value().body)["items"].size(), 1);
-    page.next->position.deletedAt += std::chrono::microseconds(1);
-    BOOST_CHECK(!trashPageResponse(page, rid));
+    page.next->position.id = TrashId::parse(uploadParent.toString()).value();
+    BOOST_CHECK(!browseTrashResponse(page, rid, cursors));
     value.entry.expiresAt = UtcTime{};
     BOOST_CHECK(!trashResponse(value, rid));
-    Page<NodeDetails, SearchCursor> nodes{ { driveNodeView() }, SearchCursor{ driveUser, uploadSpace, SearchText::parse("x").value(), { "家庭", driveNode } } };
-    BOOST_CHECK(searchResponse(nodes, rid));
-    nodes.next->position.name = "other";
-    BOOST_CHECK(!searchResponse(nodes, rid));
+    BrowseNodePage nodes{ { driveNodeView() }, listingCursor(driveUser, ListingScope::Search, kNodeOrder, std::string("家庭"), driveNode, uploadSpace, {}, {}, SearchText::parse("x").value()) };
+    BOOST_CHECK(browseNodesResponse(nodes, rid, cursors));
+    nodes.next->position.key = std::string("other");
+    BOOST_CHECK(!browseNodesResponse(nodes, rid, cursors));
 }
 BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     auto upload = uploadView();
@@ -116,7 +88,13 @@ BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     auto completed = uploadCompleteResponse({ upload, UploadCompleteDisposition::Completed }, rid);
     BOOST_REQUIRE(completed);
     BOOST_CHECK_EQUAL(Json::parse(completed.value().body)["result_deleted_at"], json["result_deleted_at"]);
-    auto listed = uploadsResponse({ { upload }, {} }, rid);
+    auto historical = historyView();
+    historical.upload.state = upload.state;
+    historical.upload.resultNodeId = upload.resultNodeId;
+    historical.upload.resultDeletedAt = upload.resultDeletedAt;
+    historical.upload.terminalAt = upload.terminalAt;
+    historical.upload.actualSha256 = upload.actualSha256;
+    auto listed = browseUploadsResponse({ { historical }, {} }, rid, cursors);
     BOOST_REQUIRE(listed);
     BOOST_CHECK_EQUAL(Json::parse(listed.value().body)["items"][0]["result_deleted_at"], json["result_deleted_at"]);
     auto head = uploadHeadResponse(upload, rid);
@@ -160,48 +138,4 @@ BOOST_AUTO_TEST_CASE(newErrorsHaveStableCodesAndOperationMappingsRemainDistinct)
     }
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(protocolError(ErrorCode::StorageFull), rid).headers.statusCode()), 507);
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::StorageFull), rid).headers.statusCode()), 503);
-}
-
-BOOST_AUTO_TEST_CASE(cursorRejectsWrongSortDuplicateUnknownKeysAndNoncanonicalTail) {
-    // 用测试侧 base64url 编码构造不符合游标结构的输入，不借生产解码器伪造校验结果。
-    auto encode = [](const std::string& text) {
-        const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        unsigned bits = 0, count = 0;
-        std::string output;
-        for (unsigned char byte : text) {
-            bits = (bits << 8) | byte;
-            count += 8;
-            while (count >= 6) {
-                count -= 6;
-                output += alphabet[(bits >> count) & 63];
-            }
-        }
-        if (count) output += alphabet[(bits << (6 - count)) & 63];
-        return output;
-    };
-    Json value{ { "v", 1 }, { "kind", "search" }, { "sort", "name-id-v1" }, { "user_id", driveUser.toString() }, { "space_id", uploadSpace.toString() }, { "q", "x" }, { "after_name", "a" }, { "after_id", driveNode.toString() } };
-    BOOST_REQUIRE(std::holds_alternative<SearchCursor>(decodeSearchCursor(encode(value.dump()))));
-    auto bad = value;
-    bad["sort"] = "name-id-v2";
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(encode(bad.dump()))));
-    bad = value;
-    bad["v"] = 2;
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(encode(bad.dump()))));
-    bad = value;
-    bad["unknown"] = 1;
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(encode(bad.dump()))));
-    auto duplicate = value.dump();
-    duplicate.insert(1, "\"v\":1,");
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(encode(duplicate))));
-    bad = value;
-    bad["after_id"] = "00000000-0000-0000-0000-000000000000";
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(encode(bad.dump()))));
-    bad = value;
-    bad["q"] = std::string(129, 'a');
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(decodeSearchCursor(encode(bad.dump()))));
-    auto trash = encodeCursor(TrashCursor{ driveUser, uploadSpace, {}, { UtcTime{}, driveTrash } });
-    BOOST_REQUIRE(trash);
-    auto result = decodeTrashCursor(trash.value());
-    BOOST_REQUIRE(std::holds_alternative<TrashCursor>(result));
-    BOOST_CHECK(!std::get<TrashCursor>(result).root);
 }

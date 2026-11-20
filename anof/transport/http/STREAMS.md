@@ -97,3 +97,9 @@ prepare／feed 拒绝时可能还留有未消费输入。小型错误响应自�
 [RequestTrace](RequestTrace.cc) 使用连接／交换编号，通过注入的 RequestIdentity 生成服务端请求 ID，忽略客户端同名头，不维护全局交换表。committed 表示响应提交，finished 表示交换终态；二者都不能证明客户端接收成功。底层响应头策略失败的兜底路径也不保证关联头完整。
 
 route 字段根据登记路径形状生成静态模板，去除 query；未知路径记为 unmatched。即使鉴权或解析失败也不向 sink 传原始 target、headers、body 或秘密。模板匹配仅用于观测，不是路由授权结果。sink 必须非阻塞且限制队列大小；日志存储、审计事务和日志丢弃策略不由 transport 实现。
+
+## 浏览任务与签名器寿命
+
+排序列表、历史记录查询、隐藏和原路径恢复均经 `makeIdentityStream` 接入 `BrowseDispatcher`。选择器只解析有限参数和验证内存签名；数据库与路径解析留给 worker。参数和正文形成自有命令，输出仍使用同一 owner-loop writer 和部分写入状态。
+
+Browse 任务同样区分 HTTP 完成和外部任务退出。取消、超时或停止后的迟到结果不会再次序列化、签名或发送；签名器及 dispatcher 的借用寿命必须覆盖所有回调退休。页面过大时不发送部分成功，也不生成跨过未返回项的游标。上传变更结果包含必填 UploadPresentation，来自 runtime 的同一授权快照。HTTP 只消费该结果，不串接第二个任务；已确认写入后展示读取失败的 CommitOutcomeUnknown 原样映射为 500，不能据此推断写入回滚。

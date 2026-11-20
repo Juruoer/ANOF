@@ -95,7 +95,7 @@ ClientResult<Reply<CreatedInvite>> ApiClient::createInvite(unsigned maxUses, uns
     return call<CreatedInvite>(Operation::CreateInvite, Method::Post, "/admin/invites", std::move(body));
 }
 ClientResult<Reply<Page<Invite>>> ApiClient::listInvites(PageRequest page) {
-    auto query = pageQuery(page);
+    auto query = pageQuery(page, ListingScope::Invites);
     if (!query) return query.error();
     return call<Page<Invite>>(Operation::ListInvites, Method::Get, "/admin/invites" + query.value(), {}, page.limit);
 }
@@ -147,7 +147,7 @@ ClientResult<Reply<Done>> ApiClient::changePassword(const PasswordInput& current
     }
 }
 ClientResult<Reply<Page<User>>> ApiClient::listUsers(PageRequest page) {
-    auto query = pageQuery(page);
+    auto query = pageQuery(page, ListingScope::Users);
     if (!query) return query.error();
     return call<Page<User>>(Operation::ListUsers, Method::Get, "/admin/users" + query.value(), {}, page.limit);
 }

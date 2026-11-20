@@ -50,10 +50,23 @@ ClientResult<TransferReply> TransferClient::show(UploadId id) {
     return result;
 }
 ClientResult<TransferReply> TransferClient::list(PageRequest page, std::optional<OperationId> id) {
-    auto query = pageQuery(page);
+    if (id && (page.cursor || page.sortBy || page.sortOrder)) return failure(ErrorKind::InvalidArgument);
+    auto query = pageQuery(page, ListingScope::Uploads);
     if (!query) return query.error();
     if (id) query.value() += "&client_upload_id=" + id->toString();
-    return request(TransferOperation::List, Method::Get, "/api/v1/uploads" + query.value(), nullptr, page.limit);
+    auto result = request(TransferOperation::List, Method::Get, "/api/v1/uploads" + query.value(), nullptr, page.limit);
+    if (result && id) {
+        const auto& data = result.value().data();
+        if (!data["next_cursor"].is_null() || data["items"].size() > 1 ||
+            (!data["items"].empty() && data["items"][0]["client_upload_id"] != id->toString()))
+            return failure(ErrorKind::Protocol, "REMOTE_BINDING_MISMATCH");
+    }
+    return result;
+}
+ClientResult<TransferReply> TransferClient::hideHistory(UploadId id) {
+    auto result = request(TransferOperation::HideHistory, Method::Put, "/api/v1/uploads/" + id.toString() + "/history", { { "hidden", true } });
+    if (result && result.value().data()["id"] != id.toString()) return failure(ErrorKind::OutcomeUnknown, "REMOTE_BINDING_MISMATCH");
+    return result;
 }
 ClientResult<TransferReply> TransferClient::complete(UploadId id,
                                                      std::optional<std::pair<NodeId, std::string>> target) {
@@ -184,7 +197,7 @@ TransferResult TransferClient::workflow(std::optional<std::string> existing, boo
             }
             auto bound = [&](const Json& u, bool write = false) {
                 if (u.at("client_upload_id") != r.at("client_upload_id") || u.at("space_id") != target.at("space_id") ||
-                    u.at("parent_id") != target.at("parent_id") || u.at("name") != target.at("name") ||
+                    u.at("original_parent_id") != target.at("parent_id") || u.at("original_name") != target.at("name") ||
                     u.at("length") != r.at("length") || u.at("expected_sha256") != r.at("sha256") ||
                     (!r.at("instance_id").is_null() && u.at("instance_id") != r.at("instance_id")) ||
                     (!r.at("upload_id").is_null() && u.at("id") != r.at("upload_id")))

@@ -14,18 +14,19 @@
 | `anof_http_download_protocol_unittest`：[DownloadProtocol_unittest.cc](tests/DownloadProtocol_unittest.cc) | 条件优先级、重复头、Range/If-Range、Unicode 附件名、HEAD/304/416、合成 1 TiB 长度 |
 | `anof_http_download_handlers_unittest`：[DownloadHandlers_unittest.cc](tests/DownloadHandlers_unittest.cc) | GET/HEAD、授权前隐藏元信息、单块所有权与 consumed、迟到/取消/停止、真实 writer 背压恢复与取消 |
 | `anof_http_transfer_protocol_unittest`：[TransferProtocol_unittest.cc](tests/TransferProtocol_unittest.cc) | 上传/storage JSON、条件、游标、DTO/头与错误分类 |
-| `anof_http_upload_handlers_unittest`：[UploadHandlers_unittest.cc](tests/UploadHandlers_unittest.cc) | 九个入口、HEAD、PATCH pause/resume、单块所有权、迟到/取消/停止、错误关闭及 keep-alive |
+| `anof_http_upload_handlers_unittest`：[UploadHandlers_unittest.cc](tests/UploadHandlers_unittest.cc) | 上传与历史入口、创建/完成各 disposition 的展示数据、隐藏后重放/改投目标、未知结果、HEAD、PATCH pause/resume、单块所有权、迟到/取消/停止、错误关闭及 keep-alive |
 | `anof_http_account_writes_unittest`：[AccountWrites_unittest.cc](tests/AccountWrites_unittest.cc) | 五个写入口的条件/命令/可信来源、DTO/204、错误映射、收体/任务容量、强制与优雅停止、提交异常恢复及 keep-alive 隔离 |
 | `anof_http_account_reads_unittest`：[AccountReads_unittest.cc](tests/AccountReads_unittest.cc) | 四个账户管理读取入口、上下文/scope、用户游标、ETag、凭据/输入/方法、应用错误、容量及超时隔离 |
 | `anof_http_account_protocol_unittest`：[AccountProtocol_unittest.cc](tests/AccountProtocol_unittest.cc) | 三类 If-Match、绑定保留、账户字段/嵌套额度边界、用户分页、账户 DTO/ETag 及操作错误映射 |
 | `anof_http_identity_handlers_unittest`：[IdentityHandlers_unittest.cc](tests/IdentityHandlers_unittest.cc) | 六个身份/邀请操作的真实 loopback 请求、可信来源、匿名隔离、秘密成功响应、409/429/503、方法/输入拒绝及阶段取消 |
 | `anof_http_reads_unittest`：[ReadHandlers_unittest.cc](tests/ReadHandlers_unittest.cc) | 四条读取路由的真实 loopback 请求、凭据/参数、DTO/游标、方法/期限/容量及迟到结果隔离 |
 | `anof_http_identity_stream_unittest`：[IdentityStream_unittest.cc](tests/IdentityStream_unittest.cc) | 公共桥接的 loopback 交换、分块响应、取消/迟到、异常、秘密缓冲和任务夹具语义 |
-| `anof_http_identity_protocol_unittest`：[IdentityProtocol_unittest.cc](tests/IdentityProtocol_unittest.cc) | 身份请求与 peer 校验、游标/查询/时间边界、DTO、秘密隔离、分页大小及错误映射 |
+| `anof_http_identity_protocol_unittest`：[IdentityProtocol_unittest.cc](tests/IdentityProtocol_unittest.cc) | 身份请求与 peer 校验、时间边界、DTO、秘密隔离、分页大小及错误映射 |
 | `anof_http_protocol_unittest`：[Protocol_unittest.cc](tests/Protocol_unittest.cc) | 凭据/内容头、JSON 结构、Unicode、字节和时间边界、完整成功对象、错误映射及 muduox 序列化 |
 | `anof_http_api_unittest`：[HttpApi_unittest.cc](tests/HttpApi_unittest.cc) | 真 HTTP 健康检查、404/405、请求 ID、头部拒绝、路由限额、容量归还、keep-alive 和框架错误 |
 | `anof_http_create_directory_unittest`：[CreateDirectoryHandler_unittest.cc](tests/CreateDirectoryHandler_unittest.cc) | 真 HTTP 加可控 dispatcher，验证分片/chunked/Expect/trailer、一次提交、延后结果、201/401/503/507、取消、超时、迟到结果、停止和故障注入 |
-| `anof_http_public_headers_check` | 二十一个头文件在独立翻译单元中编译，检查 include 自足性 |
+| `anof_http_browse_protocol_unittest`：[BrowseProtocol_unittest.cc](tests/BrowseProtocol_unittest.cc) | 六类排序参数、签名游标严格解析/篡改/轮换、邀请 as_of、历史路径/隐藏、响应字节上限与缩短页 |
+| `anof_http_public_headers_check` | 二十四个头文件在独立翻译单元中编译，检查 include 自足性 |
 
 ## 执行一个组件回归
 
@@ -52,3 +53,5 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 下载测试使用最多 8 MiB 的合成内容、64 KiB 输出高水位，并暂缓回环客户端读取，检查实际 write WouldBlock、部分 acceptedBytes、保留块余量、恢复发送及等待 writable 时取消。start WouldBlock 和 finish WouldBlock 没有同等覆盖；固定长度响应不发送 chunked 终结帧。普通 JSON 和上传小响应的状态机测试也不能替代真实 writer 背压证据。
 
 协议中的 1 TiB 使用合成长度检查，不创建该大小的测试文件，也不证明大文件性能。组件 fake 和原始 HTTP 交换不能证明真实 SQLite 权限／事务、TLS 代理、浏览器 Cookie 接收或所有 worker 的退出屏障。相应流程由[集成测试](../../../tests/integration/CMakeLists.txt)、[部署测试](../../../tests/deployment/README.md)和 [Web 测试入口](../../../web/README.md)负责。
+
+签名夹具只模拟原始 payload 与标签的关联和失效，不实现生产密码学。真实 HMAC 与实例密钥寿命由 crypto/runtime 测试验证；HTTP 夹具通过不代表 SQLite、进程、TLS 或浏览器端到端验收。

@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <muduox/net/EventLoop.h>
 
@@ -7,8 +8,20 @@
 
 namespace anof::http::testing {
 // 所有操作在同一测试 loop；门控阶段模拟密码工作，但不启动线程或访问数据库。
-class IdentityDispatcherFixture final : public IdentityDispatcher {
+class IdentityDispatcherFixture final : public BrowseDispatcher, public IdentityDispatcher {
 public:
+    TaskSubmission submit(RequestContext ctx, BrowseChildrenCommand cmd, Completion<BrowseNodePage> cb) override { return accept<BrowseChildrenCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseSearchCommand cmd, Completion<BrowseNodePage> cb) override { return accept<BrowseSearchCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseTrashCommand cmd, Completion<BrowseTrashPage> cb) override { return accept<BrowseTrashCommand, BrowseTrashPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseUsersCommand cmd, Completion<BrowseUserPage> cb) override { return accept<BrowseUsersCommand, BrowseUserPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseInvitesCommand cmd, Completion<InviteListingPage> cb) override { return accept<BrowseInvitesCommand, InviteListingPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseUploadsCommand cmd, Completion<BrowseUploadPage> cb) override { return accept<BrowseUploadsCommand, BrowseUploadPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) override { return accept<GetUploadHistoryCommand, UploadHistoryView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, FindUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) override { return accept<FindUploadHistoryCommand, UploadHistoryView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetHistoricalTrashCommand cmd, Completion<HistoricalTrashView> cb) override { return accept<GetHistoricalTrashCommand, HistoricalTrashView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, HideUploadHistoryCommand cmd, Completion<UploadHistoryVisibility> cb) override { return accept<HideUploadHistoryCommand, UploadHistoryVisibility>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) override { return accept<RestoreOriginalPathCommand, NodeDetails>(ctx, std::move(cmd), std::move(cb)); }
+
     enum class Phase { Queued,
                        Password,
                        FinalTransaction,

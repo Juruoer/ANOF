@@ -2,6 +2,7 @@
 #include <anof/application/RequestContext.h>
 #include <anof/application/transfer/TransferCommands.h>
 #include <anof/domain/drive/NodeAccounting.h>
+#include <anof/domain/drive/SpacePath.h>
 #include <anof/domain/drive/TreePolicy.h>
 
 #include <variant>
@@ -13,7 +14,6 @@ struct DriveStorageView {
     NodeAccounting nodes;
 };
 // 保留标签资源种类；仅应用在鉴权后解包为仓储的同类条件。
-using DriveCondition = std::variant<NodeCondition, TrashCondition>;
 struct UpdateNodeCommand {
     NodeId id;
     DriveCondition condition;
@@ -47,6 +47,7 @@ struct GetTrashCommand {
 struct TrashView {
     InstanceId instanceId;
     TrashEntry entry;
+    SpacePath originalPath;
 };
 struct SearchCursor {
     UserId user;

@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -70,6 +71,11 @@ Result<void> SqliteTestDriveBackend::reset(const anof::testing::DriveSeed& seed)
     for (const auto& e : seed.trashEntries) {
         auto r = trash.insert(e);
         if (!r) return r.error();
+    }
+    SqliteTrashPathRepository paths(ctx);
+    for (const auto& [id, path] : seed.trashPaths) {
+        auto saved = paths.insert(id, path);
+        if (!saved) return saved.error();
     }
     const auto& s = seed.transfer.storage;
     auto r = detail::one(ctx, detail::write(ctx, "INSERT INTO storage_accounting VALUES(1,?1,?2,?3,?4)", { s.budget.value(), s.retained.value(), s.reserved.value(), s.revision.value() }));

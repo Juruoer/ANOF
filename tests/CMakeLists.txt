@@ -3,6 +3,16 @@ add_subdirectory(support)
 
 # 每个公共头文件单独编译，防止依赖其他头文件的偶然 include 顺序。
 set(public_headers
+        anof/domain/instance/InstanceFormat.h
+        anof/domain/browse/Listing.h
+        anof/domain/drive/SpacePath.h
+        anof/application/browse/BrowseCommands.h
+        anof/application/browse/BrowseService.h
+        anof/application/ports/BrowseDispatcher.h
+        anof/runtime/BrowseExecutor.h
+        anof/application/ports/BrowseMetadataStore.h
+        anof/application/ports/CursorAuthenticator.h
+        anof/application/maintenance/BrowseInitialization.h
         apps/anof/ShutdownSignals.h
         anof/client/TransferTransport.h
         anof/client/TransferProtocol.h
@@ -66,6 +76,7 @@ add_subdirectory(integration)
 
 # 领域与端口独立于具体后端；每个头文件独立编译。
 set(contract_headers
+        anof/application/transfer/UploadPresentation.h
         anof/domain/drive/Blob.h
         anof/domain/transfer/TransferValues.h
         anof/domain/transfer/Upload.h

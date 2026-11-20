@@ -23,3 +23,5 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 [局部测试目录](tests/CMakeLists.txt)覆盖连接与 WAL、约束、仓储条件更新、快照、配额与审计原子性、文件初始化以及维护故障。共享契约通过真实 SQLite 后端工厂运行；[Drive 工厂](tests/SqliteTestDriveBackend.h)与[Transfer 工厂](tests/SqliteTestTransferBackend.cc)负责构造合法种子，不在生产仓储中绕过契约。
 
 维护和传输测试保留提交未知、取消、故障 VFS 与文件证据等边界；根侧用例测试不能替代这些故障检查。构建和执行入口统一见 [BUILDING](../../../../BUILDING.md#测试)，不在这里维护通过数量或重复构建配置。
+
+展示查询、上传历史隐藏和删除时路径通过 [Browse 适配](BROWSE.md) 接入。该入口复用 Store 的单活动事务纪律，使用当前 schema 6，并要求删除时路径证据随事务写入。

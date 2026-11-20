@@ -17,7 +17,7 @@ MaintenanceReportStatus MaintenanceReport::status() const noexcept {
     return warnings.value() || errors.value() ? MaintenanceReportStatus::Findings : MaintenanceReportStatus::Healthy;
 }
 Result<void> validateMaintenancePlan(const MaintenancePlan& p) {
-    if (p.schemaVersion != 5 || p.formatVersion != 5 || p.planFormat != kMaintenancePlanFormat ||
+    if (p.schemaVersion != kInstanceSchemaVersion || p.formatVersion != kInstanceFormatVersion || p.planFormat != kMaintenancePlanFormat ||
         (p.mode != InspectionMode::Quick && p.mode != InspectionMode::Full) ||
         p.inspection.status() == MaintenanceReportStatus::Incomplete || p.actions.size() > kMaintenanceActionLimit)
         return ErrorCode::InvalidArgument;
@@ -104,7 +104,7 @@ Result<void> validateMaintenanceActionRecord(const MaintenanceActionRecord& r) {
     return {};
 }
 Result<void> validateBackupManifest(const BackupManifest& m) {
-    if (m.backupFormat != kBackupFormat || m.backend != "sqlite" || m.schemaVersion != 5 || m.formatVersion != 5 ||
+    if (m.backupFormat != kBackupFormat || m.backend != "sqlite" || m.schemaVersion != kInstanceSchemaVersion || m.formatVersion != kInstanceFormatVersion ||
         m.applicationVersion.empty() || m.applicationVersion.size() > 128 || m.database.size.value() == 0 ||
         m.configuration.size.value() == 0 || m.configuration.size.value() > 65536 ||
         m.objects.count.value() > static_cast<std::int64_t>(kBackupObjectLimit) ||

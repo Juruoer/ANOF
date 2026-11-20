@@ -64,8 +64,8 @@ BOOST_AUTO_TEST_CASE(real_init_password_billing_and_prepare_share_policy) {
     auto options = testInitOptions(tree.root);
     options.contentBudget = ByteCount::from(987654).value();
     options.instance.configuration.diskSafety = { ByteCount::from(12345).value(), SafetyPercent::from(17).value() };
-    auto result = runtime::initializeInstance(std::move(options), PasswordInput::parse("fixture password only").value());
-    BOOST_REQUIRE(result);
+    auto result = runtime::initializeInstance(std::move(options), PasswordInput::parse("fixture-password-only").value());
+    BOOST_REQUIRE_MESSAGE(bool(result), (result ? "initialized" : "init code=" + std::to_string(static_cast<int>(result.error().code)) + " stage=" + std::to_string(static_cast<int>(result.error().stage))));
     BOOST_CHECK(!std::filesystem::exists(tree.root / ".anof/initialization.pending"));
     auto locks = system::makeLinuxInstanceLockProvider();
     auto config = config::makeTomlInstanceConfigurationLoader();
@@ -132,7 +132,7 @@ BOOST_AUTO_TEST_CASE(real_init_password_billing_and_prepare_share_policy) {
     snapshot.value().reset();  // 密码计算前释放读快照。
     auto hasher = crypto::makeSodiumPasswordHasher(runtime::instancePasswordPolicy());
     BOOST_REQUIRE(hasher);
-    auto verified = hasher.value()->verify(PasswordInput::parse("fixture password only").value(), password.value()->encodedHash);
+    auto verified = hasher.value()->verify(PasswordInput::parse("fixture-password-only").value(), password.value()->encodedHash);
     BOOST_REQUIRE(verified);
     BOOST_CHECK(verified.value());
     auto repeated = initializeTestInstance(tree.root);
@@ -150,7 +150,7 @@ BOOST_AUTO_TEST_CASE(committed_bootstrap_can_finish_without_rehash_or_reseed) {
     BOOST_REQUIRE(files && database && hasher && ids && clock && requests);
     FailingPublication failing(*files.value());
     InitializeInstance init(failing, *database.value(), *hasher.value(), *ids.value(), *clock.value());
-    auto failed = init.execute(testInitOptions(tree.root), PasswordInput::parse("fixture password only").value(), requests.value()->forExchange(0, 1));
+    auto failed = init.execute(testInitOptions(tree.root), PasswordInput::parse("fixture-password-only").value(), requests.value()->forExchange(0, 1));
     BOOST_REQUIRE(!failed);
     BOOST_CHECK(failed.error().code == InitError::PublicationOutcomeUnknown);
     BOOST_CHECK(std::filesystem::exists(tree.root / ".anof/initialization.pending"));
@@ -170,7 +170,7 @@ BOOST_AUTO_TEST_CASE(invalid_options_never_create_instance_tree) {
     Tree tree;
     auto options = testInitOptions(tree.root);
     options.instance.quotas.contribution.nodes = NodeCount{};
-    auto result = runtime::initializeInstance(std::move(options), PasswordInput::parse("fixture password only").value());
+    auto result = runtime::initializeInstance(std::move(options), PasswordInput::parse("fixture-password-only").value());
     BOOST_REQUIRE(!result);
     BOOST_CHECK(result.error().code == InitError::InvalidInput);
     BOOST_CHECK(std::filesystem::is_empty(tree.root));

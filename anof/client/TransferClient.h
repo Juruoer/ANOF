@@ -21,6 +21,7 @@ public:
     ClientResult<TransferReply> list(PageRequest = {}, std::optional<OperationId> = {});
     ClientResult<TransferReply> complete(UploadId, std::optional<std::pair<NodeId, std::string>> = {});
     ClientResult<TransferReply> cancel(UploadId);
+    ClientResult<TransferReply> hideHistory(UploadId);
     ClientResult<TransferReply> storage();
     ClientResult<TransferReply> setStorage(ByteCount, std::string tag);
 

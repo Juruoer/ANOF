@@ -28,6 +28,10 @@ private:
 };
 }  // namespace detail
 
+inline constexpr std::size_t kMinPasswordBytes = 8;
+inline constexpr std::size_t kMaxPasswordBytes = 64;
+inline constexpr std::string_view kPasswordSymbols = ".:@$!%*#_-~?&^";
+
 class PasswordInput {
 public:
     static Result<PasswordInput> parse(std::string_view text);

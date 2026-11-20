@@ -157,7 +157,7 @@ target_sources(anof_sqlite_transfer_unittest PRIVATE
 )
 target_link_libraries(anof_sqlite_transfer_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
 target_compile_options(anof_sqlite_transfer_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
-set(transfer_headers SqliteTreeRepository.h SqliteTrashRepository.h SqliteNodeAccountingRepository.h SqliteDriveAuditRepository.h SqliteUploadRepository.h SqliteBlobRepository.h SqliteStorageRepository.h SqliteTransferAuditRepository.h)
+set(transfer_headers SqliteBrowseRepositories.h SqliteBrowseSchema.h SqliteListingReader.h SqliteTreeRepository.h SqliteTrashRepository.h SqliteNodeAccountingRepository.h SqliteDriveAuditRepository.h SqliteUploadRepository.h SqliteBlobRepository.h SqliteStorageRepository.h SqliteTransferAuditRepository.h)
 set(transfer_header_sources)
 foreach (header IN LISTS transfer_headers)
     set(source "${CMAKE_CURRENT_BINARY_DIR}/transfer_headers/${header}.cc")
@@ -190,3 +190,9 @@ target_sources(anof_sqlite_maintenance_unittest PRIVATE
 )
 target_link_libraries(anof_sqlite_maintenance_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
 target_compile_options(anof_sqlite_maintenance_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sqlite_browse_unittest SqliteBrowse_unittest.cc)
+set_tests_properties(anof_sqlite_browse_unittest PROPERTIES TIMEOUT 45 LABELS "integration;sqlite;browse")
+target_sources(anof_sqlite_browse_unittest PRIVATE SqliteFaultVfs.cc)
+target_link_libraries(anof_sqlite_browse_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
+target_compile_options(anof_sqlite_browse_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

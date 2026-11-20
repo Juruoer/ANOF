@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/transport/http/TransferResponse.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/support/EventLoopWait.h>
@@ -13,7 +14,7 @@ inline const auto uploadParent = NodeId::parse("20000000-0000-4000-8000-00000000
 inline const std::string uploadPath = "/api/v1/uploads/" + uploadId.toString();
 inline const std::string uploadAuth = "Authorization: Bearer test-token\r\n";
 inline UploadView uploadView() {
-    return { instanceId, uploadId, operationId, uploadSpace, { uploadParent, "file.txt" }, FileLength::from(200000).value(), UploadOffset::from(0).value(), {}, {}, UploadState::Open, {}, UtcTime{}, UtcTime{}, UtcTime{}, {}, {} };
+    return { instanceId, uploadId, operationId, uploadSpace, { uploadParent, "file.txt" }, FileLength::from(200000).value(), UploadOffset::from(0).value(), {}, {}, UploadState::Open, {}, UtcTime{}, UtcTime{}, UtcTime{}, {}, {}, UploadPresentation{ { uploadParent, "file.txt" }, {}, SpacePath::parse({ "file.txt" }).value() } };
 }
 inline StorageView storageView() {
     return { instanceId, { ByteCount::from(1000000).value(), ByteCount::from(0).value(), ByteCount::from(0).value(), Revision::from(1).value() }, {} };
@@ -55,8 +56,20 @@ struct UploadHandle : TaskHandle {
         return CancelBeforeStartResult::Cancelled;
     }
 };
-class UploadFake final : public TransferDispatcher {
+class UploadFake final : public BrowseDispatcher, public TransferDispatcher {
 public:
+    TaskSubmission submit(RequestContext ctx, BrowseChildrenCommand cmd, Completion<BrowseNodePage> cb) override { return accept<BrowseChildrenCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseSearchCommand cmd, Completion<BrowseNodePage> cb) override { return accept<BrowseSearchCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseTrashCommand cmd, Completion<BrowseTrashPage> cb) override { return accept<BrowseTrashCommand, BrowseTrashPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseUsersCommand cmd, Completion<BrowseUserPage> cb) override { return accept<BrowseUsersCommand, BrowseUserPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseInvitesCommand cmd, Completion<InviteListingPage> cb) override { return accept<BrowseInvitesCommand, InviteListingPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseUploadsCommand cmd, Completion<BrowseUploadPage> cb) override { return accept<BrowseUploadsCommand, BrowseUploadPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) override { return accept<GetUploadHistoryCommand, UploadHistoryView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, FindUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) override { return accept<FindUploadHistoryCommand, UploadHistoryView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetHistoricalTrashCommand cmd, Completion<HistoricalTrashView> cb) override { return accept<GetHistoricalTrashCommand, HistoricalTrashView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, HideUploadHistoryCommand cmd, Completion<UploadHistoryVisibility> cb) override { return accept<HideUploadHistoryCommand, UploadHistoryVisibility>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) override { return accept<RestoreOriginalPathCommand, NodeDetails>(ctx, std::move(cmd), std::move(cb)); }
+
     EventLoop& loop;
     std::vector<std::shared_ptr<UploadJob>> jobs;
     std::optional<SubmitError> rejection;
@@ -157,6 +170,11 @@ public:
     }
     void cancel() noexcept override { gate->cancelled = true; }
 };
+inline UploadHistoryView historyView() {
+    auto v = uploadView();
+    Upload u{ v.id, UserId::parse("40000000-0000-4000-8000-000000000001").value(), v.clientUploadId, { v.spaceId, v.target, v.length, v.expectedSha256 }, v.target, v.offset, v.state, UploadGeneration::from(1).value(), v.actualSha256, {}, StagingLocation::Temporary, v.resultNodeId, v.createdAt, v.lastProgressAt, v.expiresAt, v.terminalAt, v.lastError };
+    return { v.instanceId, u, { v.id, {} }, SpacePath::parse({ v.target.name }).value() };
+}
 class UploadFixture {
 public:
     EventLoop loop;
@@ -168,9 +186,11 @@ public:
     std::size_t finished = 0;
     std::vector<std::shared_ptr<PatchGate>> gates;
     UnexpectedDriveDispatcher drives;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "upload-test" };
-    explicit UploadFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, dispatcher, drives, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit UploadFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, dispatcher, drives, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

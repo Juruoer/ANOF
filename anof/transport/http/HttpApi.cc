@@ -1,17 +1,18 @@
-#include <anof/transport/http/HttpApi.h>
+#include <anof/transport/http/AccountRequest.h>
+#include <anof/transport/http/AccountResponse.h>
+#include <anof/transport/http/BrowseHandlers.h>
 #include <anof/transport/http/BrowserSecurity.h>
+#include <anof/transport/http/DownloadResponse.h>
+#include <anof/transport/http/DownloadStream.h>
 #include <anof/transport/http/DriveHandlers.h>
+#include <anof/transport/http/HttpApi.h>
+#include <anof/transport/http/IdentityResponse.h>
+#include <anof/transport/http/IdentityStream.h>
+#include <anof/transport/http/Pagination.h>
+#include <anof/transport/http/RequestCredentials.h>
 #include <anof/transport/http/TransferRequest.h>
 #include <anof/transport/http/TransferResponse.h>
 #include <anof/transport/http/UploadStream.h>
-#include <anof/transport/http/DownloadStream.h>
-#include <anof/transport/http/DownloadResponse.h>
-#include <anof/transport/http/RequestCredentials.h>
-#include <anof/transport/http/IdentityStream.h>
-#include <anof/transport/http/IdentityResponse.h>
-#include <anof/transport/http/Pagination.h>
-#include <anof/transport/http/AccountRequest.h>
-#include <anof/transport/http/AccountResponse.h>
 #include <muduox/net/EventLoop.h>
 #include <muduox/net/middleware/AdmissionLimits.h>
 #include <muduox/net/router/RouterHttpAdapter.h>
@@ -31,16 +32,15 @@ HttpRequestDecision reject(ProtocolError error, RequestId id) {
 }
 template <typename Command, typename Value, typename Formatter>
 HttpRequestDecision bodylessDecision(Parsed<Command> parsed, IdentityDispatcher& dispatcher,
-    RequestContext context, Formatter formatter, const std::function<bool()>& ready) {
+                                     RequestContext context, Formatter formatter, const std::function<bool()>& ready) {
     if (const auto* error = std::get_if<ProtocolError>(&parsed)) return reject(*error, context.requestId);
     // 选择阶段结束后只保留自有类型化命令，不借用 route params 或 query。
-    return HttpRequestDecision::streaming(makeIdentityStream<Command, Value>(dispatcher, context, RequestBody::None,
-        [command = std::get<Command>(std::move(parsed))](std::string_view) -> Parsed<Command> { return command; }, formatter, ready));
+    return HttpRequestDecision::streaming(makeIdentityStream<Command, Value>(dispatcher, context, RequestBody::None, [command = std::get<Command>(std::move(parsed))](std::string_view) -> Parsed<Command> { return command; }, formatter, ready));
 }
 }  // namespace
 
 HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity,
-                 std::function<bool()> ready, CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher, TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher, const InstanceConfiguration& configuration,
+                 std::function<bool()> ready, CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher, TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher, BrowseDispatcher& browseDispatcher, const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
                  HttpObservation observation, HttpApiOptions options)
     : identityDispatcher_(identityDispatcher), transferDispatcher_(transferDispatcher), driveDispatcher_(driveDispatcher), trace_(identity, std::move(observation)) {
     if (!ready || !stream || options.maxInFlight == 0 || options.maxInFlight > 128 ||
@@ -57,63 +57,52 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     const auto unbound = [](const HttpRequest&, const Router::RouteParams&, HttpResponse*) { throw std::logic_error("Unbound HTTP endpoint"); };
     registered(router->addRoute(HttpRequest::kGet, "/health/live", unbound, 0));
     registered(router->addRoute(HttpRequest::kGet, "/health/ready", unbound, 0));
-    registered(router->addStreamRoute(HttpRequest::kPost, "/api/v1/nodes",
-        [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP stream"); }, kMaxJsonBytes));
-    for (const auto* path : {"/api/v1/users/me", "/api/v1/spaces", "/api/v1/nodes/:node_id", "/api/v1/nodes/:node_id/children",
-                             "/api/v1/admin/users", "/api/v1/admin/users/:user_id", "/api/v1/admin/spaces/:space_id/quota",
-                             "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota"}) {
-        registered(router->addStreamRoute(HttpRequest::kGet, path,
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP read stream"); }, 0));
+    registered(router->addStreamRoute(HttpRequest::kPost, "/api/v1/nodes", [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP stream"); }, kMaxJsonBytes));
+    for (const auto* path : { "/api/v1/users/me", "/api/v1/spaces", "/api/v1/nodes/:node_id", "/api/v1/nodes/:node_id/children",
+                              "/api/v1/admin/users", "/api/v1/admin/users/:user_id", "/api/v1/admin/spaces/:space_id/quota",
+                              "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" }) {
+        registered(router->addStreamRoute(HttpRequest::kGet, path, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP read stream"); }, 0));
     }
-    for (const auto* path : {"/api/v1/auth/register", "/api/v1/auth/sessions", "/api/v1/admin/invites"}) {
-        registered(router->addStreamRoute(HttpRequest::kPost, path,
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP identity stream"); }, kMaxJsonBytes));
+    for (const auto* path : { "/api/v1/auth/register", "/api/v1/auth/sessions", "/api/v1/admin/invites" }) {
+        registered(router->addStreamRoute(HttpRequest::kPost, path, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP identity stream"); }, kMaxJsonBytes));
     }
-    registered(router->addStreamRoute(HttpRequest::kGet, "/api/v1/admin/invites",
-        [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP invites stream"); }, 0));
-    for (const auto* path : {"/api/v1/auth/session", "/api/v1/admin/invites/:invite_id"}) {
-        registered(router->addStreamRoute(HttpRequest::kDelete, path,
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP delete stream"); }, 0));
+    registered(router->addStreamRoute(HttpRequest::kGet, "/api/v1/admin/invites", [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP invites stream"); }, 0));
+    for (const auto* path : { "/api/v1/auth/session", "/api/v1/admin/invites/:invite_id" }) {
+        registered(router->addStreamRoute(HttpRequest::kDelete, path, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP delete stream"); }, 0));
     }
-    for (const auto& route : {std::pair{HttpRequest::kPatch, "/api/v1/users/me"},
-                             std::pair{HttpRequest::kPost, "/api/v1/users/me/password"},
-                             std::pair{HttpRequest::kPatch, "/api/v1/admin/users/:user_id"},
-                             std::pair{HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/quota"},
-                             std::pair{HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota"}}) {
-        registered(router->addStreamRoute(route.first, route.second,
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP account stream"); }, kMaxJsonBytes));
+    for (const auto& route : { std::pair{ HttpRequest::kPatch, "/api/v1/users/me" },
+                               std::pair{ HttpRequest::kPost, "/api/v1/users/me/password" },
+                               std::pair{ HttpRequest::kPatch, "/api/v1/admin/users/:user_id" },
+                               std::pair{ HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/quota" },
+                               std::pair{ HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" } }) {
+        registered(router->addStreamRoute(route.first, route.second, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP account stream"); }, kMaxJsonBytes));
     }
-    for (const auto& route : {std::pair{HttpRequest::kPost, "/api/v1/uploads"}, {HttpRequest::kGet, "/api/v1/uploads"},
-            {HttpRequest::kGet, "/api/v1/uploads/:upload_id"}, {HttpRequest::kHead, "/api/v1/uploads/:upload_id"},
-            {HttpRequest::kPatch, "/api/v1/uploads/:upload_id"}, {HttpRequest::kDelete, "/api/v1/uploads/:upload_id"},
-            {HttpRequest::kPost, "/api/v1/uploads/:upload_id/complete"}, {HttpRequest::kGet, "/api/v1/admin/storage"}, {HttpRequest::kPut, "/api/v1/admin/storage"}}) {
-        const std::size_t limit = route.first == HttpRequest::kPatch ? static_cast<std::size_t>(kMaxPatchBytes) :
-            (route.first == HttpRequest::kPost || route.first == HttpRequest::kPut) ? kMaxJsonBytes : 0;
-        registered(router->addStreamRoute(route.first, route.second,
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound upload stream"); }, limit));
+    for (const auto& route : { std::pair{ HttpRequest::kPost, "/api/v1/uploads" }, { HttpRequest::kGet, "/api/v1/uploads" }, { HttpRequest::kGet, "/api/v1/uploads/:upload_id" }, { HttpRequest::kHead, "/api/v1/uploads/:upload_id" }, { HttpRequest::kPatch, "/api/v1/uploads/:upload_id" }, { HttpRequest::kDelete, "/api/v1/uploads/:upload_id" }, { HttpRequest::kPut, "/api/v1/uploads/:upload_id/history" }, { HttpRequest::kPost, "/api/v1/uploads/:upload_id/complete" }, { HttpRequest::kGet, "/api/v1/admin/storage" }, { HttpRequest::kPut, "/api/v1/admin/storage" } }) {
+        const std::size_t limit = route.first == HttpRequest::kPatch ? static_cast<std::size_t>(kMaxPatchBytes) : (route.first == HttpRequest::kPost || route.first == HttpRequest::kPut) ? kMaxJsonBytes
+                                                                                                                                                                                          : 0;
+        registered(router->addStreamRoute(route.first, route.second, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound upload stream"); }, limit));
     }
-    for (const auto method : {HttpRequest::kGet, HttpRequest::kHead}) {
-        registered(router->addStreamRoute(method, "/api/v1/nodes/:node_id/content",
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound download stream"); }, 0));
+    for (const auto method : { HttpRequest::kGet, HttpRequest::kHead }) {
+        registered(router->addStreamRoute(method, "/api/v1/nodes/:node_id/content", [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound download stream"); }, 0));
     }
-    for (const auto& route : {std::pair{HttpRequest::kPatch, "/api/v1/nodes/:node_id"},
-            {HttpRequest::kPost, "/api/v1/nodes/:node_id/copy"}, {HttpRequest::kDelete, "/api/v1/nodes/:node_id"},
-            {HttpRequest::kGet, "/api/v1/search"}, {HttpRequest::kGet, "/api/v1/trash"},
-            {HttpRequest::kGet, "/api/v1/trash/:node_id"}, {HttpRequest::kPost, "/api/v1/trash/:node_id/restore"}, {HttpRequest::kDelete, "/api/v1/trash/:node_id"}}) {
-        registered(router->addStreamRoute(route.first, route.second,
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound drive stream"); },
-            route.first == HttpRequest::kPatch || route.first == HttpRequest::kPost ? kMaxJsonBytes : 0));
+    for (const auto& route : { std::pair{ HttpRequest::kPatch, "/api/v1/nodes/:node_id" },
+                               { HttpRequest::kPost, "/api/v1/nodes/:node_id/copy" },
+                               { HttpRequest::kDelete, "/api/v1/nodes/:node_id" },
+                               { HttpRequest::kGet, "/api/v1/search" },
+                               { HttpRequest::kGet, "/api/v1/trash" },
+                               { HttpRequest::kGet, "/api/v1/trash/:node_id" },
+                               { HttpRequest::kPost, "/api/v1/trash/:node_id/restore" },
+                               { HttpRequest::kDelete, "/api/v1/trash/:node_id" } }) {
+        registered(router->addStreamRoute(route.first, route.second, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound drive stream"); }, route.first == HttpRequest::kPatch || route.first == HttpRequest::kPost ? kMaxJsonBytes : 0));
     }
     RouterHttpOptions routing;
     routing.methodNotAllowed = true;
     RouterHttpAdapter adapter(router, [](const auto&, auto* response) { response->setStatusCode(HttpResponse::k404NotFound); }, routing);
-    auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, uploads = &transferDispatcher_, drive = &driveDispatcher_, security, ready = std::move(ready), stream = std::move(stream), options]
-        (const HttpRequest& request, const HttpRequestMetadata& metadata, const BrowserRequest& browser) {
+    auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, uploads = &transferDispatcher_, drive = &driveDispatcher_, &browseDispatcher, &cursorAuthenticator, security, ready = std::move(ready), stream = std::move(stream), options](const HttpRequest& request, const HttpRequestMetadata& metadata, const BrowserRequest& browser) {
         const auto id = trace.requestId(metadata.exchange);
         // onMiss 无 metadata；在本次选择中把 ID 绑定到 404，保留 Router 的 405 分支。
         bool missed = false;
-        auto decision = adapter.select(request, metadata,
-            [&](const HttpRequest& head, const HttpRequestMetadata&, RouterEndpointSelectionHandle selection, HttpRequestDecision original) {
+        auto decision = adapter.select(request, metadata, [&](const HttpRequest& head, const HttpRequestMetadata&, RouterEndpointSelectionHandle selection, HttpRequestDecision original) {
                 HttpRequestDecision selected = [&] {
                     if (selection->match.endpoint->pattern == "/health/live") {
                         return HttpRequestDecision::buffered([id](const auto&, auto* response) { *response = liveResponse(id).buffered(false); });
@@ -154,6 +143,9 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     if (const auto* error = std::get_if<ProtocolError>(&credential)) return reject(*error, id);
                     const auto credentials = std::get<RequestCredentials>(credential);
                     const RequestContext context{{credentials.digest, credentials.mode}, id};
+                    auto browseId = Router::findParam(selection->match.params, "node_id");
+                    if (!browseId) browseId = Router::findParam(selection->match.params, "upload_id");
+                    if (auto browseSelected = browseDecision(head, pattern, browseId, context, browseDispatcher, cursorAuthenticator, ready)) return std::move(*browseSelected);
                     if (auto selectedDrive = driveDecision(head, pattern, Router::findParam(selection->match.params, "node_id"), context, *drive, ready)) return std::move(*selectedDrive);
                     if (pattern == "/api/v1/nodes/:node_id/content") {
                         if (auto error = validateNoQuery(head.query())) return reject(*error, id);
@@ -179,10 +171,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                         }
                         if (pattern == "/api/v1/uploads") {
                             if (head.method() == HttpRequest::kPost) return HttpRequestDecision::streaming(makeIdentityStream<CreateUploadCommand, UploadCreated>(*uploads, context, RequestBody::Json, parseCreateUpload, uploadCreatedResponse, ready, transferError));
-                            auto command = parseListUploads(head.query());
-                            if (auto* error = std::get_if<ProtocolError>(&command)) return reject(*error, id);
-                            return HttpRequestDecision::streaming(makeIdentityStream<ListUploadsCommand, Page<UploadView, UploadCursor>>(*uploads, context, RequestBody::None,
-                                [command = std::get<ListUploadsCommand>(command)](auto) -> Parsed<ListUploadsCommand> { return command; }, uploadsResponse, ready, transferError));
+                            return reject(ProtocolError::InternalError, id);
                         }
                         if (pattern == "/api/v1/admin/storage") {
                             if (head.method() == HttpRequest::kGet) return HttpRequestDecision::streaming(makeIdentityStream<GetStorageCommand, StorageView>(*uploads, context, RequestBody::None,
@@ -270,17 +259,13 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     if (pattern == "/api/v1/auth/session") {
                         return bodylessDecision<LogoutCommand, void>(LogoutCommand{}, *dispatcher, context, noContentResponse, ready);
                     }
-                    if (pattern == "/api/v1/admin/invites") {
-                        return bodylessDecision<ListInvitesCommand, Page<InviteInfo, InviteCursor>>(parseListInvites(head.query()), *dispatcher, context, invitesResponse, ready);
-                    }
+
                     if (pattern == "/api/v1/admin/invites/:invite_id") {
                         const auto inviteId = Router::findParam(selection->match.params, "invite_id");
                         if (!inviteId) return reject(ProtocolError::InternalError, id);
                         return bodylessDecision<RevokeInviteCommand, void>(parseRevokeInvite(*inviteId), *dispatcher, context, noContentResponse, ready);
                     }
-                    if (pattern == "/api/v1/admin/users") {
-                        return bodylessDecision<ListUsersCommand, Page<UserProfile, UserCursor>>(parseListUsers(head.query()), *dispatcher, context, usersResponse, ready);
-                    }
+
                     if (pattern == "/api/v1/admin/users/:user_id") {
                         const auto userId = Router::findParam(selection->match.params, "user_id");
                         if (!userId) return reject(ProtocolError::InternalError, id);
@@ -299,9 +284,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     if (pattern == "/api/v1/nodes/:node_id") {
                         return bodylessDecision<GetNodeCommand, NodeDetails>(parseGetNode(*nodeId), *dispatcher, context, nodeResponse, ready);
                     }
-                    if (pattern == "/api/v1/nodes/:node_id/children") {
-                        return bodylessDecision<ListChildrenCommand, Page<NodeDetails, ChildrenCursor>>(parseListChildren(*nodeId, head.query()), *dispatcher, context, childrenResponse, ready);
-                    }
+
                     return reject(ProtocolError::InternalError, id);
                 }();
                 selected.attributes().merge(original.attributes());
@@ -311,8 +294,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     selected.attributes().restrictBodyTimeout(patch ? options.patchBodySeconds : options.bodySeconds)
                         .restrictResponseTimeout(content ? options.contentResponseSeconds : patch ? options.patchResponseSeconds : options.responseSeconds);
                 }
-                return selected;
-            }, [&](const auto&, const auto&, const RouterSelectionResult& selection) { missed = selection.kind == RouterDispatchKind::OnMiss; });
+                return selected; }, [&](const auto&, const auto&, const RouterSelectionResult& selection) { missed = selection.kind == RouterDispatchKind::OnMiss; });
         // 仅替换真正未命中，不覆盖 Router 的 405/Allow。
         if (missed) {
             auto missing = reject(ProtocolError::NotFound, id);
@@ -333,7 +315,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
         auto inspected = security.inspect(request, metadata);
         if (auto* error = std::get_if<ProtocolError>(&inspected)) return reject(*error, trace.requestId(metadata.exchange));
         const auto browser = std::get<BrowserRequest>(std::move(inspected));
-        auto admitted = compose([&](const auto& head, const auto& info) { return terminal(head, info, browser); }, {admission});
+        auto admitted = compose([&](const auto& head, const auto& info) { return terminal(head, info, browser); }, { admission });
         auto decision = admitted(request, metadata);
         decision.attributes().addResponseHeaderPolicy(BrowserSecurity::responsePolicy(browser.response));
         return decision;
@@ -344,10 +326,20 @@ void HttpApi::configure(HttpServer& server) {
     server.getLoop()->assertInLoopThread();
     if (configured_) throw std::logic_error("HTTP API already configured");
     server.setThreadNum(0);
-    HttpRequestLimits limits; limits.bodyBytes = static_cast<std::size_t>(kMaxPatchBytes); server.setRequestLimits(limits);
-    HttpTimeouts timeouts; timeouts.headers = 15; timeouts.idle = 60; timeouts.body = 300;
-    timeouts.response = 21600; timeouts.write = 3600; timeouts.close = 5; server.setTimeouts(timeouts);
-    HttpOutputLimits output; output.highWaterBytes = 1024 * 1024; server.setOutputLimits(output);
+    HttpRequestLimits limits;
+    limits.bodyBytes = static_cast<std::size_t>(kMaxPatchBytes);
+    server.setRequestLimits(limits);
+    HttpTimeouts timeouts;
+    timeouts.headers = 15;
+    timeouts.idle = 60;
+    timeouts.body = 300;
+    timeouts.response = 21600;
+    timeouts.write = 3600;
+    timeouts.close = 5;
+    server.setTimeouts(timeouts);
+    HttpOutputLimits output;
+    output.highWaterBytes = 1024 * 1024;
+    server.setOutputLimits(output);
     server.setExchangeObserverFactory(trace_.observerFactory());
     server.setResponseHeaderPolicy(trace_.headerPolicy());
     server.setHttpRequestSelector(selector_);

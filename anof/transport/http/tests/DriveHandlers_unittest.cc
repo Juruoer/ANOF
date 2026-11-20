@@ -24,41 +24,44 @@ void visit(DriveFixture& f, int operation, std::size_t index, F action) {
         visitJob<TrashNodeCommand, TrashView>(f, index, action);
         break;
     case 3:
-        visitJob<RestoreTrashCommand, NodeDetails>(f, index, action);
+        visitJob<RestoreOriginalPathCommand, NodeDetails>(f, index, action);
         break;
     case 4:
         visitJob<PurgeTrashCommand, void>(f, index, action);
         break;
     case 5:
-        visitJob<GetTrashCommand, TrashView>(f, index, action);
+        visitJob<GetHistoricalTrashCommand, HistoricalTrashView>(f, index, action);
         break;
     case 6:
-        visitJob<SearchNodesCommand, Page<NodeDetails, SearchCursor>>(f, index, action);
+        visitJob<BrowseSearchCommand, BrowseNodePage>(f, index, action);
         break;
     default:
-        visitJob<ListTrashCommand, Page<TrashView, TrashCursor>>(f, index, action);
+        visitJob<BrowseTrashCommand, BrowseTrashPage>(f, index, action);
         break;
     }
 }
 void success(DriveFixture& f, int operation, std::size_t index = 0) {
     visit(f, operation, index, [&](auto job) {
         using C = decltype(job->command);
-        if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyFileCommand> || std::is_same_v<C, RestoreTrashCommand>)
+        if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyFileCommand> || std::is_same_v<C, RestoreOriginalPathCommand>)
             job->result.emplace(driveNodeView());
-        else if constexpr (std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, GetTrashCommand>)
+        else if constexpr (std::is_same_v<C, TrashNodeCommand>)
             job->result.emplace(driveTrashView());
+        else if constexpr (std::is_same_v<C, GetHistoricalTrashCommand>)
+            job->result.emplace(historicalTrashView());
         else if constexpr (std::is_same_v<C, PurgeTrashCommand>)
             job->result.emplace(Result<void>{});
-        else if constexpr (std::is_same_v<C, SearchNodesCommand>)
-            job->result.emplace(Page<NodeDetails, SearchCursor>{ { driveNodeView() }, {} });
+        else if constexpr (std::is_same_v<C, BrowseSearchCommand>)
+            job->result.emplace(BrowseNodePage{ { driveNodeView() }, {} });
         else
-            job->result.emplace(Page<TrashView, TrashCursor>{ { driveTrashView() }, {} });
+            job->result.emplace(BrowseTrashPage{ { historicalTrashView() }, {} });
         f.dispatcher.queue.release(job);
     });
 }
 void submit(DriveFixture& f, Client& c, int operation, std::size_t index = 0, bool wrong = false, bool close = true) {
     c.send(driveRequest(operation, wrong, close));
-    f.until([&] { return f.dispatcher.queue.jobs.size() == index + 1; });
+    f.until([&] { c.read(); return f.dispatcher.queue.jobs.size() == index + 1 || c.eof; });
+    BOOST_REQUIRE_MESSAGE(f.dispatcher.queue.jobs.size() == index + 1, "Request must reach the authorized application condition check; response: " << c.bytes);
 }
 }  // namespace
 BOOST_AUTO_TEST_CASE(allEightOverloadsSuccessHeadersAndBodies) {
@@ -78,6 +81,7 @@ BOOST_AUTO_TEST_CASE(allEightOverloadsSuccessHeadersAndBodies) {
             BOOST_CHECK(c.bytes.find("content-type:") == std::string::npos);
         } else {
             auto json = Json::parse(body(c.bytes));
+            if (operation == 2 || operation == 5) BOOST_CHECK(json["original_path_segments"] == Json::array({ "ancestor", "家庭" }));
             if (operation >= 6) {
                 BOOST_CHECK_EQUAL(json["items"].size(), 1);
                 BOOST_CHECK(c.bytes.find("\r\netag:") == std::string::npos);
@@ -87,9 +91,9 @@ BOOST_AUTO_TEST_CASE(allEightOverloadsSuccessHeadersAndBodies) {
         if (operation == 1 || operation == 3) BOOST_CHECK(c.bytes.find("location: " + nodePath) != std::string::npos);
         if (operation == 2) BOOST_CHECK(c.bytes.find("location: " + trashPath) != std::string::npos);
     }
-    BOOST_CHECK_EQUAL((f.job<SearchNodesCommand, Page<NodeDetails, SearchCursor>>(6)->command.text.value()), "%_\\ ");
-    BOOST_CHECK((f.job<ListTrashCommand, Page<TrashView, TrashCursor>>(7)->command.root == driveNode));
-    BOOST_CHECK((!f.job<RestoreTrashCommand, NodeDetails>(3)->command.parent));
+    BOOST_CHECK_EQUAL((f.job<BrowseSearchCommand, BrowseNodePage>(6)->command.text.value()), "%_\\ ");
+    BOOST_CHECK((f.job<BrowseTrashCommand, BrowseTrashPage>(7)->command.root == driveNode));
+    BOOST_CHECK((std::get<TrashCondition>(f.job<RestoreOriginalPathCommand, NodeDetails>(3)->command.expected).id == driveTrash));
 }
 BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
     for (int operation = 0; operation < 5; ++operation)
@@ -99,9 +103,15 @@ BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
             submit(f, c, operation, 0, true);
             visit(f, operation, 0, [&](auto job) {
                 using C = decltype(job->command);
-                if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyFileCommand> || std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, RestoreTrashCommand> || std::is_same_v<C, PurgeTrashCommand>) {
+                if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyFileCommand> || std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, PurgeTrashCommand>) {
                     BOOST_CHECK(std::holds_alternative<NodeCondition>(job->command.condition) == (operation >= 3));
                     std::visit([](auto value) {BOOST_CHECK_EQUAL(value.id.toString(),driveNode.toString());BOOST_CHECK_EQUAL(value.revision.value(),3); }, job->command.condition);
+                }
+                if constexpr (std::is_same_v<C, RestoreOriginalPathCommand>) {
+                    BOOST_REQUIRE(std::holds_alternative<NodeCondition>(job->command.expected));
+                    const auto& condition = std::get<NodeCondition>(job->command.expected);
+                    BOOST_CHECK(condition.id == driveNode);
+                    BOOST_CHECK_EQUAL(condition.revision.value(), 3);
                 }
                 job->result.emplace(error);
                 f.dispatcher.queue.release(job);
@@ -141,24 +151,27 @@ BOOST_AUTO_TEST_CASE(strictInputAndSecurityRejectWithoutDispatcher) {
     status(f.exchange(uploadRequest("GET", trashPath + "?x=1")), 400);
     status(f.exchange(uploadRequest("GET", "/api/v1/search?space_id=" + uploadSpace.toString() + "&q=x&q=y")), 400);
     status(f.exchange(uploadRequest("HEAD", trashPath)), 405);
+    for (const auto& tag : { nodeTag, trashTag }) {
+        for (const auto& body : { std::string("{\"name\":\"alternate\"}"), std::string("{\"parent_id\":\"") + uploadParent.toString() + "\"}" })
+            status(f.exchange(uploadRequest("POST", trashPath + "/restore", body, "Content-Type: application/json\r\nIf-Match: " + tag + "\r\n")), 400);
+    }
     BOOST_CHECK(f.dispatcher.queue.jobs.empty());
 }
 BOOST_AUTO_TEST_CASE(newErrorsUnknownCommitAndMetadataStorageFull) {
-    const std::pair<ErrorCode, int> errors[] = { { ErrorCode::CrossSpaceMove, 409 }, { ErrorCode::DirectoryCycle, 409 }, { ErrorCode::TreeLimitExceeded, 409 }, { ErrorCode::NodeLimitReached, 409 }, { ErrorCode::RestoreTargetUnavailable, 409 }, { ErrorCode::QueryLimitExceeded, 503 }, { ErrorCode::StorageFull, 507 }, { ErrorCode::CommitOutcomeUnknown, 500 }, { ErrorCode::Retryable, 503 } };
+    const std::pair<ErrorCode, int> errors[] = { { ErrorCode::ParentNotDirectory, 409 }, { ErrorCode::NameConflict, 409 }, { ErrorCode::DepthLimitExceeded, 409 }, { ErrorCode::QuotaExceeded, 403 }, { ErrorCode::CrossSpaceMove, 409 }, { ErrorCode::DirectoryCycle, 409 }, { ErrorCode::TreeLimitExceeded, 409 }, { ErrorCode::NodeLimitReached, 409 }, { ErrorCode::RestoreTargetUnavailable, 409 }, { ErrorCode::QueryLimitExceeded, 503 }, { ErrorCode::StorageFull, 507 }, { ErrorCode::CommitOutcomeUnknown, 500 }, { ErrorCode::Retryable, 503 } };
     DriveFixture f;
-    for (auto [error, code] : errors) {
-        auto index = f.dispatcher.queue.jobs.size();
-        Client c(f.server.listenAddress());
-        submit(f, c, 0, index);
-        auto job = f.job<UpdateNodeCommand, NodeDetails>(index);
-        job->result.emplace(error);
-        f.dispatcher.queue.release(job);
-        f.until([&] {c.read();return c.eof; });
-        status(c.bytes, code);
-        auto json = Json::parse(body(c.bytes));
-        BOOST_CHECK(json["error"]["details"].empty());
-        if (error == ErrorCode::CommitOutcomeUnknown) BOOST_CHECK_EQUAL(json["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
-    }
+    for (int operation : { 0, 3 })
+        for (auto [error, code] : errors) {
+            auto index = f.dispatcher.queue.jobs.size();
+            Client c(f.server.listenAddress());
+            submit(f, c, operation, index);
+            visit(f, operation, index, [&](auto job) { job->result.emplace(error); f.dispatcher.queue.release(job); });
+            f.until([&] {c.read();return c.eof; });
+            status(c.bytes, code);
+            auto json = Json::parse(body(c.bytes));
+            BOOST_CHECK(json["error"]["details"].empty());
+            if (error == ErrorCode::CommitOutcomeUnknown) BOOST_CHECK_EQUAL(json["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
+        }
 }
 BOOST_AUTO_TEST_CASE(allOverloadsQueueFullAndStoppingRejectWithoutCallback) {
     DriveFixture f;

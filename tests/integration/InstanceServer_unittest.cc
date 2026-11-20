@@ -146,6 +146,27 @@ struct Socket {
     ~Socket() { ::close(fd); }
 };
 
+BOOST_AUTO_TEST_CASE(cursor_key_belongs_to_one_server_lifetime) {
+    Fixture fixture;
+    fixture.initialize();
+    fixture.production();
+    auto tag = fixture.server->cursorAuthenticator().sign("bounded-cursor-payload");
+    BOOST_REQUIRE(tag);
+    fixture.start();
+    BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.server->ready(); }));
+    fixture.server->requestStop();
+    BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.server->state() == RuntimeState::Stopped; }));
+    auto verified = fixture.server->cursorAuthenticator().verify("bounded-cursor-payload", tag.value());
+    BOOST_REQUIRE(verified);
+    BOOST_CHECK(verified.value());
+    fixture.server.reset();
+    fixture.production();
+    auto restarted = fixture.server->cursorAuthenticator().verify("bounded-cursor-payload", tag.value());
+    BOOST_REQUIRE(restarted);
+    BOOST_CHECK(!restarted.value());
+    fixture.server.reset();
+}
+
 BOOST_AUTO_TEST_CASE(listener_errors_have_stable_application_categories) {
     using internal::listenerFailure;
     BOOST_CHECK(listenerFailure({}) == ErrorCode::InternalError);

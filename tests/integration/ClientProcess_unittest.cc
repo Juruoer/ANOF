@@ -7,7 +7,7 @@
 #include <tests/integration/ClientProcess.h>
 using namespace anof::testing::cli;
 namespace {
-constexpr const char* password = "fixture secret password";
+constexpr const char* password = "fixture-secret-password";
 void add(const Temp& temp, const std::string& name, unsigned port) { run(temp, "", { "profile", "add", name, "--server", "http://127.0.0.1:" + std::to_string(port), "--development-http" }); }
 void initialize(const std::filesystem::path& root) {
     Process p({ "init", "--root", root.string(), "--admin-login", "admin", "--admin-display-name", "Administrator", "--development-http",
@@ -188,7 +188,7 @@ BOOST_AUTO_TEST_CASE(help_arguments_terminal_errors_and_lock_before_prompt) {
     Process mismatch(command(temp, "alice", { "register", "--login", "alice", "--display-name", "Alice" }), true);
     mismatch.input("Invitation token: ", "anof_invite_" + std::string(43, 'A'));
     mismatch.input("New password: ", password);
-    mismatch.input("Confirm password: ", "different password");
+    mismatch.input("Confirm password: ", "different-password");
     mismatch.failure(2);
     Process misplaced({ "--config-dir", (temp.path / "config").string(), "--json", "me", "--profile", "alice" });
     misplaced.failure(2);
@@ -416,7 +416,7 @@ BOOST_AUTO_TEST_CASE(account_cli_real_rename_users_quotas_disable_password_and_r
     login(temp, "alice-other", "alice", password);
     const auto current = run(temp, "alice", { "me" })["meta"]["etag"].get<std::string>();
     const auto otherBefore = jsonFile(temp.path / "config/profiles/alice-other.json");
-    constexpr const char* next = "a different fixture password";
+    constexpr const char* next = "a-different-fixture-password";
     Process change(command(temp, "alice", { "account", "password", "--if-match", current }), true);
     change.input("Current password: ", password);
     change.input("New password: ", next);
@@ -498,7 +498,7 @@ BOOST_AUTO_TEST_CASE(account_cli_validates_before_prompt_and_password_confirmati
     Process mismatch(command(temp, "alice", { "account", "password", "--if-match", tag }), true);
     mismatch.input("Current password: ", password);
     mismatch.input("New password: ", password);
-    mismatch.input("Confirm password: ", "different password");
+    mismatch.input("Confirm password: ", "different-password");
     mismatch.failure(2);
     BOOST_CHECK(!jsonFile(temp.path / "config/profiles/alice.json")["credential"].is_null());
     Process pending(command(temp, "alice", { "account", "password", "--if-match", tag }), true);

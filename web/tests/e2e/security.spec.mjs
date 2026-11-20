@@ -73,7 +73,7 @@ test('revoked Cookie cannot be reused; browser-expired Cookie clears protected v
   await login(page, site.origin);
   const old = (await context.cookies()).find(c => c.name === '__Host-anof_session');
   expect(Boolean(old)).toBe(true); site.secrets.push(old.value);
-  await page.getByRole('button', { name: '登出', exact: true }).click();
+  await page.getByRole('button', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
   await expect(page.getByRole('status')).toHaveText('已确认登出。');
   // 测试驱动重新放入旧 Cookie；产品 JavaScript 无法读取或写入 HttpOnly Cookie。
   await context.addCookies([old]);

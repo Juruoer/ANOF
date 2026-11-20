@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteFunctions.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
@@ -15,6 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
+static_assert(kSqliteSchemaVersion == 6);
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}
@@ -115,6 +117,8 @@ Result<void> verifySqliteSchema(SqliteConnection& connection) {
     RollbackGuard guard(connection);
     auto verified = verifyInside(connection);
     if (!verified) return verified.error();
+    auto evidence = verifySqliteBrowseEvidence(connection);
+    if (!evidence) return evidence.error();
     return connection.rollback();
 }
 
@@ -126,25 +130,27 @@ Result<std::unique_ptr<SqliteConnection>> openSqliteDatabase(const std::filesyst
     return std::move(connection).value();
 }
 
-Result<void> createSqliteSchema(SqliteConnection& connection) {
+static Result<void> createSchema(SqliteConnection& connection, const char* ddl, std::int64_t version) {
     auto begun = connection.beginWrite();
     if (!begun) return begun.error();
     RollbackGuard guard(connection);
     auto objects = scalar(connection, "SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'");
     if (!objects) return objects.error();
     if (objects.value() != 0) {
-        auto verified = verifyInside(connection);
+        auto verified = verifyInside(connection, ddl, version);
         if (!verified) return verified.error();
+        auto evidence = verifySqliteBrowseEvidence(connection);
+        if (!evidence) return evidence.error();
         return connection.rollback();
     }
-    auto created = connection.execute(kSchemaSql);
+    auto created = connection.execute(ddl);
     if (!created) return created.error();
     {
         auto record = SqliteStatement::prepare(connection, "INSERT INTO schema_info VALUES(1,?1,?2,?3)");
         if (!record) return record.error();
-        auto bound = record.value()->bindInt64(1, kSqliteSchemaVersion);
+        auto bound = record.value()->bindInt64(1, version);
         if (!bound) return bound.error();
-        bound = record.value()->bindText(2, kSchemaSql);
+        bound = record.value()->bindText(2, ddl);
         if (!bound) return bound.error();
         const auto now = std::chrono::floor<std::chrono::microseconds>(std::chrono::system_clock::now());
         bound = record.value()->bindInt64(3, now.time_since_epoch().count());
@@ -153,10 +159,26 @@ Result<void> createSqliteSchema(SqliteConnection& connection) {
         if (!row) return row.error();
         if (row.value()) return ErrorCode::IntegrityError;
     }
-    auto verified = verifyInside(connection);
+    auto verified = verifyInside(connection, ddl, version);
     if (!verified) return verified.error();
     return connection.commit();
 }
+
+Result<void> createSqliteSchema(SqliteConnection& c) { return createSchema(c, kSchemaSql, kSqliteSchemaVersion); }
+Result<void> createSqliteBrowseSchema(SqliteConnection& c) { return createSqliteSchema(c); }
+Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
+    auto invalid = scalar(c,
+                          "SELECT EXISTS(SELECT 1 FROM upload_history_visibility v LEFT JOIN uploads u ON u.id=v.upload_id "
+                          "WHERE u.id IS NULL OR u.state NOT IN (5,6,7,8) OR u.terminal_at IS NULL OR typeof(v.hidden_at)<>'integer' OR v.hidden_at<u.terminal_at) "
+                          "OR EXISTS(SELECT 1 FROM trash_entries t LEFT JOIN trash_paths p ON p.trash_id=t.id WHERE p.trash_id IS NULL) "
+                          "OR EXISTS(SELECT 1 FROM trash_paths p LEFT JOIN trash_entries t ON t.id=p.trash_id WHERE t.id IS NULL "
+                          "OR CASE WHEN NOT json_valid(p.segments) THEN 1 ELSE json_type(p.segments)<>'array' OR json_array_length(p.segments) NOT BETWEEN 1 AND 128 "
+                          "OR json_extract(p.segments,'$[#-1]') IS NOT t.original_name "
+                          "OR EXISTS(SELECT 1 FROM json_each(p.segments) WHERE type<>'text' OR NOT anof_node_name(value)) END)");
+    if (!invalid) return invalid.error();
+    return invalid.value() ? Result<void>(ErrorCode::IntegrityError) : Result<void>{};
+}
+Result<void> verifySqliteBrowseSchema(SqliteConnection& c) { return verifySqliteSchema(c); }
 
 Result<void> createSqliteDatabase(const std::filesystem::path& path, SqliteOptions options) {
     const auto name = path.string();

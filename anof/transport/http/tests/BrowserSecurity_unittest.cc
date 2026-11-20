@@ -24,15 +24,15 @@ using RegisterJob = Fake::TypedJob<RegisterCommand, UserProfile, RequestId>;
 using LoginJob = Fake::TypedJob<LoginCommand, LoginResult, RequestId>;
 using LogoutJob = Fake::TypedJob<LogoutCommand, void>;
 using CreateJob = Fake::TypedJob<CreateInviteCommand, CreatedInvite>;
-using ListJob = Fake::TypedJob<ListInvitesCommand, Page<InviteInfo, InviteCursor>>;
+using ListJob = Fake::TypedJob<BrowseInvitesCommand, InviteListingPage>;
 using RevokeJob = Fake::TypedJob<RevokeInviteCommand, void>;
 const auto uid = UserId::parse("40000000-0000-4000-8000-000000000001").value();
 const auto iid = InviteId::parse("50000000-0000-4000-8000-000000000001").value();
 const std::string token(43, 'A');
 const std::string inviteToken = "anof_invite_" + token;
 const std::string auth = "Authorization: Bearer test-token\r\n";
-const std::string registration = Json{ { "login", "Alice" }, { "display_name", "家庭" }, { "password", "  password  " }, { "invite_token", inviteToken } }.dump();
-const std::string login = R"({"login":"Alice","password":"  password  ","credential_mode":"bearer"})";
+const std::string registration = Json{ { "login", "Alice" }, { "display_name", "家庭" }, { "password", "..password.." }, { "invite_token", inviteToken } }.dump();
+const std::string login = R"({"login":"Alice","password":"..password..","credential_mode":"bearer"})";
 const std::string registerPath = "/api/v1/auth/register";
 const std::string loginPath = "/api/v1/auth/sessions";
 const std::string logoutPath = "/api/v1/auth/session";
@@ -70,7 +70,7 @@ public:
 const std::string cookie = "Cookie: __Host-anof_session=" + token + "\r\n";
 const std::string userCondition = "If-Match: \"user-" + uid.toString() + "-1\"\r\n";
 const std::string same = "Origin: https://drive.example\r\nX-ANOF-Request: 1\r\n";
-const std::string cookieLogin = R"({"login":"Alice","password":"  password  ","credential_mode":"cookie"})";
+const std::string cookieLogin = R"({"login":"Alice","password":"..password..","credential_mode":"cookie"})";
 void cleared(const std::string& wire, bool expected = true) {
     BOOST_CHECK_EQUAL(wire.find("set-cookie:") != std::string::npos, expected);
     if (expected) BOOST_CHECK(wire.find(std::string("set-cookie: ") + std::string(kClearSessionCookie) + "\r\n") != std::string::npos);
@@ -85,12 +85,14 @@ public:
     std::vector<HttpTraceRecord> finished;
     UploadFake uploadDispatcher{ loop };
     UnexpectedDriveDispatcher driveDispatcher;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "http-identity-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -437,7 +439,7 @@ BOOST_AUTO_TEST_CASE(disabledCookiesAndCanonicalIpv6Sources) {
     }
 }
 
-BOOST_AUTO_TEST_CASE(all41OperationsShareOriginProtectionBeforeDispatch) {
+BOOST_AUTO_TEST_CASE(all42OperationsShareOriginProtectionBeforeDispatch) {
     Fixture f;
     const std::pair<const char*, const char*> routes[] = {
         { "POST", "/api/v1/nodes" },
@@ -469,6 +471,7 @@ BOOST_AUTO_TEST_CASE(all41OperationsShareOriginProtectionBeforeDispatch) {
         { "PATCH", "/api/v1/uploads/40000000-0000-4000-8000-000000000001" },
         { "DELETE", "/api/v1/uploads/40000000-0000-4000-8000-000000000001" },
         { "POST", "/api/v1/uploads/40000000-0000-4000-8000-000000000001/complete" },
+        { "PUT", "/api/v1/uploads/40000000-0000-4000-8000-000000000001/history" },
         { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/content" },
         { "HEAD", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/content" },
         { "GET", "/api/v1/admin/storage" },

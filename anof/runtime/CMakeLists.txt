@@ -4,6 +4,7 @@ add_library(anof_runtime STATIC
         AuthenticationLimiter.cc
         IdentityExecutor.cc
         DriveExecutor.cc
+        BrowseExecutor.cc
         BlobAccessRegistry.cc
         MaintenanceExecutor.cc
         CompletionPump.cc

@@ -215,11 +215,11 @@ BOOST_AUTO_TEST_CASE(finish_rejects_changed_identity_configuration_and_versions_
     f.write("config.toml", "development_http = true\n");
     failure(f.verify(), InitError::InvalidInput, InitStage::Verify);
     f.write("config.toml", config);
-    for (int version : { 1, 2, 3, 4, 6 }) {
+    for (int version : { 1, 2, 3, 4, 5, 7 }) {
         BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=" + std::to_string(version)));
         failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     }
-    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=5"));
+    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=6"));
     BOOST_REQUIRE(f.verify());
 }
 BOOST_AUTO_TEST_CASE(missing_rows_wrong_audit_and_unbilled_roots_are_not_repaired) {
@@ -337,7 +337,7 @@ BOOST_AUTO_TEST_CASE(explicit_budget_current_format_and_typed_production_store) 
         Fixture f;
         f.contentBudget = ByteCount::from(budget).value();
         BOOST_REQUIRE(f.create());
-        BOOST_CHECK_EQUAL(f.scalar("SELECT version FROM schema_info"), 5);
+        BOOST_CHECK_EQUAL(f.scalar("SELECT version FROM schema_info"), 6);
         BOOST_CHECK_EQUAL(f.scalar("SELECT content_budget_bytes FROM storage_accounting"), budget);
         BOOST_CHECK_EQUAL(f.scalar("SELECT retained_bytes+reserved_bytes FROM storage_accounting"), 0);
         BOOST_CHECK_EQUAL(f.scalar("SELECT revision FROM storage_accounting"), 1);
@@ -351,7 +351,7 @@ BOOST_AUTO_TEST_CASE(explicit_budget_current_format_and_typed_production_store) 
             BOOST_CHECK_EQUAL(status.st_dev, base.st_dev);
         }
         f.finish();
-        BOOST_CHECK(f.read("instance.json").find("\"format_version\":5") != std::string::npos);
+        BOOST_CHECK(f.read("instance.json").find("\"format_version\":6") != std::string::npos);
         auto store = openSqliteDriveMetadataStore(f.path("metadata.sqlite3"), { bootstrapBudget, { 0 } });
         BOOST_REQUIRE(store);
         auto snapshot = store.value()->beginTransferRead();
@@ -370,7 +370,7 @@ BOOST_AUTO_TEST_CASE(old_versions_and_missing_prerequisites_never_reset_instance
     BOOST_REQUIRE(f.create());
     auto pending = f.read("initialization.pending");
     auto old = pending;
-    old.replace(old.find("\"target_schema\":5"), 17, "\"target_schema\":2");
+    old.replace(old.find("\"target_schema\":6"), 17, "\"target_schema\":2");
     f.write("initialization.pending", old);
     failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM users"), 1);
@@ -380,7 +380,7 @@ BOOST_AUTO_TEST_CASE(old_versions_and_missing_prerequisites_never_reset_instance
     failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     BOOST_CHECK(!openSqliteTransferMetadataStore(f.path("metadata.sqlite3"), { bootstrapBudget, {} }));
     BOOST_CHECK_EQUAL(f.scalar("SELECT version FROM schema_info"), 2);
-    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=5"));
+    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=6"));
     std::filesystem::rename(f.path("uploads"), f.path("evidence"));
     BOOST_CHECK(!f.verify());
     BOOST_CHECK(!f.lease->publishFormat());

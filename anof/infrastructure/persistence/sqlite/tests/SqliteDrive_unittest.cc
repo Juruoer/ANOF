@@ -1,3 +1,4 @@
+#include <anof/application/ports/BrowseMetadataStore.h>
 #define BOOST_TEST_MODULE SqliteDrive
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -82,6 +83,11 @@ void trash(Fixture& f, unsigned node, unsigned tid) {
     BOOST_REQUIRE(tree);
     auto e = entry(tree.value(), tid, time(50));
     BOOST_REQUIRE(tx->trash().insert(e));
+    auto* browse = dynamic_cast<BrowseTransaction*>(tx.get());
+    BOOST_REQUIRE(browse);
+    // 本夹具的入站根均为该空间根的直接孩子。
+    BOOST_REQUIRE(e.originalParentId == id<NodeId>(1));
+    BOOST_REQUIRE(browse->trashPaths().insert(e.id, SpacePath::parse({ e.originalName }).value()));
     BOOST_REQUIRE(tx->tree().detach(tree.value(), { id<NodeId>(node), {} }, e));
     BOOST_REQUIRE(tx->commit());
 }
@@ -533,5 +539,44 @@ BOOST_AUTO_TEST_CASE(all_drive_audit_variants_round_trip_without_live_node_forei
     for (std::size_t i = 0; i < actions.size(); ++i) {
         BOOST_CHECK_EQUAL(events.value()[i].action.index(), i);
         BOOST_CHECK(events.value()[i].observedAt == time(50));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(drive_seed_requires_explicit_complete_immutable_paths) {
+    auto s = seed();
+    directory(s, 2, 1, "deleted");
+    auto& n = s.transfer.metadata.nodes.back();
+    n.metadata.parentId.reset();
+    n.trashed = true;
+    s.memberships.emplace_back(id<NodeId>(2), id<TrashId>(1));
+    s.trashEntries.push_back({ id<TrashId>(1), id<SpaceId>(1), id<NodeId>(2), id<NodeId>(99), "deleted", NodeKind::Directory, id<UserId>(1), time(100), trashExpiry(time(100)).value(), {}, count(1), {}, id<UserId>(1) });
+    // 原祖先已不存在；装载只信任种子明确提供的删除时路径。
+    s.trashPaths.emplace_back(id<TrashId>(1), SpacePath::parse({ "vanished", "deleted" }).value());
+    anof::infrastructure::sqlite::testing::SqliteTestDriveBackend backend;
+    BOOST_REQUIRE(backend.reset(s));
+    {
+        auto store = backend.connect();
+        BOOST_REQUIRE(store);
+        auto snapshot = store.value()->beginDriveRead();
+        BOOST_REQUIRE(snapshot);
+        auto* browse = dynamic_cast<BrowseReadSnapshot*>(snapshot.value().get());
+        BOOST_REQUIRE(browse);
+        auto path = browse->trashPaths().originalPath(id<TrashId>(1));
+        BOOST_REQUIRE(path);
+        BOOST_CHECK(path.value().segments() == s.trashPaths.front().second.segments());
+    }
+    for (int damage = 0; damage < 4; ++damage) {
+        auto invalid = s;
+        if (damage == 0) invalid.trashPaths.clear();
+        if (damage == 1) invalid.trashPaths.front().second = SpacePath::parse({}).value();
+        if (damage == 2) invalid.trashPaths.front().second = SpacePath::parse({ "wrong-final-name" }).value();
+        if (damage == 3) invalid.trashPaths.push_back(invalid.trashPaths.front());
+        BOOST_CHECK(!backend.reset(invalid));
+        auto raw = openSqliteDatabase(backend.databasePath());
+        BOOST_REQUIRE(raw);
+        auto q = SqliteStatement::prepare(*raw.value(), "SELECT (SELECT count(*) FROM trash_entries)+(SELECT count(*) FROM trash_paths)");
+        BOOST_REQUIRE(q);
+        BOOST_REQUIRE(q.value()->step().value());
+        BOOST_CHECK_EQUAL(q.value()->integer(0).value(), 0);
     }
 }

@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/transport/http/DriveRequest.h>
 #include <anof/transport/http/DriveResponse.h>
 #include <anof/transport/http/Pagination.h>
@@ -17,10 +18,26 @@ inline NodeDetails driveNodeView() {
     return { { driveNode, uploadSpace, uploadParent, "家庭", driveUser, Revision::from(3).value(), UtcTime{}, UtcTime{} }, DirectoryContent{} };
 }
 inline TrashView driveTrashView() {
-    return { instanceId, { driveTrash, uploadSpace, driveNode, uploadParent, "家庭", NodeKind::Directory, driveUser, UtcTime{}, trashExpiry(UtcTime{}).value(), Revision::from(3).value(), NodeCount::from(2).value(), ByteCount::from(123).value(), driveUser } };
+    return { instanceId, { driveTrash, uploadSpace, driveNode, uploadParent, "家庭", NodeKind::Directory, driveUser, UtcTime{}, trashExpiry(UtcTime{}).value(), Revision::from(3).value(), NodeCount::from(2).value(), ByteCount::from(123).value(), driveUser }, SpacePath::parse({ "ancestor", "家庭" }).value() };
 }
-class DriveFake final : public DriveDispatcher {
+inline HistoricalTrashView historicalTrashView() {
+    auto v = driveTrashView();
+    return { v.instanceId, v.entry, v.originalPath };
+}
+class DriveFake final : public BrowseDispatcher, public DriveDispatcher {
 public:
+    TaskSubmission submit(RequestContext ctx, BrowseChildrenCommand cmd, Completion<BrowseNodePage> cb) override { return queue.accept<BrowseChildrenCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseSearchCommand cmd, Completion<BrowseNodePage> cb) override { return queue.accept<BrowseSearchCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseTrashCommand cmd, Completion<BrowseTrashPage> cb) override { return queue.accept<BrowseTrashCommand, BrowseTrashPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseUsersCommand cmd, Completion<BrowseUserPage> cb) override { return queue.accept<BrowseUsersCommand, BrowseUserPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseInvitesCommand cmd, Completion<InviteListingPage> cb) override { return queue.accept<BrowseInvitesCommand, InviteListingPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, BrowseUploadsCommand cmd, Completion<BrowseUploadPage> cb) override { return queue.accept<BrowseUploadsCommand, BrowseUploadPage>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) override { return queue.accept<GetUploadHistoryCommand, UploadHistoryView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, FindUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) override { return queue.accept<FindUploadHistoryCommand, UploadHistoryView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetHistoricalTrashCommand cmd, Completion<HistoricalTrashView> cb) override { return queue.accept<GetHistoricalTrashCommand, HistoricalTrashView>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, HideUploadHistoryCommand cmd, Completion<UploadHistoryVisibility> cb) override { return queue.accept<HideUploadHistoryCommand, UploadHistoryVisibility>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<RestoreOriginalPathCommand, NodeDetails>(ctx, std::move(cmd), std::move(cb)); }
+
     UploadFake queue;
     explicit DriveFake(EventLoop& loop) : queue(loop) {}
     TaskSubmission submit(RequestContext context, UpdateNodeCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<UpdateNodeCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
@@ -42,9 +59,11 @@ public:
     DriveFake dispatcher{ loop };
     bool ready = true, stopped = false;
     std::size_t finished = 0;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "drive-test" };
-    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, transfers, dispatcher, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, transfers, dispatcher, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

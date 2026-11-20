@@ -20,7 +20,7 @@ using Fake = IdentityDispatcherFixture;
 using MeJob = Fake::TypedJob<GetMeCommand, CurrentUserView>;
 using SpacesJob = Fake::TypedJob<ListSpacesCommand, std::vector<SpaceView>>;
 using NodeJob = Fake::TypedJob<GetNodeCommand, NodeDetails>;
-using ChildrenJob = Fake::TypedJob<ListChildrenCommand, Page<NodeDetails, ChildrenCursor>>;
+using ChildrenJob = Fake::TypedJob<BrowseChildrenCommand, BrowseNodePage>;
 const auto uid = UserId::parse("40000000-0000-4000-8000-000000000001").value();
 const auto sid = SpaceId::parse("10000000-0000-4000-8000-000000000001").value();
 const auto parent = NodeId::parse("20000000-0000-4000-8000-000000000001").value();
@@ -63,12 +63,14 @@ public:
     std::vector<HttpTraceRecord> finished;
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "http-read-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Read routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Read routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -175,24 +177,24 @@ BOOST_AUTO_TEST_CASE(nodeDirectoryRootAndFileRepresentations) {
 }
 BOOST_AUTO_TEST_CASE(childrenBoundCursorRoundTripAndEmptyLastPage) {
     Fixture fixture;
-    ChildrenCursor next{ uid, sid, parent, { "家庭", nid } };
-    Page<NodeDetails, ChildrenCursor> page{ { node() }, next };
+    auto next = listingCursor(uid, ListingScope::Children, kNodeOrder, std::string("家庭"), nid, sid, parent);
+    BrowseNodePage page{ { node() }, next };
     const auto wire = fixture.success<ChildrenJob>(request(childrenPath), page);
     status(wire, "200 OK");
     common(wire, fixture.job<ChildrenJob>()->context.requestId);
     const auto token = body(wire)["next_cursor"].get<std::string>();
-    const auto decoded = std::get<ChildrenCursor>(decodeChildrenCursor(token));
-    BOOST_CHECK(decoded.userId == uid && decoded.spaceId == sid && decoded.parent == parent);
+    const auto decoded = decodeListingCursor<NodeSort, NodeId>(token, fixture.cursors).value();
+    BOOST_CHECK(decoded.binding.user == uid && decoded.binding.space == sid && decoded.binding.parent == parent);
     BOOST_CHECK_EQUAL(body(wire)["items"][0]["etag"].get<std::string>(), "\"node-" + nid.toString() + "-3\"");
     Client client(fixture.server.listenAddress());
-    client.send(request(childrenPath + "?limit=1&cursor=" + token));
+    client.send(request(childrenPath + "?limit=100&cursor=" + token));
     fixture.until([&] { return fixture.dispatcher.jobs.size() == 2; });
     auto job = fixture.job<ChildrenJob>(1);
-    BOOST_CHECK_EQUAL(job->command->size.value(), 1);
+    BOOST_CHECK_EQUAL(job->command->size.value(), 100);
     BOOST_CHECK(job->command->parent == parent);
     BOOST_REQUIRE(job->command->after);
-    BOOST_CHECK_EQUAL(job->command->after->position.name, "家庭");
-    job->result.emplace(Page<NodeDetails, ChildrenCursor>{});
+    BOOST_CHECK_EQUAL(std::get<std::string>(job->command->after->position.key), "家庭");
+    job->result.emplace(BrowseNodePage{});
     fixture.dispatcher.release(job);
     fixture.until([&] { client.read(); return client.eof; });
     status(client.bytes, "200 OK");
@@ -201,8 +203,8 @@ BOOST_AUTO_TEST_CASE(childrenBoundCursorRoundTripAndEmptyLastPage) {
 }
 BOOST_AUTO_TEST_CASE(childrenBindingIsPassedToApplicationBeforeBusinessErrors) {
     Fixture fixture;
-    const ChildrenCursor different{ UserId::parse("40000000-0000-4000-8000-000000000002").value(), sid, nid, { "x", nid } };
-    const auto cursor = encodeCursor(different).value();
+    const auto different = listingCursor(UserId::parse("40000000-0000-4000-8000-000000000002").value(), ListingScope::Children, kNodeOrder, std::string("x"), nid, sid, parent);
+    const auto cursor = encodeListingCursor(different, fixture.cursors).value();
     const std::pair<ErrorCode, const char*> cases[]{ { ErrorCode::Unauthenticated, "401 Unauthorized" }, { ErrorCode::NotFound, "404 Not Found" }, { ErrorCode::InvalidArgument, "400 Bad Request" }, { ErrorCode::ParentNotDirectory, "409 Conflict" } };
     for (const auto& item : cases) {
         const auto index = fixture.dispatcher.jobs.size();
@@ -211,8 +213,8 @@ BOOST_AUTO_TEST_CASE(childrenBindingIsPassedToApplicationBeforeBusinessErrors) {
         fixture.until([&] { return fixture.dispatcher.jobs.size() == index + 1; });
         auto job = fixture.job<ChildrenJob>(index);
         BOOST_REQUIRE(job->command->after);
-        BOOST_CHECK(job->command->after->userId == different.userId);
-        BOOST_CHECK(job->command->after->parent != job->command->parent);
+        BOOST_CHECK(job->command->after->binding.user == different.binding.user);
+        BOOST_CHECK(job->command->after->binding.parent == job->command->parent);
         job->result.emplace(item.first);
         fixture.dispatcher.release(job);
         fixture.until([&] { client.read(); return client.eof; });
@@ -301,7 +303,7 @@ BOOST_AUTO_TEST_CASE(nodeNotFoundAndInvalidOutputRemainErrors) {
 }
 BOOST_AUTO_TEST_CASE(realChildrenPageExceedsSingleWriteWithoutTruncation) {
     Fixture fixture;
-    Page<NodeDetails, ChildrenCursor> page;
+    BrowseNodePage page;
     for (unsigned i = 0; i < 200; ++i) {
         auto value = node();
         char id[37];
@@ -311,14 +313,14 @@ BOOST_AUTO_TEST_CASE(realChildrenPageExceedsSingleWriteWithoutTruncation) {
         page.items.push_back(std::move(value));
     }
     const auto& last = page.items.back().metadata;
-    page.next = ChildrenCursor{ uid, sid, parent, { last.name, last.id } };
+    page.next = listingCursor(uid, ListingScope::Children, kNodeOrder, last.name, last.id, sid, parent);
     const auto wire = fixture.success<ChildrenJob>(request(childrenPath + "?limit=200"), page);
     status(wire, "200 OK");
     BOOST_CHECK(wire.size() > 64 * 1024);
     const auto json = body(wire);
     BOOST_CHECK_EQUAL(json["items"].size(), 200);
     BOOST_CHECK_EQUAL(json["items"][199]["id"].get<std::string>(), last.id.toString());
-    const auto cursor = std::get<ChildrenCursor>(decodeChildrenCursor(json["next_cursor"].get<std::string>()));
+    const auto cursor = decodeListingCursor<NodeSort, NodeId>(json["next_cursor"].get<std::string>(), fixture.cursors).value();
     BOOST_CHECK(cursor.position.id == last.id);
 }
 BOOST_AUTO_TEST_CASE(readTimeoutCancellationAndLateResultDoNotAffectNextRequest) {
@@ -384,7 +386,7 @@ BOOST_AUTO_TEST_CASE(ownedIdsAndPageLimitsReachTypedCommands) {
         BOOST_CHECK_EQUAL(job->command->size.value(), item.second);
         BOOST_CHECK(job->command->parent == parent);
         BOOST_CHECK(!job->command->after);
-        job->result.emplace(Page<NodeDetails, ChildrenCursor>{});
+        job->result.emplace(BrowseNodePage{});
         fixture.dispatcher.release(job);
         fixture.until([&] { client.read(); return client.eof; });
         status(client.bytes, "200 OK");

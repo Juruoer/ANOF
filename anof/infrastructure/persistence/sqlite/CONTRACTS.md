@@ -6,7 +6,7 @@
 
 连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。
 
-[current.sql](schema/current.sql) 是 schema 5 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql) 与 [browse.sql](schema/browse.sql) 共同构成当前 schema 6 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 

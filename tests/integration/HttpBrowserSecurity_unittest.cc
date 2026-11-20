@@ -107,7 +107,7 @@ BOOST_AUTO_TEST_CASE(cookie_registration_private_visibility_and_password_epoch) 
     status(f.send("GET", "/api/v1/nodes/" + privateRoot, nullptr, two), 404);
     auto me = f.send("GET", "/api/v1/users/me", nullptr, one);
     status(me, 200);
-    auto changed = f.send("POST", "/api/v1/users/me/password", { { "current_password", "fixture password only" }, { "new_password", "changed fixture password" } }, one + same + "If-Match: " + header(me, "etag") + "\r\n", {}, "203.0.113.2");
+    auto changed = f.send("POST", "/api/v1/users/me/password", { { "current_password", "fixture-password-only" }, { "new_password", "changed-fixture-password" } }, one + same + "If-Match: " + header(me, "etag") + "\r\n", {}, "203.0.113.2");
     status(changed, 204);
     cleared(changed);
     status(f.send("GET", "/api/v1/users/me", nullptr, one), 401);
@@ -163,7 +163,7 @@ BOOST_AUTO_TEST_CASE(cookie_password_unknown_commit_revokes_epoch_without_claimi
     status(me, 200);
     f.stop();
     f.start({}, true);
-    auto changed = f.send("POST", "/api/v1/users/me/password", { { "current_password", "fixture password only" }, { "new_password", "changed fixture password" } }, cookie + same + "If-Match: " + header(me, "etag") + "\r\n");
+    auto changed = f.send("POST", "/api/v1/users/me/password", { { "current_password", "fixture-password-only" }, { "new_password", "changed-fixture-password" } }, cookie + same + "If-Match: " + header(me, "etag") + "\r\n");
     status(changed, 500);
     cleared(changed);
     BOOST_CHECK_EQUAL(body(changed)["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
@@ -172,7 +172,7 @@ BOOST_AUTO_TEST_CASE(cookie_password_unknown_commit_revokes_epoch_without_claimi
     f.start();
     auto credentials = loginBody();
     credentials["credential_mode"] = "cookie";
-    credentials["password"] = "changed fixture password";
+    credentials["password"] = "changed-fixture-password";
     auto loggedIn = f.send("POST", "/api/v1/auth/sessions", credentials, same);
     status(loggedIn, 201);
     status(f.send("GET", "/api/v1/users/me", nullptr, cookieHeader(loggedIn)), 200);

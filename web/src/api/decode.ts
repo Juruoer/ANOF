@@ -53,6 +53,6 @@ export function page<T>(value: unknown, decode: (item: unknown) => T): Page<T> {
   keys(raw, ['items', 'next_cursor']);
   if (!Array.isArray(raw.items) || raw.items.length > 200) return invalid();
   const cursor = raw.next_cursor === null ? null : text(raw.next_cursor, 2048, 1);
-  if (cursor !== null && (!/^[A-Za-z0-9_-]+$/u.test(cursor) || raw.items.length === 0)) return invalid();
+  if (cursor !== null && (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(cursor) || raw.items.length === 0)) return invalid();
   return { items: raw.items.map(decode), next_cursor: cursor };
 }

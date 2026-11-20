@@ -13,6 +13,7 @@ struct Trash {
     std::string etag;
     NodeCount nodeCount;
     ByteCount logicalBytes;
+    std::vector<std::string> originalPathSegments;
 };
 enum class DriveOperation { Update,
                             Copy,

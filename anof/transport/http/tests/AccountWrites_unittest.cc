@@ -43,7 +43,7 @@ struct Route {
 const std::string userTag = "\"user-" + uid.toString() + "-9\"";
 const std::vector<Route> routes{
     { "PATCH", "/api/v1/users/me", R"({"display_name":"新名字"})", userTag },
-    { "POST", "/api/v1/users/me/password", R"({"current_password":"  password  ","new_password":"example-new-password"})", userTag },
+    { "POST", "/api/v1/users/me/password", R"({"current_password":"..password..","new_password":"example-new-password"})", userTag },
     { "PATCH", userPath, R"({"enabled":true})", userTag },
     { "PUT", quotaPath, R"({"limit":{"bytes":"1099511627776","nodes":"100"}})", "\"quota-space-" + sid.toString() + "-3\"" },
     { "PUT", contributionPath, R"({"limit":{"bytes":"1099511627776","nodes":"100"}})", "\"quota-contribution-" + sid.toString() + "-" + uid.toString() + "-3\"" }
@@ -71,12 +71,14 @@ public:
     std::vector<HttpTraceRecord> finished;
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
+    CursorFixture cursors;
+    UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "account-write-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Account write routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Account write routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -147,7 +149,7 @@ BOOST_AUTO_TEST_CASE(passwordCapturesTwoSecretsAndSocketSourceThenReturnsEmpty20
     client.send(request(routes[1]));
     f.until([&] { return f.dispatcher.jobs.size() == 1; });
     auto job = f.job<PasswordJob>();
-    BOOST_CHECK_EQUAL(job->command->currentPassword.view(), "  password  ");
+    BOOST_CHECK_EQUAL(job->command->currentPassword.view(), "..password..");
     BOOST_CHECK_EQUAL(job->command->newPassword.view(), "example-new-password");
     BOOST_CHECK(job->command->source == AuthenticationSource::ipv4({ 127, 0, 0, 1 }));
     BOOST_CHECK(job->context.credential.mode == CredentialMode::Bearer);
@@ -274,7 +276,7 @@ BOOST_AUTO_TEST_CASE(submissionAndCompletionFailuresHaveCorrectSecretFreeMapping
         for (const auto& wire : wires) {
             status(wire, item.second);
             BOOST_CHECK(wire.find("etag:") == std::string::npos);
-            for (const auto* secret : { "example-new-password", "  password  ", "test-token", "access_token" }) BOOST_CHECK(wire.find(secret) == std::string::npos);
+            for (const auto* secret : { "example-new-password", "..password..", "test-token", "access_token" }) BOOST_CHECK(wire.find(secret) == std::string::npos);
             BOOST_CHECK(body(wire)["error"]["details"].empty());
         }
     }
@@ -467,7 +469,7 @@ BOOST_AUTO_TEST_CASE(submitExceptionsReleaseAccountAdmissionWithoutLeakingSecret
         const auto wire = f.exchange(request(route));
         BOOST_CHECK(wire.find("200 OK") == std::string::npos);
         BOOST_CHECK(wire.find("204 No Content") == std::string::npos);
-        for (const auto* secret : { "example-new-password", "  password  ", "test-token" })
+        for (const auto* secret : { "example-new-password", "..password..", "test-token" })
             BOOST_CHECK(wire.find(secret) == std::string::npos);
         BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), f.dispatcher.deliveries);
         f.dispatcher.throwOnSubmit = false;

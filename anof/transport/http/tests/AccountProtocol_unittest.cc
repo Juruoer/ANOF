@@ -1,7 +1,11 @@
 #define BOOST_TEST_MODULE AccountProtocol
 #include <anof/transport/http/AccountRequest.h>
 #include <anof/transport/http/AccountResponse.h>
+#include <anof/transport/http/BrowseResponse.h>
 #include <anof/transport/http/Pagination.h>
+
+#include "HttpTestSupport.h"
+using namespace anof::http::testing;
 
 #include <boost/test/unit_test.hpp>
 #include <limits>
@@ -13,6 +17,7 @@ using namespace anof::http;
 using muduox::net::HttpHeaders;
 using Json = nlohmann::json;
 namespace {
+CursorFixture cursors;
 const std::string uid = "abcdef00-0000-4000-8000-000000000001";
 const std::string sid = "10000000-0000-4000-8000-000000000001";
 const auto user = UserId::parse(uid).value();
@@ -112,18 +117,18 @@ BOOST_AUTO_TEST_CASE(displayNameValidatesDecodedUtf8BytesAndSchema) {
 }
 BOOST_AUTO_TEST_CASE(passwordCommandsOwnBothSecretsAndTrustedSource) {
     static_assert(!std::is_copy_constructible_v<ChangePasswordCommand>);
-    auto body = Json{ { "current_password", "  password  " }, { "new_password", std::string(1024, 'n') } }.dump();
+    auto body = Json{ { "current_password", "..password.." }, { "new_password", std::string(64, 'n') } }.dump();
     auto result = parseChangePasswordJson(body, expected, source);
     body.assign(body.size(), 'x');
     BOOST_REQUIRE(std::holds_alternative<ChangePasswordCommand>(result));
     auto cmd = std::get<ChangePasswordCommand>(std::move(result));
-    BOOST_CHECK_EQUAL(cmd.currentPassword.view(), "  password  ");
-    BOOST_CHECK_EQUAL(cmd.newPassword.view(), std::string(1024, 'n'));
+    BOOST_CHECK_EQUAL(cmd.currentPassword.view(), "..password..");
+    BOOST_CHECK_EQUAL(cmd.newPassword.view(), std::string(64, 'n'));
     BOOST_CHECK(cmd.source == source);
     BOOST_CHECK(std::get<UserCondition>(cmd.expected).id == user);
     for (const auto& name : { "current_password", "new_password" }) {
-        for (const auto& value : { std::string(11, 'x'), std::string(1025, 'x'), std::string(1023, 'x') + "家", std::string(12, '\0') }) {
-            Json json{ { "current_password", "  password  " }, { "new_password", "  password  " } };
+        for (const auto& value : { std::string(7, 'x'), std::string(65, 'x'), std::string(63, 'x') + "家", std::string(12, '\0') }) {
+            Json json{ { "current_password", "..password.." }, { "new_password", "..password.." } };
             json[name] = value;
             invalid(parseChangePasswordJson(json.dump(), expected, source));
         }
@@ -187,20 +192,6 @@ UserProfile profile() {
 std::string header(const JsonResponse& response, const char* name) {
     return std::string(response.headers.headers().getSingle(name).value);
 }
-std::string encoded(std::string_view raw) {
-    const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    std::string out;
-    for (std::size_t i = 0; i < raw.size(); i += 3) {
-        unsigned word = static_cast<unsigned char>(raw[i]) << 16;
-        if (i + 1 < raw.size()) word |= static_cast<unsigned char>(raw[i + 1]) << 8;
-        if (i + 2 < raw.size()) word |= static_cast<unsigned char>(raw[i + 2]);
-        out += alphabet[(word >> 18) & 63];
-        out += alphabet[(word >> 12) & 63];
-        if (i + 1 < raw.size()) out += alphabet[(word >> 6) & 63];
-        if (i + 2 < raw.size()) out += alphabet[word & 63];
-    }
-    return out;
-}
 void common(const JsonResponse& response) {
     BOOST_CHECK_EQUAL(header(response, "Cache-Control"), "no-store");
     BOOST_CHECK_EQUAL(header(response, "X-Request-ID"), requestId.toString());
@@ -208,61 +199,6 @@ void common(const JsonResponse& response) {
     for (const auto* secret : { "password", "auth_epoch", "session_digest", "access_token" }) BOOST_CHECK(response.body.find(secret) == std::string::npos);
 }
 }  // namespace
-BOOST_AUTO_TEST_CASE(userCursorRoundTripsWithOwnedCallerBinding) {
-    const UserCursor cursor{ user, { UserId::parse(sid).value() } };
-    auto wire = encodeCursor(cursor);
-    BOOST_REQUIRE(wire);
-    BOOST_CHECK_EQUAL(wire.value(), encoded(Json{ { "v", 1 }, { "kind", "users" }, { "user_id", uid }, { "after_id", sid } }.dump()));
-    auto decoded = decodeUserCursor(wire.value());
-    BOOST_REQUIRE(std::holds_alternative<UserCursor>(decoded));
-    BOOST_CHECK(std::get<UserCursor>(decoded).userId == user);
-    BOOST_CHECK(std::get<UserCursor>(decoded).position.id == cursor.position.id);
-    auto command = parseListUsers("?limit=200&cursor=" + wire.value());
-    BOOST_REQUIRE(std::holds_alternative<ListUsersCommand>(command));
-    const auto& cmd = std::get<ListUsersCommand>(command);
-    BOOST_CHECK_EQUAL(cmd.size.value(), 200);
-    BOOST_REQUIRE(cmd.after);
-    BOOST_CHECK(cmd.after->userId == user);
-    BOOST_CHECK_EQUAL(std::get<ListUsersCommand>(parseListUsers("")).size.value(), 100);
-    BOOST_CHECK_EQUAL(std::get<ListUsersCommand>(parseListUsers("?limit=1")).size.value(), 1);
-}
-BOOST_AUTO_TEST_CASE(userCursorRejectsNoncanonicalEncodingAndInvalidStructure) {
-    const Json good{ { "v", 1 }, { "kind", "users" }, { "user_id", uid }, { "after_id", sid } };
-    for (const auto& raw : { std::string{}, std::string("A"), std::string(2049, 'A'), encoded(good.dump()) + "=", encoded(good.dump()) + "+" }) invalid(decodeUserCursor(raw));
-    for (const auto* key : { "v", "kind", "user_id", "after_id" }) {
-        auto json = good;
-        json.erase(key);
-        invalid(decodeUserCursor(encoded(json.dump())));
-        json = good;
-        json[key] = nullptr;
-        invalid(decodeUserCursor(encoded(json.dump())));
-    }
-    auto json = good;
-    json["v"] = 2;
-    invalid(decodeUserCursor(encoded(json.dump())));
-    json = good;
-    json["kind"] = "invites";
-    invalid(decodeUserCursor(encoded(json.dump())));
-    json = good;
-    json["extra"] = 0;
-    invalid(decodeUserCursor(encoded(json.dump())));
-    for (const auto* key : { "user_id", "after_id" }) {
-        for (const auto* value : { "ABCDEF00-0000-4000-8000-000000000001", "00000000-0000-0000-0000-000000000000", "bad" }) {
-            json = good;
-            json[key] = value;
-            invalid(decodeUserCursor(encoded(json.dump())));
-        }
-    }
-    const auto raw = good.dump();
-    invalid(decodeUserCursor(encoded(raw.substr(0, raw.size() - 1) + ",\"user_\\u0069d\":\"" + uid + "\"}")));
-    invalid(decodeUserCursor(encoded(raw + "{}")));
-    invalid(decodeUserCursor(encoded(std::string(1537, ' '))));
-    invalid(decodeInviteCursor(encodeCursor(UserCursor{ user, { user } }).value()));
-    invalid(decodeChildrenCursor(encodeCursor(UserCursor{ user, { user } }).value()));
-}
-BOOST_AUTO_TEST_CASE(usersQueryRejectsUnknownDuplicateAndInvalidLimits) {
-    for (const auto* query : { "?limit=0", "?limit=201", "?limit=01", "?limit=-1", "?limit=+1", "?limit=1.0", "?limit=1e2", "?limit=9223372036854775808", "?limit=", "?cursor=", "?limit=1&limit=2", "?cursor=A&cursor=A", "?offset=0", "?limit=1&%6cimit=2", "?cursor=%zz" }) invalid(parseListUsers(query));
-}
 BOOST_AUTO_TEST_CASE(adminUserResponseReusesProfileAndReturnedUserTag) {
     const auto value = profile();
     auto output = adminUserResponse({ value, space }, requestId);
@@ -317,31 +253,31 @@ BOOST_AUTO_TEST_CASE(managedQuotaResponseMatchesScopeAndCanonicalTag) {
     }
 }
 BOOST_AUTO_TEST_CASE(usersPageHasNoCollectionTagAndValidatesLastPosition) {
-    Page<UserProfile, UserCursor> page{ { profile() }, UserCursor{ UserId::parse(sid).value(), { user } } };
-    auto output = usersResponse(page, requestId);
+    BrowseUserPage page{ { profile() }, listingCursor(UserId::parse(sid).value(), ListingScope::Users, kUserOrder, std::string("alice"), user) };
+    auto output = browseUsersResponse(page, requestId, cursors);
     BOOST_REQUIRE(output);
     common(output.value());
     BOOST_CHECK(header(output.value(), "ETag").empty());
     auto json = Json::parse(output.value().body);
     BOOST_CHECK_EQUAL(json["items"].size(), 1);
-    auto next = std::get<UserCursor>(decodeUserCursor(json["next_cursor"].get<std::string>()));
-    BOOST_CHECK(next.userId == page.next->userId);
+    auto next = decodeListingCursor<UserSort, UserId>(json["next_cursor"].get<std::string>(), cursors).value();
+    BOOST_CHECK(next.binding.user == page.next->binding.user);
     BOOST_CHECK(next.position.id == user);
     page.next->position.id = UserId::parse(sid).value();
-    BOOST_CHECK(!usersResponse(page, requestId));
+    BOOST_CHECK(!browseUsersResponse(page, requestId, cursors));
     page.items.clear();
-    BOOST_CHECK(!usersResponse(page, requestId));
+    BOOST_CHECK(!browseUsersResponse(page, requestId, cursors));
     page.next.reset();
-    output = usersResponse(page, requestId);
+    output = browseUsersResponse(page, requestId, cursors);
     BOOST_REQUIRE(output);
     json = Json::parse(output.value().body);
     BOOST_CHECK(json["items"].empty());
     BOOST_CHECK(json["next_cursor"].is_null());
     // 验证数量上限；排序和唯一性由应用负责。
     page.items.assign(200, profile());
-    BOOST_CHECK(usersResponse(page, requestId));
+    BOOST_CHECK(browseUsersResponse(page, requestId, cursors));
     page.items.push_back(profile());
-    BOOST_CHECK(!usersResponse(page, requestId));
+    BOOST_CHECK(!browseUsersResponse(page, requestId, cursors));
 }
 BOOST_AUTO_TEST_CASE(quotaOperationErrorsPreserveOtherStatusesAndSecretFreeEnvelope) {
     auto mkdir = errorResponse(protocolError(ErrorCode::QuotaExceeded), requestId);

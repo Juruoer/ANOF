@@ -144,7 +144,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 ## 离线装配与诊断
 
-[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 5。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
+[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 6。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
 
 [InstancePasswordPolicy](InstancePasswordPolicy.h) 统一新建与验证策略：Argon2id v19，65536 KiB、2 次迭代、parallelism=1；验证上限相同。测试使用的小参数不能改变生产装配策略。
 
@@ -165,3 +165,9 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 - [HttpDownload_unittest.cc](../../tests/integration/HttpDownload_unittest.cc)、[Maintenance_unittest.cc](../../tests/integration/Maintenance_unittest.cc)：HTTP 写背压、账户禁用及内容读删互斥。
 
 这些测试区分组件替身、真实实例和子进程故障。实际 write WouldBlock 有覆盖，start/finish WouldBlock 和生产期限的自然超时并未由此建立。运行入口见[测试说明](../../tests/README.md)，关停及时间问题可启用[诊断工具](../../tests/diagnostics/README.md)。
+
+## 浏览查询与游标签名
+
+[BrowseExecutor](BrowseExecutor.h) 复用 MetadataExecutor 的队列和完成存储，最多保留 128 个未退休任务，不另建线程。读任务异常返回 InternalError；隐藏和恢复等写任务异常按 CommitOutcomeUnknown 处理。取消只能与任务开始竞争，运行中的事务仍须完成；回调抛出也会归还名额。
+
+InstanceServer 通过 `browseDispatcher()` 暴露该入口，并在停止时关闭其准入。metadata worker 退出并处理完完成回调后，才满足实例停止屏障。`cursorAuthenticator()` 返回本实例独有的签名器，密钥不持久化，生命周期覆盖 HTTP 对象及其回调清理。签名器构造失败使实例创建失败。

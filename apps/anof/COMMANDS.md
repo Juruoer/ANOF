@@ -67,13 +67,29 @@ profile 的凭据，需要重新登录。
 | `search --space ID --query TEXT [--limit N --cursor TEXT]`          | 一页字面搜索，不自动分页                  |
 | `trash list --space ID [--root-node ID --limit N --cursor TEXT]`    | 一页回收站条目                            |
 | `trash show TRASH_ID`                                               | 条目、历史父目录和ETag                    |
-| `trash restore TRASH_ID [--parent ID] [--name NAME] --if-match TAG` | 省略字段使用原值；额度仍计费              |
+| `trash restore TRASH_ID --if-match TAG` | 按删除时路径恢复，补建缺失祖先目录              |
 | `trash purge TRASH_ID --if-match TAG --confirm-permanent`           | 确认永久逻辑删除；物理GC可能尚未完成      |
 
 `rm` 将整棵子树移入回收站，文件仍占用额度；`trash purge` 才永久删除，并且必须提供 `--confirm-permanent`
 。内容文件的后台清理可能稍后才释放磁盘空间。
 
-名称搜索按字面内容匹配，不把通配符当作模式。列表和搜索一次只取一页；继续查看时传入上一页返回的 cursor。写请求结果未知时，可以用
+名称搜索按字面内容匹配，不把通配符当作模式。列表和搜索一次只取一页；继续查看时传入上一页返回的 cursor，并保持查询条件、排序和 limit 不变。服务重启后游标失效，需要从第一页重新读取。
+
+`ls`、`search`、`trash list`、`user list`、`invite list` 和 `upload list` 都支持 `--sort-by FIELD`、`--sort-order asc|desc`。排序由服务器在分页前完成，路径不参与排序。
+
+| 命令 | 排序字段 | 默认排序 |
+|---|---|---|
+| ls、search | name、kind、size、created_at、updated_at | name / asc |
+| trash list | name、kind、size、deleted_at、expires_at | deleted_at / desc |
+| user list | login、display_name、role、status、created_at | login / asc |
+| invite list | status、used_count、max_uses、created_at、expires_at、revoked_at | created_at / desc |
+| upload list | name、size、status、created_at、completed_at | created_at / desc |
+
+例如 `anof --profile family ls NODE_ID --sort-by updated_at --sort-order desc --limit 20`。邀请列表中的 `as_of` 是服务器用于判断邀请是否过期的时间，同一分页链保持不变。
+
+回收站的 `original_path_segments` 保存删除时的空间内路径。恢复会补建缺失祖先，遇到文件阻挡或名称冲突则失败，不覆盖、不自动改名。补建目录计入执行者的节点额度。
+
+写请求结果未知时，可以用
 `stat`、`ls` 或回收站查询核对，但某次查询返回 404 本身不能证明之前的操作成功。
 
 ## 上传、下载与续传命令
@@ -87,12 +103,17 @@ anof --profile family upload list --limit 100
 anof --profile family upload show UPLOAD_ID
 anof --profile family upload complete UPLOAD_ID
 anof --profile family upload cancel UPLOAD_ID
+anof --profile family upload hide UPLOAD_ID
 anof --profile family download NODE_ID --output /home/me/saved.jpg
 anof --profile family download resume TRANSFER_ID
 ```
 
 将大写占位符替换为实际 ID。`upload_id` 是服务器上的上传记录，`transfer_id` 是本地传输记录，resume 使用后者。本地记录保存在配置目录的
 `transfers` 下。
+
+`upload hide` 隐藏已完成、取消、过期或失败的历史条目，不删除文件、不取消上传，也不提前释放历史记录名额。隐藏后仍可通过 `upload show` 或本地续传记录核对。遇到未知结果，先查询 `history_hidden_at`，不要自动重发。
+
+上传详情的 `original_parent_id`、`original_name` 是首次目标，`parent_id`、`name` 是最后确认目标；`target_path` 展示当前可访问路径，目标已不可访问时明确返回 unavailable。
 
 上传结果中的 `published` 表示是否已经发布，202 只表示服务器接纳了后续处理。如果上传停在 READY 且目标冲突，可以用
 `upload complete` 同时指定 `--parent` 和 `--name` 选择新目标。结果未知时，先查询或明确执行 resume，不要重新创建一次上传。
@@ -133,7 +154,7 @@ anof init --root /absolute/path/to/instance \
 磁盘安全余量默认至少 1 GiB、比例为 5%，分别由 `--disk-safety-min-bytes` 和 `--disk-safety-percent` 设置，比例范围为
 0～100。管理员登录名和显示名、三组额度、内容预算均需提供。
 
-密码从控制终端读取两次，要求 12～1024 个 UTF-8 字节、不含 NUL，不裁剪空白。初始化成功输出 `ANOF_INITIALIZED`
+密码从控制终端读取两次，要求 8～64 个字符，仅允许数字、大小写英文字母及 `.:@$!%*#_-~?&^`，不裁剪输入。初始化成功输出 `ANOF_INITIALIZED`
 ，不会自动登录或启动服务。参数或输入错误退出 2，实例冲突、锁竞争或初始化失败退出 3。
 
 如果数据库引导已经提交，但配置/格式发布尚未完成，可以使用：

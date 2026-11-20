@@ -30,9 +30,10 @@ for (const pkg of tools.packages) {
   assert.equal(resolved.resolved, pkg.tarball);
   assert.equal(resolved.integrity, pkg.integrity);
 }
+assert.deepEqual(Object.entries(lock.packages).filter(([path,pkg]) => path && pkg.dev !== true).map(([path]) => path).sort(), tools.runtimePackages);
 for (const [path, pkg] of Object.entries(lock.packages)) {
   if (path === '') continue;
-  assert.equal(pkg.dev === true, path !== 'node_modules/hash-wasm', path);
+  assert.equal(pkg.dev === true, !tools.runtimePackages.includes(path), path);
   assert.ok(pkg.resolved.startsWith('https://registry.npmjs.org/'), path);
   assert.ok(pkg.integrity.startsWith('sha512-'), path);
 }

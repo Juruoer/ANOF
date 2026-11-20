@@ -1,3 +1,4 @@
+#include <anof/application/maintenance/Initialization.h>
 #include <apps/anof/MaintenanceOutput.h>
 #include <apps/anof/MaintenancePlanJson.h>
 
@@ -45,9 +46,9 @@ bool boolean(const J& j) {
     if (!j.is_boolean()) invalid();
     return j.get<bool>();
 }
-int version(const J& j) {
-    if (!j.is_number_integer() || j != 5) invalid();
-    return 5;
+std::int64_t version(const J& j, std::int64_t expected) {
+    if (!j.is_number_integer() || j != expected) invalid();
+    return expected;
 }
 J file(const FileEvidence& v) { return { { "device", std::to_string(v.device) }, { "inode", std::to_string(v.inode) }, { "size", std::to_string(v.size.value()) }, { "mtime_ns", std::to_string(v.mtimeNs) }, { "ctime_ns", std::to_string(v.ctimeNs) } }; }
 FileEvidence file(const J& j) {
@@ -153,7 +154,7 @@ Result<MaintenancePlan> parseMaintenancePlan(std::string_view bytes) {
         keys(j, { "plan_format", "id", "instance_id", "schema", "format", "source", "continuation", "mode", "inspection", "actions" });
         if (!j.at("plan_format").is_number_integer() || j.at("plan_format") != 1) invalid();
         if (j.at("mode") != "full" && j.at("mode") != "quick") invalid();
-        MaintenancePlan p{ id<MaintenancePlanId>(j.at("id")), id<InstanceId>(j.at("instance_id")), version(j.at("schema")), version(j.at("format")), 1, fingerprint(j.at("source")), j.at("mode") == "full" ? InspectionMode::Full : InspectionMode::Quick, report(j.at("inspection")), {}, fingerprint(j.at("continuation")) };
+        MaintenancePlan p{ id<MaintenancePlanId>(j.at("id")), id<InstanceId>(j.at("instance_id")), version(j.at("schema"), InitializationIdentity::schemaVersion), version(j.at("format"), InitializationIdentity::formatVersion), 1, fingerprint(j.at("source")), j.at("mode") == "full" ? InspectionMode::Full : InspectionMode::Quick, report(j.at("inspection")), {}, fingerprint(j.at("continuation")) };
         const auto& a = j.at("actions");
         if (!a.is_array() || a.size() > kMaintenanceActionLimit) invalid();
         for (const auto& v : a) {

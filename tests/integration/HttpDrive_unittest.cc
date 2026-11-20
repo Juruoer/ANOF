@@ -116,7 +116,7 @@ BOOST_AUTO_TEST_CASE(real_permissions_wrong_kind_conditions_literal_search_and_b
     auto next = f.call("GET", q + "&cursor=" + cursor, 200, nullptr, alice);
     BOOST_REQUIRE_EQUAL(next["items"].size(), 1);
     BOOST_CHECK(next["items"][0]["id"] != page["items"][0]["id"]);
-    code(f.call("GET", q + "&cursor=" + cursor, 400, nullptr, bob), "INVALID_ARGUMENT");
+    code(f.call("GET", q + "&cursor=" + cursor, 404, nullptr, bob), "NOT_FOUND");
     f.call("GET", "/api/v1/search?space_id=" + s["id"].get<std::string>() + "&q=other&cursor=" + cursor, 400, nullptr, alice);
     f.call("GET", q, 404, nullptr, bob);
     code(f.call("PATCH", url(a), 412, { { "name", "wrong" } }, alice, wrongKind(a)), "PRECONDITION_FAILED");
@@ -142,8 +142,9 @@ BOOST_AUTO_TEST_CASE(real_permissions_wrong_kind_conditions_literal_search_and_b
     BOOST_REQUIRE_EQUAL(filtered["items"].size(), 1);
     BOOST_CHECK(filtered["items"][0]["id"] == t["id"]);
     BOOST_CHECK(f.call("GET", q, 200, nullptr, alice)["items"].empty());
-    auto restored = f.call("POST", trashUrl(t) + "/restore", 200, { { "name", "restored" } }, alice, match(t));
-    BOOST_CHECK_EQUAL(restored["name"].get<std::string>(), "restored");
+    f.call("POST", trashUrl(t) + "/restore", 400, { { "name", "restored" } }, alice, match(t));
+    auto restored = f.call("POST", trashUrl(t) + "/restore", 200, Json::object(), alice, match(t));
+    BOOST_CHECK(restored["name"] == a["name"]);
     f.call("DELETE", trashUrl(t2), 204, nullptr, alice, match(t2));
 }
 
@@ -167,4 +168,49 @@ BOOST_AUTO_TEST_CASE(uncertain_drive_commit_is_reported_and_reconciled_after_res
     f.stop();
     f.start();
     BOOST_CHECK(nodeView(f, token, n)["etag"] == updated["etag"]);
+}
+
+BOOST_AUTO_TEST_CASE(browse_http_capacity_one_rejects_without_losing_accepted_tasks) {
+    Gate gate;
+    std::atomic_bool armed{ false };
+    Fixture f(1048576, false, "127.0.0.1", 1);
+    struct Release {
+        Gate& gate;
+        ~Release() { gate.release(); }
+    } release{ gate };
+    struct BlockingClock : Clock {
+        std::unique_ptr<Clock> inner;
+        Gate& gate;
+        std::atomic_bool& armed;
+        BlockingClock(std::unique_ptr<Clock> c, Gate& g, std::atomic_bool& a) : inner(std::move(c)), gate(g), armed(a) {}
+        UtcTime now() const override {
+            if (armed.exchange(false)) {
+                gate.entered = true;
+                std::unique_lock<std::mutex> lock(gate.mutex);
+                if (!gate.cv.wait_for(lock, std::chrono::seconds(4), [&] { return gate.released; })) throw std::runtime_error("clock gate timeout");
+            }
+            return inner->now();
+        }
+    };
+    f.configureMetadata = [&](auto& resources) { resources.clock = std::make_unique<BlockingClock>(std::move(resources.clock), gate, armed); };
+    f.start();
+    auto token = f.login();
+    auto s = space(f, token);
+    const auto path = "/api/v1/nodes/" + s["root_node_id"].get<std::string>() + "/children";
+    armed = true;
+    Client first(*f.server->port());
+    first.send(request("GET", path, nullptr, token));
+    BOOST_REQUIRE(drive(f.loop, [&] { return gate.entered.load(); }));
+    Client second(*f.server->port());
+    second.send(request("GET", path, nullptr, token));
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.server->metadataSnapshot().pending == 1; }));
+    BOOST_CHECK_EQUAL(f.server->metadataSnapshot().outstanding, 2);
+    code(f.call("GET", path, 503, nullptr, token), "TEMPORARILY_UNAVAILABLE");
+    BOOST_CHECK_EQUAL(f.server->metadataSnapshot().outstanding, 2);
+    gate.release();
+    BOOST_REQUIRE(drive(f.loop, [&] { first.read(); second.read(); return first.eof && second.eof; }));
+    BOOST_CHECK(first.bytes.find("HTTP/1.1 200 ") == 0);
+    BOOST_CHECK(second.bytes.find("HTTP/1.1 200 ") == 0);
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.server->metadataSnapshot().outstanding == 0; }));
+    f.call("GET", path, 200, nullptr, token);
 }

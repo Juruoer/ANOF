@@ -1,4 +1,6 @@
 add_library(anof_application STATIC
+        browse/BrowseCommands.cc
+        browse/BrowseService.cc
         maintenance/Backup.cc
         maintenance/Fsck.cc
         maintenance/Repair.cc

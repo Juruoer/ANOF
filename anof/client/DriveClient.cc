@@ -99,7 +99,7 @@ ClientResult<Reply<Page<Node>>> DriveClient::search(SpaceId space, std::string q
     return r;
 }
 ClientResult<Reply<Page<Trash>>> DriveClient::listTrash(SpaceId space, std::optional<NodeId> root, PageRequest page) {
-    auto q = pageQuery(page);
+    auto q = pageQuery(page, ListingScope::Trash);
     if (!q) return q.error();
     auto r = call<Page<Trash>>(DriveOperation::ListTrash, Method::Get, "/trash" + q.value() + "&space_id=" + space.toString() + (root ? "&root_node_id=" + root->toString() : ""), {}, {}, page.limit);
     if (r)
@@ -112,11 +112,9 @@ ClientResult<Reply<Trash>> DriveClient::showTrash(TrashId id) {
     if (r && r.value().data.id != id) return mismatch(r.value().meta, false);
     return r;
 }
-ClientResult<Reply<Node>> DriveClient::restore(TrashId id, std::optional<NodeId> parent, std::optional<std::string> name, const ConditionTag& tag) {
-    if ((name && !validateDirectoryName(*name)) || !valid(tag)) return failure(ErrorKind::InvalidArgument);
-    auto r = call<Node>(DriveOperation::Restore, Method::Post, "/trash/" + id.toString() + "/restore", target(parent, name), tag);
-    if (r && ((parent && r.value().data.parentId != parent) || (name && r.value().data.name != *name))) return mismatch(r.value().meta);
-    return r;
+ClientResult<Reply<Node>> DriveClient::restore(TrashId id, const ConditionTag& tag) {
+    if (!valid(tag)) return failure(ErrorKind::InvalidArgument);
+    return call<Node>(DriveOperation::Restore, Method::Post, "/trash/" + id.toString() + "/restore", target({}, {}), tag);
 }
 ClientResult<Reply<Done>> DriveClient::purge(TrashId id, const ConditionTag& tag) {
     if (!valid(tag)) return failure(ErrorKind::InvalidArgument);

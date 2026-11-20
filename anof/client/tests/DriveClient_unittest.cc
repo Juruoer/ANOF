@@ -8,7 +8,7 @@ using namespace anof;
 using namespace anof::client;
 using namespace anof::client::test;
 namespace {
-Json trashJson() { return { { "id", rid }, { "instance_id", sid }, { "space_id", sid }, { "root_node_id", nid }, { "original_parent_id", uid }, { "name", "照片" }, { "kind", "directory" }, { "deleted_at", timestamp }, { "expires_at", "2026-11-10T10:00:00.000000Z" }, { "revision", "1" }, { "etag", "\"trash-" + rid + "-1\"" }, { "node_count", "1" }, { "logical_bytes", "0" } }; }
+Json trashJson() { return { { "id", rid }, { "instance_id", sid }, { "space_id", sid }, { "root_node_id", nid }, { "original_parent_id", uid }, { "original_path_segments", Json::array({ "照片" }) }, { "name", "照片" }, { "kind", "directory" }, { "deleted_at", timestamp }, { "expires_at", "2026-11-10T10:00:00.000000Z" }, { "revision", "1" }, { "etag", "\"trash-" + rid + "-1\"" }, { "node_count", "1" }, { "logical_bytes", "0" } }; }
 HttpResponse nodeResponse() {
     auto r = response(200, nodeJson());
     r.headers["etag"] = nodeJson()["etag"];
@@ -51,7 +51,7 @@ BOOST_AUTO_TEST_CASE(strict_conditions_and_representations) {
     BOOST_CHECK_EQUAL(fail.error().exitCode(), 6);
     auto t = trashResponse();
     BOOST_CHECK(decodeDriveResponse(DriveOperation::ShowTrash, t));
-    for (const auto& key : { "expires_at", "revision", "root_node_id", "node_count", "instance_id" }) {
+    for (const auto& key : { "expires_at", "revision", "root_node_id", "node_count", "instance_id", "original_path_segments" }) {
         auto j = trashJson();
         j.erase(key);
         auto bad = response(200, j);
@@ -64,6 +64,13 @@ BOOST_AUTO_TEST_CASE(strict_conditions_and_representations) {
         auto bad = response(200, j);
         bad.headers["etag"] = trashJson()["etag"];
         BOOST_CHECK(!decodeDriveResponse(DriveOperation::ShowTrash, bad));
+    }
+    for (const auto& path : { Json::array(), Json::array({ "..", "照片" }), Json::array({ "wrong" }), Json::array({ 1 }) }) {
+        auto invalidPath = trashJson();
+        invalidPath["original_path_segments"] = path;
+        auto r = response(200, invalidPath);
+        r.headers["etag"] = trashJson()["etag"];
+        BOOST_CHECK(!decodeDriveResponse(DriveOperation::ShowTrash, r));
     }
     auto duplicate = rawResponse(200, "{\"items\":[],\"items\":[],\"next_cursor\":null}");
     BOOST_CHECK(!decodeDriveResponse(DriveOperation::Search, duplicate));
@@ -147,7 +154,7 @@ BOOST_AUTO_TEST_CASE(eight_methods_are_single_requests_and_validate_bindings) {
     mode = 5;
     BOOST_REQUIRE(api.showTrash(t));
     mode = 6;
-    BOOST_REQUIRE(api.restore(t, {}, {}, tag));
+    BOOST_REQUIRE(api.restore(t, tag));
     mode = 7;
     BOOST_REQUIRE(api.purge(t, tag));
     BOOST_CHECK_EQUAL(f.http.calls, 8);

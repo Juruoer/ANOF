@@ -1,3 +1,4 @@
+#include <anof/application/maintenance/Initialization.h>
 #define BOOST_TEST_MODULE MaintenanceBackendContract
 #include <tests/persistence_contract/TestMaintenanceBackend.h>
 
@@ -103,7 +104,7 @@ BOOST_AUTO_TEST_CASE(snapshot_normalization_and_restore_publish_preserve_source_
     config.developmentHttp = true;
     auto configuration = take(b->files().writeConfiguration(call, *destination, config));
     auto index = take(b->files().finishObjectIndex(call, *destination));
-    BackupManifest manifest{ 1, "sqlite", "contract", 5, 5, id<BackupId>(), b->instance(), now(), metadata, configuration, index, exclusions };
+    BackupManifest manifest{ 1, "sqlite", "contract", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(), b->instance(), now(), metadata, configuration, index, exclusions };
     BOOST_REQUIRE(b->files().sealBackup(call, *destination, manifest));
     BOOST_REQUIRE(b->files().publish(call, *destination));
     BOOST_CHECK(!b->access().acquireDestination(call, b->root(), target));

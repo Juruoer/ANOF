@@ -238,6 +238,7 @@ BOOST_AUTO_TEST_CASE(trashed_ancestor_hides_both_directory_and_file_targets) {
     auto summary = summarizeTree(tree).value();
     TrashEntry entry{ id<TrashId>(10), kSpace, id<NodeId>(10), kRoot, "child", NodeKind::Directory, kUser, kNow, trashExpiry(kNow).value(), {}, summary.total.nodes, summary.total.bytes, kUser };
     BOOST_REQUIRE(db.transaction->trash().insert(entry));
+    BOOST_REQUIRE(db.transaction->trashPaths().insert(entry.id, SpacePath::parse({ "child" }).value()));
     BOOST_REQUIRE(db.transaction->tree().detach(tree, { id<NodeId>(10), {} }, entry));
     BOOST_REQUIRE(db.transaction->commit());
     for (unsigned target : { 10U, 11U, 12U }) {

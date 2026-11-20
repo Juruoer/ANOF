@@ -52,10 +52,10 @@ BOOST_AUTO_TEST_CASE(all_payloads_and_pages) {
     BOOST_CHECK(decodeResponse(Operation::Register, response(201, userJson())));
     BOOST_CHECK(decodeResponse(Operation::Login, loginResponse()));
     BOOST_CHECK(decodeResponse(Operation::CreateInvite, response(201, { { "invite", inviteJson() }, { "token", "anof_invite_" + token } })));
-    BOOST_CHECK(decodeResponse(Operation::ListInvites, response(200, { { "items", Json::array({ inviteJson() }) }, { "next_cursor", "cursor" } })));
+    BOOST_CHECK(decodeResponse(Operation::ListInvites, response(200, { { "as_of", timestamp }, { "items", Json::array({ inviteJson() }) }, { "next_cursor", "payload.tag" } })));
     BOOST_CHECK(decodeResponse(Operation::Children, response(200, { { "items", Json::array({ nodeJson() }) }, { "next_cursor", nullptr } }), 1));
     BOOST_CHECK(!decodeResponse(Operation::Children, response(200, { { "items", Json::array({ nodeJson(), nodeJson() }) }, { "next_cursor", nullptr } }), 1));
-    BOOST_CHECK(!decodeResponse(Operation::Children, response(200, { { "items", Json::array() }, { "next_cursor", "cursor" } })));
+    BOOST_CHECK(!decodeResponse(Operation::Children, response(200, { { "items", Json::array() }, { "next_cursor", "payload.tag" } })));
     const Json amount{ { "bytes", "9223372036854775807" }, { "nodes", "1000" } };
     const Json quota{ { "limit", amount }, { "used", amount }, { "reserved", amount }, { "revision", "1" } };
     const Json privateSpace{ { "id", uid }, { "kind", "private" }, { "owner_id", uid }, { "root_node_id", nid }, { "quota", quota }, { "my_contribution_quota", nullptr } };
@@ -197,11 +197,14 @@ BOOST_AUTO_TEST_CASE(typed_api_paths_methods_and_body_validation) {
         BOOST_CHECK(!request.bearer);
         BOOST_CHECK_EQUAL(request.path, "/api/v1/auth/register");
         const auto body = Json::parse(request.body.view());
-        BOOST_CHECK_EQUAL(body["password"].get<std::string>(), "password-\"\\-123");
+        BOOST_CHECK_EQUAL(body["password"].get<std::string>(), "password-@$!123");
+        BOOST_CHECK_EQUAL(body["display_name"].get<std::string>(), "家庭管理员-\"\\");
         BOOST_CHECK_EQUAL(body["invite_token"].get<std::string>(), "anof_invite_" + token);
-        return response(201, userJson());
+        auto user = userJson();
+        user["display_name"] = body["display_name"];
+        return response(201, user);
     };
-    BOOST_REQUIRE(api.registerUser(LoginName::parse("admin").value(), DisplayName::parse("家庭管理员").value(), PasswordInput::parse("password-\"\\-123").value(), InviteTokenText::parse("anof_invite_" + token).value()));
+    BOOST_REQUIRE(api.registerUser(LoginName::parse("admin").value(), DisplayName::parse("家庭管理员-\"\\").value(), PasswordInput::parse("password-@$!123").value(), InviteTokenText::parse("anof_invite_" + token).value()));
     BOOST_CHECK(held.value().profile().credential);
     transport.reply = [&](const Origin&, const HttpRequest& request) -> ClientResult<HttpResponse> {
         BOOST_REQUIRE(request.bearer);
@@ -221,7 +224,7 @@ BOOST_AUTO_TEST_CASE(typed_api_paths_methods_and_body_validation) {
         BOOST_CHECK(request.method == Method::Get);
         BOOST_CHECK(request.body.view().empty());
         BOOST_CHECK_EQUAL(request.path, "/api/v1/admin/invites?limit=1&cursor=a%2Bb");
-        return response(200, { { "items", Json::array({ inviteJson() }) }, { "next_cursor", nullptr } });
+        return response(200, { { "as_of", timestamp }, { "items", Json::array({ inviteJson() }) }, { "next_cursor", nullptr } });
     };
     BOOST_REQUIRE(api.listInvites({ 1, "a+b" }));
     transport.reply = [&](const Origin&, const HttpRequest& request) -> ClientResult<HttpResponse> {
@@ -331,7 +334,7 @@ BOOST_AUTO_TEST_CASE(password_clear_only_after_valid_success_and_never_retries) 
     MockTransport transport;
     ApiClient api(transport, held.value());
     const auto tag = ConditionTag::parse("\"user-" + uid + "-1\"").value();
-    const auto password = PasswordInput::parse("fixture password").value();
+    const auto password = PasswordInput::parse("fixture-password").value();
     for (int status : { 403, 412, 429, 500, 204 }) {
         transport.reply = [&](const auto&, const HttpRequest& request) -> ClientResult<HttpResponse> {
             BOOST_CHECK(request.method == Method::Post);
@@ -383,4 +386,31 @@ BOOST_AUTO_TEST_CASE(current_user_requires_instance_identity_without_changing_ot
     auto decoded = decodeResponse(Operation::Me, responseFor());
     BOOST_REQUIRE(decoded);
     BOOST_CHECK_EQUAL(std::get<CurrentUser>(decoded.value().data).instanceId.toString(), uid);
+}
+
+BOOST_AUTO_TEST_CASE(sorted_pages_keep_opaque_cursors_and_invite_reference_time) {
+    for (auto scope : { client::ListingScope::Nodes, client::ListingScope::Trash, client::ListingScope::Users, client::ListingScope::Invites, client::ListingScope::Uploads }) {
+        PageRequest page{ 1, "payload.tag", "created_at", "desc" };
+        if (scope == client::ListingScope::Trash) page.sortBy = "deleted_at";
+        auto q = pageQuery(page, scope);
+        BOOST_REQUIRE(q);
+        BOOST_CHECK(q.value().find("cursor=payload.tag") != std::string::npos);
+        page.sortBy = "path";
+        BOOST_CHECK(!pageQuery(page, scope));
+        page.sortBy.reset();
+        page.sortOrder = "sideways";
+        BOOST_CHECK(!pageQuery(page, scope));
+    }
+    for (const auto& cursor : { "old_unsigned", ".tag", "payload.", "p.t.extra", "p.t=", "p.\nt" }) BOOST_CHECK(!validListingCursor(cursor));
+    auto invites = Json{ { "items", Json::array({ inviteJson() }) }, { "next_cursor", "payload.tag" }, { "as_of", timestamp } };
+    auto reply = decodeResponse(Operation::ListInvites, response(200, invites));
+    BOOST_REQUIRE(reply);
+    BOOST_CHECK(std::get<Page<Invite>>(reply.value().data).asOf == timestamp);
+    invites.erase("as_of");
+    BOOST_CHECK(!decodeResponse(Operation::ListInvites, response(200, invites)));
+    auto first = userJson(), second = userJson();
+    first["id"] = sid;
+    second["id"] = uid;
+    if (first["id"] < second["id"]) std::swap(first, second);
+    BOOST_CHECK(decodeResponse(Operation::ListUsers, response(200, { { "items", Json::array({ first, second }) }, { "next_cursor", "payload.tag" } })));
 }
