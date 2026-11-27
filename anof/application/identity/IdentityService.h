@@ -18,11 +18,9 @@ public:
     Result<void> execute(const RequestContext&, LogoutCommand);
     Result<CurrentUserView> execute(const RequestContext&, GetMeCommand);
     Result<CreatedInvite> execute(const RequestContext&, CreateInviteCommand);
-    Result<Page<InviteInfo, InviteCursor>> execute(const RequestContext&, ListInvitesCommand);
     Result<void> execute(const RequestContext&, RevokeInviteCommand);
     Result<std::vector<SpaceView>> execute(const RequestContext&, ListSpacesCommand);
     Result<NodeDetails> execute(const RequestContext&, GetNodeCommand);
-    Result<Page<NodeDetails, ChildrenCursor>> execute(const RequestContext&, ListChildrenCommand);
 
 private:
     MetadataStore& store_;

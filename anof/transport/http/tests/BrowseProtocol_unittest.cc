@@ -153,6 +153,10 @@ BOOST_AUTO_TEST_CASE(decimalNullRulesAndCursorPayloadByteBounds) {
         BOOST_CHECK(!decodes(signedPayload(j.dump(), a), a));
     }
     j["sort_by"] = "created_at";
+    for (const auto& date : { "0000-01-01T00:00:00.000000Z", "1900-02-29T00:00:00.000000Z", "2026-02-30T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z", "2026-01-00T00:00:00.000000Z", "2026-01-01T24:00:00.000000Z", "2026-01-01T00:60:00.000000Z", "2026-01-01T00:00:60.000000Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.00000Z", "2026-01-01T00:00:00.0000000Z", "2026-01-01T00:00:00.000000+00:00", "2026-01-01t00:00:00.000000Z", "2026-01-01T00:00:00.00000xZ" }) {
+        j["key"] = date;
+        BOOST_CHECK(!decodes(signedPayload(j.dump(), a), a));
+    }
     j["key"] = "-9223372036854775808";
     BOOST_CHECK(decodes(signedPayload(j.dump(), a), a));
     j["key"] = nullptr;
@@ -291,7 +295,7 @@ BOOST_AUTO_TEST_CASE(historyAndMutationShareExactlyTheSamePublicSerialization) {
             history.targetPath = TargetPathUnavailable{};
             mutation.presentation.targetPath = TargetPathUnavailable{};
         }
-        auto a = uploadHistoryResponse(history, rid), b = uploadResponse(mutation, rid);
+        auto a = uploadHistoryResponse(history, rid), b = uploadCreatedResponse({ mutation, UploadCreateDisposition::Existing }, rid);
         BOOST_REQUIRE(a);
         BOOST_REQUIRE(b);
         BOOST_CHECK(Json::parse(a.value().body) == Json::parse(b.value().body));

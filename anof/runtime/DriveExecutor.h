@@ -15,11 +15,7 @@ public:
     TaskSubmission submit(RequestContext, UpdateNodeCommand, Completion<NodeDetails>) override;
     TaskSubmission submit(RequestContext, CopyFileCommand, Completion<NodeDetails>) override;
     TaskSubmission submit(RequestContext, TrashNodeCommand, Completion<TrashView>) override;
-    TaskSubmission submit(RequestContext, RestoreTrashCommand, Completion<NodeDetails>) override;
     TaskSubmission submit(RequestContext, PurgeTrashCommand, Completion<void>) override;
-    TaskSubmission submit(RequestContext, GetTrashCommand, Completion<TrashView>) override;
-    TaskSubmission submit(RequestContext, SearchNodesCommand, Completion<Page<NodeDetails, SearchCursor>>) override;
-    TaskSubmission submit(RequestContext, ListTrashCommand, Completion<Page<TrashView, TrashCursor>>) override;
 
 private:
     template <class C, class T>

@@ -19,7 +19,6 @@ add_library(anof_http STATIC
         AccountRequest.cc
         IdentityRequest.cc
         IdentityResponse.cc
-        Pagination.cc
         internal/IdentityJson.cc
         internal/FlatJson.cc
         RequestTrace.cc

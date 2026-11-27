@@ -91,7 +91,6 @@ public:
     }
     TaskSubmission submit(RequestContext context, OpenDownloadCommand cmd, Completion<OpenedDownload> callback) override { return accept<OpenDownloadCommand, OpenedDownload>(context, std::move(cmd), std::move(callback)); }
     TaskSubmission submit(RequestContext context, CreateUploadCommand cmd, Completion<UploadCreated> callback) override { return accept<CreateUploadCommand, UploadCreated>(context, std::move(cmd), std::move(callback)); }
-    TaskSubmission submit(RequestContext context, ListUploadsCommand cmd, Completion<Page<UploadView, UploadCursor>> callback) override { return accept<ListUploadsCommand, Page<UploadView, UploadCursor>>(context, std::move(cmd), std::move(callback)); }
     TaskSubmission submit(RequestContext context, GetUploadCommand cmd, Completion<UploadView> callback) override { return accept<GetUploadCommand, UploadView>(context, std::move(cmd), std::move(callback)); }
     TaskSubmission submit(RequestContext context, CancelUploadCommand cmd, Completion<void> callback) override { return accept<CancelUploadCommand, void>(context, std::move(cmd), std::move(callback)); }
     TaskSubmission submit(RequestContext context, CompleteUploadCommand cmd, Completion<UploadCompletionAccepted> callback) override { return accept<CompleteUploadCommand, UploadCompletionAccepted>(context, std::move(cmd), std::move(callback)); }

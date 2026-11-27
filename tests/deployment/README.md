@@ -32,4 +32,4 @@ ctest --test-dir cmake-build-debug --output-on-failure -R '^anof_(install_deploy
 
 测试将 Runtime 组件安装到私有临时前缀并整体移动，通过 ELF、ldd 和实际加载检查 SQLite 来自安装产物。使用已安装的 [nginx 示例](../../deploy/nginx/anof.conf)，仅替换域名、端口和路径，验证静态 MIME/缓存/CSP/HSTS、API 404、实例文件不可访问、代理头清洗、Cookie 登录、小文件上传、GET/HEAD/Range/304、日志无测试秘密。随后停止服务，执行 Full FSCK、备份、新目录恢复与拒绝覆盖，重新启动恢复实例，确认旧 Cookie 失效及下载内容一致；同时检查监听冲突和停止后的锁释放。
 
-使用 `/tmp/anof-install-*` 小实例和临时证书，不写系统信任库、不安装或启动主机 systemd 服务。测试强制串行、CTest 上限 120 秒；子命令 30 秒、HTTP5 秒、响应 512KiB。安装测试不替代真实浏览器测试、目标主机服务隔离/开机启动或物理掉电验收。可用 `ctest --test-dir cmake-build-debug -N` 确认两组测试确实注册，未注册的可选测试不会出现在结果中。
+使用 `/tmp/anof-install-*` 小实例和临时证书，不写系统信任库、不安装或启动主机 systemd 服务。测试强制串行、CTest 上限 120 秒；子命令 30 秒、HTTP 5 秒。普通响应上限 512 KiB，主 JS 按 64 KiB 分块与安装文件逐字节核对。安装测试不替代真实浏览器测试、目标主机服务隔离/开机启动或物理掉电验收。可用 `ctest --test-dir cmake-build-debug -N` 确认两组测试确实注册，未注册的可选测试不会出现在结果中。

@@ -8,7 +8,6 @@
 #include <anof/transport/http/HttpApi.h>
 #include <anof/transport/http/IdentityResponse.h>
 #include <anof/transport/http/IdentityStream.h>
-#include <anof/transport/http/Pagination.h>
 #include <anof/transport/http/RequestCredentials.h>
 #include <anof/transport/http/TransferRequest.h>
 #include <anof/transport/http/TransferResponse.h>
@@ -161,9 +160,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     }
                     if (pattern == "/api/v1/uploads" || pattern == "/api/v1/uploads/:upload_id" || pattern == "/api/v1/uploads/:upload_id/complete" || pattern == "/api/v1/admin/storage") {
                         const bool json = head.method() == HttpRequest::kPost || head.method() == HttpRequest::kPut;
-                        if (!(pattern == "/api/v1/uploads" && head.method() == HttpRequest::kGet)) {
-                            if (auto error = validateNoQuery(head.query())) return reject(*error, id);
-                        }
+                        if (auto error = validateNoQuery(head.query())) return reject(*error, id);
                         if (json) {
                             if (auto error = validateJsonContentHeaders(head.headers())) return reject(*error, id);
                         } else if (head.method() != HttpRequest::kPatch) {
@@ -195,9 +192,10 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                         }
                         if (head.method() == HttpRequest::kDelete) return HttpRequestDecision::streaming(makeIdentityStream<CancelUploadCommand, void>(*uploads, context, RequestBody::None,
                             [uploadId](auto) -> Parsed<CancelUploadCommand> { return CancelUploadCommand{uploadId}; }, noContentResponse, ready, transferError));
+                        if (head.method() != HttpRequest::kHead) return reject(ProtocolError::InternalError, id);
                         return HttpRequestDecision::streaming(makeIdentityStream<GetUploadCommand, UploadView>(*uploads, context, RequestBody::None,
                             [uploadId](auto) -> Parsed<GetUploadCommand> { return GetUploadCommand{uploadId}; },
-                            head.method() == HttpRequest::kHead ? uploadHeadResponse : uploadResponse, ready, transferError));
+                            uploadHeadResponse, ready, transferError));
                     }
 
                     if (pattern == "/api/v1/nodes") {
@@ -247,9 +245,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             [expected, target = std::get<QuotaScope>(scope)](std::string_view body) { return parseSetQuotaLimitJson(body, target, expected); }, managedQuotaResponse, ready, quotaUpdateError));
                     }
                     if (const auto error = validateBodylessHeaders(head.headers())) return reject(*error, id);
-                    if (pattern != "/api/v1/nodes/:node_id/children" && pattern != "/api/v1/admin/invites" && pattern != "/api/v1/admin/users") {
-                        if (const auto error = validateNoQuery(head.query())) return reject(*error, id);
-                    }
+                    if (const auto error = validateNoQuery(head.query())) return reject(*error, id);
                     if (pattern == "/api/v1/users/me") {
                         return bodylessDecision<GetMeCommand, CurrentUserView>(GetMeCommand{}, *dispatcher, context, currentUserResponse, ready);
                     }

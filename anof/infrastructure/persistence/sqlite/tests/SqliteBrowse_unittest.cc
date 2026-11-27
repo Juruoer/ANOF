@@ -1,4 +1,5 @@
 #define BOOST_TEST_MODULE SqliteBrowse
+#include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
 #include <anof/infrastructure/persistence/sqlite/tests/BrowseFixture.h>
@@ -90,7 +91,7 @@ void allPages(const std::vector<Item>& input, Field first, Field last, Fetch fet
 }  // namespace
 BOOST_AUTO_TEST_CASE(schema_cutover_is_explicit_and_existing_format_is_not_relabelled) {
     BrowseFixture f;
-    BOOST_REQUIRE(verifySqliteBrowseSchema(*f.db));
+    BOOST_REQUIRE(verifySqliteSchema(*f.db));
     BOOST_TEST(f.scalar("SELECT version FROM schema_info") == 6);
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
     BOOST_REQUIRE(createSqliteSchema(*f.db));
@@ -99,7 +100,7 @@ BOOST_AUTO_TEST_CASE(schema_cutover_is_explicit_and_existing_format_is_not_relab
     BOOST_REQUIRE(openSqliteDriveMetadataStore(f.root / "db", { bootstrapBudget, {} }));
     f.sql("UPDATE schema_info SET version=5");
     errorIs(verifySqliteSchema(*f.db), ErrorCode::IntegrityError);
-    errorIs(createSqliteBrowseSchema(*f.db), ErrorCode::IntegrityError);
+    errorIs(createSqliteSchema(*f.db), ErrorCode::IntegrityError);
     errorIs(openSqliteBrowseMetadataStore(f.root / "db", { bootstrapBudget, {} }), ErrorCode::IntegrityError);
     BOOST_TEST(f.scalar("SELECT version FROM schema_info") == 5);
 }
@@ -284,10 +285,10 @@ BOOST_AUTO_TEST_CASE(trash_paths_are_immutable_transactional_and_required_before
         BOOST_CHECK(!tx->trashPaths().insert(browseId<TrashId>(1), SpacePath::parse({ "other", "node1" }).value()));
         BOOST_CHECK(!tx->commit());
     }
-    BOOST_REQUIRE(verifySqliteBrowseSchema(*f.db));
+    BOOST_REQUIRE(verifySqliteSchema(*f.db));
     f.sql("DELETE FROM trash_paths WHERE trash_id='" + browseId<TrashId>(1).toString() + "'");
-    errorIs(verifySqliteBrowseSchema(*f.db), ErrorCode::IntegrityError);
-    errorIs(createSqliteBrowseSchema(*f.db), ErrorCode::IntegrityError);
+    errorIs(verifySqliteSchema(*f.db), ErrorCode::IntegrityError);
+    errorIs(createSqliteSchema(*f.db), ErrorCode::IntegrityError);
     auto snap = f.read();
     errorIs(snap->trashPaths().originalPath(browseId<TrashId>(1)), ErrorCode::IntegrityError);
 }
@@ -321,7 +322,7 @@ BOOST_AUTO_TEST_CASE(visibility_cascades_after_retention_and_cleanup_not_after_h
         BOOST_REQUIRE(tx->commit());
     }
     BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == 0);
-    BOOST_REQUIRE(verifySqliteBrowseSchema(*f.db));
+    BOOST_REQUIRE(verifySqliteSchema(*f.db));
     BOOST_CHECK(!f.db->execute("INSERT INTO upload_history_visibility VALUES('" + browseId<UploadId>(99).toString() + "',400)"));
 }
 BOOST_AUTO_TEST_CASE(sorted_query_plan_uses_name_index) {
@@ -407,10 +408,10 @@ BOOST_AUTO_TEST_CASE(snapshot_database_copy_preserves_visibility_and_rejects_cor
     BOOST_REQUIRE(backup);
     BOOST_REQUIRE_EQUAL(sqlite3_backup_step(backup, -1), SQLITE_DONE);
     BOOST_REQUIRE_EQUAL(sqlite3_backup_finish(backup), SQLITE_OK);
-    BOOST_REQUIRE(verifySqliteBrowseSchema(*copy.value()));
+    BOOST_REQUIRE(verifySqliteSchema(*copy.value()));
     BOOST_REQUIRE(copy.value()->execute("DROP TRIGGER upload_history_immutable; UPDATE upload_history_visibility SET hidden_at=0"));
     errorIs(verifySqliteBrowseEvidence(*copy.value()), ErrorCode::IntegrityError);
-    BOOST_REQUIRE(verifySqliteBrowseSchema(*f.db));
+    BOOST_REQUIRE(verifySqliteSchema(*f.db));
 }
 
 BOOST_AUTO_TEST_CASE(instruction_budget_interrupt_removes_progress_handler) {
@@ -455,5 +456,5 @@ BOOST_AUTO_TEST_CASE(ancestor_rename_does_not_change_evidence_and_restore_cascad
         BOOST_REQUIRE(tx->commit());
     }
     BOOST_TEST(f.scalar("SELECT count(*) FROM trash_paths") == 0);
-    BOOST_REQUIRE(verifySqliteBrowseSchema(*f.db));
+    BOOST_REQUIRE(verifySqliteSchema(*f.db));
 }

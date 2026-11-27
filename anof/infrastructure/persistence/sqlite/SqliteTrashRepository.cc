@@ -53,30 +53,6 @@ Result<void> SqliteTrashRepository::erase(TrashCondition condition) {
     if (e.value()->revision != condition.revision) return context_.fail(ErrorCode::PreconditionFailed);
     return detail::one(context_, detail::write(context_, "DELETE FROM trash_entries WHERE id=?1 AND revision=?2", { condition.id.toString(), condition.revision.value() }));
 }
-Result<Page<TrashEntry, TrashPosition>> SqliteTrashRepository::list(const TrashQuery& query) {
-    SqliteSpaceRepository spaces(context_);
-    auto space = spaces.find(query.spaceId);
-    if (!space) return space.error();
-    if (!space.value() || (space.value()->kind == SpaceKind::Private && space.value()->ownerId != query.actor.userId)) return context_.fail(ErrorCode::NotFound);
-    const bool own = space.value()->kind == SpaceKind::Public && query.actor.role != UserRole::Administrator;
-    auto q = detail::query(context_, "SELECT " + std::string(fields) + " FROM trash_entries WHERE space_id=?1 AND (?2=0 OR sole_creator_id=?3) AND (?4 IS NULL OR root_node_id=?4) AND (?5 IS NULL OR (deleted_at,id)>(?5,?6)) ORDER BY deleted_at,id LIMIT ?7",
-                           { query.spaceId.toString(), std::int64_t(own), query.actor.userId.toString(), query.root ? detail::Parameter(query.root->toString()) : detail::Parameter(nullptr), query.after ? detail::Parameter(query.after->deletedAt.time_since_epoch().count()) : detail::Parameter(nullptr), query.after ? detail::Parameter(query.after->id.toString()) : detail::Parameter(nullptr), query.limit.value() + 1 });
-    if (!q) return q.error();
-    Page<TrashEntry, TrashPosition> out;
-    for (;;) {
-        auto r = q.value()->step();
-        if (!r) return context_.fail(r.error());
-        if (!r.value()) return out;
-        auto e = decode(*q.value());
-        if (!e) return context_.fail(e.error());
-        if (out.items.size() == static_cast<std::size_t>(query.limit.value())) {
-            auto& last = out.items.back();
-            out.next = TrashPosition{ last.deletedAt, last.id };
-            return out;
-        }
-        out.items.push_back(e.value());
-    }
-}
 Result<Page<TrashEntry, TrashExpiryPosition>> SqliteTrashRepository::expired(UtcTime now, PageSize size, std::optional<TrashExpiryPosition> after) {
     if (size.value() > 16) return context_.fail(ErrorCode::InvalidArgument);
     auto q = detail::query(context_, "SELECT " + std::string(fields) + " FROM trash_entries WHERE expires_at<=?1 AND (?2 IS NULL OR (expires_at,id)>(?2,?3)) ORDER BY expires_at,id LIMIT ?4",

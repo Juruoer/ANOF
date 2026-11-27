@@ -1,6 +1,6 @@
 #pragma once
-#include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
 #include <anof/infrastructure/persistence/sqlite/tests/BootstrapFixture.h>
 
@@ -19,7 +19,7 @@ struct BrowseFixture {
         auto opened = SqliteConnection::open(root / "db", {}, SqliteOpenMode::Create);
         BOOST_REQUIRE(opened);
         db = std::move(opened).value();
-        BOOST_REQUIRE(createSqliteBrowseSchema(*db));
+        BOOST_REQUIRE(createSqliteSchema(*db));
         seed();
         reconnect();
     }

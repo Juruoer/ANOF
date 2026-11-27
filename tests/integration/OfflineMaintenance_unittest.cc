@@ -123,6 +123,9 @@ BOOST_AUTO_TEST_CASE(backup_rejects_live_source_and_preserves_existing_destinati
     }
     f.run({ "backup", "--output", backup.string() });
     const auto manifest = jsonFile(backup / "manifest.json");
+    Process version({ "--version" });
+    version.finish(0);
+    BOOST_CHECK_EQUAL(version.out, "ANOF " + manifest.at("application_version").get<std::string>() + "\n");
     f.run({ "backup", "--output", backup.string() }, 3);
     BOOST_CHECK(jsonFile(backup / "manifest.json") == manifest);
     const auto restored = f.temp.path / "restored";

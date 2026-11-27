@@ -1,6 +1,5 @@
 #define BOOST_TEST_MODULE TransferProtocol
 #include <anof/transport/http/BrowseResponse.h>
-#include <anof/transport/http/Pagination.h>
 
 #include "HttpTestSupport.h"
 using namespace anof::http::testing;
@@ -110,7 +109,7 @@ BOOST_AUTO_TEST_CASE(patchHeaderClassification) {
 }
 BOOST_AUTO_TEST_CASE(uploadDtoNullsStatesAndDispositions) {
     auto u = uploadView();
-    auto wire = uploadResponse(u, rid);
+    auto wire = uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid);
     BOOST_REQUIRE(wire);
     auto json = Json::parse(wire.value().body);
     BOOST_CHECK(json["terminal_at"].is_null());
@@ -125,15 +124,15 @@ BOOST_AUTO_TEST_CASE(uploadDtoNullsStatesAndDispositions) {
                                                                                                                                                                    : 200);
     }
     u.state = UploadState::Completed;
-    BOOST_CHECK(!uploadResponse(u, rid));
+    BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
     u.terminalAt = UtcTime{};
     u.resultNodeId = uploadParent;
     u.actualSha256 = Sha256::parse(std::string(64, 'a')).value();
-    BOOST_CHECK(uploadResponse(u, rid));
+    BOOST_CHECK(uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
     auto complete = uploadCompleteResponse({ u, UploadCompleteDisposition::Completed }, rid);
     BOOST_CHECK_EQUAL(static_cast<int>(complete.value().headers.statusCode()), 200);
     u.offset = UploadOffset::from(200001).value();
-    BOOST_CHECK(!uploadResponse(u, rid));
+    BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
 }
 BOOST_AUTO_TEST_CASE(storageSampleAndOperationErrors) {
     auto s = storageView();
@@ -210,21 +209,21 @@ BOOST_AUTO_TEST_CASE(terminalFailureAndHeaderOnlyDtoValidateWireInvariants) {
     for (auto state : { UploadState::Completed, UploadState::Cancelled, UploadState::Expired, UploadState::Failed }) {
         u = uploadView();
         u.state = state;
-        BOOST_CHECK(!uploadResponse(u, rid));
+        BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
         u.terminalAt = UtcTime{};
         if (state == UploadState::Completed) {
             u.resultNodeId = uploadParent;
             u.actualSha256 = Sha256::parse(std::string(64, 'a')).value();
         }
         u.lastError = TransferFailure::ChecksumMismatch;
-        auto out = uploadResponse(u, rid);
+        auto out = uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid);
         BOOST_REQUIRE(out);
         BOOST_CHECK_EQUAL(Json::parse(out.value().body)["last_error"], "CHECKSUM_MISMATCH");
     }
     u = uploadView();
     u.state = static_cast<UploadState>(100);
-    BOOST_CHECK(!uploadResponse(u, rid));
+    BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
     u = uploadView();
     u.state = UploadState::Ready;
-    BOOST_CHECK(!uploadResponse(u, rid));
+    BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
 }

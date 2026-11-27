@@ -46,7 +46,6 @@ class InviteView final : public InviteReader {
 public:
     InviteView(SqliteTransactionContext& context) : implementation_(context) {}
     Result<std::optional<InviteInfo>> find(InviteId id) override { return implementation_.find(id); }
-    Result<Page<InviteInfo, InviteListPosition>> list(PageSize size, std::optional<InviteListPosition> after) override { return implementation_.list(size, std::move(after)); }
 
 private:
     SqliteInviteRepository implementation_;
@@ -130,7 +129,6 @@ public:
     explicit TreeView(SqliteTransactionContext& c) : impl_(c) {}
     Result<TreeSnapshot> activeSubtree(NodeId id, QueryBudget b) override { return impl_.activeSubtree(id, b); }
     Result<TreeSnapshot> trashSubtree(TrashId id, QueryBudget b) override { return impl_.trashSubtree(id, b); }
-    Result<Page<NodeDetails, ChildPosition>> search(const Principal& p, const SearchQuery& q) override { return impl_.search(p, q); }
 };
 class TrashView final : public TrashReader {
     SqliteTrashRepository impl_;
@@ -138,7 +136,6 @@ class TrashView final : public TrashReader {
 public:
     explicit TrashView(SqliteTransactionContext& c) : impl_(c) {}
     Result<std::optional<TrashEntry>> find(TrashId id) override { return impl_.find(id); }
-    Result<Page<TrashEntry, TrashPosition>> list(const TrashQuery& q) override { return impl_.list(q); }
     Result<Page<TrashEntry, TrashExpiryPosition>> expired(UtcTime n, PageSize s, std::optional<TrashExpiryPosition> p) override { return impl_.expired(n, s, p); }
 };
 class NodeAccountingView final : public NodeAccountingReader {

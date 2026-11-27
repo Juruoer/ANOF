@@ -125,15 +125,15 @@ BOOST_AUTO_TEST_CASE(trash_visibility_restore_conditions_and_transaction_rollbac
     auto store = backend->connect();
     BOOST_REQUIRE(store);
     {
-        auto tx = store.value()->beginDriveRead();
+        auto tx = dynamic_cast<BrowseMetadataStore&>(*store.value()).beginBrowseRead();
         BOOST_REQUIRE(tx);
-        auto page = tx.value()->trash().list({ { owner, UserRole::Member, {} }, id<SpaceId>(), {}, PageSize{}, {} });
+        auto page = tx.value()->listings().trash({ { owner, UserRole::Member, {} }, id<SpaceId>(), {}, {kTrashOrder, PageSize{}, {}}, {} });
         BOOST_REQUIRE(page);
         BOOST_REQUIRE_EQUAL(page.value().items.size(), 1);
-        auto hidden = tx.value()->trash().list({ { other, UserRole::Member, {} }, id<SpaceId>(), {}, PageSize{}, {} });
+        auto hidden = tx.value()->listings().trash({ { other, UserRole::Member, {} }, id<SpaceId>(), {}, {kTrashOrder, PageSize{}, {}}, {} });
         BOOST_REQUIRE(hidden);
         BOOST_CHECK(hidden.value().items.empty());
-        auto search = tx.value()->tree().search({ owner, UserRole::Member, {} }, { id<SpaceId>(), SearchText::parse("saved").value(), {}, {}, {} });
+        auto search = tx.value()->listings().search({ { owner, UserRole::Member, {} }, id<SpaceId>(), SearchText::parse("saved").value(), {kNodeOrder, {}, {}}, {} });
         BOOST_REQUIRE(search);
         BOOST_CHECK(search.value().items.empty());
     }

@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {pageQuery,sortQuery} from '../../src/api/pagination.ts';
 import {page} from '../../src/api/decode.ts';
-import {invitePage,inviteStatus} from '../../src/admin/protocol.ts';
+import {invitePage,inviteStatus} from '../../src/setting/protocol.ts';
 import {ID} from './support.mjs';
 test('signed cursor is opaque, short pages retain next cursor and sort whitelist rejects paths',()=>{
  const cursor='opaque_payload.signature';assert.equal(pageQuery(100,cursor),'limit=100&cursor=opaque_payload.signature');

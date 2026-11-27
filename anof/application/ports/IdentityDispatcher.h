@@ -15,14 +15,11 @@ public:
     virtual TaskSubmission submit(RequestContext, LogoutCommand, Completion<void>) = 0;
     virtual TaskSubmission submit(RequestContext, GetMeCommand, Completion<CurrentUserView>) = 0;
     virtual TaskSubmission submit(RequestContext, CreateInviteCommand, Completion<CreatedInvite>) = 0;
-    virtual TaskSubmission submit(RequestContext, ListInvitesCommand, Completion<Page<InviteInfo, InviteCursor>>) = 0;
     virtual TaskSubmission submit(RequestContext, RevokeInviteCommand, Completion<void>) = 0;
     virtual TaskSubmission submit(RequestContext, ListSpacesCommand, Completion<std::vector<SpaceView>>) = 0;
     virtual TaskSubmission submit(RequestContext, GetNodeCommand, Completion<NodeDetails>) = 0;
-    virtual TaskSubmission submit(RequestContext, ListChildrenCommand, Completion<Page<NodeDetails, ChildrenCursor>>) = 0;
     virtual TaskSubmission submit(RequestContext, UpdateDisplayNameCommand, Completion<UserProfile>) = 0;
     virtual TaskSubmission submit(RequestContext, ChangePasswordCommand, Completion<void>) = 0;
-    virtual TaskSubmission submit(RequestContext, ListUsersCommand, Completion<Page<UserProfile, UserCursor>>) = 0;
     virtual TaskSubmission submit(RequestContext, GetUserCommand, Completion<AdminUserView>) = 0;
     virtual TaskSubmission submit(RequestContext, SetUserEnabledCommand, Completion<AdminUserView>) = 0;
     virtual TaskSubmission submit(RequestContext, GetQuotaCommand, Completion<ManagedQuota>) = 0;

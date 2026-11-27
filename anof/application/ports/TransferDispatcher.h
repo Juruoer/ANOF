@@ -58,7 +58,6 @@ public:
     virtual ~UploadDispatcher() = default;
     // 与 IdentityDispatcher 相同：自有命令，接受后恰一次延后完成，拒绝无回调。
     virtual TaskSubmission submit(RequestContext, CreateUploadCommand, Completion<UploadCreated>) = 0;
-    virtual TaskSubmission submit(RequestContext, ListUploadsCommand, Completion<Page<UploadView, UploadCursor>>) = 0;
     virtual TaskSubmission submit(RequestContext, GetUploadCommand, Completion<UploadView>) = 0;
     virtual TaskSubmission submit(RequestContext, CancelUploadCommand, Completion<void>) = 0;
     virtual TaskSubmission submit(RequestContext, CompleteUploadCommand, Completion<UploadCompletionAccepted>) = 0;

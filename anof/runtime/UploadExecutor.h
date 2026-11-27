@@ -20,7 +20,6 @@ public:
     bool stopped() const;
     TaskSubmission submit(RequestContext, OpenDownloadCommand, Completion<OpenedDownload>) override;
     TaskSubmission submit(RequestContext, CreateUploadCommand, Completion<UploadCreated>) override;
-    TaskSubmission submit(RequestContext, ListUploadsCommand, Completion<Page<UploadView, UploadCursor>>) override;
     TaskSubmission submit(RequestContext, GetUploadCommand, Completion<UploadView>) override;
     TaskSubmission submit(RequestContext, CancelUploadCommand, Completion<void>) override;
     TaskSubmission submit(RequestContext, CompleteUploadCommand, Completion<UploadCompletionAccepted>) override;

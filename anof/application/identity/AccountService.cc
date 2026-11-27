@@ -70,18 +70,6 @@ Result<UserProfile> AccountService::execute(const RequestContext& context, Updat
     if (auto committed = tx->commit(); !committed) return committed.error();
     return std::move(changed).value();
 }
-Result<Page<UserProfile, UserCursor>> AccountService::execute(const RequestContext& context, ListUsersCommand command) {
-    auto opened = store_.beginRead();
-    if (!opened) return opened.error();
-    auto& read = opened.value();
-    if (!read) return ErrorCode::InternalError;
-    auto actor = authorize(read->authorization(), context, clock_, true);
-    if (!actor) return actor.error();
-    if (command.after && command.after->userId != actor.value().userId) return ErrorCode::InvalidArgument;
-    auto page = read->users().list(command.size, command.after ? std::optional<UserListPosition>{ command.after->position } : std::nullopt);
-    if (!page) return page.error();
-    return Page<UserProfile, UserCursor>{ std::move(page.value().items), page.value().next ? std::optional<UserCursor>{ { actor.value().userId, *page.value().next } } : std::nullopt };
-}
 Result<AdminUserView> AccountService::execute(const RequestContext& context, GetUserCommand command) {
     auto opened = store_.beginRead();
     if (!opened) return opened.error();

@@ -31,10 +31,6 @@ struct TrashEntry {
     ByteCount logicalBytes;
     std::optional<UserId> soleCreatorId;
 };
-struct TrashPosition {
-    UtcTime deletedAt;
-    TrashId id;
-};
 struct TrashExpiryPosition {
     UtcTime expiresAt;
     TrashId id;

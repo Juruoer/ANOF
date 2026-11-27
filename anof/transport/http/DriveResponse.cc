@@ -1,5 +1,4 @@
 #include <anof/transport/http/DriveResponse.h>
-#include <anof/transport/http/Pagination.h>
 #include <anof/transport/http/internal/JsonOutput.h>
 #include <anof/transport/http/internal/NodeJson.h>
 namespace anof::http {
@@ -27,16 +26,12 @@ Result<JsonResponse> copiedNodeResponse(const NodeDetails& node, RequestId id) {
     }
     return value;
 }
-Result<JsonResponse> trashResponse(const TrashView& view, RequestId id) {
+Result<JsonResponse> trashedNodeResponse(const TrashView& view, RequestId id) {
     auto json = trashJsonValue(view);
     if (!json) return json.error();
     auto response = internal::jsonResponse(200, "OK", id, json.value(), kMaxIdentityResponseBytes);
     response.headers.addHeader("ETag", tag(view.entry));
-    return response;
-}
-Result<JsonResponse> trashedNodeResponse(const TrashView& view, RequestId id) {
-    auto response = trashResponse(view, id);
-    if (response) response.value().headers.addHeader("Location", "/api/v1/trash/" + view.entry.id.toString());
+    response.headers.addHeader("Location", "/api/v1/trash/" + view.entry.id.toString());
     return response;
 }
 namespace internal {

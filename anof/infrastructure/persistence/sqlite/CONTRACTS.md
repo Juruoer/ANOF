@@ -14,7 +14,7 @@
 
 ## 读快照和写事务
 
-读快照启用 query-only 并开始读事务；一致视图在第一次实际读取时建立。随后读取身份、空间、节点和额度时使用同一视图，另一个 WAL 连接的提交不会改变它。跨多个快照分页则没有同一时刻的保证。Metadata、Transfer、Drive 视图共用活动标记，不能相互嵌套。
+读快照启用 query-only 并开始读事务；一致视图在第一次实际读取时建立。随后读取身份、空间、节点和额度时使用同一视图，另一个 WAL 连接的提交不会改变它。跨多个快照分页则没有同一时刻的保证。Metadata、Transfer、Drive、Browse 视图共用活动标记，不能相互嵌套。
 
 写事务使用 `BEGIN IMMEDIATE`。仓储调用失败会污染事务，后续 commit 不能提交此前的局部写入。未提交事务在析构时回滚；清理失败会使连接不可继续使用。提交前还检查文件树、回收站、上传结果和 Blob 持有关系，避免仅满足外键却违反业务结构。
 
@@ -61,3 +61,9 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 UNAVAILABLE 保留内容身份、Missing/Length/Hash 证据及 `charged_bytes`，禁止新引用并退出普通 GC。最后引用移除也不能把它变回 AVAILABLE 或丢弃损坏证据。AVAILABLE/DELETING 的计费等于原大小；物理总计费还包括隔离条目。统计区分待回收、不可用和隔离内容，DELETING 属于待回收子集，零字节对象也计入个数。相关离线处理见[维护契约](MAINTENANCE.md)。
 
 记录更新时间可按旧记录下界归一化；认证、到期、宽限和审计观察时间使用原始 UTC。不要将仓储的局部时间保护解释为系统时钟单调。
+
+## 展示分页与内部枚举
+
+可排序业务列表由 [ListingReader](../../../application/ports/BrowseMetadataStore.h) 提供，具体排序和隐藏规则见 [Browse 查询](BROWSE.md)。基础仓储的 `listChildren`、`users().list` 和 `uploads().list` 仍承担内部枚举：上传名称冲突检查、启动树遍历、账户额度与已完成上传对账依赖这些读取。上传的内部列表包含已隐藏历史，不能用带隐藏过滤的展示列表替代。`uploads().scan`、`trash().expired` 及 Blob 扫描保留各自清理顺序与资格条件。
+
+`tree().restore` 是事务内的树更新原语，原路径恢复仍使用它；路径查找、补建父目录、额度及审计由应用在同一 BrowseTransaction 中组合。

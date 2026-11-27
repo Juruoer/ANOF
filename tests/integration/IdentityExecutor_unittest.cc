@@ -226,9 +226,6 @@ BOOST_AUTO_TEST_CASE(account_dispatch_and_password_change_use_existing_workers) 
     auto login = f.execute<LoginResult>(request(), command());
     BOOST_REQUIRE(login);
     auto context = accountContext(login.value());
-    auto page = f.execute<Page<UserProfile, UserCursor>>(context, ListUsersCommand{ PageSize::from(1).value(), {} });
-    BOOST_REQUIRE(page);
-    BOOST_REQUIRE_EQUAL(page.value().items.size(), 1);
     auto user = f.execute<AdminUserView>(context, GetUserCommand{ login.value().user.id });
     BOOST_REQUIRE(user);
     auto enabled = f.execute<AdminUserView>(context, SetUserEnabledCommand{ user.value().user.id, UserCondition{ user.value().user.id, user.value().user.revision }, true });

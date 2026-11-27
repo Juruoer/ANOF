@@ -1,3 +1,4 @@
+#include <anof/build/Version.h>
 #include <anof/application/maintenance/Initialization.h>
 #include <anof/application/maintenance/Backup.h>
 #include <anof/application/maintenance/PrepareInstance.h>
@@ -77,7 +78,7 @@ MaintenanceResult<BackupResult> BackupService::backup(const MaintenanceContext& 
         auto index = take(files_.finishObjectIndex(c, *destination));
         auto configDigest = take(files_.writeConfiguration(c, *destination, config));
         auto database = take(snapshot_.verifyBackup(c, *destination));
-        BackupManifest manifest{ 1, "sqlite", "0.1.0-dev", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, checked(c, ids_.nextBackup()), *verified.identity.instance, clock_.now(), database, configDigest, index, exclusions };
+        BackupManifest manifest{ 1, "sqlite", build::version, InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, checked(c, ids_.nextBackup()), *verified.identity.instance, clock_.now(), database, configDigest, index, exclusions };
         take(files_.sealBackup(c, *destination, manifest));
         take(files_.publish(c, *destination));
         return BackupResult{ std::move(manifest), request.output };

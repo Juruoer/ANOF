@@ -183,26 +183,26 @@ BOOST_AUTO_TEST_CASE(allOverloadsQueueFullAndStoppingRejectWithoutCallback) {
     BOOST_CHECK(f.dispatcher.queue.jobs.empty());
 }
 BOOST_AUTO_TEST_CASE(timeoutDisconnectAndForcedStopConsumeLateWriteResults) {
-    for (int mode = 0; mode < 3; ++mode)
-        for (bool running : { false, true }) {
-            HttpApiOptions options;
-            options.responseSeconds = 0.04;
-            DriveFixture f(options);
-            Client c(f.server.listenAddress());
-            submit(f, c, 2);
-            auto job = f.job<TrashNodeCommand, TrashView>();
-            job->running = running;
-            if (mode == 1) ::shutdown(c.fd, SHUT_RDWR);
-            if (mode == 2) f.server.stop(0, [&] { f.stopped = true; });
-            f.until([&] {c.read();return f.finished==1 && c.eof; });
-            const auto wire = c.bytes;
-            if (!running) BOOST_CHECK(job->cancelled);
-            success(f, 2);
-            f.until([&] { return f.dispatcher.queue.deliveries == 1; });
-            c.read();
-            BOOST_CHECK_EQUAL(c.bytes, wire);
-            BOOST_CHECK(c.bytes.find("location:") == std::string::npos);
-        }
+    for (int operation : { 2, 3, 5 })
+        for (int mode = 0; mode < 3; ++mode)
+            for (bool running : { false, true }) {
+                HttpApiOptions options;
+                options.responseSeconds = 0.04;
+                DriveFixture f(options);
+                Client c(f.server.listenAddress());
+                submit(f, c, operation);
+                visit(f, operation, 0, [&](auto job) { job->running = running; });
+                if (mode == 1) ::shutdown(c.fd, SHUT_RDWR);
+                if (mode == 2) f.server.stop(0, [&] { f.stopped = true; });
+                f.until([&] {c.read();return f.finished==1 && c.eof; });
+                const auto wire = c.bytes;
+                if (!running) visit(f, operation, 0, [](auto job) { BOOST_CHECK(job->cancelled); });
+                success(f, operation);
+                f.until([&] { return f.dispatcher.queue.deliveries == 1; });
+                c.read();
+                BOOST_CHECK_EQUAL(c.bytes, wire);
+                BOOST_CHECK(c.bytes.find("location:") == std::string::npos);
+            }
 }
 BOOST_AUTO_TEST_CASE(graceAllowsAcceptedWriteAndNewRequestsCheckReady) {
     DriveFixture f;

@@ -57,10 +57,6 @@ public:
         BOOST_ERROR("Unexpected identity submission: CreateInviteCommand");
         return SubmitError::InternalError;
     }
-    TaskSubmission submit(RequestContext, ListInvitesCommand, Completion<Page<InviteInfo, InviteCursor>>) override {
-        BOOST_ERROR("Unexpected identity submission: ListInvitesCommand");
-        return SubmitError::InternalError;
-    }
     TaskSubmission submit(RequestContext, RevokeInviteCommand, Completion<void>) override {
         BOOST_ERROR("Unexpected identity submission: RevokeInviteCommand");
         return SubmitError::InternalError;
@@ -73,20 +69,12 @@ public:
         BOOST_ERROR("Unexpected identity submission: GetNodeCommand");
         return SubmitError::InternalError;
     }
-    TaskSubmission submit(RequestContext, ListChildrenCommand, Completion<Page<NodeDetails, ChildrenCursor>>) override {
-        BOOST_ERROR("Unexpected identity submission: ListChildrenCommand");
-        return SubmitError::InternalError;
-    }
     TaskSubmission submit(RequestContext, UpdateDisplayNameCommand, Completion<UserProfile>) override {
         BOOST_ERROR("Unexpected identity submission: UpdateDisplayNameCommand");
         return SubmitError::InternalError;
     }
     TaskSubmission submit(RequestContext, ChangePasswordCommand, Completion<void>) override {
         BOOST_ERROR("Unexpected identity submission: ChangePasswordCommand");
-        return SubmitError::InternalError;
-    }
-    TaskSubmission submit(RequestContext, ListUsersCommand, Completion<Page<UserProfile, UserCursor>>) override {
-        BOOST_ERROR("Unexpected identity submission: ListUsersCommand");
         return SubmitError::InternalError;
     }
     TaskSubmission submit(RequestContext, GetUserCommand, Completion<AdminUserView>) override {
@@ -114,10 +102,6 @@ public:
     }
     TaskSubmission submit(RequestContext, CreateUploadCommand, Completion<UploadCreated>) override {
         BOOST_ERROR("Unexpected upload submission: CreateUploadCommand");
-        return SubmitError::InternalError;
-    }
-    TaskSubmission submit(RequestContext, ListUploadsCommand, Completion<Page<UploadView, UploadCursor>>) override {
-        BOOST_ERROR("Unexpected upload submission: ListUploadsCommand");
         return SubmitError::InternalError;
     }
     TaskSubmission submit(RequestContext, GetUploadCommand, Completion<UploadView>) override {
@@ -159,24 +143,8 @@ public:
         BOOST_ERROR("Unexpected drive submission: TrashNodeCommand");
         return SubmitError::InternalError;
     }
-    TaskSubmission submit(RequestContext, RestoreTrashCommand, Completion<NodeDetails>) override {
-        BOOST_ERROR("Unexpected drive submission: RestoreTrashCommand");
-        return SubmitError::InternalError;
-    }
     TaskSubmission submit(RequestContext, PurgeTrashCommand, Completion<void>) override {
         BOOST_ERROR("Unexpected drive submission: PurgeTrashCommand");
-        return SubmitError::InternalError;
-    }
-    TaskSubmission submit(RequestContext, GetTrashCommand, Completion<TrashView>) override {
-        BOOST_ERROR("Unexpected drive submission: GetTrashCommand");
-        return SubmitError::InternalError;
-    }
-    TaskSubmission submit(RequestContext, SearchNodesCommand, Completion<Page<NodeDetails, SearchCursor>>) override {
-        BOOST_ERROR("Unexpected drive submission: SearchNodesCommand");
-        return SubmitError::InternalError;
-    }
-    TaskSubmission submit(RequestContext, ListTrashCommand, Completion<Page<TrashView, TrashCursor>>) override {
-        BOOST_ERROR("Unexpected drive submission: ListTrashCommand");
         return SubmitError::InternalError;
     }
 };

@@ -9,8 +9,8 @@
 | 项目             | 格式标识         |
 |------------------|------------------|
 | HTTP API         | `/api/v1`        |
-| 实例目录         | format 5         |
-| SQLite 数据库    | schema 5         |
+| 实例目录         | format 6         |
+| SQLite 数据库    | schema 6         |
 | 备份             | backup_format 1  |
 | Web 本地上传记录 | record_version 1 |
 

@@ -1,7 +1,6 @@
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE AccountWrites
 #include <anof/transport/http/AccountResponse.h>
-#include <anof/transport/http/Pagination.h>
 #include <muduox/net/EventLoop.h>
 
 #include <boost/test/unit_test.hpp>

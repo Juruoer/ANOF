@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """有界真实 nginx/TLS + ANOF 进程验收；不安装服务，不修改系统信任库。"""
+from datetime import datetime, timedelta, timezone
 import argparse
 import fcntl
 import http.client
@@ -20,6 +21,27 @@ import time
 import uuid
 
 PASSWORD = "isolated-TLS-fixture-password"
+
+
+def localhost_certificate(base, openssl):
+    # 系统校时可能让验证时刻早于签发时刻。有效窗口两端都由本次测试生成。
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(minutes=5)).strftime("%Y%m%d%H%M%SZ")
+    end = (now + timedelta(days=1)).strftime("%Y%m%d%H%M%SZ")
+    (base / "cert-index").touch()
+    (base / "cert.conf").write_text(
+        "[ca]\ndefault_ca=local\n[local]\ndatabase=cert-index\nserial=cert-serial\nnew_certs_dir=.\n"
+        "default_md=sha256\npolicy=identity\nx509_extensions=server\n"
+        "[identity]\ncommonName=supplied\n[server]\nsubjectAltName=DNS:localhost\n"
+        "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n")
+    with (base / "openssl.log").open("wb") as log:
+        for args in (["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+                      "-keyout", "key.pem", "-out", "cert.csr"],
+                     ["ca", "-selfsign", "-batch", "-rand_serial", "-config", "cert.conf",
+                      "-keyfile", "key.pem", "-in", "cert.csr", "-out", "cert.pem", "-notext",
+                      "-startdate", start, "-enddate", end]):
+            subprocess.run([openssl, *args], cwd=base, stdout=log, stderr=log, check=True, timeout=10)
+    return base / "cert.pem", base / "key.pem"
 
 
 def require(ok, label):
@@ -112,11 +134,7 @@ def run(args):
             text, count = re.subn(rf"^{name}\s*=.*$", f"{name} = {value}", text, flags=re.MULTILINE)
             require(count == 1, "fixture configuration key missing")
         config.write_text(text)
-        cert, key = base / "cert.pem", base / "key.pem"
-        with (base / "openssl.log").open("wb") as log:
-            subprocess.run([args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
-                            "-keyout", str(key), "-out", str(cert)], stdout=log, stderr=log, check=True, timeout=10)
+        cert, key = localhost_certificate(base, args.openssl)
         context = ssl.create_default_context(cafile=str(cert))
         server = proxy = None
         with (base / "server.err").open("wb") as server_err, (base / "proxy.err").open("wb") as proxy_err:

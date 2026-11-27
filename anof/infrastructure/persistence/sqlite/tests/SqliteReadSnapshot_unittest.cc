@@ -92,7 +92,7 @@ BOOST_AUTO_TEST_CASE(snapshot_readers_are_not_writable_repositories_and_values_a
     BOOST_CHECK(dynamic_cast<QuotaRepository*>(&snapshot->quotas()) == nullptr);
     BOOST_REQUIRE(snapshot->authorization().requireActiveSession({ SessionDigest{ SessionDigest::Bytes{ 1 } }, CredentialMode::Bearer }, now));
     BOOST_CHECK_EQUAL(snapshot->sessions().countActive(id<UserId>(1), now).value().value(), 1);
-    BOOST_REQUIRE(snapshot->invites().list(PageSize::from(1).value(), {}));
+    BOOST_REQUIRE(snapshot->invites().find(id<InviteId>(1)));
     BOOST_REQUIRE(snapshot->settings().get().value());
     auto password = snapshot->users().findPasswordById(id<UserId>(1));
     auto spaces = snapshot->spaces().listAccessible(id<UserId>(1));

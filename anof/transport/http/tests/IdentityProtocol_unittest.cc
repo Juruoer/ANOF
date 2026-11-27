@@ -2,7 +2,6 @@
 #include <anof/transport/http/BrowseResponse.h>
 #include <anof/transport/http/IdentityRequest.h>
 #include <anof/transport/http/IdentityResponse.h>
-#include <anof/transport/http/Pagination.h>
 
 #include "HttpTestSupport.h"
 using namespace anof::http::testing;
@@ -29,7 +28,7 @@ const std::string inviteToken = "anof_invite_" + token;
 const std::string timestamp = "2026-10-08T08:00:00.000000Z";
 RequestId requestId() { return RequestId::parse(inviteId).value(); }
 AuthenticationSource source() { return AuthenticationSource::ipv4({ 127, 0, 0, 1 }); }
-UtcTime timeValue() { return parseUtcTimestamp(timestamp).value(); }
+UtcTime timeValue() { return UtcTime(std::chrono::seconds(1791446400)); }
 UserProfile user() {
     return { UserId::parse(userId).value(), LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member, true,
              AuthEpoch::from(7).value(), Revision::from(9).value(), timeValue(), timeValue() };
@@ -266,13 +265,17 @@ BOOST_AUTO_TEST_CASE(authenticationSourceUsesDeclaredPeerFamilyOnly) {
     invalid(readAuthenticationSource(metadata), ProtocolError::InternalError);
 }
 
-BOOST_AUTO_TEST_CASE(utcParsingIsExactAndCalendarChecked) {
-    for (const auto& valid : { "0001-01-01T00:00:00.000000Z", "1969-12-31T23:59:59.999999Z", "1970-01-01T00:00:00.000000Z", "2000-02-29T00:00:00.123456Z", "9999-12-31T23:59:59.999999Z" }) {
-        auto parsed = parseUtcTimestamp(valid);
-        BOOST_REQUIRE(parsed);
-        BOOST_CHECK_EQUAL(formatUtcTimestamp(parsed.value()).value(), valid);
+BOOST_AUTO_TEST_CASE(invitePageFormatsUtcCalendarBoundaries) {
+    for (const auto& [micros, expected] : std::initializer_list<std::pair<std::int64_t, const char*>>{
+             { -62135596800000000LL, "0001-01-01T00:00:00.000000Z" },
+             { -1, "1969-12-31T23:59:59.999999Z" },
+             { 0, "1970-01-01T00:00:00.000000Z" },
+             { 951782400123456LL, "2000-02-29T00:00:00.123456Z" },
+             { 253402300799999999LL, "9999-12-31T23:59:59.999999Z" } }) {
+        const auto page = browseInvitesResponse({ UtcTime(std::chrono::microseconds(micros)), { {}, {} } }, requestId(), cursors);
+        BOOST_REQUIRE(page);
+        BOOST_CHECK_EQUAL(body(page)["as_of"].get<std::string>(), expected);
     }
-    for (const auto& bad : { "0000-01-01T00:00:00.000000Z", "1900-02-29T00:00:00.000000Z", "2026-02-30T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z", "2026-01-00T00:00:00.000000Z", "2026-01-01T24:00:00.000000Z", "2026-01-01T00:60:00.000000Z", "2026-01-01T00:00:60.000000Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.00000Z", "2026-01-01T00:00:00.0000000Z", "2026-01-01T00:00:00.000000+00:00", "2026-01-01t00:00:00.000000Z", "2026-01-01T00:00:00.00000xZ" }) BOOST_CHECK(!parseUtcTimestamp(bad));
 }
 BOOST_AUTO_TEST_CASE(userAndLoginRepresentationsDoNotExposeInternalFields) {
     const auto registered = registeredUserResponse(user(), requestId());

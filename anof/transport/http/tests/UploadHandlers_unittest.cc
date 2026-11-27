@@ -334,7 +334,12 @@ BOOST_AUTO_TEST_CASE(disconnectedPeerAndLateTasksRetireWithoutAnotherExchange) {
 BOOST_AUTO_TEST_CASE(controlErrorsHeadSuppressionAndStorageBindingPassThrough) {
     UploadFixture f;
     for (auto code : { ErrorCode::Unauthenticated, ErrorCode::Forbidden, ErrorCode::NotFound, ErrorCode::PreconditionFailed, ErrorCode::UploadTerminated, ErrorCode::UploadLimitReached, ErrorCode::StorageFull, ErrorCode::CommitOutcomeUnknown }) {
+        const auto getWire = complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), code);
+        const auto expected = errorResponse(protocolError(code), Identity{}.forExchange(1, 1));
+        status(getWire, static_cast<int>(expected.headers.statusCode()));
+        BOOST_CHECK(Json::parse(body(getWire))["error"]["code"] == Json::parse(expected.body)["error"]["code"]);
         const auto wire = complete<GetUploadCommand, UploadView>(f, uploadRequest("HEAD", uploadPath), code);
+        status(wire, static_cast<int>(errorResponse(transferError(code), Identity{}.forExchange(1, 1)).headers.statusCode()));
         BOOST_CHECK(body(wire).empty());
         BOOST_CHECK(wire.find("Content-Length:") != std::string::npos);
         BOOST_CHECK(wire.find("upload-offset:") == std::string::npos);

@@ -185,19 +185,6 @@ Result<CreatedInvite> IdentityService::execute(const RequestContext& context, Cr
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
 }
-Result<Page<InviteInfo, InviteCursor>> IdentityService::execute(const RequestContext& context, ListInvitesCommand command) {
-    auto opened = store_.beginRead();
-    if (!opened) return opened.error();
-    auto& snapshot = opened.value();
-    if (!snapshot) return ErrorCode::InternalError;
-    auto user = authorize(snapshot->authorization(), context, clock_, true);
-    if (!user) return user.error();
-    if (command.after && command.after->userId != user.value().userId) return ErrorCode::InvalidArgument;
-    auto page = snapshot->invites().list(command.size, command.after ? std::optional<InviteListPosition>{command.after->position} : std::nullopt);
-    if (!page) return page.error();
-    return Page<InviteInfo, InviteCursor>{std::move(page.value().items), page.value().next ?
-        std::optional<InviteCursor>{{user.value().userId, *page.value().next}} : std::nullopt};
-}
 Result<void> IdentityService::execute(const RequestContext& context, RevokeInviteCommand command) {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();
@@ -243,24 +230,5 @@ Result<NodeDetails> IdentityService::execute(const RequestContext& context, GetN
     auto user = authorize(opened.value()->authorization(), context, clock_);
     if (!user) return user.error();
     return visibleNode(*opened.value(), user.value(), command.id);
-}
-Result<Page<NodeDetails, ChildrenCursor>> IdentityService::execute(const RequestContext& context, ListChildrenCommand command) {
-    auto opened = store_.beginRead();
-    if (!opened) return opened.error();
-    auto& snapshot = opened.value();
-    if (!snapshot) return ErrorCode::InternalError;
-    auto user = authorize(snapshot->authorization(), context, clock_);
-    if (!user) return user.error();
-    auto parent = visibleNode(*snapshot, user.value(), command.parent);
-    if (!parent) return parent.error();
-    if (!std::holds_alternative<DirectoryContent>(parent.value().content)) return ErrorCode::ParentNotDirectory;
-    const auto space = parent.value().metadata.spaceId;
-    if (command.after && (command.after->userId != user.value().userId || command.after->spaceId != space || command.after->parent != command.parent))
-        return ErrorCode::InvalidArgument;
-    auto page = snapshot->nodes().listChildren(space, command.parent, command.size,
-        command.after ? std::optional<ChildPosition>{command.after->position} : std::nullopt);
-    if (!page) return page.error();
-    return Page<NodeDetails, ChildrenCursor>{std::move(page.value().items), page.value().next ?
-        std::optional<ChildrenCursor>{{user.value().userId, space, command.parent, *page.value().next}} : std::nullopt};
 }
 }  // namespace anof

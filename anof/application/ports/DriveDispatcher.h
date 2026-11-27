@@ -9,10 +9,6 @@ public:
     virtual TaskSubmission submit(RequestContext, UpdateNodeCommand, Completion<NodeDetails>) = 0;
     virtual TaskSubmission submit(RequestContext, CopyFileCommand, Completion<NodeDetails>) = 0;
     virtual TaskSubmission submit(RequestContext, TrashNodeCommand, Completion<TrashView>) = 0;
-    virtual TaskSubmission submit(RequestContext, RestoreTrashCommand, Completion<NodeDetails>) = 0;
     virtual TaskSubmission submit(RequestContext, PurgeTrashCommand, Completion<void>) = 0;
-    virtual TaskSubmission submit(RequestContext, GetTrashCommand, Completion<TrashView>) = 0;
-    virtual TaskSubmission submit(RequestContext, SearchNodesCommand, Completion<Page<NodeDetails, SearchCursor>>) = 0;
-    virtual TaskSubmission submit(RequestContext, ListTrashCommand, Completion<Page<TrashView, TrashCursor>>) = 0;
 };
 }  // namespace anof

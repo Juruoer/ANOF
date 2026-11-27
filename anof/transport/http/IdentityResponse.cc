@@ -1,6 +1,5 @@
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/transport/http/IdentityResponse.h>
-#include <anof/transport/http/Pagination.h>
 #include <anof/transport/http/internal/FlatJson.h>
 #include <anof/transport/http/internal/IdentityJson.h>
 #include <anof/transport/http/internal/JsonOutput.h>

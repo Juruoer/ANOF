@@ -28,14 +28,11 @@ public:
     TaskSubmission submit(RequestContext, LogoutCommand, Completion<void>) override;
     TaskSubmission submit(RequestContext, GetMeCommand, Completion<CurrentUserView>) override;
     TaskSubmission submit(RequestContext, CreateInviteCommand, Completion<CreatedInvite>) override;
-    TaskSubmission submit(RequestContext, ListInvitesCommand, Completion<Page<InviteInfo, InviteCursor>>) override;
     TaskSubmission submit(RequestContext, RevokeInviteCommand, Completion<void>) override;
     TaskSubmission submit(RequestContext, ListSpacesCommand, Completion<std::vector<SpaceView>>) override;
     TaskSubmission submit(RequestContext, GetNodeCommand, Completion<NodeDetails>) override;
-    TaskSubmission submit(RequestContext, ListChildrenCommand, Completion<Page<NodeDetails, ChildrenCursor>>) override;
     TaskSubmission submit(RequestContext, UpdateDisplayNameCommand, Completion<UserProfile>) override;
     TaskSubmission submit(RequestContext, ChangePasswordCommand, Completion<void>) override;
-    TaskSubmission submit(RequestContext, ListUsersCommand, Completion<Page<UserProfile, UserCursor>>) override;
     TaskSubmission submit(RequestContext, GetUserCommand, Completion<AdminUserView>) override;
     TaskSubmission submit(RequestContext, SetUserEnabledCommand, Completion<AdminUserView>) override;
     TaskSubmission submit(RequestContext, GetQuotaCommand, Completion<ManagedQuota>) override;

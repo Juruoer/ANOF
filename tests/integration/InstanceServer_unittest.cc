@@ -489,11 +489,12 @@ BOOST_AUTO_TEST_CASE(active_drive_task_retires_before_instance_unlock_without_st
         RequestId::parse("10000000-0000-0000-0000-000000000001").value()};
     unsigned completed = 0;
     armed = true;
+    const auto trash = TrashId::parse("10000000-0000-0000-0000-000000000001").value();
     auto task = fixture.server->driveDispatcher().submit(context,
-        GetTrashCommand{TrashId::parse("10000000-0000-0000-0000-000000000001").value()},
-        [&](TaskCompletion<TrashView> c) {
-            BOOST_REQUIRE(std::holds_alternative<Result<TrashView>>(c.outcome));
-            auto& result = std::get<Result<TrashView>>(c.outcome);
+        PurgeTrashCommand{trash, TrashCondition{trash, {}}},
+        [&](TaskCompletion<void> c) {
+            BOOST_REQUIRE(std::holds_alternative<Result<void>>(c.outcome));
+            auto& result = std::get<Result<void>>(c.outcome);
             BOOST_REQUIRE(!result); BOOST_CHECK(result.error().code == ErrorCode::Unauthenticated);
             BOOST_CHECK(fixture.held); ++completed;
         });

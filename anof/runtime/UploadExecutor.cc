@@ -1716,13 +1716,6 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, CreateUploadCommand cm
             });
     });
 }
-TaskSubmission UploadExecutor::submit(RequestContext ctx, ListUploadsCommand cmd,
-                                      Completion<Page<UploadView, UploadCursor>> cb) {
-    auto s = impl_;
-    return s->command<Page<UploadView, UploadCursor>>(std::move(cb), [s, ctx, cmd](auto done) {
-        s->use<Page<UploadView, UploadCursor>>([ctx, cmd](auto& service) { return service.list(ctx, cmd); }, done);
-    });
-}
 TaskSubmission UploadExecutor::submit(RequestContext ctx, GetUploadCommand cmd, Completion<UploadView> cb) {
     auto s = impl_;
     return s->command<UploadView>(std::move(cb), [s, ctx, cmd](auto done) {

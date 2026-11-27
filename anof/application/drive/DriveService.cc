@@ -197,37 +197,6 @@ Result<TrashView> DriveService::execute(const RequestContext& ctx, const TrashNo
     if (!valid) return valid.error();
     return result;
 }
-Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const RestoreTrashCommand& c) {
-    auto opened = store_.beginDriveWrite();
-    if (!opened) return opened.error();
-    auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
-    if (!actor) return actor.error();
-    auto entry = visible(tx.trash(), tx.spaces(), actor.value(), c.id);
-    if (!entry) return entry.error();
-    auto valid = validateDriveCommand(c);
-    if (!valid) return valid.error();
-    valid = condition(c.condition, entry.value());
-    if (!valid) return valid.error();
-    const auto parent = c.parent.value_or(entry.value().originalParentId);
-    auto target = tx.nodes().find(parent);
-    if (!target) return target.error();
-    if (!target.value() || target.value()->metadata.spaceId != entry.value().spaceId ||
-        !std::holds_alternative<DirectoryContent>(target.value()->content)) return ErrorCode::RestoreTargetUnavailable;
-    auto tree = tx.tree().trashSubtree(c.id, {});
-    if (!tree) return tree.error();
-    auto root = std::find_if(tree.value().members.begin(), tree.value().members.end(), [&](const auto& m) { return m.node.metadata.id == entry.value().rootNodeId; });
-    if (root == tree.value().members.end()) return ErrorCode::IntegrityError;
-    auto restored = tx.tree().restore({ tree.value(), { entry.value().rootNodeId, root->node.metadata.revision }, parent, c.name.value_or(entry.value().originalName), clock_.now() }, std::get<TrashCondition>(c.condition));
-    if (!restored) return restored.error();
-    valid = tx.trash().erase(std::get<TrashCondition>(c.condition));
-    if (!valid) return valid.error();
-    valid = event(tx, ctx, actor.value(), clock_, TreeRestored{ c.id, entry.value().rootNodeId });
-    if (!valid) return valid.error();
-    valid = finish(tx, ctx, actor.value(), clock_);
-    if (!valid) return valid.error();
-    return std::move(restored).value();
-}
 Result<void> DriveService::execute(const RequestContext& ctx, const PurgeTrashCommand& c) {
     auto opened = store_.beginDriveWrite();
     if (!opened) return opened.error();
@@ -241,58 +210,5 @@ Result<void> DriveService::execute(const RequestContext& ctx, const PurgeTrashCo
     valid = purgeTree(tx, entry.value(), clock_.now(), ctx.requestId, actor.value().userId);
     if (!valid) return valid.error();
     return finish(tx, ctx, actor.value(), clock_);
-}
-Result<TrashView> DriveService::execute(const RequestContext& ctx, const GetTrashCommand& c) {
-    auto* browse = dynamic_cast<BrowseMetadataStore*>(&store_);
-    if (!browse) return ErrorCode::InternalError;
-    auto opened = browse->beginBrowseRead();
-    if (!opened) return opened.error();
-    auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
-    if (!actor) return actor.error();
-    auto entry = visible(tx.trash(), tx.spaces(), actor.value(), c.id);
-    if (!entry) return entry.error();
-    auto identity = instance(tx.settings());
-    if (!identity) return identity.error();
-    auto path = tx.trashPaths().originalPath(c.id);
-    if (!path) return path.error();
-    return TrashView{ identity.value(), std::move(entry).value(), std::move(path).value() };
-}
-Result<Page<NodeDetails, SearchCursor>> DriveService::execute(const RequestContext& ctx, const SearchNodesCommand& c) {
-    auto opened = store_.beginDriveRead();
-    if (!opened) return opened.error();
-    auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
-    if (!actor) return actor.error();
-    auto valid = validateDriveCommand(actor.value().userId, c);
-    if (!valid) return valid.error();
-    auto page = tx.tree().search(actor.value(), { c.space, c.text, c.limit, c.after ? std::optional<ChildPosition>(c.after->position) : std::nullopt, {} });
-    if (!page) return page.error();
-    Page<NodeDetails, SearchCursor> result{ std::move(page.value().items), {} };
-    if (page.value().next) result.next = SearchCursor{ actor.value().userId, c.space, c.text, *page.value().next };
-    return result;
-}
-Result<Page<TrashView, TrashCursor>> DriveService::execute(const RequestContext& ctx, const ListTrashCommand& c) {
-    auto* browse = dynamic_cast<BrowseMetadataStore*>(&store_);
-    if (!browse) return ErrorCode::InternalError;
-    auto opened = browse->beginBrowseRead();
-    if (!opened) return opened.error();
-    auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
-    if (!actor) return actor.error();
-    auto valid = validateDriveCommand(actor.value().userId, c);
-    if (!valid) return valid.error();
-    auto identity = instance(tx.settings());
-    if (!identity) return identity.error();
-    auto page = tx.trash().list({ actor.value(), c.space, c.root, c.limit, c.after ? std::optional<TrashPosition>(c.after->position) : std::nullopt });
-    if (!page) return page.error();
-    Page<TrashView, TrashCursor> result;
-    for (auto& entry : page.value().items) {
-        auto path = tx.trashPaths().originalPath(entry.id);
-        if (!path) return path.error();
-        result.items.push_back({ identity.value(), std::move(entry), std::move(path).value() });
-    }
-    if (page.value().next) result.next = TrashCursor{ actor.value().userId, c.space, c.root, *page.value().next };
-    return result;
 }
 }  // namespace anof

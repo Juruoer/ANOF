@@ -44,7 +44,7 @@ BOOST_AUTO_TEST_CASE(strictWriteJsonAndOptionalRestoreTarget) {
 }
 BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
     auto value = driveTrashView();
-    auto response = trashResponse(value, rid);
+    auto response = trashedNodeResponse(value, rid);
     BOOST_REQUIRE(response);
     auto json = Json::parse(response.value().body);
     BOOST_CHECK_EQUAL(json.size(), 14);
@@ -60,7 +60,7 @@ BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
     page.next->position.id = TrashId::parse(uploadParent.toString()).value();
     BOOST_CHECK(!browseTrashResponse(page, rid, cursors));
     value.entry.expiresAt = UtcTime{};
-    BOOST_CHECK(!trashResponse(value, rid));
+    BOOST_CHECK(!trashedNodeResponse(value, rid));
     BrowseNodePage nodes{ { driveNodeView() }, listingCursor(driveUser, ListingScope::Search, kNodeOrder, std::string("家庭"), driveNode, uploadSpace, {}, {}, SearchText::parse("x").value()) };
     BOOST_CHECK(browseNodesResponse(nodes, rid, cursors));
     nodes.next->position.key = std::string("other");
@@ -68,16 +68,16 @@ BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
 }
 BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     auto upload = uploadView();
-    auto output = uploadResponse(upload, rid);
+    auto output = uploadCreatedResponse({ upload, UploadCreateDisposition::Existing }, rid);
     BOOST_REQUIRE(output);
     BOOST_CHECK(Json::parse(output.value().body)["result_deleted_at"].is_null());
     upload.resultDeletedAt = UtcTime{};
-    BOOST_CHECK(!uploadResponse(upload, rid));
+    BOOST_CHECK(!uploadCreatedResponse({ upload, UploadCreateDisposition::Existing }, rid));
     upload.state = UploadState::Completed;
     upload.terminalAt = UtcTime{};
     upload.actualSha256 = Sha256::parse(std::string(64, 'a')).value();
     upload.resultNodeId = driveNode;
-    output = uploadResponse(upload, rid);
+    output = uploadCreatedResponse({ upload, UploadCreateDisposition::Existing }, rid);
     BOOST_REQUIRE(output);
     auto json = Json::parse(output.value().body);
     BOOST_CHECK_EQUAL(json["result_node_id"], driveNode.toString());
@@ -102,7 +102,7 @@ BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     BOOST_CHECK(head.value().body.empty());
     BOOST_CHECK(head.value().omitLength);
     upload.resultDeletedAt = UtcTime{} - std::chrono::microseconds(1);
-    BOOST_CHECK(!uploadResponse(upload, rid));
+    BOOST_CHECK(!uploadCreatedResponse({ upload, UploadCreateDisposition::Existing }, rid));
     auto storage = storageView();
     storage.accounting.retained = ByteCount::from(100).value();
     storage.gc = { ByteCount::from(80).value(), NodeCount::from(3).value(), ByteCount::from(20).value(), NodeCount::from(1).value(), ByteCount::from(5).value(), NodeCount::from(1).value(), ByteCount::from(15).value(), NodeCount::from(2).value() };

@@ -19,10 +19,6 @@ struct QuotaCondition {
     Revision revision;
 };
 using AccountCondition = std::variant<UserCondition, QuotaCondition>;
-struct UserCursor {
-    UserId userId;
-    UserListPosition position;
-};
 struct AdminUserView {
     UserProfile user;
     SpaceId privateSpaceId;
@@ -40,10 +36,6 @@ struct ChangePasswordCommand {
     PasswordInput currentPassword;
     PasswordInput newPassword;
     AuthenticationSource source;
-};
-struct ListUsersCommand {
-    PageSize size;
-    std::optional<UserCursor> after;
 };
 struct GetUserCommand {
     UserId id;

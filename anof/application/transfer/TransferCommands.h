@@ -12,15 +12,6 @@ struct CreateUploadCommand {
     OperationId clientUploadId;
     UploadCreateParameters parameters;
 };
-struct UploadCursor {
-    UserId userId;
-    UploadPosition position;
-};
-struct ListUploadsCommand {
-    PageSize size;
-    std::optional<UploadCursor> after;
-    std::optional<OperationId> clientUploadId;  // 与 after 互斥。
-};
 struct GetUploadCommand {
     UploadId id;
 };

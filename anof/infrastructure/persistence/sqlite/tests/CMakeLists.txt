@@ -112,7 +112,7 @@ target_link_libraries(anof_sqlite_foundation_headers_check PRIVATE anof_applicat
 
 anof_add_unit_test(anof_sqlite_identity_unittest SqliteIdentity_unittest.cc)
 set_tests_properties(anof_sqlite_identity_unittest PROPERTIES TIMEOUT 30 LABELS "integration;sqlite;identity")
-target_link_libraries(anof_sqlite_identity_unittest PRIVATE anof_sqlite_identity SQLite::SQLite3)
+target_link_libraries(anof_sqlite_identity_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
 target_compile_options(anof_sqlite_identity_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
 set(identity_headers SqliteAuthorizationReader.h SqliteUserRepository.h SqliteSessionRepository.h SqliteInviteRepository.h SqliteSettingsRepository.h SqliteIdentityAuditRepository.h SqliteIdentitySql.h SqliteTransactionContext.h)

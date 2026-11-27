@@ -9,7 +9,6 @@ class SqliteInviteRepository final : public InviteRepository {
 public:
     explicit SqliteInviteRepository(SqliteTransactionContext& context) : context_(context) {}
     Result<std::optional<InviteInfo>> find(InviteId) override;
-    Result<Page<InviteInfo, InviteListPosition>> list(PageSize, std::optional<InviteListPosition>) override;
     Result<void> insert(const NewInvite&) override;
     Result<InviteInfo> consume(const InviteDigest&, UtcTime) override;
     Result<bool> revoke(InviteId, UtcTime) override;

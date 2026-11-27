@@ -84,7 +84,6 @@ set(http_public_headers
         AccountRequest.h
         IdentityRequest.h
         IdentityResponse.h
-        Pagination.h
         RequestTrace.h
         HttpApi.h
         CreateDirectoryHandler.h

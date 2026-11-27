@@ -140,7 +140,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 删除取得排他资格后，先标记 DELETING，再 `removeAndSync`，最后用新事务删除记录并释放物理计费。文件已经不存在也要同步父目录。未知提交通过新连接确认；无法判断时保留对该内容的封锁并暂停维护，重启后恢复。新到期条目和新清理候选不必在监听前全部清完。
 
-[DriveExecutor](DriveExecutor.h) 同样复用元数据队列和线程，默认最多 128 项任务直到完成回调结束。读异常返回 `InternalError`，写异常保守返回 `CommitOutcomeUnknown`；不增加独立线程或等待队列。
+[DriveExecutor](DriveExecutor.h) 同样复用元数据队列和线程，默认最多 128 项任务直到完成回调结束。它处理移动、复制、移入回收站和永久删除等写请求，执行中发生异常时返回 `CommitOutcomeUnknown`；不增加独立线程或等待队列。
 
 ## 离线装配与诊断
 

@@ -1,5 +1,4 @@
 #include <anof/application/maintenance/BrowseInitialization.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
@@ -113,7 +112,7 @@ Result<std::unique_ptr<BrowseMetadataStore>> openSqliteBrowseMetadataStore(const
     try {
         auto connection = SqliteConnection::open(path, options.connection, SqliteOpenMode::Inspect);
         if (!connection) return connection.error();
-        auto schema = verifySqliteBrowseSchema(*connection.value());
+        auto schema = verifySqliteSchema(*connection.value());
         if (!schema) return schema.error();
         auto valid = detail::verifyInitialized(*connection.value(), limits);
         if (!valid) return valid.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError } : valid.error();

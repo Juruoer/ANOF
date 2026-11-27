@@ -1,3 +1,4 @@
+#include <anof/application/browse/BrowseService.h>
 #pragma once
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/drive/DriveService.h>
@@ -47,6 +48,7 @@ struct Fixture {
         BOOST_REQUIRE(s);
         return *s;
     }
+    BrowseService browse() { return { dynamic_cast<BrowseMetadataStore&>(store()), *resources.clock, *resources.nodeIds }; }
     DriveService service() { return { store(), *resources.clock, *resources.nodeIds, *resources.driveIds }; }
     IdentityService identity() { return { *resources.metadata, *resources.clock, *resources.identity->ids, *resources.identity->issuer, *resources.identity->invites }; }
     UploadService uploads() { return { store(), *resources.clock, *resources.transferIds, *resources.nodeIds }; }

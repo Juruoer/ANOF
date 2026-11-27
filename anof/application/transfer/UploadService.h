@@ -21,7 +21,6 @@ public:
     Result<std::optional<Upload>> findReplay(const RequestContext&, const CreateUploadCommand&);
     Result<UploadCreation> create(const RequestContext&, const CreateUploadCommand&, ByteCount free, ByteCount margin);
     Result<UploadView> get(const RequestContext&, UploadId);
-    Result<Page<UploadView, UploadCursor>> list(const RequestContext&, const ListUploadsCommand&);
     Result<Upload> read(UploadId);  // 内部权威重读；不直接暴露给 HTTP。
     // 同一授权快照重读上传及展示字段，不刷新生命周期；写后调用失败由runtime保留未知结果语义。
     Result<UploadView> view(const RequestContext&, UploadId);

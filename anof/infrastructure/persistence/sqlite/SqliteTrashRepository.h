@@ -6,7 +6,6 @@ class SqliteTrashRepository final : public TrashRepository {
 public:
     explicit SqliteTrashRepository(SqliteTransactionContext& c) : context_(c) {}
     Result<std::optional<TrashEntry>> find(TrashId) override;
-    Result<Page<TrashEntry, TrashPosition>> list(const TrashQuery&) override;
     Result<Page<TrashEntry, TrashExpiryPosition>> expired(UtcTime, PageSize, std::optional<TrashExpiryPosition>) override;
     Result<void> insert(const TrashEntry&) override;
     Result<void> erase(TrashCondition) override;

@@ -18,7 +18,6 @@ template<class C, class T> TaskSubmission DriveExecutor::enqueue(RequestContext 
     if (stopping_) return SubmitError::Stopping;
     if (!callback) return SubmitError::InternalError;
     if (outstanding_ >= limit_) return SubmitError::QueueFull;
-    constexpr bool read = std::is_same_v<C, GetTrashCommand> || std::is_same_v<C, ListTrashCommand> || std::is_same_v<C, SearchNodesCommand>;
     try {
         auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
         auto submitted = metadata_.submitOperation(
@@ -39,7 +38,7 @@ template<class C, class T> TaskSubmission DriveExecutor::enqueue(RequestContext 
                     if (!status) *result = status.error();
                     callback({completion.taskId, std::move(*result)});
                 }
-            }, read ? ErrorCode::InternalError : ErrorCode::CommitOutcomeUnknown);
+            }, ErrorCode::CommitOutcomeUnknown);
         if (std::holds_alternative<AcceptedTask>(submitted)) ++outstanding_;
         return submitted;
     } catch (const std::bad_alloc&) { return SubmitError::InternalError; }
@@ -47,9 +46,5 @@ template<class C, class T> TaskSubmission DriveExecutor::enqueue(RequestContext 
 TaskSubmission DriveExecutor::submit(RequestContext c, UpdateNodeCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission DriveExecutor::submit(RequestContext c, CopyFileCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission DriveExecutor::submit(RequestContext c, TrashNodeCommand cmd, Completion<TrashView> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
-TaskSubmission DriveExecutor::submit(RequestContext c, RestoreTrashCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission DriveExecutor::submit(RequestContext c, PurgeTrashCommand cmd, Completion<void> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
-TaskSubmission DriveExecutor::submit(RequestContext c, GetTrashCommand cmd, Completion<TrashView> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
-TaskSubmission DriveExecutor::submit(RequestContext c, SearchNodesCommand cmd, Completion<Page<NodeDetails, SearchCursor>> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
-TaskSubmission DriveExecutor::submit(RequestContext c, ListTrashCommand cmd, Completion<Page<TrashView, TrashCursor>> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 } // namespace anof::runtime

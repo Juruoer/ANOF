@@ -88,6 +88,9 @@ export const test = base.extend({
   context: async ({ site }, use) => { await use(await site.context()); },
 });
 export { expect };
+export function notice(page, text) {
+  return page.locator('.anof-notification .el-notification__content').filter({hasText:text}).last();
+}
 export async function login(page, origin, name = 'administrator', password = adminPassword) {
   let bootstrapStatus = null, loginStatus = null;
   const observe = response => {
@@ -103,7 +106,7 @@ export async function login(page, origin, name = 'administrator', password = adm
   await page.getByRole('button', { name: '登录', exact: true }).click();
   const headers = await (await request).allHeaders();
   expect(headers.origin === origin && headers['x-anof-request'] === '1').toBe(true);
-  try { await expect(page.getByRole('heading', { name: '文件管理' })).toBeVisible(); await page.getByRole('link',{name:'个人中心',exact:true}).click(); await expect(page.getByRole('heading', { name: '账户资料' })).toBeVisible(); }
+  try { await expect(page.getByRole('heading', { name: '个人空间' })).toBeVisible(); await page.getByRole('menuitem',{name:'个人中心',exact:true}).click(); await expect(page.getByRole('heading', { name: '账户资料' })).toBeVisible(); }
   catch { throw Error('Login view was not confirmed'); }
   } catch (error) {
     // 仅固定字段和 HTTP 状态，不输出表单、Cookie、URL 或服务端正文。

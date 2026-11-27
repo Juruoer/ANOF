@@ -7,7 +7,6 @@ class InviteReader {
 public:
     virtual ~InviteReader() = default;
     virtual Result<std::optional<InviteInfo>> find(InviteId) = 0;
-    virtual Result<Page<InviteInfo, InviteListPosition>> list(PageSize, std::optional<InviteListPosition> after) = 0;
 };
 class InviteRepository : public InviteReader {
 public:

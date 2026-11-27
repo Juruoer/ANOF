@@ -2,7 +2,6 @@
 #define BOOST_TEST_MODULE BrowserSecurity
 #include <anof/transport/http/BrowserSecurity.h>
 #include <anof/transport/http/IdentityResponse.h>
-#include <anof/transport/http/Pagination.h>
 #include <anof/transport/http/RequestCredentials.h>
 #include <muduox/net/EventLoop.h>
 

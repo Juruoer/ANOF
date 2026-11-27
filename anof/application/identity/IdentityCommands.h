@@ -39,14 +39,6 @@ struct CreateInviteCommand {
     InviteUseLimit maxUses;
     InviteLifetimeSeconds validFor;
 };
-struct InviteCursor {
-    UserId userId;
-    InviteListPosition position;
-};
-struct ListInvitesCommand {
-    PageSize size;
-    std::optional<InviteCursor> after;
-};
 struct RevokeInviteCommand {
     InviteId id;
 };
@@ -62,17 +54,6 @@ struct SpaceView {
 };
 struct GetNodeCommand {
     NodeId id;
-};
-struct ChildrenCursor {
-    UserId userId;
-    SpaceId spaceId;
-    NodeId parent;
-    ChildPosition position;
-};
-struct ListChildrenCommand {
-    NodeId parent;
-    PageSize size;
-    std::optional<ChildrenCursor> after;
 };
 // transport 检查游标编码与结构；应用在同一读快照中检查用户/空间/目录绑定及可见性。
 }  // namespace anof

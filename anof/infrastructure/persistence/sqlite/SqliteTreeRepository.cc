@@ -157,41 +157,6 @@ Result<TreeSnapshot> SqliteTreeRepository::trashSubtree(TrashId id, QueryBudget 
     if (guard.exceeded() || out.members.size() > budget.candidates) return context_.fail(ErrorCode::QueryLimitExceeded);
     return out;
 }
-Result<Page<NodeDetails, ChildPosition>> SqliteTreeRepository::search(const Principal& actor, const SearchQuery& query) {
-    if (!validateQueryBudget(query.budget)) return context_.fail(ErrorCode::InvalidArgument);
-    detail::QueryGuard guard(context_.connection(), query.budget);
-    SqliteSpaceRepository spaces(context_);
-    auto space = spaces.find(query.spaceId);
-    if (!space) return space.error();
-    if (!space.value() || (space.value()->kind == SpaceKind::Private && space.value()->ownerId != actor.userId)) return context_.fail(ErrorCode::NotFound);
-    // 逐候选字面匹配，候选计数包括不匹配的名称；避免LIKE通配或隐式casefold。
-    auto q = detail::query(context_, "SELECT id,name FROM nodes WHERE space_id=?1 AND trashed=0 AND trash_entry_id IS NULL AND parent_id IS NOT NULL AND (?2 IS NULL OR (name COLLATE BINARY,id)>(?2,?3)) ORDER BY name COLLATE BINARY,id LIMIT ?4",
-                           { query.spaceId.toString(), query.after ? detail::Parameter(query.after->name) : detail::Parameter(nullptr), query.after ? detail::Parameter(query.after->id.toString()) : detail::Parameter(nullptr), std::int64_t(query.budget.candidates + 1) });
-    if (!q) return context_.fail(guard.error(q.error()));
-    Page<NodeDetails, ChildPosition> out;
-    std::size_t count = 0;
-    SqliteNodeRepository nodes(context_);
-    for (;;) {
-        auto r = q.value()->step();
-        if (!r) return context_.fail(guard.error(r.error()));
-        if (guard.exceeded()) return context_.fail(ErrorCode::QueryLimitExceeded);
-        if (!r.value()) return out;
-        if (++count > query.budget.candidates) return context_.fail(ErrorCode::QueryLimitExceeded);
-        auto id = readId<NodeId>(*q.value(), 0);
-        auto name = q.value()->text(1);
-        if (!id || !name) return context_.fail(ErrorCode::IntegrityError);
-        if (name.value().find(query.text.value()) == std::string::npos) continue;
-        auto n = nodes.find(id.value());
-        if (!n) return context_.fail(guard.error(n.error()));
-        if (!n.value()) continue;
-        if (out.items.size() == static_cast<std::size_t>(query.limit.value())) {
-            auto& last = out.items.back().metadata;
-            out.next = ChildPosition{ last.name, last.id };
-            return out;
-        }
-        out.items.push_back(*n.value());
-    }
-}
 Result<NodeDetails> SqliteTreeRepository::move(const TreeMutationPlan& plan) {
     auto tree = activeSubtree(plan.expected.root, {});
     if (!tree) return tree.error();

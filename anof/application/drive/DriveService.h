@@ -12,11 +12,7 @@ public:
     Result<NodeDetails> execute(const RequestContext&, const UpdateNodeCommand&);
     Result<NodeDetails> execute(const RequestContext&, const CopyFileCommand&);
     Result<TrashView> execute(const RequestContext&, const TrashNodeCommand&);
-    Result<NodeDetails> execute(const RequestContext&, const RestoreTrashCommand&);
     Result<void> execute(const RequestContext&, const PurgeTrashCommand&);
-    Result<TrashView> execute(const RequestContext&, const GetTrashCommand&);
-    Result<Page<NodeDetails, SearchCursor>> execute(const RequestContext&, const SearchNodesCommand&);
-    Result<Page<TrashView, TrashCursor>> execute(const RequestContext&, const ListTrashCommand&);
 
 private:
     DriveMetadataStore& store_;

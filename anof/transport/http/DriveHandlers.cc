@@ -2,7 +2,6 @@
 #include <anof/transport/http/DriveRequest.h>
 #include <anof/transport/http/DriveResponse.h>
 #include <anof/transport/http/IdentityStream.h>
-#include <anof/transport/http/Pagination.h>
 #include <anof/transport/http/RequestCredentials.h>
 namespace anof::http {
 namespace {
@@ -21,7 +20,7 @@ std::optional<muduox::net::HttpRequestDecision> driveDecision(const muduox::net:
     using namespace muduox::net;
     const bool node = pattern == "/api/v1/nodes/:node_id" && request.method() != HttpRequest::kGet;
     const bool copy = pattern == "/api/v1/nodes/:node_id/copy";
-    const bool trash = pattern == "/api/v1/trash/:node_id";
+    const bool trash = pattern == "/api/v1/trash/:node_id" && request.method() == HttpRequest::kDelete;
     if (!node && !copy && !trash) return std::nullopt;
     const bool json = request.method() == HttpRequest::kPatch || request.method() == HttpRequest::kPost;
     const auto id = context.requestId;

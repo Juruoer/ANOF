@@ -20,6 +20,7 @@ add_library(anof_application STATIC
         maintenance/Initialization.cc
         maintenance/PrepareInstance.cc
 )
+set_property(SOURCE maintenance/Backup.cc APPEND PROPERTY INCLUDE_DIRECTORIES "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(anof_application PUBLIC anof_domain)
 target_compile_options(anof_application PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 

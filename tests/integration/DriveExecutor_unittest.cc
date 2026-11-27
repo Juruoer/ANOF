@@ -1,5 +1,6 @@
 #define BOOST_TEST_MODULE DriveExecutorIntegration
 #include <anof/runtime/DriveExecutor.h>
+#include <anof/runtime/BrowseExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/integration/DriveFixture.h>
 #include <tests/support/EventLoopWait.h>
@@ -14,6 +15,7 @@ struct Runtime : Fixture {
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop, { 4, 4 } };
     DriveExecutor drive{ loop, metadata, 2 };
+    BrowseExecutor browse{loop,metadata};
     void start(bool brokenIds = false) {
         resources = {};
         bool ready = false;
@@ -28,14 +30,16 @@ struct Runtime : Fixture {
         BOOST_REQUIRE(anof::test::waitFor(loop, [&] { return ready; }));
     }
     ~Runtime() {
+        browse.requestStop();
         drive.requestStop();
         metadata.requestStop();
         if (!anof::test::waitFor(loop, [&] { return metadata.snapshot().state == MetadataExecutorState::Stopped && drive.stopped(); })) std::terminate();
     }
     template <class T, class C>
-    Result<T> run(C c) {
+    Result<T> run(C c) { return run<T>(drive, std::move(c)); }
+    template<class T,class D,class C> Result<T> run(D& dispatcher,C c) {
         std::optional<Result<T>> result;
-        auto task = drive.submit(*admin, std::move(c), [&](TaskCompletion<T> completed) {
+        auto task = dispatcher.submit(*admin, std::move(c), [&](TaskCompletion<T> completed) {
             BOOST_REQUIRE(std::holds_alternative<Result<T>>(completed.outcome));
             result.emplace(std::move(std::get<Result<T>>(completed.outcome)));
         });
@@ -70,13 +74,13 @@ BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     f.start();
     auto moved = take(f.run<NodeDetails>(UpdateNodeCommand{ file.metadata.id, NodeCondition{ file.metadata.id, file.metadata.revision }, {}, "renamed" }));
     auto copy = take(f.run<NodeDetails>(CopyFileCommand{ moved.metadata.id, NodeCondition{ moved.metadata.id, moved.metadata.revision }, f.personal->id, f.personal->rootNodeId, "copy" }));
-    auto search = take(f.run<Page<NodeDetails, SearchCursor>>(SearchNodesCommand{ f.personal->id, SearchText::parse("copy").value(), {}, {} }));
+    auto search = take(f.run<BrowseNodePage>(f.browse, BrowseSearchCommand{ { kNodeOrder, {}, {} }, f.personal->id, SearchText::parse("copy").value() }));
     BOOST_REQUIRE_EQUAL(search.items.size(), 1);
     auto trash = take(f.run<TrashView>(TrashNodeCommand{ copy.metadata.id, NodeCondition{ copy.metadata.id, copy.metadata.revision } }));
-    take(f.run<TrashView>(GetTrashCommand{ trash.entry.id }));
-    auto list = take(f.run<Page<TrashView, TrashCursor>>(ListTrashCommand{ f.personal->id, {}, {}, {} }));
+    take(f.run<HistoricalTrashView>(f.browse, GetHistoricalTrashCommand{ trash.entry.id }));
+    auto list = take(f.run<BrowseTrashPage>(f.browse, BrowseTrashCommand{ { kTrashOrder, {}, {} }, f.personal->id, {} }));
     BOOST_REQUIRE_EQUAL(list.items.size(), 1);
-    auto restored = take(f.run<NodeDetails>(RestoreTrashCommand{ trash.entry.id, TrashCondition{ trash.entry.id, trash.entry.revision }, {}, {} }));
+    auto restored = take(f.run<NodeDetails>(f.browse, RestoreOriginalPathCommand{ trash.entry.id, TrashCondition{ trash.entry.id, trash.entry.revision } }));
     trash = take(f.run<TrashView>(TrashNodeCommand{ restored.metadata.id, NodeCondition{ restored.metadata.id, restored.metadata.revision } }));
     BOOST_REQUIRE(f.run<void>(PurgeTrashCommand{ trash.entry.id, TrashCondition{ trash.entry.id, trash.entry.revision } }));
     BOOST_CHECK_EQUAL(f.drive.outstanding(), 0);
@@ -89,13 +93,13 @@ BOOST_AUTO_TEST_CASE(capacity_cancel_and_callback_exception_keep_retirement_boun
     auto blocker = f.metadata.submitOperation([&](auto&) -> Result<void> {gate.entered = true; gate.future.wait(); return {}; }, [](auto) {});
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(blocker));
     BOOST_REQUIRE(anof::test::waitFor(f.loop, [&] { return gate.entered.load(); }));
-    SearchNodesCommand command{ f.personal->id, SearchText::parse("x").value(), {}, {} };
+    PurgeTrashCommand command{TrashId::parse("10000000-0000-4000-8000-000000000001").value(), TrashCondition{TrashId::parse("10000000-0000-4000-8000-000000000001").value(), {}}};
     unsigned delivered = 0;
-    auto first = f.drive.submit(*f.admin, command, [&](TaskCompletion<Page<NodeDetails, SearchCursor>> c) {
+    auto first = f.drive.submit(*f.admin, command, [&](TaskCompletion<void> c) {
         BOOST_CHECK(std::holds_alternative<CancelledBeforeStart>(c.outcome));
         ++delivered;
     });
-    auto second = f.drive.submit(*f.admin, command, [&](TaskCompletion<Page<NodeDetails, SearchCursor>> c) {
+    auto second = f.drive.submit(*f.admin, command, [&](TaskCompletion<void> c) {
         BOOST_REQUIRE(std::holds_alternative<CancelledBeforeStart>(c.outcome));
         ++delivered;
         throw std::runtime_error("injected callback failure");
@@ -124,7 +128,7 @@ BOOST_AUTO_TEST_CASE(write_exception_is_unknown_and_does_not_leak_capacity) {
     auto result = f.run<TrashView>(TrashNodeCommand{ node.metadata.id, NodeCondition{ node.metadata.id, node.metadata.revision } });
     BOOST_REQUIRE(!result);
     BOOST_CHECK(result.error().code == ErrorCode::CommitOutcomeUnknown);
-    auto found = take(f.run<Page<NodeDetails, SearchCursor>>(SearchNodesCommand{ f.personal->id, SearchText::parse("folder").value(), {}, {} }));
+    auto found = take(f.run<BrowseNodePage>(f.browse, BrowseSearchCommand{ { kNodeOrder, {}, {} }, f.personal->id, SearchText::parse("folder").value() }));
     BOOST_CHECK_EQUAL(found.items.size(), 1);
     BOOST_CHECK_EQUAL(f.drive.outstanding(), 0);
 }

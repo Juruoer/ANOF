@@ -40,11 +40,11 @@ BOOST_AUTO_TEST_CASE(copy_trash_restore_purge_preserves_physical_and_upload_hist
     auto source = f.node(*u.resultNodeId);
     auto copy = take(s.execute(*f.admin, CopyFileCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }));
     auto trashed = take(s.execute(*f.admin, TrashNodeCommand{ source.metadata.id, tag(source) }));
-    auto hidden = take(s.execute(*f.admin, SearchNodesCommand{ f.personal->id, SearchText::parse("source").value(), {}, {} }));
+    auto hidden = take(f.browse().execute(*f.admin, BrowseSearchCommand{ { kNodeOrder, {}, {} }, f.personal->id, SearchText::parse("source").value() }));
     BOOST_CHECK(hidden.items.empty());
-    auto got = take(s.execute(*f.admin, GetTrashCommand{ trashed.entry.id }));
+    auto got = take(f.browse().execute(*f.admin, GetHistoricalTrashCommand{ trashed.entry.id }));
     BOOST_CHECK(got.entry.rootNodeId == source.metadata.id);
-    auto restored = take(s.execute(*f.admin, RestoreTrashCommand{ trashed.entry.id, tag(trashed), {}, "again" }));
+    auto restored = take(f.browse().execute(*f.admin, RestoreOriginalPathCommand{ trashed.entry.id, tag(trashed) }));
     trashed = take(s.execute(*f.admin, TrashNodeCommand{ restored.metadata.id, tag(restored) }));
     BOOST_REQUIRE(s.execute(*f.admin, PurgeTrashCommand{ trashed.entry.id, tag(trashed) }));
     auto history = take(f.uploads().get(*f.admin, u.id));
@@ -82,9 +82,9 @@ BOOST_AUTO_TEST_CASE(public_mixed_ownership_is_atomic_and_trash_pages_are_privat
     BOOST_CHECK_EQUAL(f.node(child.metadata.id).metadata.name, "child");
     auto t = take(s.execute(*f.admin, TrashNodeCommand{ parent.metadata.id, tag(parent) }));
     BOOST_CHECK(!t.entry.soleCreatorId);
-    auto page = take(s.execute(alice, ListTrashCommand{ f.common->id, {}, {}, {} }));
+    auto page = take(f.browse().execute(alice, BrowseTrashCommand{ { kTrashOrder, {}, {} }, f.common->id, {} }));
     BOOST_CHECK(page.items.empty());
-    error(s.execute(alice, GetTrashCommand{ t.entry.id }), ErrorCode::NotFound);
+    error(f.browse().execute(alice, GetHistoricalTrashCommand{ t.entry.id }), ErrorCode::NotFound);
     BOOST_REQUIRE(s.execute(*f.admin, PurgeTrashCommand{ t.entry.id, tag(t) }));
     f.reopen();
     auto r = take(f.store().beginDriveRead());
@@ -99,14 +99,12 @@ BOOST_AUTO_TEST_CASE(restore_missing_parent_conflict_and_seek_binding) {
     auto t = take(s.execute(*f.admin, TrashNodeCommand{ child.metadata.id, tag(child) }));
     p = f.node(p.metadata.id);
     auto pt = take(s.execute(*f.admin, TrashNodeCommand{ p.metadata.id, tag(p) }));
-    error(s.execute(*f.admin, RestoreTrashCommand{ t.entry.id, tag(t), {}, {} }), ErrorCode::RestoreTargetUnavailable);
-    f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "child");
-    error(s.execute(*f.admin, RestoreTrashCommand{ t.entry.id, tag(t), f.personal->rootNodeId, {} }), ErrorCode::NameConflict);
-    auto list = take(s.execute(*f.admin, ListTrashCommand{ f.personal->id, {}, PageSize::from(1).value(), {} }));
+    auto list = take(f.browse().execute(*f.admin, BrowseTrashCommand{ { kTrashOrder, PageSize::from(1).value(), {} }, f.personal->id, {} }));
     BOOST_REQUIRE(list.next);
-    error(s.execute(*f.admin, ListTrashCommand{ f.common->id, {}, PageSize::from(1).value(), list.next }), ErrorCode::InvalidArgument);
-    auto restored = take(s.execute(*f.admin, RestoreTrashCommand{ t.entry.id, tag(t), f.personal->rootNodeId, "renamed" }));
-    BOOST_CHECK_EQUAL(restored.metadata.name, "renamed");
+    error(f.browse().execute(*f.admin, BrowseTrashCommand{ { kTrashOrder, PageSize::from(1).value(), list.next }, f.common->id, {} }), ErrorCode::InvalidArgument);
+    auto restored = take(f.browse().execute(*f.admin, RestoreOriginalPathCommand{ t.entry.id, tag(t) }));
+    BOOST_CHECK_EQUAL(restored.metadata.name, "child");
+    error(f.browse().execute(*f.admin, RestoreOriginalPathCommand{ pt.entry.id, tag(pt) }), ErrorCode::NameConflict);
     BOOST_REQUIRE(s.execute(*f.admin, PurgeTrashCommand{ pt.entry.id, tag(pt) }));
 }
 BOOST_AUTO_TEST_CASE(upload_receiving_survives_hidden_parent_and_ready_target_can_change) {
@@ -195,7 +193,7 @@ BOOST_AUTO_TEST_CASE(trash_restore_and_final_reference_time_survive_utc_rollback
     observed->value = start - std::chrono::seconds(2);
     auto t = take(f.service().execute(*f.admin, TrashNodeCommand{ file.metadata.id, tag(file) }));
     BOOST_CHECK(t.entry.deletedAt >= file.metadata.updatedAt);
-    auto restored = take(f.service().execute(*f.admin, RestoreTrashCommand{ t.entry.id, tag(t), {}, {} }));
+    auto restored = take(f.browse().execute(*f.admin, RestoreOriginalPathCommand{ t.entry.id, tag(t) }));
     BOOST_CHECK(restored.metadata.updatedAt >= t.entry.deletedAt);
     t = take(f.service().execute(*f.admin, TrashNodeCommand{ restored.metadata.id, tag(restored) }));
     BOOST_REQUIRE(f.service().execute(*f.admin, PurgeTrashCommand{ t.entry.id, tag(t) }));
@@ -311,16 +309,16 @@ BOOST_AUTO_TEST_CASE(condition_kind_is_preserved_until_authorized_and_never_muta
     BOOST_CHECK_EQUAL(f.node(node.metadata.id).metadata.name, "source");
     auto entry = take(s.execute(*f.admin, TrashNodeCommand{ node.metadata.id, tag(node) }));
     const NodeCondition wrongTrash{ NodeId::parse(entry.entry.id.toString()).value(), entry.entry.revision };
-    const RestoreTrashCommand restore{ entry.entry.id, wrongTrash, {}, {} };
+    const RestoreOriginalPathCommand restore{ entry.entry.id, wrongTrash };
     const PurgeTrashCommand purge{ entry.entry.id, wrongTrash };
     for (const auto* ctx : { &*f.admin, &member }) {
         auto code = ctx == &*f.admin ? ErrorCode::PreconditionFailed : ErrorCode::NotFound;
-        error(s.execute(*ctx, restore), code);
+        error(f.browse().execute(*ctx, restore), code);
         error(s.execute(*ctx, purge), code);
     }
-    error(s.execute(invalid, restore), ErrorCode::Unauthenticated);
+    error(f.browse().execute(invalid, restore), ErrorCode::Unauthenticated);
     error(s.execute(invalid, purge), ErrorCode::Unauthenticated);
-    BOOST_REQUIRE(s.execute(*f.admin, GetTrashCommand{ entry.entry.id }));
+    BOOST_REQUIRE(f.browse().execute(*f.admin, GetHistoricalTrashCommand{ entry.entry.id }));
     BOOST_CHECK(!take(f.uploads().get(*f.admin, upload.id)).resultDeletedAt);
     // 可见但无整树修改权限时，403优先于条件不匹配。
     auto shared = f.mkdir(*f.admin, *f.common, f.common->rootNodeId, "shared");

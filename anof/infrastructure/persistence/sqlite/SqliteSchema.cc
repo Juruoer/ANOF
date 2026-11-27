@@ -165,7 +165,6 @@ static Result<void> createSchema(SqliteConnection& connection, const char* ddl, 
 }
 
 Result<void> createSqliteSchema(SqliteConnection& c) { return createSchema(c, kSchemaSql, kSqliteSchemaVersion); }
-Result<void> createSqliteBrowseSchema(SqliteConnection& c) { return createSqliteSchema(c); }
 Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
     auto invalid = scalar(c,
                           "SELECT EXISTS(SELECT 1 FROM upload_history_visibility v LEFT JOIN uploads u ON u.id=v.upload_id "
@@ -178,7 +177,6 @@ Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
     if (!invalid) return invalid.error();
     return invalid.value() ? Result<void>(ErrorCode::IntegrityError) : Result<void>{};
 }
-Result<void> verifySqliteBrowseSchema(SqliteConnection& c) { return verifySqliteSchema(c); }
 
 Result<void> createSqliteDatabase(const std::filesystem::path& path, SqliteOptions options) {
     const auto name = path.string();

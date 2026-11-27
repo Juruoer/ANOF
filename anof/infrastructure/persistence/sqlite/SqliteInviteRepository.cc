@@ -38,25 +38,6 @@ Result<std::optional<InviteInfo>> SqliteInviteRepository::find(InviteId id) {
     return std::optional<InviteInfo>{value.value() };
 }
 
-Result<Page<InviteInfo, InviteListPosition>> SqliteInviteRepository::list(PageSize size, std::optional<InviteListPosition> after) {
-    auto q = after ? detail::query(context_, std::string("SELECT ") + fields+" FROM invites WHERE (created_at,id)>(?1,?2) ORDER BY created_at,id LIMIT ?3", {after->createdAt.time_since_epoch().count(), after->id.toString(), size.value() + 1 })
-    : detail::query(context_, std::string("SELECT ") + fields+" FROM invites ORDER BY created_at,id LIMIT ?1", {size.value() + 1 });
-    if (!q) return q.error();
-    Page<InviteInfo, InviteListPosition> page;
-    for (;;) {
-        auto row = q.value()->step();
-        if (!row) return context_.fail(row.error());
-        if (!row.value()) return page;
-        auto item = decode(*q.value());
-        if (!item) return context_.fail(item.error());
-        if (page.items.size() == static_cast<std::size_t>(size.value())) {
-            const auto& last = page.items.back();
-            page.next = InviteListPosition{ last.createdAt, last.id };
-            return page;
-        }
-        page.items.push_back(item.value());
-    }
-}
 
 Result<void> SqliteInviteRepository::insert(const NewInvite& invite) {
     auto ready = context_.requireOpen();

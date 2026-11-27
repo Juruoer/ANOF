@@ -64,6 +64,11 @@ struct Fixture {
         BOOST_REQUIRE(tx);
         return std::move(tx).value();
     }
+    std::unique_ptr<BrowseReadSnapshot> read() {
+        auto snapshot = dynamic_cast<BrowseMetadataStore&>(*store).beginBrowseRead();
+        BOOST_REQUIRE(snapshot);
+        return std::move(snapshot).value();
+    }
     void sql(const std::string& text) {
         auto c = SqliteConnection::open(backend.databasePath(), { 0 }, SqliteOpenMode::Inspect);
         BOOST_REQUIRE(c);
@@ -193,13 +198,13 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
     trash(f, 2, 1);
     f.reopen();
     {
-        auto tx = f.write();
+        auto tx = f.read();
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(2)).value());
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(3)).value());
-        auto hidden = tx->trash().list({ { id<UserId>(1), UserRole::Member, {} }, id<SpaceId>(1), {}, {}, {} });
+        auto hidden = tx->listings().trash({ { id<UserId>(1), UserRole::Member, {} }, id<SpaceId>(1), {}, {kTrashOrder, {}, {}}, {} });
         BOOST_REQUIRE(hidden);
         BOOST_CHECK(hidden.value().items.empty());
-        auto all = tx->trash().list({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), id<NodeId>(2), {}, {} });
+        auto all = tx->listings().trash({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), id<NodeId>(2), {kTrashOrder, {}, {}}, {} });
         BOOST_REQUIRE(all);
         BOOST_CHECK_EQUAL(all.value().items.size(), 1);
     }
@@ -237,33 +242,33 @@ BOOST_AUTO_TEST_CASE(search_literal_binary_seek_budgets_and_handler_cleanup) {
     Fixture f(s);
     Principal p{ id<UserId>(1), UserRole::Member, {} };
     {
-        auto tx = f.write();
-        auto a = tx->tree().search(p, { id<SpaceId>(1), SearchText::parse("%_").value(), PageSize::from(1).value(), {}, {} });
+        auto tx = f.read();
+        auto a = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("%_").value(), { kNodeOrder, PageSize::from(1).value(), {} }, {} });
         BOOST_REQUIRE(a);
         BOOST_REQUIRE(a.value().next);
         BOOST_CHECK_EQUAL(a.value().items[0].metadata.name, "A%_x");
-        auto b = tx->tree().search(p, { id<SpaceId>(1), SearchText::parse("%_").value(), PageSize::from(200).value(), a.value().next, {} });
+        auto b = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("%_").value(), { kNodeOrder, PageSize::from(200).value(), a.value().next }, {} });
         BOOST_REQUIRE(b);
         BOOST_CHECK_EQUAL(b.value().items.size(), 2);
-        auto c = tx->tree().search(p, { id<SpaceId>(1), SearchText::parse("A").value(), {}, {}, {} });
+        auto c = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("A").value(), { kNodeOrder, {}, {} }, {} });
         BOOST_REQUIRE(c);
         BOOST_CHECK_EQUAL(c.value().items.size(), 1);
     }
     {
-        auto tx = f.write();
+        auto tx = f.read();
         QueryBudget budget;
         budget.candidates = 1;
-        auto r = tx->tree().search(p, { id<SpaceId>(1), SearchText::parse("absent").value(), {}, {}, budget });
+        auto r = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("absent").value(), { kNodeOrder, {}, {} }, budget });
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == ErrorCode::QueryLimitExceeded);
-        BOOST_CHECK(!tx->commit());
+        BOOST_CHECK(!tx->nodes().find(id<NodeId>(1)));
     }
     {
-        auto tx = f.write();
-        auto r = tx->tree().search(p, { id<SpaceId>(1), SearchText::parse("目录").value(), {}, {}, {} });
+        auto tx = f.read();
+        auto r = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("目录").value(), { kNodeOrder, {}, {} }, {} });
         BOOST_REQUIRE(r);
         BOOST_CHECK_EQUAL(r.value().items.size(), 1);
-        BOOST_REQUIRE(tx->commit());
+        BOOST_REQUIRE(tx->nodes().find(id<NodeId>(1)));
     }
 }
 BOOST_AUTO_TEST_CASE(tree_1000_1001_and_node_limit_are_bounded) {
@@ -498,16 +503,16 @@ BOOST_AUTO_TEST_CASE(tree_write_conflicts_overflow_and_query_vm_budget_roll_back
     for (unsigned n = 2; n < 102; ++n) directory(many, n, 1, "node" + std::to_string(n));
     Fixture query(many);
     {
-        auto tx = query.write();
+        auto tx = query.read();
         QueryBudget budget;
         budget.instructions = 1000;
-        auto r = tx->tree().search({ id<UserId>(1), UserRole::Administrator, {} }, { id<SpaceId>(1), SearchText::parse("missing").value(), PageSize::from(200).value(), {}, budget });
+        auto r = tx->listings().search({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), SearchText::parse("missing").value(), { kNodeOrder, PageSize::from(200).value(), {} }, budget });
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == ErrorCode::QueryLimitExceeded);
     }
     {
-        auto tx = query.write();
-        auto r = tx->tree().search({ id<UserId>(1), UserRole::Administrator, {} }, { id<SpaceId>(1), SearchText::parse("node").value(), PageSize::from(200).value(), {}, {} });
+        auto tx = query.read();
+        auto r = tx->listings().search({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), SearchText::parse("node").value(), { kNodeOrder, PageSize::from(200).value(), {} }, {} });
         BOOST_REQUIRE(r);
         BOOST_CHECK_EQUAL(r.value().items.size(), 100);
     }

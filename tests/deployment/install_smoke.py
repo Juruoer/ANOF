@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from tls_proxy import initialize, ready, stop, require, PASSWORD
+from tls_proxy import localhost_certificate, initialize, ready, stop, require, PASSWORD
 
 
 def command(args, expected=0):
@@ -77,9 +77,7 @@ def run(args):
             command([executable, 'serve', '--root', root], 4)
         config.write_text(config_text)
         command([executable, '--json', 'config', 'validate', '--root', root])
-        cert, key = base / 'cert.pem', base / 'key.pem'
-        command([args.openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
-                 '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert])
+        cert, key = localhost_certificate(base, args.openssl)
         context = ssl.create_default_context(cafile=str(cert))
         server = proxy = None
         secrets = [PASSWORD]
@@ -117,13 +115,21 @@ def run(args):
                     stop(proc, check=False)
                     raise
             proxy = proxy_start(backend)
-            def call(method,path,status,body=None,headers=None):
+            def call(method,path,status,body=None,headers=None,*,asset_file=None):
                 fields = dict(headers or {})
                 if isinstance(body,dict): body=json.dumps(body).encode(); fields['Content-Type']='application/json'
                 conn=http.client.HTTPSConnection('localhost',tls_port,context=context,timeout=5)
                 try:
-                    conn.request(method,path,body=body,headers=fields); response=conn.getresponse(); content=response.read(524289)
-                    require(len(content)<=524288,'HTTP response bound')
+                    conn.request(method,path,body=body,headers=fields); response=conn.getresponse()
+                    if asset_file is None:
+                        content=response.read(524289)
+                        require(len(content)<=524288,'HTTP response bound')
+                    else:
+                        content=b''
+                        with asset_file.open('rb') as expected:
+                            while chunk := expected.read(65536):
+                                require(response.read(len(chunk)) == chunk, 'installed asset content mismatch')
+                        require(not response.read(1), 'unexpected trailing asset bytes')
                     require(response.status==status,f'{method} unexpected status {response.status} expected {status}')
                     h={k.lower():v for k,v in response.getheaders()}
                     require(h.get('strict-transport-security')=='max-age=31536000','HSTS absent')
@@ -133,7 +139,8 @@ def run(args):
             require('text/html' in h.get('content-type','') and h['cache-control']=='no-cache','HTML headers')
             require("'wasm-unsafe-eval'" in h['content-security-policy'] and "'unsafe-eval'" not in h['content-security-policy'],'Worker CSP')
             asset=re.search(rb'src="([^"]+\.js)"',html).group(1).decode()
-            h,_=call('GET',asset,200); require('immutable' in h['cache-control'] and 'javascript' in h['content-type'],'asset headers')
+            require(re.fullmatch(r'/assets/[A-Za-z0-9_.-]+\.js',asset), 'unexpected entry asset path')
+            h,_=call('GET',asset,200,asset_file=data/'web'/asset[1:]); require('immutable' in h['cache-control'] and 'javascript' in h['content-type'],'asset headers')
             worker=next((data/'web/assets').glob('sha256-*.js')); call('GET','/assets/'+worker.name,200)
             call('GET','/THIRD_PARTY_NOTICES.txt',200)
             for path in ['/objects/x','/.anof/config.toml','/AGENTS.md','/unknown']:

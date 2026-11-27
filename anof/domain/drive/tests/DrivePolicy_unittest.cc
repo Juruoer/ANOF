@@ -52,14 +52,7 @@ BOOST_AUTO_TEST_CASE(search_is_literal_utf8_bounded_and_cursor_bound) {
     for (auto text : { "%_\\/", ".", "..", " ", "中文" }) BOOST_CHECK(SearchText::parse(text));
     for (auto text : { std::string{}, std::string(129, 'x'), std::string("a\0b", 3), std::string("\xc0\x80", 2), std::string("\xc2\x80", 2) })
         BOOST_CHECK(!SearchText::parse(text));
-    auto q = SearchText::parse("%_").value();
-    SearchNodesCommand c{ id<SpaceId>(), q, {}, SearchCursor{ id<UserId>(), id<SpaceId>(), q, { "a", id<NodeId>() } } };
-    BOOST_CHECK(validateDriveCommand(id<UserId>(), c));
-    BOOST_CHECK(!validateDriveCommand(id<UserId>(2), c));
-    c.text = SearchText::parse("other").value();
-    BOOST_CHECK(!validateDriveCommand(id<UserId>(), c));
     BOOST_CHECK(!validateDriveCommand(UpdateNodeCommand{ id<NodeId>(), NodeCondition{ id<NodeId>(), {} }, {}, {} }));
-    BOOST_CHECK(validateDriveCommand(RestoreTrashCommand{ id<TrashId>(), TrashCondition{ id<TrashId>(), {} }, {}, {} }));
 }
 BOOST_AUTO_TEST_CASE(tree_integrity_permissions_destination_and_limits) {
     auto t = tree();

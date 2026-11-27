@@ -100,9 +100,6 @@ public:
     TaskSubmission submit(RequestContext context, CreateInviteCommand command, Completion<CreatedInvite> completion) override {
         return accept<CreateInviteCommand, CreatedInvite>(context, std::move(command), std::move(completion));
     }
-    TaskSubmission submit(RequestContext context, ListInvitesCommand command, Completion<Page<InviteInfo, InviteCursor>> completion) override {
-        return accept<ListInvitesCommand, Page<InviteInfo, InviteCursor>>(context, std::move(command), std::move(completion));
-    }
     TaskSubmission submit(RequestContext context, RevokeInviteCommand command, Completion<void> completion) override {
         return accept<RevokeInviteCommand, void>(context, std::move(command), std::move(completion));
     }
@@ -112,17 +109,11 @@ public:
     TaskSubmission submit(RequestContext context, GetNodeCommand command, Completion<NodeDetails> completion) override {
         return accept<GetNodeCommand, NodeDetails>(context, std::move(command), std::move(completion));
     }
-    TaskSubmission submit(RequestContext context, ListChildrenCommand command, Completion<Page<NodeDetails, ChildrenCursor>> completion) override {
-        return accept<ListChildrenCommand, Page<NodeDetails, ChildrenCursor>>(context, std::move(command), std::move(completion));
-    }
     TaskSubmission submit(RequestContext context, UpdateDisplayNameCommand command, Completion<UserProfile> completion) override {
         return accept<UpdateDisplayNameCommand, UserProfile>(context, std::move(command), std::move(completion));
     }
     TaskSubmission submit(RequestContext context, ChangePasswordCommand command, Completion<void> completion) override {
         return accept<ChangePasswordCommand, void>(context, std::move(command), std::move(completion));
-    }
-    TaskSubmission submit(RequestContext context, ListUsersCommand command, Completion<Page<UserProfile, UserCursor>> completion) override {
-        return accept<ListUsersCommand, Page<UserProfile, UserCursor>>(context, std::move(command), std::move(completion));
     }
     TaskSubmission submit(RequestContext context, GetUserCommand command, Completion<AdminUserView> completion) override {
         return accept<GetUserCommand, AdminUserView>(context, std::move(command), std::move(completion));

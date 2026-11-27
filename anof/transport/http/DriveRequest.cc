@@ -2,28 +2,6 @@
 #include <anof/transport/http/DriveRequest.h>
 #include <anof/transport/http/internal/FlatJson.h>
 namespace anof::http {
-namespace {
-struct Target {
-    std::optional<NodeId> parent;
-    std::optional<std::string> name;
-};
-Parsed<Target> target(std::string_view body, bool required) {
-    internal::FlatJson json{ { "parent_id", internal::FieldType::Text, false }, { "name", internal::FieldType::Text, false } };
-    if (auto error = json.parse(body)) return *error;
-    if (required && !json[0].seen && !json[1].seen) return ProtocolError::InvalidArgument;
-    Target value;
-    if (json[0].seen) {
-        auto id = NodeId::parse(json[0].text);
-        if (!id) return ProtocolError::InvalidArgument;
-        value.parent = id.value();
-    }
-    if (json[1].seen) {
-        if (!validateDirectoryName(json[1].text)) return ProtocolError::InvalidName;
-        value.name = json[1].text;
-    }
-    return value;
-}
-}  // namespace
 Parsed<DriveCondition> parseDriveCondition(const muduox::net::HttpHeaders& headers) {
     using Status = muduox::net::HttpHeaders::SingleStatus;
     auto field = headers.getSingle("If-Match");
@@ -54,10 +32,20 @@ Parsed<DriveCondition> parseDriveCondition(const muduox::net::HttpHeaders& heade
     return DriveCondition{ TrashCondition{ id.value(), version } };
 }
 Parsed<UpdateNodeCommand> parseUpdateNode(std::string_view body, NodeId id, DriveCondition condition) {
-    auto value = target(body, true);
-    if (auto* error = std::get_if<ProtocolError>(&value)) return *error;
-    auto result = std::get<Target>(std::move(value));
-    return UpdateNodeCommand{ id, std::move(condition), result.parent, std::move(result.name) };
+    internal::FlatJson json{ { "parent_id", internal::FieldType::Text, false }, { "name", internal::FieldType::Text, false } };
+    if (auto error = json.parse(body)) return *error;
+    if (!json[0].seen && !json[1].seen) return ProtocolError::InvalidArgument;
+    UpdateNodeCommand command{ id, std::move(condition), {}, {} };
+    if (json[0].seen) {
+        auto parent = NodeId::parse(json[0].text);
+        if (!parent) return ProtocolError::InvalidArgument;
+        command.parent = parent.value();
+    }
+    if (json[1].seen) {
+        if (!validateDirectoryName(json[1].text)) return ProtocolError::InvalidName;
+        command.name = json[1].text;
+    }
+    return command;
 }
 Parsed<CopyFileCommand> parseCopyFile(std::string_view body, NodeId id, DriveCondition condition) {
     internal::FlatJson json{ { "space_id" }, { "parent_id" }, { "name" } };

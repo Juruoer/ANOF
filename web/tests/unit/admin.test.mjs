@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiClient } from '../../src/api/client.ts';
 import { ApiError } from '../../src/api/errors.ts';
-import { AdminApi } from '../../src/admin/api.ts';
-import { AdminStore } from '../../src/admin/store.ts';
-import { adminUser, managedQuota, invite, createdInvite, storage, committedUsage, inputQuantity, inputInteger } from '../../src/admin/protocol.ts';
+import { AdminApi } from '../../src/setting/api.ts';
+import { AdminStore } from '../../src/setting/store.ts';
+import { adminUser, managedQuota, invite, createdInvite, storage, committedUsage, inputQuantity, inputInteger } from '../../src/setting/protocol.ts';
 import { ID, INSTANCE, profile, tag, json, fault } from './support.mjs';
 const SPACE = '30000000-0000-4000-8000-000000000001';
 const OTHER = '30000000-0000-4000-8000-000000000002';
@@ -137,8 +137,8 @@ test('412 refreshes user detail and never automatically resubmits the new versio
 });
 test('unknown storage update stays unknown after reading back the desired value', async () => {
   let reads = 0, writes = 0; const value = storage(record, headers(storageTag), INSTANCE);
-  const api = { storage: async () => { reads++; return value; } }; const store = new AdminStore(api);
-  await store.go({ kind: 'storage' });
+  const api = { publicSpace: async () => SPACE, quota: async () => managed, storage: async () => { reads++; return value; } }; const store = new AdminStore(api);
+  await store.go({ kind: 'space' });
   await store.run(async () => { writes++; throw new ApiError('unknown'); }, 'success');
   assert.equal(reads, 2); assert.equal(writes, 1); assert.match(store.notice, /结果未知/); store.destroy();
 });

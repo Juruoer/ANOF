@@ -1,6 +1,5 @@
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/transport/http/IdentityResponse.h>
-#include <anof/transport/http/Pagination.h>
 #include <anof/transport/http/TransferResponse.h>
 #include <anof/transport/http/internal/JsonOutput.h>
 namespace anof::http {
@@ -108,7 +107,6 @@ Result<JsonResponse> response(const UploadView& u, RequestId id, int status, con
 ProtocolError transferError(ErrorCode error) {
     return error == ErrorCode::StorageFull ? ProtocolError::TransferStorageFull : protocolError(error);
 }
-Result<JsonResponse> uploadResponse(const UploadView& u, RequestId id) { return response(u, id, 200, "OK"); }
 Result<JsonResponse> uploadHeadResponse(const UploadView& u, RequestId id) {
     if (!uploadJsonValue(u)) return ErrorCode::InternalError;
     auto result = noContentResponse(id);

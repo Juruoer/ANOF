@@ -372,7 +372,6 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, Command command,
     return impl_->submit<SimpleJob<Command, __VA_ARGS__, true>>(std::move(context), std::move(command), std::move(callback)); \
 }
 ANOF_ACCOUNT_SUBMIT(UpdateDisplayNameCommand, UserProfile)
-ANOF_ACCOUNT_SUBMIT(ListUsersCommand, Page<UserProfile, UserCursor>)
 ANOF_ACCOUNT_SUBMIT(GetUserCommand, AdminUserView)
 void IdentityExecutor::setUserDisabledObserver(std::function<void(UserId, bool)> observer) {
     impl_->loop.assertInLoopThread();impl_->userDisabled=std::move(observer);
@@ -401,10 +400,8 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, Command command,
 ANOF_IDENTITY_SUBMIT(LogoutCommand, void)
 ANOF_IDENTITY_SUBMIT(GetMeCommand, CurrentUserView)
 ANOF_IDENTITY_SUBMIT(CreateInviteCommand, CreatedInvite)
-ANOF_IDENTITY_SUBMIT(ListInvitesCommand, Page<InviteInfo, InviteCursor>)
 ANOF_IDENTITY_SUBMIT(RevokeInviteCommand, void)
 ANOF_IDENTITY_SUBMIT(ListSpacesCommand, std::vector<SpaceView>)
 ANOF_IDENTITY_SUBMIT(GetNodeCommand, NodeDetails)
-ANOF_IDENTITY_SUBMIT(ListChildrenCommand, Page<NodeDetails, ChildrenCursor>)
 #undef ANOF_IDENTITY_SUBMIT
 } // namespace anof::runtime

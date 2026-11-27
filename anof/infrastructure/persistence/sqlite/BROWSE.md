@@ -33,7 +33,7 @@ activeChild() 返回活动直接子节点，包括文件，供应用识别恢复
 
 ## 格式与维护边界
 
-[createSqliteBrowseSchema](SqliteBrowseSchema.h) 与普通建库入口使用同一套当前 schema 6 定义，不发布 format 标记。完整 DDL 由 [基础结构](schema/current.sql) 和 [Browse 数据定义](schema/browse.sql) 共同生成；没有 schema 5 分支或增量升级。两种验证入口都检查定义、约束及从属证据；事务提交也检查历史路径和隐藏证据。
+[createSqliteSchema](SqliteSchema.h) 是统一的当前 schema 6 建库入口，不发布 format 标记。完整 DDL 由 [基础结构](schema/current.sql) 和 [Browse 数据定义](schema/browse.sql) 共同生成；没有 schema 5 分支或增量升级。`verifySqliteSchema` 统一检查定义、约束及从属证据；事务提交通过 `verifySqliteBrowseEvidence` 检查历史路径和隐藏证据。
 
 共享 InitializationIdentity 的 schema 与 instance format 均为 6。旧实例、未来版本、损坏定义及缺失证据明确拒绝，不自动重建。应用移入回收站时必须在同一事务保存历史路径，否则提交失败。Browse 工厂和普通 Store 工厂使用相同当前格式门禁。
 

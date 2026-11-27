@@ -2,7 +2,6 @@
 #include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/transport/http/DriveRequest.h>
 #include <anof/transport/http/DriveResponse.h>
-#include <anof/transport/http/Pagination.h>
 
 #include "UploadTestSupport.h"
 namespace anof::http::testing {
@@ -43,11 +42,7 @@ public:
     TaskSubmission submit(RequestContext context, UpdateNodeCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<UpdateNodeCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext context, CopyFileCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<CopyFileCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext context, TrashNodeCommand cmd, Completion<TrashView> cb) override { return queue.accept<TrashNodeCommand, TrashView>(context, std::move(cmd), std::move(cb)); }
-    TaskSubmission submit(RequestContext context, RestoreTrashCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<RestoreTrashCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext context, PurgeTrashCommand cmd, Completion<void> cb) override { return queue.accept<PurgeTrashCommand, void>(context, std::move(cmd), std::move(cb)); }
-    TaskSubmission submit(RequestContext context, GetTrashCommand cmd, Completion<TrashView> cb) override { return queue.accept<GetTrashCommand, TrashView>(context, std::move(cmd), std::move(cb)); }
-    TaskSubmission submit(RequestContext context, SearchNodesCommand cmd, Completion<Page<NodeDetails, SearchCursor>> cb) override { return queue.accept<SearchNodesCommand, Page<NodeDetails, SearchCursor>>(context, std::move(cmd), std::move(cb)); }
-    TaskSubmission submit(RequestContext context, ListTrashCommand cmd, Completion<Page<TrashView, TrashCursor>> cb) override { return queue.accept<ListTrashCommand, Page<TrashView, TrashCursor>>(context, std::move(cmd), std::move(cb)); }
 };
 class DriveFixture {
 public:

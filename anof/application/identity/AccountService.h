@@ -14,7 +14,6 @@ class AccountService {
 public:
     AccountService(MetadataStore& store, Clock& clock) : store_(store), clock_(clock) {}
     Result<UserProfile> execute(const RequestContext&, UpdateDisplayNameCommand);
-    Result<Page<UserProfile, UserCursor>> execute(const RequestContext&, ListUsersCommand);
     Result<AdminUserView> execute(const RequestContext&, GetUserCommand);
     Result<AdminUserView> execute(const RequestContext&, SetUserEnabledCommand);
     Result<ManagedQuota> execute(const RequestContext&, GetQuotaCommand);

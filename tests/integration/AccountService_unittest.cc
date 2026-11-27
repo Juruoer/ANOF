@@ -1,3 +1,4 @@
+#include <anof/application/browse/BrowseService.h>
 #define BOOST_TEST_MODULE AccountServiceIntegration
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/identity/AccountService.h>
@@ -88,6 +89,7 @@ struct TestClock : Clock {
     UtcTime now() const override { return time; }
 };
 struct Fixture {
+    BrowseService browse() {return {dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds};}
     std::filesystem::path root;
     std::optional<MetadataWorkerResources> resources;
     std::optional<PasswordWorkerResources> password;
@@ -178,17 +180,17 @@ BOOST_AUTO_TEST_CASE(account_authorization_paging_conditions_and_private_isolati
     auto missing = UserId::parse("99999999-1111-4111-8111-111111111111").value();
     errorIs(f.accounts->execute(mc, GetUserCommand{ missing }), ErrorCode::Forbidden);
     errorIs(f.accounts->execute(ac, GetUserCommand{ missing }), ErrorCode::NotFound);
-    auto page = f.accounts->execute(ac, ListUsersCommand{ PageSize::from(1).value(), {} });
+    auto page = f.browse().execute(ac, BrowseUsersCommand{ kUserOrder, PageSize::from(1).value(), {} });
     BOOST_REQUIRE(page && page.value().next);
     BOOST_REQUIRE_EQUAL(page.value().items.size(), 1);
-    auto next = f.accounts->execute(ac, ListUsersCommand{ PageSize::from(1).value(), page.value().next });
+    auto next = f.browse().execute(ac, BrowseUsersCommand{ kUserOrder, PageSize::from(1).value(), page.value().next });
     BOOST_REQUIRE(next);
     BOOST_CHECK(!next.value().next);
     BOOST_REQUIRE_EQUAL(next.value().items.size(), 1);
     BOOST_CHECK(page.value().items[0].id != next.value().items[0].id);
-    page.value().next->userId = member.value().id;
-    errorIs(f.accounts->execute(ac, ListUsersCommand{ PageSize::from(1).value(), page.value().next }), ErrorCode::InvalidArgument);
-    errorIs(f.accounts->execute(mc, ListUsersCommand{ PageSize::from(1).value(), {} }), ErrorCode::Forbidden);
+    page.value().next->binding.user = member.value().id;
+    errorIs(f.browse().execute(ac, BrowseUsersCommand{ kUserOrder, PageSize::from(1).value(), page.value().next }), ErrorCode::InvalidArgument);
+    errorIs(f.browse().execute(mc, BrowseUsersCommand{ kUserOrder, PageSize::from(1).value(), {} }), ErrorCode::Forbidden);
     auto detail = f.accounts->execute(ac, GetUserCommand{ member.value().id });
     BOOST_REQUIRE(detail);
     auto spaces = f.service->execute(mc, ListSpacesCommand{});

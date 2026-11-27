@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/SqliteListingReader.h>
 #define BOOST_TEST_MODULE SqliteIdentity
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentityAuditRepository.h>
@@ -650,10 +651,13 @@ BOOST_AUTO_TEST_CASE(invite_consume_rollback_unavailability_and_seek_pagination)
         auto found = t.invites.find(id<InviteId>(3));
         BOOST_REQUIRE(found && found.value());
         BOOST_CHECK_EQUAL(found.value()->usedCount.value(), 0);
-        auto page = t.invites.list(PageSize::from(2).value(), {});
+        SqliteListingReader listing(t.context, limits);
+        InviteListing request{{id<UserId>(1), UserRole::Administrator, {}}, {kInviteOrder, PageSize::from(2).value(), {}}, time(1), {}};
+        auto page = listing.invites(request);
         BOOST_REQUIRE(page && page.value().next);
         BOOST_CHECK(page.value().items[0].id == id<InviteId>(3));
-        auto tail = t.invites.list(PageSize::from(2).value(), page.value().next);
+        request.window.after = page.value().next;
+        auto tail = listing.invites(request);
         BOOST_REQUIRE(tail);
         BOOST_CHECK_EQUAL(tail.value().items.size(), 2);
         BOOST_CHECK(!tail.value().next);

@@ -3,7 +3,6 @@
 #include <anof/transport/http/JsonResponse.h>
 namespace anof::http {
 ProtocolError transferError(ErrorCode);
-Result<JsonResponse> uploadResponse(const UploadView&, RequestId);
 Result<JsonResponse> uploadHeadResponse(const UploadView&, RequestId);
 Result<JsonResponse> uploadCreatedResponse(const UploadCreated&, RequestId);
 Result<JsonResponse> uploadCompleteResponse(const UploadCompletionAccepted&, RequestId);

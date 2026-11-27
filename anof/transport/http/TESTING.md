@@ -4,7 +4,7 @@
 
 ## 选择覆盖范围
 
-[tests/CMakeLists.txt](tests/CMakeLists.txt) 通过根目录的共享 Boost.Test helper 注册 17 个可执行目标，逐目标显式设置 unit／http 标签和 30 秒 CTest 超时，浏览器安全目标另带 security 标签；这些测试使用假应用端口，真实回环网络用于验证 HTTP 组件，不等同于真实存储／runtime 集成。公开头的独立编译检查是构建目标，不作为运行测试计数。注册约定统一见[项目测试说明](../../../tests/README.md#添加或整理测试)。
+[tests/CMakeLists.txt](tests/CMakeLists.txt) 通过根目录的共享 Boost.Test helper 注册 18 个可执行目标，逐目标显式设置 unit／http 标签和 30 秒 CTest 超时，浏览器安全与 Browse 协议目标另带 security 标签；这些测试使用假应用端口，真实回环网络用于验证 HTTP 组件，不等同于真实存储／runtime 集成。公开头的独立编译检查是构建目标，不作为运行测试计数。注册约定统一见[项目测试说明](../../../tests/README.md#添加或整理测试)。
 
 | 目标与源码 | 主要覆盖 |
 | --- | --- |
@@ -26,7 +26,7 @@
 | `anof_http_api_unittest`：[HttpApi_unittest.cc](tests/HttpApi_unittest.cc) | 真 HTTP 健康检查、404/405、请求 ID、头部拒绝、路由限额、容量归还、keep-alive 和框架错误 |
 | `anof_http_create_directory_unittest`：[CreateDirectoryHandler_unittest.cc](tests/CreateDirectoryHandler_unittest.cc) | 真 HTTP 加可控 dispatcher，验证分片/chunked/Expect/trailer、一次提交、延后结果、201/401/503/507、取消、超时、迟到结果、停止和故障注入 |
 | `anof_http_browse_protocol_unittest`：[BrowseProtocol_unittest.cc](tests/BrowseProtocol_unittest.cc) | 六类排序参数、签名游标严格解析/篡改/轮换、邀请 as_of、历史路径/隐藏、响应字节上限与缩短页 |
-| `anof_http_public_headers_check` | 二十四个头文件在独立翻译单元中编译，检查 include 自足性 |
+| `anof_http_public_headers_check` | 二十三个头文件在独立翻译单元中编译，检查 include 自足性 |
 
 ## 执行一个组件回归
 
@@ -55,3 +55,9 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 协议中的 1 TiB 使用合成长度检查，不创建该大小的测试文件，也不证明大文件性能。组件 fake 和原始 HTTP 交换不能证明真实 SQLite 权限／事务、TLS 代理、浏览器 Cookie 接收或所有 worker 的退出屏障。相应流程由[集成测试](../../../tests/integration/CMakeLists.txt)、[部署测试](../../../tests/deployment/README.md)和 [Web 测试入口](../../../web/README.md)负责。
 
 签名夹具只模拟原始 payload 与标签的关联和失效，不实现生产密码学。真实 HMAC 与实例密钥寿命由 crypto/runtime 测试验证；HTTP 夹具通过不代表 SQLite、进程、TLS 或浏览器端到端验收。
+
+## Browse 路由与上传 HEAD
+
+六类列表、回收站详情与恢复通过真实 HTTP 路由断言 Browse 命令；上传详情 GET 使用 GetUploadHistoryCommand，HEAD 使用 GetUploadCommand。两种详情均检查鉴权和未知结果，HEAD 另检查错误正文抑制。DriveHandlers 的取消、超时、强制停止和迟到完成覆盖移入回收站、原路径恢复与历史详情。
+
+DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行。邀请列表用例将时间边界与实际输出的 `as_of` 比对。游标用例给 `created_at` 键传入已经签名的日期文本，检查接入层会拒绝十进制微秒以外的表示。

@@ -1,6 +1,6 @@
 # 文件与回收站管理
 
-这里把目录树上的操作组合成事务。[CreateDirectory](CreateDirectory.h) 创建目录，[DriveService](DriveService.h) 处理移动、重命名、单文件复制、移入回收站、恢复、永久删除和搜索。它们在元数据线程运行，文件内容的读写和删除由 runtime 调度。
+这里把目录树上的操作组合成事务。[CreateDirectory](CreateDirectory.h) 创建目录，[DriveService](DriveService.h) 处理移动、重命名、单文件复制、移入回收站和永久删除。它们在元数据线程运行，文件内容的读写和删除由 runtime 调度。
 
 ## 修改一个节点
 

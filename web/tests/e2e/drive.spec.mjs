@@ -1,5 +1,5 @@
 import {rowAction as action} from './actions.mjs';
-import { test, expect, login } from './fixture.mjs';
+import { test, expect, login, notice } from './fixture.mjs';
 
 // 仅准备小型测试数据；上传队列、断点记录及完整下载验收不属于这些用例。
 async function request(page, path, method = 'GET', body, etag, expected = 200) {
@@ -19,14 +19,14 @@ async function rowAction(page,name,actionName) {
 }
 
 async function open(page, kind = '我的') {
-  await page.getByRole('link', { name: '文件管理', exact: true }).click();
-  await page.locator('.sidebar').getByRole('button',{name:kind==='我的'?'个人空间':'公共空间',exact:true}).click();
+  await page.getByRole('menuitem', { name: '文件管理', exact: true }).click();
+  await page.locator('.sidebar').getByRole('menuitem',{name:kind==='我的'?'个人空间':'公共空间',exact:true}).click();
   await expect(drive(page).getByRole('navigation',{name:'目录路径'})).toBeVisible();
 }
 async function submit(page, name, expected) {
   await drive(page).getByLabel('名称', { exact: true }).fill(name);
-  await drive(page).getByRole('button', { name: '提交', exact: true }).click();
-  await expect(drive(page).getByRole('status')).toContainText(expected);
+  await drive(page).getByRole('button', { name: '确认', exact: true }).click();
+  await expect(notice(page, expected)).toContainText(expected);
 }
 async function chooseRoot(page, kind = '我的') {
   await drive(page).getByRole('button', { name: `目标：${kind}空间`, exact: true }).click();
@@ -67,7 +67,7 @@ test('daily directories, file copy, literal search, trash restore and explicit p
   await rowAction(page, 'inner', '移动');
   await chooseRoot(page);
   await drive(page).getByRole('button', { name: '提交到所选目录' }).click();
-  await expect(drive(page).getByRole('status')).toContainText('节点已移动');
+  await expect(notice(page, '节点已移动')).toContainText('节点已移动');
   await rowAction(page, 'inner', '重命名');
   await submit(page, '<img src=x onerror=alert(1)>', '名称已更新');
   expect(await drive(page).locator('img').count()).toBe(0);
@@ -75,10 +75,10 @@ test('daily directories, file copy, literal search, trash restore and explicit p
   await drive(page).getByLabel('名称', { exact: true }).fill('copied.txt');
   await chooseRoot(page, '公共');
   await drive(page).getByRole('button', { name: '提交到所选目录' }).click();
-  await expect(drive(page).getByRole('status')).toContainText('文件已复制');
+  await expect(notice(page, '文件已复制')).toContainText('文件已复制');
   await expect(row(page, 'copied.txt')).toBeVisible();
   await expect(row(page, 'copied.txt').getByRole('button', { name: '下载',exact:true })).toBeVisible();
-  await page.locator('.sidebar').getByRole('button',{name:'个人空间',exact:true}).click();
+  await page.locator('.sidebar').getByRole('menuitem',{name:'个人空间',exact:true}).click();
   await page.locator('.global-search .el-select__wrapper').click();await page.getByRole('option',{name:'个人空间',exact:true}).click();
   await page.getByLabel('按名称搜索所选空间', { exact: true }).fill('%_');
   await page.getByLabel('按名称搜索所选空间',{exact:true}).press('Enter');
@@ -87,22 +87,22 @@ test('daily directories, file copy, literal search, trash restore and explicit p
   await rowAction(page, 'folder%_', '移入回收站');
 
   await drive(page).getByRole('button', { name: '确认移入回收站' }).click();
-  await expect(drive(page).getByRole('status')).toContainText('已移入回收站');
-  await page.locator('.sidebar').getByRole('button',{name:'个人回收站',exact:true}).click();
+  await expect(notice(page, '已移入回收站')).toContainText('已移入回收站');
+  await page.locator('.sidebar').getByRole('menuitem',{name:'个人回收站',exact:true}).click();
   await drive(page).getByRole('button', { name: '恢复到原位置' }).click();
-  await drive(page).getByRole('button',{name:'确认恢复',exact:true}).click();await expect(drive(page).getByRole('status')).toContainText('条目已恢复');
-  await page.locator('.sidebar').getByRole('button',{name:'个人空间',exact:true}).click();
+  await drive(page).getByRole('button',{name:'确认恢复',exact:true}).click();await expect(notice(page, '条目已恢复')).toContainText('条目已恢复');
+  await page.locator('.sidebar').getByRole('menuitem',{name:'个人空间',exact:true}).click();
   await rowAction(page, 'folder%_', '移入回收站');
 
   await drive(page).getByRole('button', { name: '确认移入回收站' }).click();
-  await expect(drive(page).getByRole('status')).toContainText('已移入回收站');
-  await page.locator('.sidebar').getByRole('button',{name:'个人回收站',exact:true}).click();
+  await expect(notice(page, '已移入回收站')).toContainText('已移入回收站');
+  await page.locator('.sidebar').getByRole('menuitem',{name:'个人回收站',exact:true}).click();
   await rowAction(page,'folder%_','永久删除');
   let deletions = 0; page.on('request', r => { if (r.method() === 'DELETE') deletions++; });
   expect(deletions).toBe(0);await expect(drive(page).getByLabel('我已核对并确认此操作')).toHaveCount(0);
 
   await drive(page).getByRole('button', { name: '确认永久删除' }).click();
-  await expect(drive(page).getByRole('status')).toContainText('永久删除已确认');
+  await expect(notice(page, '永久删除已确认')).toContainText('永久删除已确认');
   expect(deletions).toBe(1);
   await expect(drive(page).getByText('回收站为空。', { exact: true })).toBeVisible();
 });
@@ -173,11 +173,11 @@ test('two members and administrator: private isolation and public mixed-tree den
   await rowAction(alice, 'alice-shared', '移入回收站');
 
   await drive(alice).getByRole('button', { name: '确认移入回收站' }).click();
-  await expect(drive(alice).getByRole('status')).toContainText('没有执行此操作的权限');
+  await expect(notice(alice, '没有执行此操作的权限')).toContainText('没有执行此操作的权限');
   await rowAction(alice, 'alice-shared', '打开目录');
   await expect(row(alice, 'bob-owned-child')).toBeVisible();
   await expect(row(alice, 'bob-owned-child').getByRole('button', { name: '重命名', exact: true })).toHaveCount(0);
-  await alice.getByRole('link',{name:'个人中心',exact:true}).click();await alice.getByRole('link',{name:'容量使用',exact:true}).click();
-  await expect(alice.getByRole('heading',{name:'我的公共贡献'})).toBeVisible();
+  await alice.getByRole('menuitem',{name:'个人中心',exact:true}).click();await alice.getByRole('menuitem',{name:'容量使用',exact:true}).click();
+  await expect(alice.getByRole('article',{name:'我的公共贡献'})).toBeVisible();
   await request(bob, `/api/v1/nodes/${shared.id}`);
 });

@@ -1,4 +1,4 @@
-import { test, expect, login } from './fixture.mjs';
+import { test, expect, login, notice } from './fixture.mjs';
 
 const me = '/api/v1/users/me';
 
@@ -73,15 +73,15 @@ test('revoked Cookie cannot be reused; browser-expired Cookie clears protected v
   await login(page, site.origin);
   const old = (await context.cookies()).find(c => c.name === '__Host-anof_session');
   expect(Boolean(old)).toBe(true); site.secrets.push(old.value);
-  await page.getByRole('button', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
-  await expect(page.getByRole('status')).toHaveText('已确认登出。');
+  await page.getByRole('menuitem', { name: '退出登录', exact: true }).click();await page.getByRole('button',{name:'确认退出登录',exact:true}).click();
+  await expect(notice(page, '已确认登出。')).toHaveText('已确认登出。');
   // 测试驱动重新放入旧 Cookie；产品 JavaScript 无法读取或写入 HttpOnly Cookie。
   await context.addCookies([old]);
   await page.reload();
   await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
   expect(await page.evaluate(async path => (await fetch(path)).status, me)).toBe(401);
   await login(page, site.origin);
-  await page.getByRole('link', { name: '文件管理', exact: true }).click();
+  await page.getByRole('menuitem', { name: '文件管理', exact: true }).click();
   await expect(page.locator('.drive')).toBeVisible();
   const live = (await context.cookies()).find(c => c.name === '__Host-anof_session');
   // 控制浏览器 Cookie 过期，不修改主机时钟，也不冒充服务端绝对七天过期。
@@ -89,7 +89,7 @@ test('revoked Cookie cannot be reused; browser-expired Cookie clears protected v
   await page.reload();
   await expect(page.getByRole('heading', { name: '登录', exact: true })).toBeVisible();
   await expect(page.locator('.drive')).toHaveCount(0);
-  await expect(page.getByRole('link', { name: '管理员管理', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: '用户管理', exact: true })).toHaveCount(0);
   expect(await page.evaluate(async () => localStorage.length + sessionStorage.length + (await indexedDB.databases()).length)).toBe(0);
 });
 

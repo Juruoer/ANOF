@@ -1,13 +1,6 @@
 #pragma once
 #include <anof/domain/drive/TreePolicy.h>
 namespace anof {
-struct SearchQuery {
-    SpaceId spaceId;
-    SearchText text;
-    PageSize limit;
-    std::optional<ChildPosition> after;
-    QueryBudget budget;
-};
 struct TreeMutationPlan {
     TreeSnapshot expected;
     NodeCondition rootCondition;
@@ -21,7 +14,6 @@ public:
     // 返回完整活动树或最多1001个节点的超限证据；不得静默截断成可写树。
     virtual Result<TreeSnapshot> activeSubtree(NodeId, QueryBudget) = 0;
     virtual Result<TreeSnapshot> trashSubtree(TrashId, QueryBudget) = 0;
-    virtual Result<Page<NodeDetails, ChildPosition>> search(const Principal&, const SearchQuery&) = 0;
 };
 class TreeRepository : public TreeReader {
 public:

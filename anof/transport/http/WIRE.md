@@ -268,3 +268,9 @@ filename 固定为 download；filename* 按原名 UTF-8 字节百分号编码。
 上传键、偏移、长度、状态和完成阶段冲突以及实例预算冲突使用对应 409 code。文件管理的
 CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、RESTORE_TARGET_UNAVAILABLE 和 NOT_A_FILE 也为
 409。未认证为 401，不可见资源通常由应用返回 404；这些业务结论不能由 transport 的格式检查代替。
+
+## 读取的调度入口
+
+六类排序列表统一经 BrowseDispatcher；回收站详情和恢复分别提交 GetHistoricalTrashCommand 与 RestoreOriginalPathCommand。DriveDispatcher 负责节点修改、复制、移入回收站和永久删除。恢复条件仍完整交给应用，在身份和可见性检查后判断条件类型与版本。
+
+上传详情 GET 经 BrowseDispatcher 提交 GetUploadHistoryCommand；HEAD 经 UploadDispatcher 提交 GetUploadCommand，并仅使用 uploadHeadResponse 输出上传头。创建、重放和完成响应继续使用 runtime 提供的 UploadView，展示字段共用白名单序列化。

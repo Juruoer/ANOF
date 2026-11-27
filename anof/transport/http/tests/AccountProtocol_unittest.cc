@@ -2,7 +2,6 @@
 #include <anof/transport/http/AccountRequest.h>
 #include <anof/transport/http/AccountResponse.h>
 #include <anof/transport/http/BrowseResponse.h>
-#include <anof/transport/http/Pagination.h>
 
 #include "HttpTestSupport.h"
 using namespace anof::http::testing;

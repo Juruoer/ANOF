@@ -1,3 +1,4 @@
+#include <anof/application/browse/BrowseService.h>
 #define BOOST_TEST_MODULE IdentityServiceIntegration
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/identity/IdentityService.h>
@@ -47,6 +48,7 @@ struct UnknownStore final : MetadataStore {
     }
 };
 struct Fixture {
+    BrowseService browse() {return {dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds};}
     std::filesystem::path root;
     std::optional<MetadataWorkerResources> resources;
     std::optional<PasswordWorkerResources> password;
@@ -133,22 +135,22 @@ BOOST_AUTO_TEST_CASE(registration_visibility_paging_and_logout) {
     auto hidden = f.service->execute(adminContext, GetNodeCommand{ own.space.rootNodeId });
     BOOST_REQUIRE(!hidden);
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
-    auto denied = f.service->execute(context, ListInvitesCommand{ PageSize::from(10).value(), {} });
+    auto denied = f.browse().execute(context, BrowseInvitesCommand{ kInviteOrder, PageSize::from(10).value(), {} });
     BOOST_REQUIRE(!denied);
     BOOST_CHECK(denied.error().code == ErrorCode::Forbidden);
     CreateDirectory mkdir(*f.resources->metadata, *f.resources->clock, *f.resources->nodeIds);
     BOOST_REQUIRE(mkdir.execute(context, { own.space.id, own.space.rootNodeId, "alpha" }));
     BOOST_REQUIRE(mkdir.execute(context, { own.space.id, own.space.rootNodeId, "beta" }));
-    auto page = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), {} });
+    auto page = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), {} }, own.space.rootNodeId });
     BOOST_REQUIRE(page);
     BOOST_REQUIRE_EQUAL(page.value().items.size(), 1);
     BOOST_REQUIRE(page.value().next);
-    auto next = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), page.value().next });
+    auto next = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), page.value().next }, own.space.rootNodeId });
     BOOST_REQUIRE(next);
     BOOST_REQUIRE_EQUAL(next.value().items.size(), 1);
     BOOST_CHECK(page.value().items[0].metadata.id != next.value().items[0].metadata.id);
-    page.value().next->userId = admin.user.id;
-    auto wrongBinding = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), page.value().next });
+    page.value().next->binding.user = admin.user.id;
+    auto wrongBinding = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), page.value().next }, own.space.rootNodeId });
     BOOST_REQUIRE(!wrongBinding);
     BOOST_CHECK(wrongBinding.error().code == ErrorCode::InvalidArgument);
     BOOST_REQUIRE(f.service->execute(context, LogoutCommand{}));
@@ -173,11 +175,11 @@ BOOST_AUTO_TEST_CASE(duplicate_registration_rolls_back_invite_consumption_and_re
     auto revoked = f.registerUser("member_four", other);
     BOOST_REQUIRE(!revoked);
     BOOST_CHECK(revoked.error().code == ErrorCode::InviteUnavailable);
-    auto list = f.service->execute(context, ListInvitesCommand{ PageSize::from(1).value(), {} });
-    BOOST_REQUIRE(list && list.value().next);
-    auto second = f.service->execute(context, ListInvitesCommand{ PageSize::from(1).value(), list.value().next });
+    auto list = f.browse().execute(context, BrowseInvitesCommand{ kInviteOrder, PageSize::from(1).value(), {} });
+    BOOST_REQUIRE(list && list.value().page.next);
+    auto second = f.browse().execute(context, BrowseInvitesCommand{ kInviteOrder, PageSize::from(1).value(), list.value().page.next });
     BOOST_REQUIRE(second);
-    BOOST_CHECK_EQUAL(second.value().items.size(), 1);
+    BOOST_CHECK_EQUAL(second.value().page.items.size(), 1);
 }
 BOOST_AUTO_TEST_CASE(password_snapshot_rechecked_and_session_cap_enforced) {
     Fixture f;
@@ -236,9 +238,10 @@ BOOST_AUTO_TEST_CASE(uncertain_commit_returns_no_secrets_and_does_not_retry) {
     auto sessions = read.value()->sessions().countActive(login.user.id, f.resources->clock->now());
     BOOST_REQUIRE(sessions);
     BOOST_CHECK_EQUAL(sessions.value().value(), 3);
-    auto invites = read.value()->invites().list(PageSize::from(200).value(), {});
+    read.value().reset();
+    auto invites = f.browse().execute(context, BrowseInvitesCommand{kInviteOrder, PageSize::from(200).value(), {}});
     BOOST_REQUIRE(invites);
-    BOOST_CHECK_EQUAL(invites.value().items.size(), 1);
+    BOOST_CHECK_EQUAL(invites.value().page.items.size(), 1);
 }
 BOOST_AUTO_TEST_CASE(password_change_and_disable_invalidate_verification_snapshot) {
     Fixture f;
@@ -293,23 +296,23 @@ BOOST_AUTO_TEST_CASE(child_cursor_observes_between_page_commits_and_rechecks_ses
     CreateDirectory mkdir(*other.value().metadata, *other.value().clock, *other.value().nodeIds);
     BOOST_REQUIRE(mkdir.execute(context, { own.space.id, own.space.rootNodeId, "bravo" }));
     BOOST_REQUIRE(mkdir.execute(context, { own.space.id, own.space.rootNodeId, "delta" }));
-    auto first = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), {} });
+    auto first = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), {} }, own.space.rootNodeId });
     BOOST_REQUIRE(first && first.value().next);
     BOOST_REQUIRE_EQUAL(first.value().items.size(), 1);
     BOOST_CHECK_EQUAL(first.value().items.front().metadata.name, "bravo");
     BOOST_REQUIRE(mkdir.execute(context, { own.space.id, own.space.rootNodeId, "alpha" }));
     BOOST_REQUIRE(mkdir.execute(context, { own.space.id, own.space.rootNodeId, "charlie" }));
-    auto next = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), first.value().next });
+    auto next = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), first.value().next }, own.space.rootNodeId });
     BOOST_REQUIRE(next && next.value().next);
     BOOST_REQUIRE_EQUAL(next.value().items.size(), 1);
     BOOST_CHECK_EQUAL(next.value().items.front().metadata.name, "charlie");
-    auto last = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), next.value().next });
+    auto last = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), next.value().next }, own.space.rootNodeId });
     BOOST_REQUIRE(last);
     BOOST_REQUIRE_EQUAL(last.value().items.size(), 1);
     BOOST_CHECK_EQUAL(last.value().items.front().metadata.name, "delta");
     BOOST_CHECK(!last.value().next);
     BOOST_REQUIRE(f.service->execute(context, LogoutCommand{}));
-    auto revoked = f.service->execute(context, ListChildrenCommand{ own.space.rootNodeId, PageSize::from(1).value(), first.value().next });
+    auto revoked = f.browse().execute(context, BrowseChildrenCommand{ { kNodeOrder, PageSize::from(1).value(), first.value().next }, own.space.rootNodeId });
     BOOST_REQUIRE(!revoked);
     BOOST_CHECK(revoked.error().code == ErrorCode::Unauthenticated);
 }

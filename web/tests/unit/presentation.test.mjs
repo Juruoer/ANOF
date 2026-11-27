@@ -1,5 +1,5 @@
-import {createUploadNotices} from '../../src/composables/upload-notices.ts';
-import {setProtectedAdmission,protectedAction} from '../../src/components/protected.ts';
+import {createUploadNotices} from '../../src/transfer/upload-notices.ts';
+import {setProtectedAdmission,protectedAction} from '../../src/auth/protected.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {formatBytes,exactBytes,quotaPercent} from '../../src/components/quantity.ts';

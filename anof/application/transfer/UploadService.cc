@@ -272,42 +272,6 @@ Result<UploadView> UploadService::get(const RequestContext& ctx, UploadId id) {
     if (!refreshed) return refreshed.error();
     return view(ctx, id);
 }
-Result<Page<UploadView, UploadCursor>> UploadService::list(const RequestContext& ctx,
-                                                           const ListUploadsCommand& command) {
-    auto read = store_.beginTransferRead();
-    if (!read) return read.error();
-    auto& r = *read.value();
-    auto actor = authenticate(r.authorization(), ctx, clock_);
-    if (!actor) return actor.error();
-    if ((command.after && command.clientUploadId) || (command.after && command.after->userId != actor.value().userId))
-        return ErrorCode::InvalidArgument;
-    auto identity = instance(r.settings());
-    if (!identity) return identity.error();
-    Page<UploadView, UploadCursor> out;
-    if (command.clientUploadId) {
-        auto u = r.uploads().findByClientId(actor.value().userId, *command.clientUploadId);
-        if (!u) return u.error();
-        const auto selected = u.value();
-        read.value().reset();
-        if (selected) {
-            auto refreshed = get(ctx, selected->id);
-            if (!refreshed) return refreshed.error();
-            out.items.push_back(refreshed.value());
-        }
-        return out;
-    }
-    auto page = r.uploads().list(actor.value().userId, command.size,
-                                 command.after ? std::optional<UploadPosition>(command.after->position) : std::nullopt);
-    if (!page) return page.error();
-    read.value().reset();
-    for (const auto& u : page.value().items) {
-        auto refreshed = get(ctx, u.id);
-        if (!refreshed) return refreshed.error();
-        out.items.push_back(refreshed.value());
-    }
-    if (page.value().next) out.next = UploadCursor{ actor.value().userId, *page.value().next };
-    return out;
-}
 Result<Upload> UploadService::opened(UploadId id, UploadGeneration generation) {
     auto begun = store_.beginTransferWrite();
     if (!begun) return begun.error();

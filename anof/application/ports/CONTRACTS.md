@@ -95,6 +95,6 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 
 ## 排序浏览与历史证据
 
-[BrowseMetadataStore](BrowseMetadataStore.h) 的快照提供有预算的排序查询；写事务复用目录、额度、树和身份仓储，并增加历史路径、上传隐藏及隐藏审计。移入回收站必须在该事务中保存完整原路径。恢复不能使用独立提交的目录创建操作拼接。
+[BrowseMetadataStore](BrowseMetadataStore.h) 的快照通过 ListingReader 提供六类展示列表的排序分页。恢复扫描、离线账户枚举和上传名称检查继续使用各仓储的有界枚举接口。Browse 写事务复用目录、额度、树和身份仓储，并增加历史路径、上传隐藏及隐藏审计。移入回收站必须在该事务中保存完整原路径。恢复不能使用独立提交的目录创建操作拼接。
 
 [BrowseDispatcher](BrowseDispatcher.h) 接收自有命令。应用重新验证已解码游标的身份和查询绑定；[CursorAuthenticator](CursorAuthenticator.h) 只签验有界字节，不解释查询或替代授权。结果与分页截断规则见 [浏览用例](../browse/README.md)。

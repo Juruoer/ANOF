@@ -21,8 +21,4 @@ struct NewInvite {
     InviteInfo info;
     InviteDigest digest;
 };
-struct InviteListPosition {
-    UtcTime createdAt;
-    InviteId id;
-};
 }  // namespace anof

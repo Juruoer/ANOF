@@ -16,10 +16,10 @@ test('server admission precedes payload; priority, page-wide pause and resume sh
    return response;
   };
  });
- await login(page,site.origin);await page.getByRole('link',{name:'上传管理',exact:true}).click();await page.locator('.sidebar').getByRole('link',{name:'上传文件',exact:true}).click();
+ await login(page,site.origin);await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();await page.locator('.sidebar').getByRole('menuitem',{name:'上传文件',exact:true}).click();
  await page.getByRole('button',{name:'目标：我的空间'}).click();await page.getByLabel('选择上传文件（最多 16 个）').setInputFiles(['first.txt','priority.txt'].map(name=>({name,mimeType:'text/plain',buffer:Buffer.from('small')})));
  await page.getByRole('button',{name:'确认上传'}).click();await expect.poll(()=>page.evaluate(()=>window.pendingNames)).toEqual(['first.txt']);expect(await page.evaluate(()=>window.createdNames)).toEqual(['first.txt','priority.txt']);
- await page.locator('.sidebar').getByRole('link',{name:'上传历史',exact:true}).click();const rows=page.locator('.transfers .el-table__body-wrapper tr');
+ await page.locator('.sidebar').getByRole('menuitem',{name:'上传历史',exact:true}).click();const rows=page.locator('.transfers .el-table__body-wrapper tr');
  await expect(rows).toHaveCount(2);await expect(rows.filter({hasText:'priority.txt'})).toContainText('等待上传');
  const other=await context.newPage();await other.goto(site.origin+'/#/transfers');await expect(other.locator('.transfers .el-table__body-wrapper tr')).toHaveCount(2);await expect(other.getByRole('button',{name:'继续上传',exact:true}).first()).toBeDisabled();await other.close();
  await rowAction(page,rows.filter({hasText:'priority.txt'}),'优先上传');await expect.poll(()=>page.evaluate(()=>window.pendingNames)).toEqual(['first.txt','priority.txt']);await expect(rows.filter({hasText:'first.txt'})).toContainText('等待上传');
@@ -32,7 +32,8 @@ test('server admission precedes payload; priority, page-wide pause and resume sh
 test('user batch disable rejects administrator and reports each selected account',async({page,site})=>{
  await login(page,site.origin);
  const inviteSecret=await page.evaluate(async()=>{const headers={'Content-Type':'application/json','X-ANOF-Request':'1'};const invite=await(await fetch('/api/v1/admin/invites',{method:'POST',headers,body:'{}'})).json();const response=await fetch('/api/v1/auth/register',{method:'POST',headers,body:JSON.stringify({login:'batch_member',display_name:'Batch Member',password:'batch-password-123',invite_token:invite.token,credential_mode:'cookie'})});if(!response.ok)throw Error('Registration fixture failed');return invite.token;});
- site.secrets.push('batch-password-123',inviteSecret);await page.getByRole('link',{name:'管理员管理',exact:true}).click();
+ site.secrets.push('batch-password-123',inviteSecret);await page.locator('.sidebar .el-sub-menu__title').click();
+  await page.getByRole('menuitem',{name:'用户管理',exact:true}).click();
  const table=page.locator('.admin .el-table');await expect(table.locator('.el-table__body-wrapper tr')).toHaveCount(2);await table.locator('.el-table__header-wrapper').getByRole('checkbox').check();await page.getByRole('button',{name:'禁用所选用户'}).click();await page.getByRole('button',{name:'确认禁用用户',exact:true}).click();
  await expect(page.locator('.el-notification').last()).toContainText('无法禁用管理员');await expect(table.locator('.el-table__body-wrapper tr').filter({hasText:'batch_member'})).toContainText('已禁用');await expect(table.locator('.el-table__body-wrapper tr').filter({hasText:'administrator'})).toContainText('已启用');
 });
@@ -43,12 +44,12 @@ test('thirteen files receive confirmed history and panel entries as upload slots
   if(r.url().endsWith('/api/v1/uploads')&&r.request().method()==='POST'){creates.push(r.status());events.push('create');}
   if(r.request().method()==='PATCH')events.push('patch');
  });
- await login(page,site.origin);await page.getByRole('link',{name:'文件管理',exact:true}).click();
+ await login(page,site.origin);await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
  await page.getByRole('button',{name:'上传到当前目录'}).click();
  const files=Array.from({length:13},(_,i)=>({name:`batch-${i}.md`,mimeType:'text/plain',buffer:Buffer.from('small')}));
  await page.getByLabel('选择上传文件（最多 16 个）').setInputFiles(files);
- await page.getByRole('button',{name:'确认上传'}).click();
- await page.getByRole('link',{name:'上传管理',exact:true}).click();
+ await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
+ await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
  const rows=page.locator('.transfers .el-table__body-wrapper tr');
  for(const file of files)await expect(rows.filter({hasText:file.name})).toContainText('上传完成');
  await expect(page.locator('.upload-panel header')).toContainText('13/13');
@@ -68,10 +69,10 @@ test('panel waits for admission and arbitrates cancellation when publication win
    return original(...args);
   };
  });
- await login(page,site.origin);await page.getByRole('link',{name:'文件管理',exact:true}).click();
+ await login(page,site.origin);await page.getByRole('menuitem',{name:'文件管理',exact:true}).click();
  await page.getByRole('button',{name:'上传到当前目录'}).click();
  await page.getByLabel('选择上传文件（最多 16 个）').setInputFiles({name:'race.md',mimeType:'text/plain',buffer:Buffer.from('race')});
- await page.getByRole('button',{name:'确认上传'}).click();
+ await page.getByRole('dialog',{name:'上传文件'}).getByRole('button',{name:'确认',exact:true}).click();
  await expect.poll(()=>page.evaluate(()=>typeof window.allowCreate)).toBe('function');
  await expect(page.locator('.upload-panel')).toHaveCount(0);
  await page.evaluate(()=>window.allowCreate());
@@ -83,7 +84,7 @@ test('panel waits for admission and arbitrates cancellation when publication win
  await page.getByRole('button',{name:'确认取消上传'}).click();
  await expect(page.locator('.el-notification').filter({hasText:'任务已结束（COMPLETED）'})).toBeVisible();
  await remove.click();await expect(page.locator('.upload-panel')).toHaveCount(0);
- await page.getByRole('link',{name:'上传管理',exact:true}).click();
+ await page.getByRole('menuitem',{name:'上传管理',exact:true}).click();
  await expect(page.locator('.transfers .el-table__body-wrapper tr')).toContainText('上传完成');
  expect(writes).toEqual([]);
 });
