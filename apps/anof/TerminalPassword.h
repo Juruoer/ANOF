@@ -1,7 +1,6 @@
 #pragma once
 #include <anof/domain/identity/Secrets.h>
 
-#include <atomic>
 #include <variant>
 
 namespace anof::app {
@@ -13,16 +12,5 @@ enum class TerminalError { Unavailable,
                            IoError };
 template <class T>
 using TerminalResult = std::variant<T, TerminalError>;
-struct PasswordChangeSecrets {
-    PasswordInput current;
-    PasswordInput next;
-};
-TerminalResult<PasswordChangeSecrets> readPasswordChangeSecrets(std::atomic_bool* cancelled = nullptr);
-struct RegistrationSecrets {
-    PasswordInput password;
-    InviteTokenText invite;
-};
 TerminalResult<PasswordInput> readResetPassword();
-TerminalResult<PasswordInput> readLoginPassword(std::atomic_bool* cancelled = nullptr);
-TerminalResult<RegistrationSecrets> readRegistrationSecrets(std::atomic_bool* cancelled = nullptr);
 }  // namespace anof::app

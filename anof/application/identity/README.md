@@ -8,7 +8,7 @@
 
 复核成功后，服务检查会话数量，写入 Session 和审计，再返回令牌。Bearer 与 Cookie 合计最多 32 个活跃会话，有效期为七天。只有确认提交成功才返回新令牌；提交结果未知时不会返回秘密或自动重试。
 
-两种会话都要求摘要与凭据模式匹配。Web 开关、Origin 和 CSRF 仍由 HTTP 入口检查。`cleanupSessions` 每次最多删除 200 条失效会话，调用频率由 runtime 控制。
+两种会话都要求摘要与凭据模式匹配。Cookie 会话开关、Origin 和 CSRF 仍由 HTTP 入口检查。`cleanupSessions` 每次最多删除 200 条失效会话，调用频率由 runtime 控制。
 
 ## 注册与读取
 

@@ -1,13 +1,13 @@
 # 编译和安装
 
-下面以 Ubuntu 24.04 x86_64 为例。编译后得到一个 `anof` 程序，服务、命令行客户端和本地维护都使用它。浏览器界面需要另外构建。
+下面以 Ubuntu 24.04 x86_64 为例。编译后得到一个 `anof` 程序，用于运行服务和管理本地实例。
 
 ## 准备依赖
 
 先按根目录 [README](README.md#获取源码) 下载源码和 muduox 子模块，再安装编译依赖：
 
 ```sh
-sudo apt install build-essential cmake pkg-config git libcurl4-openssl-dev \
+sudo apt install build-essential cmake pkg-config git \
   libsodium-dev libtomlplusplus-dev libcli11-dev nlohmann-json3-dev
 ```
 
@@ -22,12 +22,10 @@ sudo apt install build-essential cmake pkg-config git libcurl4-openssl-dev \
 | nlohmann-json | 3.11.3 或更高                                                |
 | CLI11         | 2.4.1 或更高                                                 |
 | toml++        | 3.4.0 或更高                                                 |
-| libcurl       | 8.5.0 或更高，支持 HTTP、HTTPS 和大文件                      |
 
 Ubuntu 自带的 SQLite 可能不满足要求。可以按本文末尾的 [SQLite 安装示例](#sqlite) 单独编译，再将安装路径交给构建脚本。
 
-只编译 `anof` 不需要 Node.js、Boost 或浏览器。Web 构建使用 Node.js **24.22.1** 和 npm **11.19.1**；运行 C++ 测试才需要
-Boost.Test 和 Python，见下方[测试](#测试)。
+运行 C++ 测试还需要 Boost.Test 和 Python。
 
 ## 编译 ANOF
 
@@ -58,27 +56,8 @@ Boost.Test 和 Python，见下方[测试](#测试)。
 | `--build-dir DIR`  | 改用指定的构建目录                          |
 | `--target anof`    | 只构建 `anof` 及其依赖                      |
 | `--configure-only` | 检查依赖并生成构建文件，暂不编译            |
-| `--web-dist DIR`   | 将已构建的 Web 文件加入安装内容             |
 
 额外的 CMake 参数放在 `--` 后，例如 `-- -DANOF_BUNDLE_SQLITE=OFF`。脚本只负责配置和编译，依赖需要事先装好。
-
-## 构建 Web
-
-在已安装上述 Node.js/npm 的环境中执行：
-
-```sh
-cd web
-./scripts/npm.sh ci
-./scripts/npm.sh run tools:check
-./scripts/npm.sh run build
-cd ..
-./scripts/build.sh --preset release --web-dist "$PWD/web/dist"
-```
-
-最后一条命令让 CMake 安装 `web/dist`。如果你只使用命令行，可以跳过这一节；若之前配置过 Web，使用 `-- -DANOF_WEB_DIST=`清除旧路径。
-
-Web 脚本会先查找 PATH 中版本匹配的 Linux Node，也能使用已有的 `web/.tools` 安装。需要指定其他位置时，设置 `ANOF_NODE` 和
-`ANOF_NPM`，示例见 [Node.js](#nodejs)。在 WSL 中也应使用 Linux 工具，不要调用 Windows 的 Node/npm。
 
 ## 安装
 
@@ -90,7 +69,7 @@ cmake --install cmake-build-release --prefix "$PWD/package-root" --component Run
 ldd package-root/bin/anof
 ```
 
-`package-root` 中包含程序、SQLite 库、部署示例和许可证；如果配置了 Web，也会包含静态页面。安装系统服务时，可改为 `/usr/local`：
+`package-root` 中包含程序、SQLite 库、部署示例和许可证和 HTTP 接口说明。安装系统服务时，可改为 `/usr/local`：
 
 ```sh
 sudo cmake --install cmake-build-release --prefix /usr/local --component Runtime
@@ -112,8 +91,7 @@ C++ 测试要求 Boost.Test >= 1.74、Python >= 3.12；已有测试使用 Boost 
 ./scripts/build.sh --preset release-tests --test
 ```
 
-普通 `debug` 和 `release` preset 不启用测试。测试类型及单独运行的方法见 [测试说明](tests/README.md)；Web 和 HTTPS
-部署测试分别见 [Web 文档](web/README.md) 与 [部署测试](tests/deployment/README.md)。
+普通 `debug` 和 `release` preset 不启用测试。测试类型及单独运行的方法见 [测试说明](tests/README.md)；HTTPS 和安装测试见[部署测试](tests/deployment/README.md)。
 
 ## 直接使用 CMake
 
@@ -153,9 +131,9 @@ CMake 时，添加 `-USQLite3_INCLUDE_DIR -USQLite3_LIBRARY` 后重新指定 `SQ
 
 运行 `anof` 时若看到 `stage=dependencies`，用 `ldd /path/to/anof` 检查实际加载的库，再核对构建时选用的路径。
 
-## 单独安装 SQLite 和 Node.js
+## 单独安装 SQLite
 
-以下命令需要 curl、tar、xz；SQLite 的下载校验还使用 Python 3。请在空工作目录中操作，安装目录由你自行选择。
+以下命令需要 curl、tar；SQLite 的下载校验还使用 Python 3。请在空工作目录中操作，安装目录由你自行选择。
 
 ### SQLite
 
@@ -181,22 +159,3 @@ make -j2
 make install
 )
 ```
-
-### Node.js
-
-如果还没有所需版本的 Node.js，可以下载官方 Linux x64 包。下面的校验值与 [工具锁](web/toolchain-lock.json) 一致。在一个空目录中执行：
-
-```sh
-(
-set -eu
-curl --fail --location --output node-v24.22.1-linux-x64.tar.xz \
-  https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz
-printf '%s\n' '6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6  node-v24.22.1-linux-x64.tar.xz' | sha256sum -c -
-tar -xf node-v24.22.1-linux-x64.tar.xz
-)
-if [ "$?" -ne 0 ]; then exit 1; fi
-export ANOF_NODE="$PWD/node-v24.22.1-linux-x64/bin/node"
-export ANOF_NPM="$PWD/node-v24.22.1-linux-x64/lib/node_modules/npm/bin/npm-cli.js"
-```
-
-保持这两个环境变量，回到项目的 `web` 目录后即可运行 `./scripts/npm.sh ci`。

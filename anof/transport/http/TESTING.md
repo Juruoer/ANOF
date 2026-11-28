@@ -52,7 +52,7 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 
 下载测试使用最多 8 MiB 的合成内容、64 KiB 输出高水位，并暂缓回环客户端读取，检查实际 write WouldBlock、部分 acceptedBytes、保留块余量、恢复发送及等待 writable 时取消。start WouldBlock 和 finish WouldBlock 没有同等覆盖；固定长度响应不发送 chunked 终结帧。普通 JSON 和上传小响应的状态机测试也不能替代真实 writer 背压证据。
 
-协议中的 1 TiB 使用合成长度检查，不创建该大小的测试文件，也不证明大文件性能。组件 fake 和原始 HTTP 交换不能证明真实 SQLite 权限／事务、TLS 代理、浏览器 Cookie 接收或所有 worker 的退出屏障。相应流程由[集成测试](../../../tests/integration/CMakeLists.txt)、[部署测试](../../../tests/deployment/README.md)和 [Web 测试入口](../../../web/README.md)负责。
+协议中的 1 TiB 使用合成长度检查，不创建该大小的测试文件，也不证明大文件性能。组件 fake 和原始 HTTP 交换不能证明真实 SQLite 权限／事务、TLS 代理、浏览器 Cookie 接收或所有 worker 的退出屏障。相应流程由[集成测试](../../../tests/integration/CMakeLists.txt)、[部署测试](../../../tests/deployment/README.md)负责服务端联调。
 
 签名夹具只模拟原始 payload 与标签的关联和失效，不实现生产密码学。真实 HMAC 与实例密钥寿命由 crypto/runtime 测试验证；HTTP 夹具通过不代表 SQLite、进程、TLS 或浏览器端到端验收。
 

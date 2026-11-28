@@ -2,7 +2,7 @@
 #include <anof/runtime/AuditRetentionExecutor.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <muduox/net/EventLoop.h>
-#include <tests/integration/ClientProcess.h>
+#include <tests/integration/LocalCommandProcess.h>
 #include <tests/integration/InitializedInstance.h>
 #include <tests/support/EventLoopWait.h>
 

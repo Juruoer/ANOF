@@ -1,5 +1,4 @@
 #define BOOST_TEST_MODULE HttpIdentityIntegration
-#include <anof/client/Protocol.h>
 #include <tests/integration/HttpInstanceFixture.h>
 BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_restart) {
     Fixture f;
@@ -18,10 +17,13 @@ BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_
     BOOST_CHECK_EQUAL(privateSpace["quota"]["used"]["nodes"].get<std::string>(), "1");
     auto parent = privateSpace["root_node_id"].get<std::string>();
     for (const auto& name : { "alpha", "beta" }) f.call("POST", "/api/v1/nodes", 201, { { "space_id", privateSpace["id"] }, { "parent_id", parent }, { "name", name } }, one);
-    auto page = f.call("GET", "/api/v1/nodes/" + parent + "/children?limit=1", 200, nullptr, one);
-    BOOST_REQUIRE(!page["next_cursor"].is_null());
-    auto next = f.call("GET", "/api/v1/nodes/" + parent + "/children?limit=1&cursor=" + page["next_cursor"].get<std::string>(), 200, nullptr, one);
-    BOOST_CHECK(page["items"][0]["id"] != next["items"][0]["id"]);
+    const auto children = "/api/v1/nodes/" + parent + "/children?sort_by=name&sort_order=desc&limit=";
+    auto page = f.call("GET", children + "1", 200, nullptr, one);
+    const auto cursor = page.at("next_cursor").get<std::string>();
+    auto next = f.call("GET", children + "1&cursor=" + cursor, 200, nullptr, one);
+    BOOST_CHECK(page.at("items").at(0).at("name") == "beta");
+    BOOST_CHECK(next.at("items").at(0).at("name") == "alpha");
+    f.call("GET", children + "2&cursor=" + cursor, 400, nullptr, one);
     f.call("GET", "/api/v1/nodes/" + parent, 404, nullptr, two);
     f.call("GET", "/api/v1/nodes/" + parent, 404, nullptr, admin);
     auto pubRoot = publicSpace["root_node_id"].get<std::string>();
@@ -39,6 +41,7 @@ BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_
     f.call("GET", "/api/v1/users/me", 401, nullptr, two);
     f.stop();
     f.start();
+    f.call("GET", children + "1&cursor=" + cursor, 400, nullptr, one);
     auto me = f.call("GET", "/api/v1/users/me", 200, nullptr, one);
     BOOST_CHECK(me["id"] == first["id"]);
     f.call("GET", "/api/v1/users/me", 401, nullptr, two);
@@ -54,6 +57,11 @@ BOOST_AUTO_TEST_CASE(invite_consumption_rolls_back_and_revocation_reaches_http) 
     auto exhausted = f.call("POST", "/api/v1/auth/register", 409, registration("member_two", invite["token"]));
     BOOST_CHECK_EQUAL(exhausted["error"]["code"].get<std::string>(), "INVITE_UNAVAILABLE");
     auto other = f.call("POST", "/api/v1/admin/invites", 201, Json::object(), admin);
+    const std::string pageUrl = "/api/v1/admin/invites?limit=1&sort_by=used_count&sort_order=asc";
+    const auto first = f.call("GET", pageUrl, 200, nullptr, admin);
+    const auto next = f.call("GET", pageUrl + "&cursor=" + first.at("next_cursor").get<std::string>(), 200, nullptr, admin);
+    BOOST_REQUIRE(first.at("as_of").is_string());
+    BOOST_CHECK(next.at("as_of") == first.at("as_of"));
     f.call("DELETE", "/api/v1/admin/invites/" + other["invite"]["id"].get<std::string>(), 204, nullptr, admin);
     auto revoked = f.call("POST", "/api/v1/auth/register", 409, registration("member_three", other["token"]));
     BOOST_CHECK_EQUAL(revoked["error"]["code"].get<std::string>(), "INVITE_UNAVAILABLE");
@@ -241,7 +249,7 @@ BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives
     auto user = f.call("GET", "/api/v1/users/me", 200, nullptr, token);
     const auto instanceId = user.at("instance_id");
     std::string latestTime;
-    // 前进、早于创建、重启后仍早于上次进度；保留真实 HTTP 头和正文给客户端解析。
+    // 前进、早于创建、重启后仍早于上次进度；检查真实响应中的版本、时间和用户标识。
     for (int step = 0; step < 3; ++step) {
         if (step == 1) f.controlledUtc->store(base - 1);
         if (step == 2) {
@@ -253,19 +261,24 @@ BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives
         BOOST_REQUIRE(wire.find("HTTP/1.1 200 ") == 0);
         auto split = wire.find("\r\n\r\n");
         BOOST_REQUIRE(split != std::string::npos);
-        anof::client::HttpResponse response;
-        response.status = 200;
-        for (auto pos = wire.find("\r\n") + 2; pos < split;) {
-            auto end = wire.find("\r\n", pos);
-            auto colon = wire.find(":", pos);
-            BOOST_REQUIRE(colon < end);
-            response.headers.emplace(wire.substr(pos, colon - pos), wire.substr(colon + 2, end - colon - 2));
-            pos = end + 2;
-        }
-        BOOST_REQUIRE(response.body.append(wire.substr(split + 4)));
-        auto decoded = anof::client::decodeResponse(anof::client::Operation::Rename, response);
-        BOOST_REQUIRE(decoded);
-        user = Json::parse(response.body.view());
+        const auto previous = user;
+        user = Json::parse(wire.substr(split + 4));
+        const auto headers = wire.substr(0, split + 2);
+        const std::string prefix = "\r\nx-request-id: ";
+        const auto start = headers.find(prefix);
+        BOOST_REQUIRE(start != std::string::npos);
+        const auto value = start + prefix.size();
+        const auto requestId = headers.substr(value, headers.find("\r\n", value) - value);
+        auto parsed = RequestId::parse(requestId);
+        BOOST_REQUIRE(parsed && parsed.value().toString() == requestId);
+        BOOST_CHECK(headers.find("\r\ncontent-type: application/json") != std::string::npos);
+        const auto tag = "\"user-" + user.at("id").get<std::string>() + "-" + user.at("revision").get<std::string>() + "\"";
+        BOOST_CHECK(headers.find("\r\netag: " + tag + "\r\n") != std::string::npos);
+        BOOST_CHECK(user.at("id") == previous.at("id"));
+        BOOST_CHECK(user.at("created_at") == previous.at("created_at"));
+        BOOST_CHECK_EQUAL(user.at("display_name"), "Clock name " + std::to_string(step));
+        BOOST_CHECK_EQUAL(std::stoll(user.at("revision").get<std::string>()), std::stoll(previous.at("revision").get<std::string>()) + 1);
+        BOOST_CHECK(user.at("updated_at").get<std::string>() >= user.at("created_at").get<std::string>());
         if (step == 0) latestTime = user["updated_at"].get<std::string>();
         BOOST_CHECK_EQUAL(user["updated_at"].get<std::string>(), latestTime);
         auto stored = f.call("GET", "/api/v1/users/me", 200, nullptr, token);

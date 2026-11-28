@@ -1,5 +1,3 @@
-# 安装只产生文件，不初始化实例、不下载Web、不修改主机服务。
-set(ANOF_WEB_DIST "" CACHE PATH "Explicit prebuilt Web dist (empty installs CLI/server only)")
 if(NOT ANOF_ENABLE_INSTALL)
     return()
 endif()
@@ -32,19 +30,10 @@ else()
     set_target_properties(anof PROPERTIES INSTALL_RPATH "${anof_sqlite_directory}" INSTALL_RPATH_USE_LINK_PATH FALSE)
 endif()
 install(TARGETS anof RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Runtime)
+install(FILES api/openapi.yaml DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/api" COMPONENT Runtime)
 install(FILES CHANGELOG.md SECURITY.md DESTINATION "${CMAKE_INSTALL_DATADIR}/anof" COMPONENT Runtime)
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/licenses" COMPONENT Runtime)
 install(FILES third_party/muduox/License DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/licenses" RENAME muduox-LICENSE COMPONENT Runtime)
 install(DIRECTORY deploy/ DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/deploy" COMPONENT Runtime
     PATTERN AGENTS.md EXCLUDE)
 install(DIRECTORY deploy/licenses/ DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/licenses" COMPONENT Runtime)
-if(ANOF_WEB_DIST)
-    if(NOT IS_ABSOLUTE "${ANOF_WEB_DIST}" OR NOT EXISTS "${ANOF_WEB_DIST}/index.html"
-       OR NOT EXISTS "${ANOF_WEB_DIST}/THIRD_PARTY_NOTICES.txt" OR NOT IS_DIRECTORY "${ANOF_WEB_DIST}/assets")
-        message(FATAL_ERROR "ANOF_WEB_DIST must be an absolute prebuilt dist with index/assets/NOTICE")
-    endif()
-    install(FILES "${ANOF_WEB_DIST}/index.html" "${ANOF_WEB_DIST}/THIRD_PARTY_NOTICES.txt"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/web" COMPONENT Runtime)
-    install(DIRECTORY "${ANOF_WEB_DIST}/assets/" DESTINATION "${CMAKE_INSTALL_DATADIR}/anof/web/assets"
-        COMPONENT Runtime FILES_MATCHING PATTERN "*.js" PATTERN "*.css" PATTERN "*.wasm")
-endif()

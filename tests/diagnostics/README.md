@@ -46,7 +46,7 @@ python3 tests/diagnostics/observe_clocks.py --serve-only --build cmake-build-deb
 
 设置 `ANOF_TRANSFER_DIAGNOSTICS=1` 后，上传应用在进度有效期计算、仓储替换或事务提交失败时，向 stderr 输出 `ANOF_TRANSFER_DIAGNOSTIC`。默认关闭，不改变时钟返回值、事务结果、重试或期限。 字段包括规范 upload_id、stage、错误分类及枚举数值、创建/前后进度/终态 UTC 微秒、generation 和 offset； terminal_us=-1 表示无终态时间。不输出凭据、名称、请求正文或 SQL 文本；诊断仍会影响执行时序。 `progress.expiry`与`save.replace`失败不能等同于 SQLite COMMIT 失败，真正提交阶段标为`save.commit`。 数值错误码仅用于当前源码定位，不是稳定 wire 协议。
 
-HTTP 集成测试失败会显示 method、无 query 的 path、期望状态和响应；下载夹具的 PATCH 另显示 offset/length。 上传子进程夹具失败打印错误枚举及 UTC 前后值、steady 经过时间，父进程区分提前退出与计划 SIGKILL。 CLI 进程失败只输出命令类别、stdout/stderr 长度和白名单错误字段，不回显参数值、PTY、原始 message 或凭据。 服务子进程退出时最多转录 16 条固定格式上传诊断，避免其 stderr 随夹具销毁丢失。
+HTTP 集成测试失败会显示 method、无 query 的 path、期望状态和响应；下载夹具的 PATCH 另显示 offset/length。 上传子进程夹具失败打印错误枚举及 UTC 前后值、steady 经过时间，父进程区分提前退出与计划 SIGKILL。 本地命令进程失败只输出命令类别、stdout/stderr 长度和白名单错误字段，不回显参数值、PTY、原始 message 或凭据。 服务子进程退出时最多转录 16 条固定格式上传诊断，避免其 stderr 随夹具销毁丢失。
 
 要收集一次上传相关诊断，可以执行：
 
@@ -56,4 +56,4 @@ ctest --test-dir cmake-build-debug -V --output-on-failure -j 1 \
   -R '^(anof_account_service_integration_unittest|anof_upload_executor_integration_unittest|anof_http_upload_integration_unittest|anof_http_download_integration_unittest|anof_client_protocol_test|anof_client_process_integration_unittest|anof_transfer_client_process_unittest)$'
 ```
 
-[账户及上传应用测试](../integration/AccountService_unittest.cc) 的 `clock_rollback_*` 用例注入可控业务时钟，核对上传回拨下进度、终态及保留量，以及账户更新时间与提交响应的一致性； [客户端协议测试](../../anof/client/tests/Protocol_unittest.cc) 核对逆序时间响应被分类为未知写结果。 [HTTP 身份集成测试](../integration/HttpIdentity_unittest.cc) 还覆盖回拨与服务重启后的真实响应及客户端解码。 客户端协议测试还检查逆序时间响应是否被拒绝。 真实系统时钟的 UploadExecutor 用例没有注入回拨。日志中的 CommitOutcomeUnknown 也可能来自原有故障注入，必须结合用例边界和 stage 判断，不能仅凭某一条诊断认定环境故障。以上命令不修改宿主/WSL 时间。
+[账户及上传应用测试](../integration/AccountService_unittest.cc) 的 `clock_rollback_*` 用例注入可控业务时钟，核对上传回拨下进度、终态及保留量，以及账户更新时间与提交响应的一致性。[HTTP 身份集成测试](../integration/HttpIdentity_unittest.cc) 覆盖时钟回拨和重启后的真实响应、时间戳与 ETag。 真实系统时钟的 UploadExecutor 用例没有注入回拨。日志中的 CommitOutcomeUnknown 也可能来自原有故障注入，必须结合用例边界和 stage 判断，不能仅凭某一条诊断认定环境故障。以上命令不修改宿主/WSL 时间。

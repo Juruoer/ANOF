@@ -9,7 +9,6 @@ Usage: scripts/build.sh [options] [-- -DNAME=value ...]
   --jobs N               Build jobs (default 2)
   --sqlite-prefix DIR    Search this SQLite prefix, replacing cached SQLite paths
   --target NAME          Build one actual CMake target (default all)
-  --web-dist DIR         Install explicitly prebuilt Web assets
   --configure-only      Check dependencies and configure; do not build
   --test                Build all targets then run CTest serially (tests preset required)
   --help                Show this help
@@ -35,7 +34,6 @@ while (($#)); do
     --sqlite-prefix)
       need_value "$@"; [[ -d "$2" ]] || fail 'SQLite prefix does not exist'
       cmake_args+=('-USQLite3_INCLUDE_DIR' '-USQLite3_LIBRARY' "-DSQLite3_ROOT=$(realpath -- "$2")"); shift 2;;
-    --web-dist) need_value "$@"; [[ -d "$2" ]] || fail 'Web dist does not exist'; cmake_args+=("-DANOF_WEB_DIST=$(realpath -- "$2")"); shift 2;;
     --configure-only) configure_only=true; shift;;
     --test) run_tests=true; shift;;
     --) shift; for arg in "$@"; do [[ "$arg" == -D* || "$arg" == -U* ]] || fail 'Extra arguments must be -D or -U CMake options'; cmake_args+=("$arg"); done; break;;

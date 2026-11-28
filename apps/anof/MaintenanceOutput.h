@@ -4,7 +4,7 @@
 #include <nlohmann/json.hpp>
 
 namespace anof::app {
-// 本地运维结果独立于远程客户端结果；仅此本地输出允许带产物路径。
+// 本地运维结果可包含报告、计划和备份的文件路径。
 int maintenanceExitCode(const MaintenanceFailure&) noexcept;
 const char* maintenanceErrorName(MaintenanceError) noexcept;
 const char* maintenanceStageName(MaintenanceStage) noexcept;

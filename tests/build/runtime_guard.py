@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-anof, old_sqlite, bad_curl, version = sys.argv[1:]
+anof, old_sqlite, version = sys.argv[1:]
 with tempfile.TemporaryDirectory(prefix='anof-dependencies-') as temporary:
     root = Path(temporary) / 'instance'
     root.mkdir(mode=0o700)
@@ -27,12 +27,11 @@ with tempfile.TemporaryDirectory(prefix='anof-dependencies-') as temporary:
         assert result.stderr == b'', result.stderr
     finally:
         os.close(write_end)
-    for library, code in [(old_sqlite, 'UNSUPPORTED_SQLITE_RUNTIME'), (bad_curl, 'UNSUPPORTED_CURL_RUNTIME')]:
-        environment = dict(os.environ, LD_PRELOAD=library)
-        result = subprocess.run([anof, 'init', '--root', str(root)], env=environment,
-                                capture_output=True, timeout=10)
-        assert result.returncode == 4, result.returncode
-        assert result.stdout == b''
-        assert result.stderr.decode() == f'ANOF_ERROR stage=dependencies code={code}\n'
-        assert list(root.iterdir()) == [], 'dependency rejection changed instance'
+    environment = dict(os.environ, LD_PRELOAD=old_sqlite)
+    result = subprocess.run([anof, 'init', '--root', str(root)], env=environment,
+                            capture_output=True, timeout=10)
+    assert result.returncode == 4, result.returncode
+    assert result.stdout == b''
+    assert result.stderr.decode() == f'ANOF_ERROR stage=dependencies code=UNSUPPORTED_SQLITE_RUNTIME\n'
+    assert list(root.iterdir()) == [], 'dependency rejection changed instance'
 print('Version queries and runtime library rejection preserved the empty instance')

@@ -1,16 +1,15 @@
 # 部署与维护
 
-本文以 Ubuntu 24.04 上的单机部署为例：nginx 提供 HTTPS 和 Web 页面，将 API 请求转发给本机的 ANOF；systemd 负责启动和停止服务。
+本文以 Ubuntu 24.04 上的单机部署为例：nginx 提供 HTTPS 入口，将 API 请求转发给本机的 ANOF；systemd 负责启动和停止服务。
 
-开始前，请先完成源码根目录 `BUILDING.md` 中的编译和安装，包括 Web。下面使用这些路径，你可以按自己的机器调整：
+开始前，请先完成源码根目录 `BUILDING.md` 中的编译和安装。下面使用这些路径，你可以按自己的机器调整：
 
 | 内容     | 示例位置                       |
 |----------|--------------------------------|
 | 程序     | `/usr/local/bin/anof`          |
-| Web 页面 | `/usr/local/share/anof/web`    |
 | 部署示例 | `/usr/local/share/anof/deploy` |
 | 实例数据 | `/var/lib/anof/instance`       |
-| 网站地址 | `https://cloud.example.test`   |
+| 服务地址 | `https://cloud.example.test`   |
 
 还需要安装 nginx，并为自己的域名准备 HTTPS 证书和私钥。示例不会申请或续期证书，这部分请使用你熟悉的证书工具。
 
@@ -30,12 +29,11 @@ sudo -u anof /usr/local/bin/anof init --root /var/lib/anof/instance \
   --contribution-bytes 10737418240 --contribution-nodes 10000
 ```
 
-程序会要求输入并确认管理员密码，输入时不显示字符。密码至少 12 字节，不要写进命令行或环境变量。
+程序会要求输入并确认管理员密码，输入时不显示字符。密码为 8～64 个允许的 ASCII 字符，不要写进命令行或环境变量。
 
 示例将内容预算和各项额度设为 10 GiB、节点数设为 10000，可以自行修改。这些数值是使用上限，不会立即分配对应空间。磁盘上还要给数据库、临时上传、日志和备份留出余量。
 
-实例目录必须为空、属于运行账户且权限为 0700，路径不能包含符号链接或 `..`。它与 Web 页面目录是两回事：不要让 nginx
-直接提供实例目录里的文件。
+实例目录必须为空、属于运行账户且权限为 0700，路径不能包含符号链接或 `..`。nginx 只代理请求，实例目录应仅允许服务账户访问。
 
 这里的 `--development-http` 只用于生成初始配置，初始化不会启动服务。下一步将它改为 HTTPS 代理配置。
 
@@ -47,11 +45,11 @@ sudo -u anof /usr/local/bin/anof init --root /var/lib/anof/instance \
 |--------------------------|-----------------------------------------------------|
 | `listen_address`、`port` | `127.0.0.1`、`8080`，供本机 nginx 连接              |
 | `development_http`       | `false`，使用 HTTPS 代理模式                        |
-| `web_enabled`            | `true`，允许浏览器登录                              |
-| `public_origin`          | 你的完整网站地址，例如 `https://cloud.example.test` |
+| `web_enabled`            | `true`，允许 Cookie 会话                              |
+| `public_origin`          | 你的完整服务地址，例如 `https://cloud.example.test` |
 | `trusted_proxies`        | `["127.0.0.1"]`，只接受本机代理转发的来源信息       |
 
-如果使用非默认 HTTPS 端口，网站地址也要包含端口。ANOF 和 nginx 中填写的域名、端口需要一致，否则浏览器请求会被拒绝。
+如果使用非默认 HTTPS 端口，服务地址也要包含端口。ANOF 和 nginx 中填写的域名、端口需要一致，否则浏览器请求会被拒绝。
 
 保留初始配置，再安装修改后的完整文件。将下面的 `/path/to/config.toml` 换成实际位置：
 
@@ -66,8 +64,7 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 
 ## 配置 nginx
 
-以 [nginx/anof.conf](nginx/anof.conf) 为模板，替换网站域名、证书和私钥路径。若安装位置或后端端口不同，还需要修改静态文件目录和
-`proxy_pass`。
+以 [nginx/anof.conf](nginx/anof.conf) 为模板，替换服务域名、证书和私钥路径。若监听端口有调整，同步修改 `proxy_pass`。
 
 这份文件放在 nginx 的 `http {}` 中加载一次。Ubuntu 通常可以使用 `/etc/nginx/conf.d/`，安装前请确认主配置包含该目录：
 
@@ -77,12 +74,11 @@ sudo install -m 0644 /path/to/anof.conf /etc/nginx/conf.d/anof.conf
 sudo nginx -t
 ```
 
-模板中已经包含上传、下载、Cookie 和来源检查所需的代理设置，修改时保留这些配置。Web 页面和 API 必须使用同一个 HTTPS 地址；不要通过关闭
-Origin 或 CSRF 检查来解决配置错误。
+模板中已经包含上传、下载、Cookie 和来源检查所需的代理设置，修改时保留这些配置。使用 Cookie 写入时，Origin 须匹配配置的 HTTPS 地址。
 
 模板开启 HSTS，浏览器访问后会记住使用 HTTPS。启用前应确保域名和证书可持续使用。它只监听 443，没有配置 HTTP 跳转或证书验证站点。
 
-## 启动并登录
+## 启动并检查服务
 
 安装 [systemd 服务文件](systemd/anof.service)：
 
@@ -97,7 +93,7 @@ sudo systemctl reload nginx
 curl --fail https://cloud.example.test/health/ready
 ```
 
-记得将最后一行的域名换成自己的地址。ANOF 日志中的 `ANOF_READY` 表示服务已启动，HTTPS 检查成功后，就可以在浏览器打开网站，用初始化时设置的管理员账户登录。
+记得将最后一行的域名换成自己的地址。ANOF 日志中的 `ANOF_READY` 表示服务已启动，就绪探针返回 {"status":"ready"} 表示 HTTPS 入口可以访问服务。
 
 建议先创建一个目录，上传一个小文件，再下载核对内容。确认访问正常后，设置开机启动：
 
@@ -105,16 +101,8 @@ curl --fail https://cloud.example.test/health/ready
 sudo systemctl enable anof
 ```
 
-也可以通过命令行连接同一个网站：
-
-```sh
-anof --config-dir /absolute/path/to/client-config profile add home --server https://cloud.example.test
-anof --config-dir /absolute/path/to/client-config --profile home login --login admin
-anof --config-dir /absolute/path/to/client-config --profile home --json me
-```
-
 systemd 示例只允许服务写入 `/var/lib/anof`，并禁止访问用户家目录。如果更改数据路径，要同时调整服务文件中的工作目录、两条启动命令和
-`ReadWritePaths`。程序、库和 Web 页面应由管理员维护，不授予服务账户写权限。
+`ReadWritePaths`。程序和库应由管理员维护，不授予服务账户写权限。
 
 ## 停止服务
 
@@ -165,7 +153,7 @@ sudo -u anof /usr/local/bin/anof --json fsck \
 示例沿用原配置，也可以提供为新服务器准备的配置。检查通过后，将 systemd 的 `ExecStartPre` 和 `ExecStart` 中的实例路径改为恢复目录，再执行
 `daemon-reload` 和 `start`。保留原实例，等重新登录、核对目录和下载文件都正常后再决定如何处理它。
 
-恢复后需要重新登录，原来的浏览器上传记录也不能继续对应已被清除的服务器任务。不要直接把备份文件覆盖到正在使用的实例上。
+恢复后需要重新登录，备份中不保留原实例的上传任务。不要直接把备份文件覆盖到正在使用的实例上。
 
 ## 检查和修复
 
@@ -220,7 +208,7 @@ nginx 模板的访问日志位于 `/var/log/anof/nginx/access.log`，记录方�
 |-----------------------------|------------------------------------------------------------|
 | 端口已占用                  | 查看哪个进程使用了监听端口，调整 ANOF 与 nginx 的对应配置  |
 | 实例锁冲突                  | 是否还有 ANOF 或维护命令运行；等待它退出，不删除锁文件     |
-| 浏览器返回 Origin/CSRF 错误 | 网站地址、Host、可信代理设置是否一致                       |
+| 浏览器返回 Origin/CSRF 错误 | 服务地址、Host、可信代理设置是否一致                       |
 | nginx 返回 502/503          | ANOF 是否启动成功、后端地址是否正确、是否正在过载          |
 | 空间不足或返回 507          | 内容预算、磁盘余量，以及日志、临时上传和备份的占用         |
 | 检查或恢复失败              | 保留报告和原目录，按具体错误处理，不手工删除内容文件来修账 |

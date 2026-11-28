@@ -67,21 +67,20 @@ target_compile_options(anof_identity_executor_integration_unittest PRIVATE -Wall
 
 anof_add_unit_test(anof_http_identity_integration_unittest HttpIdentity_unittest.cc)
 set_tests_properties(anof_http_identity_integration_unittest PROPERTIES TIMEOUT 45 LABELS "http;identity;integration;runtime;sqlite")
-target_link_libraries(anof_http_identity_integration_unittest PRIVATE anof_client)
 target_link_libraries(anof_http_identity_integration_unittest PRIVATE
         anof_instance_runtime anof_instance_setup anof_identity_resources anof_infrastructure
         nlohmann_json::nlohmann_json)
 
 target_compile_options(anof_http_identity_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
-anof_add_unit_test(anof_client_process_integration_unittest ClientProcess_unittest.cc)
-set_tests_properties(anof_client_process_integration_unittest PROPERTIES TIMEOUT 60 LABELS "client;http;integration;process")
-target_link_libraries(anof_client_process_integration_unittest PRIVATE anof_instance_setup anof_infrastructure nlohmann_json::nlohmann_json)
-target_include_directories(anof_client_process_integration_unittest PRIVATE ${PROJECT_SOURCE_DIR})
-target_compile_definitions(anof_client_process_integration_unittest PRIVATE
+anof_add_unit_test(anof_local_command_process_unittest LocalCommandProcess_unittest.cc)
+set_tests_properties(anof_local_command_process_unittest PROPERTIES TIMEOUT 60 LABELS "cli;integration;process")
+target_link_libraries(anof_local_command_process_unittest PRIVATE anof_instance_setup anof_infrastructure nlohmann_json::nlohmann_json)
+target_include_directories(anof_local_command_process_unittest PRIVATE ${PROJECT_SOURCE_DIR})
+target_compile_definitions(anof_local_command_process_unittest PRIVATE
         ANOF_EXECUTABLE="$<TARGET_FILE:anof>")
-target_compile_options(anof_client_process_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
-add_dependencies(anof_client_process_integration_unittest anof)
+target_compile_options(anof_local_command_process_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+add_dependencies(anof_local_command_process_unittest anof)
 
 anof_add_unit_test(anof_account_service_integration_unittest AccountService_unittest.cc)
 set_tests_properties(anof_account_service_integration_unittest PROPERTIES TIMEOUT 45 LABELS "identity;integration;sqlite")
@@ -118,15 +117,6 @@ target_link_libraries(anof_http_download_integration_unittest PRIVATE
         nlohmann_json::nlohmann_json)
 
 target_compile_options(anof_http_download_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
-
-anof_add_unit_test(anof_transfer_client_process_unittest TransferClientProcess_unittest.cc)
-set_tests_properties(anof_transfer_client_process_unittest PROPERTIES TIMEOUT 60 LABELS "client;http;integration;process")
-target_link_libraries(anof_transfer_client_process_unittest PRIVATE anof_client anof_instance_setup anof_infrastructure nlohmann_json::nlohmann_json)
-target_include_directories(anof_transfer_client_process_unittest PRIVATE ${PROJECT_SOURCE_DIR})
-target_compile_definitions(anof_transfer_client_process_unittest PRIVATE
-        ANOF_EXECUTABLE="$<TARGET_FILE:anof>")
-target_compile_options(anof_transfer_client_process_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
-add_dependencies(anof_transfer_client_process_unittest anof)
 
 anof_add_unit_test(anof_drive_service_integration_unittest DriveService_unittest.cc)
 set_tests_properties(anof_drive_service_integration_unittest PROPERTIES TIMEOUT 45 LABELS "drive;integration;sqlite")

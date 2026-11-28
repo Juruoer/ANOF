@@ -1,15 +1,15 @@
 # ANOF
 
-ANOF（ANOF is Not Only a Folder）是一个运行在 Linux 上的个人和家庭云盘。你可以把它部署在自己的服务器上，通过浏览器或命令行管理文件。
+ANOF（ANOF is Not Only a Folder）是一个运行在 Linux 上的个人和家庭云盘。你可以把它部署在自己的服务器上，通过 HTTP API 管理文件。
 
-当前版本： **0.1.2**。各版本变化见 [更新记录](CHANGELOG.md)。
+当前版本： **0.2.0**。各版本变化见 [更新记录](CHANGELOG.md)。
 
 所有 `0.x.x` 版本均为非正式版，不保证兼容已有版本，也不保证后续版本兼容当前版本。接口、配置和数据格式可能变化，更新前请查看对应的版本说明并备份数据；旧实例不一定能直接用于新版本。
 
 ## 功能
 
 - 为家庭成员创建账户，分别管理私人空间和公共空间，并设置存储额度。
-- 上传、下载文件，在传输中断后继续上传；命令行也支持下载续传。
+- 上传、下载文件，在传输中断后继续上传，下载支持 HTTP Range。
 - 创建目录、移动和重命名文件、复制单个文件，以及按名称搜索。
 - 将文件移入回收站，在保留期内恢复，或永久删除。
 - 由管理员管理邀请、账户和额度；在服务器上检查数据、备份和恢复实例。
@@ -41,28 +41,26 @@ git submodule update --init --recursive
 ./scripts/build.sh --preset release
 ```
 
-生成的 `cmake-build-release/apps/anof/anof` 同时提供服务、命令行客户端和维护命令。Web
-界面单独构建，具体步骤见 [编译和安装](BUILDING.md)。
+生成的 `cmake-build-release/apps/anof/anof` 提供前台服务和本地维护命令。安装步骤见[编译和安装](BUILDING.md)。
 
 接下来按 [部署说明](deploy/README.md) 创建实例，配置 HTTPS 并启动服务。日常使用可查阅：
 
-- [Web 界面](web/README.md)
+- [HTTP API](api/openapi.yaml)
 - [命令行用法](apps/anof/README.md)
 - [备份与恢复](deploy/README.md#备份与恢复)
 
-如果要了解或修改代码，可以从 [领域模型](anof/domain/README.md)、[应用用例](anof/application/README.md)、[运行时](anof/runtime/README.md)
-和 [客户端库](anof/client/README.md) 开始。测试方法见 [测试说明](tests/README.md)。
+如果要了解或修改代码，可以从 [领域模型](anof/domain/README.md)、[应用用例](anof/application/README.md)和[运行时](anof/runtime/README.md) 开始。测试方法见 [测试说明](tests/README.md)。
 
 ## 查看版本
 
-服务端和命令行客户端共用 `anof` 程序。在相应机器上执行：
+在服务器上执行：
 
 ```sh
 anof --version
 anof serve --version
 ```
 
-两条命令都显示本机程序版本，不需要实例目录，也不会启动服务。查看远程服务器的版本时，请在服务器上运行其实际部署的程序；客户端不会用本机版本代替远程版本。
+两条命令都显示本机程序版本，不需要实例目录，也不会启动服务。查看远程服务器的版本时，请在服务器上运行其实际部署的程序。
 
 ## 参与项目
 

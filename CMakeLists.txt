@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28.3)
-project(ANOF VERSION 0.1.2 LANGUAGES CXX)
+project(ANOF VERSION 0.2.0 LANGUAGES CXX)
 configure_file(cmake/Version.h.in generated/anof/build/Version.h @ONLY)
 
 set(CMAKE_CXX_STANDARD 17)

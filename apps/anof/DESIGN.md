@@ -1,7 +1,6 @@
 # 命令装配与进程生命周期
 
-`anof` 的各类命令共用参数解析和终端工具，但执行方式不同：serve 驱动事件循环，远程命令同步调用 HTTP
-客户端，本地维护则等待离线工作线程完成。用户用法见 [命令参考](COMMANDS.md)。
+`serve` 驱动事件循环，本地维护命令等待离线工作线程完成。用户用法见 [命令参考](COMMANDS.md)。
 
 ## 参数解析与装配
 
@@ -13,22 +12,14 @@ CLI11 负责参数解析。服务命令通过 process_support、instance_runtime
 `anof_init_support` 和 `anof_instance_setup`
 链接同一套应用与基础设施实现。目标之间的链接关系见 [CMakeLists.txt](CMakeLists.txt)。
 
-客户端库接口、HTTP/文件安全边界见 [client 维护说明](../../anof/client/README.md)。[ClientCommands](ClientCommands.h)
-注册命令、验证参数并调度类型化 API；[ClientOutput](ClientOutput.h) 只从受检 DTO 构造输出。`anof_client_commands` 链接
-client、terminal_support、CLI11 和 JSON，不依赖服务端实现。最终可执行文件仍因 init/serve 包含服务端能力。
-
-程序入口还在解析命令前检查 SQLite 和 libcurl 的实际运行版本与能力。失败输出 `stage=dependencies` 并退出
+程序入口还在解析命令前检查 SQLite 的实际运行版本与能力。失败输出 `stage=dependencies` 并退出
 4，不打开实例。检查实现见 [RuntimeDependencies.cc](RuntimeDependencies.cc)。
 
 ## 终端与取消
 
-客户端在同步命令期间安装可恢复的信号处理器，SIGINT/SIGTERM/SIGHUP/SIGQUIT/SIGTSTP 设置 lock-free 取消标志，由 libcurl
-进度回调观察；不会启动服务端停止线程。终端读取仍使用屏蔽集和 signalfd，退出时恢复终端并保留取消状态。SIGPIPE
-在客户端作用域被忽略，输出失败返回 5 并保留已确认的远端及本地状态；部分输出已经写出时无法撤回，调用者须同时检查退出码。退出后恢复原信号策略。
-
 [InitOptions.cc](InitOptions.cc) 验证参数，[Init.cc](Init.cc) 调用初始化，[TerminalPassword.cc](TerminalPassword.cc)
 管理终端和秘密输入，随后调用同步离线初始化装配。密码策略与服务端验证共用接纳上限，具体参数和密码任务调度见 [runtime 实现说明](../../anof/runtime/DESIGN.md)
-。远程 login 命令通过 HTTP 认证，使用服务端的密码验证与登录限流。
+。
 
 ## 离线报告与计划编码
 
@@ -67,13 +58,4 @@ ctest --test-dir cmake-build-debug --output-on-failure -R 'anof_(serve_process|i
 检查真实密码、初始额度、准备门禁及发布失败后的
 finish。初始化用例的逐阶段失败/异常覆盖见 [InitializeInstance_unittest.cc](../../anof/application/maintenance/tests/InitializeInstance_unittest.cc)。
 
-[客户端进程验收](../../tests/integration/ClientProcess_unittest.cc) 通过真实可执行文件完成
-init/serve、管理员邀请、两个独立用户注册登录、分页、私有空间隔离、额度拒绝、会话撤销和重启持久化。另以回环受控 peer 验证中断分类、真实
-rename 失败、登录保存后的 EPIPE；PTY 验证秘密无回显、锁在提示前生效、超限/确认失败及终端恢复。
-
-```sh
-cmake --build cmake-build-debug --target anof_client_process_integration_unittest --parallel 2
-ctest --test-dir cmake-build-debug --output-on-failure -R '^anof_client_process_integration_unittest$' -j 1
-```
-
-部署组合由[部署测试](../../tests/deployment/README.md)检查，浏览器行为由 Web 测试检查。
+本地命令的实际初始化参数与持久化结果由[进程测试](../../tests/integration/LocalCommandProcess_unittest.cc)检查。

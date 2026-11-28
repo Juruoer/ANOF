@@ -67,7 +67,7 @@ CompletionPump 合并多次通知，通常只保留一个待执行的 `queueInLo
 3. 使用 muduox `DeferredListen` 构造服务器，在 owner loop 调用 `tryStart()`。
 4. 监听成功后报告 ready 和实际端口。端口配置为 0 时返回系统分配的端口。
 
-配置允许 `127.0.0.1` 或 `::1` 回环监听。开发 HTTP 模式不允许 Web、Origin 或可信代理配置；HTTPS 代理模式要求规范的 Origin 和可信回环代理。队列最多 256、HTTP 在途请求最多 128，HTTP 停止宽限为 0～30 秒。配置由 InstanceServer 传给 HttpApi，Cookie/Bearer 共用 worker 和停止流程。
+配置允许 `127.0.0.1` 或 `::1` 回环监听。开发 HTTP 模式不允许 Cookie 会话、Origin 或可信代理配置；HTTPS 代理模式要求规范的 Origin 和可信回环代理。队列最多 256、HTTP 在途请求最多 128，HTTP 停止宽限为 0～30 秒。配置由 InstanceServer 传给 HttpApi，Cookie/Bearer 共用 worker 和停止流程。
 
 构造 InstanceServer 不绑定端口。接纳启动后只通知一次 ready；初始化期间停止以 `Retryable` 报告取消。ready 回调抛异常会请求停止，停止回调异常计入 `notificationExceptions()`。对象不能重启。
 

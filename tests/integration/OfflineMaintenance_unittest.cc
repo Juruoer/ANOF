@@ -12,13 +12,36 @@
 #include <apps/anof/MaintenancePlanJson.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <tests/integration/ClientProcess.h>
+#include <tests/integration/LocalCommandProcess.h>
 #include <tests/integration/DriveFixture.h>
 #include <tests/integration/InitializedInstance.h>
 using namespace anof;
 using namespace anof::testing;
 using namespace anof::testing::cli;
 namespace {
+std::string exchangeHttp(unsigned port, const std::string& request) {
+    int socket = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    BOOST_REQUIRE(socket >= 0);
+    timeval deadline{ 2, 0 };
+    ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline);
+    ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof deadline);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    BOOST_REQUIRE_EQUAL(::connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof address), 0);
+    BOOST_REQUIRE_EQUAL(::send(socket, request.data(), request.size(), MSG_NOSIGNAL), static_cast<ssize_t>(request.size()));
+    char bytes[4096];
+    std::string response;
+    ssize_t count;
+    while ((count = ::recv(socket, bytes, sizeof bytes, 0)) > 0) {
+        response.append(bytes, static_cast<std::size_t>(count));
+        BOOST_REQUIRE(response.size() <= 65536);
+    }
+    ::close(socket);
+    BOOST_REQUIRE_EQUAL(count, 0);
+    return response;
+}
 struct Fixture {
     Temp temp;
     std::filesystem::path root = temp.path / "source";
@@ -204,22 +227,8 @@ BOOST_AUTO_TEST_CASE(real_serve_logs_hide_targets_credentials_and_library_messag
     Fixture f;
     Process server({ "serve", "--root", f.root.string() });
     auto port = server.port();
-    int socket = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    BOOST_REQUIRE(socket >= 0);
-    timeval deadline{ 2, 0 };
-    ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline);
-    ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof deadline);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<unsigned short>(port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    BOOST_REQUIRE_EQUAL(::connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof address), 0);
     const std::string request = "GET /never-log-this-path?token=never-log-this-query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer never-log-this-bearer\r\nCookie: secret=never-log-this-cookie\r\nConnection: close\r\n\r\n";
-    BOOST_REQUIRE_EQUAL(::send(socket, request.data(), request.size(), MSG_NOSIGNAL), static_cast<ssize_t>(request.size()));
-    char bytes[4096];
-    while (::recv(socket, bytes, sizeof bytes, 0) > 0) {
-    }
-    ::close(socket);
+    exchangeHttp(port, request);
     server.stop();
     BOOST_CHECK(server.out.find("never-log-this") == std::string::npos);
     BOOST_CHECK(server.err.find("never-log-this") == std::string::npos);
@@ -319,14 +328,19 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     resources.value() = {};
     Process server({ "serve", "--root", restored.string() });
     auto port = server.port();
-    anof::testing::cli::run(artifacts, "", { "profile", "add", "restored", "--server", "http://127.0.0.1:" + std::to_string(port), "--development-http" });
-    anof::testing::cli::login(artifacts, "restored", "administrator", "fixture-password-only");
-    anof::testing::cli::run(artifacts, "restored", { "stat", node.metadata.id.toString() });
-    auto downloaded = artifacts.path / "downloaded";
-    anof::testing::cli::run(artifacts, "restored", { "download", node.metadata.id.toString(), "--output", downloaded.string() });
-    std::ifstream downloadedFile(downloaded);
-    std::string downloadedBytes((std::istreambuf_iterator<char>(downloadedFile)), {});
-    BOOST_CHECK_EQUAL(downloadedBytes, bytes);
+    auto call = [&](const std::string& method, const std::string& path, const std::string& extra, const std::string& body, int status) {
+        auto wire = exchangeHttp(port, method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + extra + "\r\n" + body);
+        BOOST_REQUIRE(wire.find("HTTP/1.1 " + std::to_string(status) + " ") == 0);
+        auto split = wire.find("\r\n\r\n");
+        BOOST_REQUIRE(split != std::string::npos);
+        return wire.substr(split + 4);
+    };
+    const auto body = Json{{ "login", "administrator" }, { "password", "fixture-password-only" }, { "credential_mode", "bearer" }}.dump();
+    const auto auth = call("POST", "/api/v1/auth/sessions", "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n", body, 201);
+    const auto header = "Authorization: Bearer " + Json::parse(auth).at("access_token").get<std::string>() + "\r\n";
+    const auto path = "/api/v1/nodes/" + node.metadata.id.toString();
+    BOOST_CHECK(Json::parse(call("GET", path, header, "", 200)).at("id") == node.metadata.id.toString());
+    BOOST_CHECK_EQUAL(call("GET", path + "/content", header, "", 200), bytes);
     server.stop();
     BOOST_CHECK(server.out.find("fixture-password-only") == std::string::npos);
 }

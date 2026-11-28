@@ -98,6 +98,24 @@ BOOST_AUTO_TEST_CASE(real_file_management_preserves_content_accounting_and_delet
     f.call("GET", trashUrl(last), 404, nullptr, token);
     BOOST_CHECK_EQUAL(f.call("GET", "/api/v1/admin/storage", 200, nullptr, token)["pending_gc_bytes"].get<std::string>(), "3");
 }
+BOOST_AUTO_TEST_CASE(restore_recreates_missing_parent_using_the_original_path) {
+    Fixture f;
+    f.start();
+    const auto token = f.login();
+    const auto s = space(f, token);
+    auto dir = mkdir(f, token, s, "original");
+    const auto child = mkdir(f, token, s, "child", dir.at("id"));
+    const auto trash = f.call("DELETE", url(child), 200, nullptr, token, match(child));
+    BOOST_CHECK(trash.at("original_path_segments") == Json::array({ "original", "child" }));
+    dir = nodeView(f, token, dir);
+    f.call("PATCH", url(dir), 200, { { "name", "moved" } }, token, match(dir));
+    const auto restored = f.call("POST", trashUrl(trash) + "/restore", 200, Json::object(), token, match(trash));
+    BOOST_CHECK(restored.at("id") == child.at("id"));
+    const auto parent = f.call("GET", "/api/v1/nodes/" + restored.at("parent_id").get<std::string>(), 200, nullptr, token);
+    BOOST_CHECK(parent.at("name") == "original");
+    BOOST_CHECK(parent.at("id") != dir.at("id"));
+}
+
 BOOST_AUTO_TEST_CASE(real_permissions_wrong_kind_conditions_literal_search_and_bound_cursors) {
     Fixture f;
     f.start();

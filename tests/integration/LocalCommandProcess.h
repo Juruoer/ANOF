@@ -58,22 +58,20 @@ struct Process {
         text << "command=" << diagnosticCommand << " stdout_bytes=" << out.size() << " stderr_bytes=" << err.size();
         // 只输出结构化分类，不回显message、原始响应、凭据、参数值或PTY内容。
         auto value = Json::parse(err, nullptr, false);
-        if (value.is_object() && value.contains("error") && value["error"].is_object()) {
-            for (const auto* key : { "code", "request_id", "remote_outcome", "local_state" }) {
-                auto it = value["error"].find(key);
-                if (it == value["error"].end() || !it->is_string()) continue;
+        if (value.is_object()) {
+            for (const auto* key : { "code", "operation_id", "stage", "outcome" }) {
+                auto it = value.find(key);
+                if (it == value.end() || !it->is_string()) continue;
                 const auto word = it->get<std::string>();
                 if (word.size() <= 80 && word.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos)
                     text << " " << key << "=" << word;
             }
-            auto it = value["error"].find("http_status");
-            if (it != value["error"].end() && it->is_number_integer()) text << " http_status=" << *it;
         } else
             text << " stderr_format=non_json";
         return text.str();
     }
     Process(std::vector<std::string> args, bool terminal = false, bool closedOutput = false, bool blockedOutput = false) {
-        static const std::set<std::string> verbs{ "init", "serve", "profile", "login", "register", "logout", "me", "spaces", "ls", "stat", "mkdir", "invite", "account", "user", "quota", "upload", "download", "storage", "add", "list", "show", "create", "revoke", "rename", "password", "disable", "enable", "set", "resume", "complete", "cancel", "mv", "cp", "rm", "search", "trash", "restore", "purge" };
+        static const std::set<std::string> verbs{ "init", "serve", "backup", "restore", "fsck", "config", "validate", "show", "admin", "reset-password" };
         for (const auto& arg : args)
             if (verbs.count(arg)) diagnosticCommand += (diagnosticCommand.empty() ? "" : " ") + arg;
         args.insert(args.begin(), ANOF_EXECUTABLE);
@@ -194,24 +192,6 @@ struct Process {
             BOOST_CHECK_EQUAL(state.c_lflag, original.c_lflag);
         }
     }
-    Json success() {
-        finish(0);
-        BOOST_CHECK_MESSAGE(err.empty(), failureSummary());
-        BOOST_REQUIRE_MESSAGE(!out.empty(), failureSummary());
-        BOOST_CHECK_EQUAL(std::count(out.begin(), out.end(), '\n'), 1);
-        auto j = Json::parse(out);
-        BOOST_REQUIRE(j.at("ok").get<bool>());
-        return j;
-    }
-    Json failure(int code) {
-        finish(code);
-        BOOST_CHECK(out.empty());
-        BOOST_REQUIRE(!err.empty());
-        BOOST_CHECK_EQUAL(std::count(err.begin(), err.end(), '\n'), 1);
-        auto j = Json::parse(err);
-        BOOST_REQUIRE(!j.at("ok").get<bool>());
-        return j.at("error");
-    }
     unsigned port() {
         std::optional<unsigned> result;
         until([&] {std::istringstream lines(out);std::string line;while(std::getline(lines,line)){auto j=Json::parse(line,nullptr,false);if(j.is_object()&&j.value("event","")=="ANOF_READY")result=j.at("port").get<unsigned>();}return result.has_value()||status.has_value(); });
@@ -224,28 +204,4 @@ struct Process {
         finish(0);
     }
 };
-inline std::vector<std::string> command(const Temp& temp, const std::string& profile, std::vector<std::string> args, bool json = true) {
-    std::vector<std::string> result{ "--config-dir", (temp.path / "config").string() };
-    if (json) result.push_back("--json");
-    if (!profile.empty()) {
-        result.push_back("--profile");
-        result.push_back(profile);
-    }
-    result.insert(result.end(), args.begin(), args.end());
-    return result;
-}
-inline Json run(const Temp& temp, const std::string& profile, std::vector<std::string> args) {
-    Process process(command(temp, profile, std::move(args)));
-    return process.success();
-}
-inline void login(const Temp& temp, const std::string& profile, const std::string& name, const std::string& password) {
-    Process p(command(temp, profile, { "login", "--login", name }), true);
-    p.input("Password: ", password);
-    auto j = p.success();
-    BOOST_CHECK(j["data"]["credential_saved"].get<bool>());
-    BOOST_CHECK(!j["data"].contains("access_token"));
-    BOOST_CHECK(p.tty.find("Confirm") == std::string::npos);
-    BOOST_CHECK(p.tty.find(password) == std::string::npos);
-    BOOST_CHECK(p.out.find(password) == std::string::npos);
-}
 }  // namespace anof::testing::cli

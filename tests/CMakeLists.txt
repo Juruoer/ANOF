@@ -14,13 +14,6 @@ set(public_headers
         anof/application/ports/CursorAuthenticator.h
         anof/application/maintenance/BrowseInitialization.h
         apps/anof/ShutdownSignals.h
-        anof/client/TransferTransport.h
-        anof/client/TransferProtocol.h
-        anof/client/DriveClient.h
-        anof/client/DriveProtocol.h
-        apps/anof/DriveCommands.h
-        anof/client/TransferClient.h
-        anof/client/CurlHttpTransport.h
         anof/core/Error.h
         anof/core/Result.h
         anof/core/Id.h
@@ -70,7 +63,7 @@ foreach (header IN LISTS public_headers)
     list(APPEND header_sources "${source}")
 endforeach ()
 add_library(anof_public_headers_check OBJECT ${header_sources})
-target_link_libraries(anof_public_headers_check PRIVATE anof_application anof_instance_runtime anof_client)
+target_link_libraries(anof_public_headers_check PRIVATE anof_application anof_instance_runtime)
 
 add_subdirectory(integration)
 

@@ -6,7 +6,7 @@
 
 ## 文件内容和模式
 
-下面是完整的本地开发 HTTP 配置示例，不启用浏览器 Web。它用于说明解析格式；初始化命令会写出配置，无需手工创建实例文件。部署 HTTPS 和 Web 时使用[部署说明](../../../deploy/README.md)中的配置流程。
+下面是完整的本地开发 HTTP 配置示例，仅使用 Bearer 认证。它用于说明解析格式；初始化命令会写出配置，无需手工创建实例文件。部署 HTTPS 入口 时使用[部署说明](../../../deploy/README.md)中的配置流程。
 
 ```toml
 listen_address = "127.0.0.1"
@@ -30,7 +30,7 @@ audit_batch_size = 200
 |---|---|
 | `listen_address` | 字符串，精确为 `127.0.0.1` 或 `::1` |
 | `port` | 整数 0～65535；0 表示由系统分配端口 |
-| `development_http`、`web_enabled` | 布尔值；开发模式要求 Web 关闭 |
+| `development_http`、`web_enabled` | 布尔值；开发模式要求关闭 Cookie 会话 |
 | `public_origin` | 开发模式为空；HTTPS 代理模式要求规范 HTTPS origin |
 | `trusted_proxies` | 开发模式为空；HTTPS 代理模式要求一至两个不重复的精确回环地址 |
 | `metadata_queue`、`http_in_flight` | 分别为整数 1～256、1～128 |
@@ -38,7 +38,7 @@ audit_batch_size = 200
 | `disk_safety_min_bytes`、`disk_safety_percent` | 分别为整数 0～INT64_MAX、0～100 |
 | `audit_retention_days`、`audit_batch_size` | 分别为整数 7～3650 天、1～1000 条 |
 
-HTTPS 代理模式即使未启用 Web，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
+HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
 普通加载可以省略具有默认值的字段，但最终组合必须合法。最小开发配置为 `development_http = true`；空文件会采用 HTTPS 模式的默认值，因缺少 origin 和代理而失败。内容预算属于 SQLite 设置，`content_budget_bytes` 不是 TOML 键，也不会根据测试机器磁盘大小自动调整余量。
 

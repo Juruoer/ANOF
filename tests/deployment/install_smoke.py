@@ -49,8 +49,7 @@ def run(args):
             result = command([executable, *arguments])
             require(result.stdout == f'ANOF {args.anof_version}\n'.encode() and result.stderr == b'',
                     'installed version output mismatch')
-        require((data / 'web/index.html').is_file(), 'Web installation absent')
-        require((data / 'web/THIRD_PARTY_NOTICES.txt').read_bytes() == Path(args.web, 'THIRD_PARTY_NOTICES.txt').read_bytes(), 'NOTICE differs')
+        require((data / 'api/openapi.yaml').is_file(), 'installed API specification absent')
         needed = command(['readelf', '-d', executable]).stdout.decode()
         require(not re.search(r'NEEDED.*\[/[^]]*sqlite', needed), 'absolute SQLite DT_NEEDED')
         linked = command(['ldd', executable]).stdout.decode()
@@ -62,6 +61,24 @@ def run(args):
         require(sqlite.sqlite3_libversion().decode() == args.sqlite_version, 'SQLite runtime version mismatch')
         root = base / 'instance'; root.mkdir(mode=0o700)
         initialize(str(executable), root)
+        if not args.nginx:
+            config = root / '.anof/config.toml'
+            config.write_text(re.sub(r'^port = .*$', 'port = 0', config.read_text(), flags=re.M))
+            server = subprocess.Popen([str(executable), 'serve', '--root', str(root)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                port, _ = ready(server)
+                connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    connection.request('GET', '/health/ready')
+                    response = connection.getresponse()
+                    require(response.status == 200 and json.loads(response.read(1024)) == {'status':'ready'}, 'installed server not ready')
+                finally:
+                    connection.close()
+            finally:
+                stop(server)
+            command([executable, '--json', 'config', 'validate', '--root', root])
+            return
         config = root / '.anof/config.toml'
         tls_port = unused_port()
         origin = f'https://localhost:{tls_port}'
@@ -92,7 +109,6 @@ def run(args):
                 for old, new in [('listen 443 ssl;', f'listen 127.0.0.1:{tls_port} ssl;'),
                                  ('cloud.example.test', f'localhost:{tls_port}'),
                                  ('/etc/anof/tls/fullchain.pem', str(cert)), ('/etc/anof/tls/privkey.pem', str(key)),
-                                 ('/usr/local/share/anof/web', str(data / 'web')),
                                  ('/var/log/anof/nginx/access.log', str(base / 'access.log')),
                                  ('127.0.0.1:8080', f'127.0.0.1:{backend}')]:
                     template = template.replace(old, new)
@@ -115,35 +131,20 @@ def run(args):
                     stop(proc, check=False)
                     raise
             proxy = proxy_start(backend)
-            def call(method,path,status,body=None,headers=None,*,asset_file=None):
+            def call(method,path,status,body=None,headers=None):
                 fields = dict(headers or {})
                 if isinstance(body,dict): body=json.dumps(body).encode(); fields['Content-Type']='application/json'
                 conn=http.client.HTTPSConnection('localhost',tls_port,context=context,timeout=5)
                 try:
                     conn.request(method,path,body=body,headers=fields); response=conn.getresponse()
-                    if asset_file is None:
-                        content=response.read(524289)
-                        require(len(content)<=524288,'HTTP response bound')
-                    else:
-                        content=b''
-                        with asset_file.open('rb') as expected:
-                            while chunk := expected.read(65536):
-                                require(response.read(len(chunk)) == chunk, 'installed asset content mismatch')
-                        require(not response.read(1), 'unexpected trailing asset bytes')
+                    content=response.read(524289)
+                    require(len(content)<=524288,'HTTP response bound')
                     require(response.status==status,f'{method} unexpected status {response.status} expected {status}')
                     h={k.lower():v for k,v in response.getheaders()}
                     require(h.get('strict-transport-security')=='max-age=31536000','HSTS absent')
                     return h,content
                 finally: conn.close()
-            h,html=call('GET','/',200)
-            require('text/html' in h.get('content-type','') and h['cache-control']=='no-cache','HTML headers')
-            require("'wasm-unsafe-eval'" in h['content-security-policy'] and "'unsafe-eval'" not in h['content-security-policy'],'Worker CSP')
-            asset=re.search(rb'src="([^"]+\.js)"',html).group(1).decode()
-            require(re.fullmatch(r'/assets/[A-Za-z0-9_.-]+\.js',asset), 'unexpected entry asset path')
-            h,_=call('GET',asset,200,asset_file=data/'web'/asset[1:]); require('immutable' in h['cache-control'] and 'javascript' in h['content-type'],'asset headers')
-            worker=next((data/'web/assets').glob('sha256-*.js')); call('GET','/assets/'+worker.name,200)
-            call('GET','/THIRD_PARTY_NOTICES.txt',200)
-            for path in ['/objects/x','/.anof/config.toml','/AGENTS.md','/unknown']:
+            for path in ['/', '/objects/x','/.anof/config.toml','/AGENTS.md','/unknown']:
                 call('GET',path,404)
             call('GET','/api/unknown',404); call('GET','/health/ready',200)
             call('GET','/',421,headers={'Host':'other.invalid'})
@@ -201,6 +202,8 @@ def run(args):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
-    for name in ['cmake','build','web','nginx','openssl','bindir','libdir','datadir','sqlite-version','anof-version']:
+    for name in ['cmake','build','bindir','libdir','datadir','sqlite-version','anof-version']:
         parser.add_argument('--'+name,required=True)
+    for name in ['nginx', 'openssl']:
+        parser.add_argument('--' + name)
     run(parser.parse_args())

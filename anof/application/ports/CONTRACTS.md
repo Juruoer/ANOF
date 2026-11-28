@@ -69,7 +69,7 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 
 ## 离线检查、修复与备份
 
-[MaintenanceResult.h](MaintenanceResult.h) 区分元数据提交未知和文件发布未知，保留 operation、action、阶段及结果确定性。 [维护应用](../maintenance/README.md)组合这些端口，runtime 提供具体资源，CLI 负责外部命令和计划编码。一次维护操作可能跨越多个方法调用，因此结果同时记录操作 ID、阶段与确定性，不能只凭最后一次调用失败推断之前没有修改。
+[MaintenanceResult.h](MaintenanceResult.h) 区分元数据提交未知和文件发布未知，保留 operation、action、阶段及结果确定性。 [维护应用](../maintenance/README.md)组合这些端口，runtime 提供具体资源，本地运维程序负责命令和计划编码。一次维护操作可能跨越多个方法调用，因此结果同时记录操作 ID、阶段与确定性，不能只凭最后一次调用失败推断之前没有修改。
 
 - [OfflineInstanceAccess.h](OfflineInstanceAccess.h)：既有实例 lease、外部检查副本、目标锁和本运行 staging。检查不打开源数据库；副本及 reader 必须先于 lease 销毁。
 - [MetadataInspection.h](MetadataInspection.h)：损坏容忍的分页 finding、对象、隔离和账本事实；损坏行不强制构造正常模型，未完成检查不能证明可修账。
@@ -79,7 +79,7 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 - [AuditRetention.h](AuditRetention.h)：各审计表共用批次上限；另有固定90天的已完成执行记录清理，须复验全部动作和不存在文件责任，不能删除仍负责任的记录。
 - [MaintenanceIdGenerator.h](MaintenanceIdGenerator.h)：不同用途的随机 ID 返回不同类型。
 
-`InstanceConfiguration` 包含 Web 开关、规范 HTTPS Origin、精确 loopback 代理及受检审计保留/批次值。 开发模式禁止 Web、Origin 和代理；正式配置必须配置 Origin 和可信代理。配置检查负责拒绝无效组合，实际请求还由 transport 执行来源与 CSRF 检查。 `CredentialMode` 声明 Bearer/Cookie；Session 活跃计数要求跨模式合计。`CurrentUserView` 是独立公开模型， dispatcher 的 me 返回 `CurrentUserView`，应用在同一鉴权快照读取实例身份；独立客户端用专用 CurrentUser 模型接收。 登录应用接纳两种模式并持久化模式绑定；HTTP 通过统一凭据与同源策略接入两种模式；底层模式支持不能替代入口防护。
+`InstanceConfiguration` 包含 Cookie 会话开关、规范 HTTPS Origin、精确 loopback 代理及受检审计保留/批次值。 开发模式禁止 Cookie 会话、Origin 和代理；正式配置必须配置 Origin 和可信代理。配置检查负责拒绝无效组合，实际请求还由 transport 执行来源与 CSRF 检查。 `CredentialMode` 声明 Bearer/Cookie；Session 活跃计数要求跨模式合计。`CurrentUserView` 是独立公开模型， dispatcher 的 me 返回 `CurrentUserView`，应用在同一鉴权快照读取实例身份。 登录应用接纳两种模式并持久化模式绑定；HTTP 通过统一凭据与同源策略接入两种模式；底层模式支持不能替代入口防护。
 
 `anof_maintenance_headers_check` 独立编译维护公共头；`anof_maintenance_values_unittest` 验证类型边界、证据、配置和计量，不证明真实 SQLite、文件同步、备份恢复或 Cookie 安全性。
 

@@ -8,7 +8,7 @@ HttpApi 构造时复制所需配置并检查组合，非法值抛出固定消息
 
 | 模式 | 必要配置 | 请求来源 |
 | --- | --- | --- |
-| 本机开发 HTTP | `developmentHttp=true`，关闭 Web，Origin 和代理列表为空 | 使用 socket peer；转发身份头不能覆盖它 |
+| 本机开发 HTTP | `developmentHttp=true`，关闭 Cookie 会话，Origin 和代理列表为空 | 使用 socket peer；转发身份头不能覆盖它 |
 | HTTPS 同机反代 | `developmentHttp=false`，规范 HTTPS publicOrigin，1～2 个不同的精确 loopback 代理地址 | peer 必须在代理列表中，再使用经过校验的转发 IP |
 
 正式配置即使只供 Bearer 客户端使用，也要求 Origin 和可信代理；只有 `webEnabled=true` 才允许 Cookie。`publicOrigin` 使用 [PublicOrigin](../../domain/identity/PublicOrigin.h) 规则：最多 256 字节，DNS 小写、默认 443 端口省略、IPv6 带方括号，不含 userinfo、路径、尾部斜线、query 或 fragment。配置值本身必须已经规范化。部署文件和 TLS 设置见[部署说明](../../../deploy/README.md#配置-anof)。

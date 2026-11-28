@@ -20,11 +20,6 @@ add_library(anof_terminal_support STATIC TerminalPassword.cc)
 target_link_libraries(anof_terminal_support PUBLIC anof_domain PRIVATE Threads::Threads)
 target_compile_options(anof_terminal_support PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
-add_library(anof_client_commands STATIC ClientCommands.cc
-        TransferCommands.cc DriveCommands.cc ClientOutput.cc)
-target_link_libraries(anof_client_commands PUBLIC anof_client PRIVATE anof_terminal_support CLI11::CLI11 nlohmann_json::nlohmann_json)
-target_compile_options(anof_client_commands PRIVATE -Wall -Wextra -Wconversion -Wshadow)
-
 add_library(anof_init_options STATIC InitOptions.cc)
 target_link_libraries(anof_init_options PUBLIC anof_application)
 target_compile_options(anof_init_options PRIVATE -Wall -Wextra -Wconversion -Wshadow)
@@ -39,9 +34,9 @@ target_compile_options(anof_offline_commands PRIVATE -Wall -Wextra -Wconversion 
 
 add_executable(anof Main.cc Serve.cc RuntimeDependencies.cc)
 target_include_directories(anof PRIVATE "${PROJECT_BINARY_DIR}/generated")
-target_link_libraries(anof PRIVATE SQLite::SQLite3 CURL::libcurl)
+target_link_libraries(anof PRIVATE SQLite::SQLite3)
 target_link_libraries(anof PRIVATE
-        anof_offline_commands anof_process_support anof_init_support anof_client_commands anof_instance_runtime anof_infrastructure CLI11::CLI11
+        anof_offline_commands anof_process_support anof_init_support anof_instance_runtime anof_infrastructure CLI11::CLI11
 )
 target_compile_options(anof PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 

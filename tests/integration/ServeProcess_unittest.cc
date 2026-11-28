@@ -180,7 +180,7 @@ struct Client {
 };
 
 BOOST_AUTO_TEST_CASE(command_line_rejects_unsupported_or_incomplete_commands) {
-    for (const auto& arguments : std::vector<std::vector<std::string>>{{}, {"init"}, {"serve"}, {"serve", "--root", "/tmp", "--disable-auth"}}) {
+    for (const auto& arguments : std::vector<std::vector<std::string>>{{}, {"init"}, {"serve"}, {"login"}, {"--profile", "old", "me"}, {"--json", "serve", "--root", "/tmp"}, {"serve", "--root", "/tmp", "--disable-auth"}}) {
         Process process(arguments); process.exited(2);
         BOOST_CHECK(process.text.find("ANOF_READY") == std::string::npos);
     }

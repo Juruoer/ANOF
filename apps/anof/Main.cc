@@ -3,12 +3,12 @@
 #include <apps/anof/OfflineCommands.h>
 #include <csignal>
 #include <apps/anof/Init.h>
-#include <apps/anof/ClientCommands.h>
 #include <CLI/CLI.hpp>
 #include <anof/build/Version.h>
 
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 
 int main(int argc, char** argv) {
@@ -43,7 +43,8 @@ int main(int argc, char** argv) {
         initialOptions.push_back(init->add_option("--content-budget-bytes", inputs.contentBudget, "Required physical content budget"));
         initialOptions.push_back(init->add_option("--disk-safety-min-bytes", inputs.diskSafetyMinimum, "Minimum free disk margin, default 1073741824"));
         initialOptions.push_back(init->add_option("--disk-safety-percent", inputs.diskSafetyPercent, "Free disk margin percent, default 5"));
-        anof::app::ClientCommands client(application);
+        bool json = false;
+        application.add_flag("--json", json, "Machine-readable offline maintenance output")->disable_flag_override();
         anof::app::OfflineCommands offline(application);
         try {
             application.parse(argc, argv);
@@ -51,11 +52,15 @@ int main(int argc, char** argv) {
             if (std::printf("%s\n", version.c_str()) < 0 || std::fflush(stdout) != 0) return 5;
             return 0;
         } catch (const CLI::CallForHelp& help) {
-            return (*init || *command || offline.selected()) ? application.exit(help) : client.help(application, help);
+            return application.exit(help);
         } catch (const CLI::ParseError&) {
-            return client.invalidArguments();
+            std::fputs("Invalid arguments. See anof --help.\n", stderr);
+            return 2;
         }
-        if (!client.validOptionOrder(argc, argv) || ((*init || *command) && client.hasGlobalOptions())) return client.invalidArguments();
+        if (json && (!offline.selected() || std::string_view(argv[1]) != "--json")) {
+            std::fputs("--json must precede a maintenance command.\n", stderr);
+            return 2;
+        }
         if (*init) {
             if (finish) {
                 for (auto* option : initialOptions) if (option->count()) {
@@ -67,11 +72,7 @@ int main(int argc, char** argv) {
             return anof::app::initialize(inputs);
         }
         if (*command) return anof::app::serve(root);
-        if (offline.selected()) {
-            if (client.hasRemoteOptions()) return client.invalidArguments();
-            return offline.run(client.jsonOutput());
-        }
-        return client.run();
+        return offline.run(json);
     } catch (...) {
         // 不传播第三方异常中可能含有的文件内容；fatal socket 失败不经过这里。
         std::fputs("ANOF_ERROR stage=process code=INTERNAL_ERROR\n", stderr);
