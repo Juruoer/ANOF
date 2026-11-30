@@ -104,7 +104,7 @@ Result<void> insertNode(SqliteConnection& connection, const char* id, std::strin
 
 void seed(SqliteConnection& connection) {
     BOOST_REQUIRE(connection.beginWrite());
-    BOOST_REQUIRE(connection.execute("INSERT INTO users VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
+    BOOST_REQUIRE(connection.execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
     BOOST_REQUIRE(connection.execute("INSERT INTO spaces VALUES (" + quoted(kSpace) + ", 1, NULL, " + quoted(kRoot) + ")"));
     BOOST_REQUIRE(insertNode(connection, kRoot, "", false, false, nullptr));
     BOOST_REQUIRE(connection.execute("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)"));
@@ -213,7 +213,7 @@ BOOST_AUTO_TEST_CASE(value_decoding_rejects_corrupt_persistent_values) {
 
 BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
     const std::pair<const char*, ErrorCode> changes[] = {
-        { "UPDATE schema_info SET version=7", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=8", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=5", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=4", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=1", ErrorCode::IntegrityError },
@@ -262,7 +262,7 @@ BOOST_AUTO_TEST_CASE(root_foreign_keys_and_commit_failure_are_atomic) {
     Database database;
     auto connection = database.current();
     BOOST_REQUIRE(connection->beginWrite());
-    BOOST_REQUIRE(connection->execute("INSERT INTO users VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
+    BOOST_REQUIRE(connection->execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
     BOOST_REQUIRE(connection->execute("INSERT INTO spaces VALUES (" + quoted(kSpace) + ", 1, NULL, " + quoted(kRoot) + ")"));
     errorIs(connection->commit(), ErrorCode::IntegrityError);
     BOOST_CHECK(!connection->inTransaction());
@@ -339,7 +339,7 @@ BOOST_AUTO_TEST_CASE(independent_writers_contend_and_destructor_rolls_back) {
     BOOST_REQUIRE(first->beginWrite());
     errorIs(first->beginWrite(), ErrorCode::InvalidArgument);
     errorIs(second->beginWrite(), ErrorCode::Retryable);
-    BOOST_REQUIRE(first->execute("INSERT INTO users VALUES (" + quoted(kUser) + ", 0, 1, 0, 'member', 'Member', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
+    BOOST_REQUIRE(first->execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 0, 1, 0, 'member', 'Member', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
     BOOST_TEST(scalar(*second, "SELECT count(*) FROM users") == 0);
     first.reset();
     BOOST_REQUIRE(second->beginWrite());
@@ -407,7 +407,7 @@ BOOST_AUTO_TEST_CASE(schema2_identity_values_reject_invalid_encodings_and_ranges
     }
     BOOST_REQUIRE(connection->execute("UPDATE users SET display_name='家庭用户😀'"));
     auto insert = [&](std::string_view login, std::string_view hash) {
-        auto s = prepare(*connection, "INSERT INTO users VALUES(?1,0,1,0,?2,'Member',?3,1,1,0,0)");
+        auto s = prepare(*connection, "INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES(?1,0,1,0,?2,'Member',?3,1,1,0,0)");
         BOOST_REQUIRE(s->bindText(1, kOther));
         BOOST_REQUIRE(s->bindText(2, login));
         BOOST_REQUIRE(s->bindText(3, hash));
@@ -453,7 +453,7 @@ BOOST_AUTO_TEST_CASE(schema2_invites_enforce_administrator_uniqueness_and_usage)
     errorIs(connection->execute("UPDATE invites SET used_count=1"), ErrorCode::IntegrityError);
     errorIs(connection->execute("UPDATE invites SET revoked_at=NULL"), ErrorCode::IntegrityError);
     errorIs(connection->execute("INSERT INTO invites SELECT " + quoted(kChild) + ",token_hash,created_by,created_at,expires_at,max_uses,0,NULL FROM invites"), ErrorCode::IntegrityError);
-    BOOST_REQUIRE(connection->execute("INSERT INTO users VALUES(" + quoted(kChild) + ",0,1,0,'member','Member','" + std::string(kHash) + "',1,1,0,0)"));
+    BOOST_REQUIRE(connection->execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES(" + quoted(kChild) + ",0,1,0,'member','Member','" + std::string(kHash) + "',1,1,0,0)"));
     errorIs(connection->execute("INSERT INTO invites VALUES(" + quoted(kBlob) + ",randomblob(32)," + quoted(kChild) + ",0,1,1,0,NULL)"), ErrorCode::IntegrityError);
     errorIs(connection->execute("INSERT INTO invites VALUES(" + quoted(kBlob) + ",randomblob(32)," + quoted(kUser) + ",0,2592000000001,1,0,NULL)"), ErrorCode::IntegrityError);
     BOOST_REQUIRE(verifySqliteSchema(*connection));

@@ -610,3 +610,24 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_verification_and_publication_termi
         }
     }
 }
+
+BOOST_AUTO_TEST_CASE(self_deletion_rechecks_target_and_revokes_own_session) {
+    Fixture f;
+    auto admin = f.context(f.login());
+    auto member = f.registerUser("remove_self", f.invite(admin));
+    BOOST_REQUIRE(member);
+    auto caller = f.context(f.login("remove_self"));
+    RequestAccountDeletion cmd{DeleteOwnAccount{}, condition(member.value()), PasswordInput::parse("fixture-password-only").value(), source()};
+    auto prepared = f.accounts->prepareDeletion(caller, cmd);
+    BOOST_REQUIRE(prepared);
+    errorIs(f.accounts->completeDeletion(caller, cmd, prepared.value(), false), ErrorCode::Forbidden);
+    auto renamed = f.accounts->execute(caller, UpdateDisplayNameCommand{condition(member.value()), DisplayName::parse("changed").value()});
+    BOOST_REQUIRE(renamed);
+    errorIs(f.accounts->completeDeletion(caller, cmd, prepared.value(), true), ErrorCode::PreconditionFailed);
+    cmd.expected = condition(renamed.value());
+    auto fresh = f.accounts->prepareDeletion(caller, cmd);
+    BOOST_REQUIRE(fresh);
+    BOOST_REQUIRE(f.accounts->completeDeletion(caller, cmd, fresh.value(), true));
+    errorIs(f.accounts->prepareDeletion(caller, cmd), ErrorCode::Unauthenticated);
+    BOOST_REQUIRE(f.accounts->execute(admin, GetAccountDeletion{member.value().id}));
+}

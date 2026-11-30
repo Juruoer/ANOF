@@ -44,6 +44,7 @@ public:
     bool auditRetentionPaused() const;
     std::size_t notificationExceptions() const;
     IdentityDispatcher& identityDispatcher();
+    AccountDeletionDispatcher& accountDeletionDispatcher();
     TransferDispatcher& transferDispatcher();
     DriveDispatcher& driveDispatcher();
     BrowseDispatcher& browseDispatcher();

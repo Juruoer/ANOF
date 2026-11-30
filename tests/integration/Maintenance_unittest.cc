@@ -434,10 +434,17 @@ BOOST_AUTO_TEST_CASE(grace_boundary_and_transient_deleting_failure_preserve_resp
 }
 BOOST_AUTO_TEST_CASE(gc_candidate_page_is_bounded_and_failed_id_does_not_starve_following_objects) {
     Fixture f;
+    const auto seededAt = f.resources.clock->now() + std::chrono::minutes(1);
+    auto clock = std::make_unique<FixedClock>(seededAt);
+    auto& fixtureClock = *clock;
+    f.resources.clock = std::move(clock);
     std::optional<UtcTime> due;
     for (unsigned i = 0; i < 17; ++i) {
+        // 最后创建的对象不一定最后到期；测试的第一轮需要全部 17 个对象都已到期。
+        if (i == 16) fixtureClock.value -= std::chrono::seconds(1);
         auto b = purge(f, publishFile(f, "blob-" + std::to_string(i)));
-        due = take(blobGcDeadline(*b.unreferencedAt));
+        const auto deadline = take(blobGcDeadline(*b.unreferencedAt));
+        if (!due || deadline > *due) due = deadline;
     }
     {
         Runtime r(f, *due);

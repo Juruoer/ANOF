@@ -15,7 +15,7 @@ public:
         SqliteTransactionContext ctx(*db_, active_);
         auto begin = ctx.begin();
         if (!begin) return begin.error();
-        const char* sourceTables[] = { "identity_audit_events", "audit_events", "drive_audit_events", "transfer_audit_events", "maintenance_audit_events", "browse_audit_events" };
+        const char* sourceTables[] = { "identity_audit_events", "audit_events", "drive_audit_events", "transfer_audit_events", "maintenance_audit_events", "browse_audit_events", "deletion_audit_events" };
         constexpr int kinds = static_cast<int>(std::size(sourceTables));
         std::string candidates;
         for (int kind = 0; kind < kinds; ++kind) {

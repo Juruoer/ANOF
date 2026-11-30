@@ -16,6 +16,17 @@
 #include <vector>
 
 namespace anof::runtime {
+Result<void> MetadataWorkerResources::reopenConnection() {
+    needsFreshConnection = true;
+    if (!reopenTransfer) return ErrorCode::IntegrityError;
+    auto fresh = reopenTransfer();
+    if (!fresh) return fresh.error();
+    if (!fresh.value()) return ErrorCode::IntegrityError;
+    metadata = std::move(fresh).value();
+    needsFreshConnection = false;
+    return {};
+}
+
 namespace {
 
 enum class TaskState { Queued, Cancelled, Running, Terminal };
@@ -45,6 +56,7 @@ struct Job {
     explicit Job(std::shared_ptr<TaskControl> value) : control(std::move(value)) {}
     virtual ~Job() = default;
     virtual void execute(MetadataWorkerResources&) = 0;
+    virtual void unavailable(Error error) noexcept = 0;
     virtual void failed() noexcept = 0;
     virtual void cancelled() noexcept = 0;
     virtual void deliver() = 0;
@@ -61,6 +73,7 @@ struct DirectoryJob final : Job {
         CreateDirectory useCase(*resources.metadata, *resources.clock, *resources.nodeIds);
         completion.outcome = useCase.execute(context, command, &completion.attempt);
     }
+    void unavailable(Error error) noexcept override { completion.outcome = Result<CreateDirectoryResult>(error); }
     void failed() noexcept override { completion.outcome = Result<CreateDirectoryResult>(ErrorCode::CommitOutcomeUnknown); }
     void cancelled() noexcept override { completion.outcome = CancelledBeforeStart{}; }
     void deliver() override { callback(std::move(completion)); }
@@ -74,6 +87,7 @@ struct OperationJob final : Job {
         : Job(std::move(task)), operation(std::move(work)), callback(std::move(cb)),
           completion{control->id, Result<void>(ErrorCode::InternalError)}, exceptionCode(error) {}
     void execute(MetadataWorkerResources& resources) override { completion.outcome = operation(resources); }
+    void unavailable(Error error) noexcept override { completion.outcome = Result<void>(error); }
     void failed() noexcept override { completion.outcome = Result<void>(exceptionCode); }
     void cancelled() noexcept override { completion.outcome = CancelledBeforeStart{}; }
     void deliver() override { callback(std::move(completion)); }
@@ -188,7 +202,9 @@ struct MetadataExecutor::Impl {
             }
             if (execute) {
                 try {
-                    job->execute(resources);
+                    auto ready = resources.needsFreshConnection ? resources.reopenConnection() : Result<void>{};
+                    if (ready) job->execute(resources);
+                    else job->unavailable(ready.error());
                 } catch (...) {
                     // execute 抛异常时不得猜测是否已提交；保留已生成的诊断 ID，不重试。
                     job->failed();

@@ -16,6 +16,7 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/admin/storage",
         "/api/v1/admin/users",
         "/api/v1/admin/users/:user_id",
+        "/api/v1/admin/users/:user_id/deletion",
         "/api/v1/auth/register",
         "/api/v1/auth/session",
         "/api/v1/auth/sessions",
@@ -34,6 +35,7 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/uploads/:upload_id/complete",
         "/api/v1/users/me",
         "/api/v1/users/me/password",
+        "/api/v1/users/me/deletion",
         "/health/live",
         "/health/ready",
     };

@@ -202,7 +202,7 @@ Result<Page<TrashEntry, ListingPosition<TrashId>>> SqliteListingReader::trash(co
 }
 Result<Page<UserProfile, ListingPosition<UserId>>> SqliteListingReader::users(const UserListing& input) {
     if (input.actor.role != UserRole::Administrator) return context_.fail(ErrorCode::Forbidden);
-    Query q{ "users t", "1", {}, {}, false, false, {} };
+    Query q{ "users t", "t.lifecycle=0", {}, {}, false, false, {} };
     switch (input.window.order.field) {
     case UserSort::Login:
         q.key = "t.login";

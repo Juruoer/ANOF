@@ -63,7 +63,7 @@ class Reader final : public MetadataInspectionReader {
         auto version = q.value()->integer(1);
         if (id) identity_.instance = id.value();
         if (version) identity_.schemaVersion = version.value();
-        const bool valid = id && version && version.value() == kSqliteSchemaVersion && formatIdentity_ && *formatIdentity_ == id.value();
+        const bool valid = InitializationIdentity::schemaVersion == kSqliteSchemaVersion && InitializationIdentity::formatVersion == kSqliteSchemaVersion && id && version && version.value() == kSqliteSchemaVersion && formatIdentity_ && *formatIdentity_ == id.value();
         row = q.value()->step();
         if (!valid || !row || row.value()) (void)bad(call, progress);
     }

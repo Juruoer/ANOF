@@ -1,6 +1,6 @@
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
-#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <functional>
 
 namespace anof {
@@ -176,59 +176,77 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
     std::optional<UserListPosition> userAfter;
     bool publicChecked = false;
     NodeCount usedNodes, reservedNodes;
+    auto auditUser = [&](UserId user) -> Result<void> {
+        auto spaces = r.spaces().listAccessible(user);
+        if (!spaces) return spaces.error();
+        for (const auto& space : spaces.value()) {
+            if (space.kind == SpaceKind::Private || !publicChecked) {
+                auto q = checkQuota(r, space, {}, now);
+                if (!q) return q;
+                auto quota = r.quotas().get(SpaceQuota{space.id}); if (!quota) return quota.error();
+                auto used = usedNodes.add(quota.value().state.used.nodes.value());
+                auto reserved = reservedNodes.add(quota.value().state.reserved.nodes.value());
+                if (!used || !reserved) return ErrorCode::IntegrityError;
+                usedNodes = used.value(); reservedNodes = reserved.value();
+            }
+            if (space.kind == SpaceKind::Public) {
+                publicChecked = true;
+                auto q = checkQuota(r, space, user, now);
+                if (!q) return q;
+            }
+        }
+        std::optional<UploadPosition> after;
+        do {
+            auto page = r.uploads().list(user, PageSize::from(64).value(), after);
+            if (!page) return page.error();
+            for (const auto& u : page.value().items)
+                if (u.state == UploadState::Completed) {
+                    if (!u.resultNodeId || !u.pendingBlobId || !u.actualSha256) return ErrorCode::IntegrityError;
+                    auto node = r.nodes().find(*u.resultNodeId); if (!node) return node.error();
+                    auto blob = r.blobs().findByNode(*u.resultNodeId); if (!blob) return blob.error();
+                    auto hidden = visitTrash(r, [&](const auto&, const auto& tree) -> Result<void> {
+                        for (const auto& member : tree.members) if (member.node.metadata.id == *u.resultNodeId) {
+                            if (node.value() || !member.blobId) return ErrorCode::IntegrityError;
+                            node = std::optional<NodeDetails>{member.node};
+                            blob = r.blobs().find(*member.blobId);
+                            if (!blob) return blob.error();
+                        }
+                        return {};
+                    });
+                    if (!hidden) return hidden;
+                    if (u.resultDeletedAt) {
+                        if (node.value()) return ErrorCode::IntegrityError;
+                    } else if (!node.value() || !blob.value() || blob.value()->id != *u.pendingBlobId ||
+                        blob.value()->size != u.original.length || blob.value()->sha256 != *u.actualSha256 ||
+                        node.value()->metadata.spaceId != u.original.spaceId || node.value()->metadata.createdBy != u.userId)
+                        return ErrorCode::IntegrityError;
+                }
+            after = page.value().next;
+        } while (after);
+        return {};
+    };
     do {
         auto users = r.users().list(PageSize::from(64).value(), userAfter);
         if (!users) return users.error();
         for (const auto& user : users.value().items) {
-            auto spaces = r.spaces().listAccessible(user.id);
-            if (!spaces) return spaces.error();
-            for (const auto& space : spaces.value()) {
-                if (space.kind == SpaceKind::Private || !publicChecked) {
-                    auto q = checkQuota(r, space, {}, now);
-                    if (!q) return q;
-                    auto quota = r.quotas().get(SpaceQuota{space.id}); if (!quota) return quota.error();
-                    auto used = usedNodes.add(quota.value().state.used.nodes.value());
-                    auto reserved = reservedNodes.add(quota.value().state.reserved.nodes.value());
-                    if (!used || !reserved) return ErrorCode::IntegrityError;
-                    usedNodes = used.value(); reservedNodes = reserved.value();
-                }
-                if (space.kind == SpaceKind::Public) {
-                    publicChecked = true;
-                    auto q = checkQuota(r, space, user.id, now);
-                    if (!q) return q;
-                }
-            }
-            std::optional<UploadPosition> after;
-            do {
-                auto page = r.uploads().list(user.id, PageSize::from(64).value(), after);
-                if (!page) return page.error();
-                for (const auto& u : page.value().items)
-                    if (u.state == UploadState::Completed) {
-                        if (!u.resultNodeId || !u.pendingBlobId || !u.actualSha256) return ErrorCode::IntegrityError;
-                        auto node = r.nodes().find(*u.resultNodeId); if (!node) return node.error();
-                        auto blob = r.blobs().findByNode(*u.resultNodeId); if (!blob) return blob.error();
-                        auto hidden = visitTrash(r, [&](const auto&, const auto& tree) -> Result<void> {
-                            for (const auto& member : tree.members) if (member.node.metadata.id == *u.resultNodeId) {
-                                if (node.value() || !member.blobId) return ErrorCode::IntegrityError;
-                                node = std::optional<NodeDetails>{member.node};
-                                blob = r.blobs().find(*member.blobId);
-                                if (!blob) return blob.error();
-                            }
-                            return {};
-                        });
-                        if (!hidden) return hidden;
-                        if (u.resultDeletedAt) {
-                            if (node.value()) return ErrorCode::IntegrityError;
-                        } else if (!node.value() || !blob.value() || blob.value()->id != *u.pendingBlobId ||
-                            blob.value()->size != u.original.length || blob.value()->sha256 != *u.actualSha256 ||
-                            node.value()->metadata.spaceId != u.original.spaceId || node.value()->metadata.createdBy != u.userId)
-                            return ErrorCode::IntegrityError;
-                    }
-                after = page.value().next;
-            } while (after);
+            auto checked = auditUser(user.id);
+            if (!checked) return checked;
         }
         userAfter = users.value().next;
     } while (userAfter);
+    // 在注销完成前，私有根与剩余节点仍占用全局账本。普通成员列表已不再包含这些身份。
+    if (auto* view = dynamic_cast<AccountDeletionReadSnapshot*>(&r)) {
+        std::optional<UserId> after;
+        do {
+            auto page = view->deletions().unfinished(PageSize::from(64).value(), after);
+            if (!page) return page.error();
+            for (const auto& task : page.value().items) {
+                auto checked = auditUser(task.status.userId);
+                if (!checked) return checked;
+            }
+            after = page.value().next;
+        } while (after);
+    }
     auto ledger = r.nodeAccounting().get(); if (!ledger) return ledger.error();
     if (ledger.value().used != usedNodes || ledger.value().reserved != reservedNodes) return ErrorCode::IntegrityError;
     return {};

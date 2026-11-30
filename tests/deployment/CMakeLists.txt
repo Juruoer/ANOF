@@ -1,7 +1,8 @@
 set(ANOF_TEST_NGINX "" CACHE FILEPATH "Explicit nginx executable for isolated TLS proxy acceptance")
-if (ANOF_TEST_NGINX OR (ANOF_ENABLE_INSTALL AND ANOF_BUNDLE_SQLITE))
-    find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
-endif ()
+find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
+add_test(NAME anof_account_deletion_process_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/account_deletion.py" "$<TARGET_FILE:anof>")
+set_tests_properties(anof_account_deletion_process_test PROPERTIES TIMEOUT 90 LABELS "integration;identity;maintenance;http;sqlite;process")
 if (ANOF_TEST_NGINX)
     if (NOT EXISTS "${ANOF_TEST_NGINX}")
         message(FATAL_ERROR "ANOF_TEST_NGINX must name an existing executable")

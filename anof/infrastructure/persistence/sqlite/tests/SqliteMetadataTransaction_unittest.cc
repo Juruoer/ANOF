@@ -85,7 +85,7 @@ public:
         BOOST_REQUIRE(createSqliteDatabase(path(), { 0 }));
         auto connection = raw();
         BOOST_REQUIRE(connection->beginWrite());
-        BOOST_REQUIRE(connection->execute("INSERT INTO users VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0), (" + quoted(kMember) + ", 0, 1, 0, 'member', 'Member', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0)"));
+        BOOST_REQUIRE(connection->execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0), (" + quoted(kMember) + ", 0, 1, 0, 'member', 'Member', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0)"));
         addSpace(*connection, kPrivate, kPrivateRoot, false);
         addSpace(*connection, kPublic, kPublicRoot, true);
         auto statement = prepare(*connection, "INSERT INTO sessions VALUES (?1, ?2, 0, ?3, 0, -9223372036854775808, 'bearer')");

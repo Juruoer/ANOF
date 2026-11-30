@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 6);
+static_assert(kSqliteSchemaVersion == 7);
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}
@@ -108,7 +108,9 @@ Result<void> verifyInside(SqliteConnection& connection, const char* ddl = kSchem
 }
 }  // namespace
 
-Result<void> verifySqliteSchema(SqliteConnection& connection) {
+static Result<void> checkDeletionEvidence(SqliteConnection&, bool allowBlockedQuota);
+
+Result<void> verifySqliteSchema(SqliteConnection& connection, DeletionInspection inspection) {
     if (connection.inTransaction()) return ErrorCode::InvalidArgument;
     auto settings = connection.verifySettings();
     if (!settings) return settings.error();
@@ -119,6 +121,8 @@ Result<void> verifySqliteSchema(SqliteConnection& connection) {
     if (!verified) return verified.error();
     auto evidence = verifySqliteBrowseEvidence(connection);
     if (!evidence) return evidence.error();
+    auto deletion = checkDeletionEvidence(connection, inspection == DeletionInspection::ReopenTask);
+    if (!deletion) return deletion.error();
     return connection.rollback();
 }
 
@@ -141,6 +145,8 @@ static Result<void> createSchema(SqliteConnection& connection, const char* ddl, 
         if (!verified) return verified.error();
         auto evidence = verifySqliteBrowseEvidence(connection);
         if (!evidence) return evidence.error();
+        auto deletion = verifySqliteDeletionEvidence(connection);
+        if (!deletion) return deletion.error();
         return connection.rollback();
     }
     auto created = connection.execute(ddl);
@@ -175,8 +181,38 @@ Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
                           "OR json_extract(p.segments,'$[#-1]') IS NOT t.original_name "
                           "OR EXISTS(SELECT 1 FROM json_each(p.segments) WHERE type<>'text' OR NOT anof_node_name(value)) END)");
     if (!invalid) return invalid.error();
-    return invalid.value() ? Result<void>(ErrorCode::IntegrityError) : Result<void>{};
+    if (invalid.value()) return ErrorCode::IntegrityError;
+    return {};
 }
+
+static Result<void> checkDeletionEvidence(SqliteConnection& c, bool allowBlockedQuota) {
+    auto invalid = scalar(c,
+        "SELECT EXISTS(SELECT 1 FROM users u LEFT JOIN account_deletions d ON d.user_id=u.id WHERE "
+        "(u.lifecycle=0 AND d.user_id IS NOT NULL) OR (u.lifecycle<>0 AND (d.user_id IS NULL OR u.enabled<>0 OR u.role<>0)) "
+        "OR (u.lifecycle=1 AND (d.state=2 OR NOT EXISTS(SELECT 1 FROM spaces s WHERE s.owner_id=u.id AND s.kind=0))) "
+        "OR (u.lifecycle=2 AND (d.state<>2 OR u.login IS NOT NULL OR u.display_name IS NOT NULL OR u.password_hash IS NOT NULL OR EXISTS(SELECT 1 FROM spaces s WHERE s.owner_id=u.id))) "
+        "OR (u.lifecycle<>0 AND EXISTS(SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.revoked=0))) "
+        "OR EXISTS(SELECT 1 FROM account_deletions d LEFT JOIN users u ON u.id=d.user_id WHERE u.id IS NULL) "
+        "OR EXISTS(SELECT 1 FROM account_deletions d JOIN spaces s ON s.owner_id=d.user_id LEFT JOIN nodes n ON n.id=s.root_node_id WHERE d.phase=2 AND (n.id IS NULL OR n.parent_id IS NOT NULL OR n.trashed<>0 OR n.kind<>0 OR (SELECT count(*) FROM nodes WHERE space_id=s.id)<>1)) "
+        "OR EXISTS(SELECT 1 FROM uploads u WHERE u.state<5 AND NOT EXISTS(SELECT 1 FROM spaces s WHERE s.id=u.space_id)) "
+        "OR EXISTS(SELECT 1 FROM spaces s WHERE NOT EXISTS(SELECT 1 FROM space_identities h WHERE h.id=s.id)) "
+        "OR EXISTS(SELECT 1 FROM account_deletions d WHERE d.phase>0 AND (EXISTS(SELECT 1 FROM uploads u WHERE u.user_id=d.user_id AND (u.state<5 OR u.cleanup_pending=1)) "
+        "OR EXISTS(SELECT 1 FROM public_contribution_quotas q WHERE q.user_id=d.user_id AND (q.reserved_bytes<>0 OR q.reserved_nodes<>0)))) "
+        "OR EXISTS(SELECT 1 FROM users u JOIN spaces s ON s.owner_id=u.id LEFT JOIN space_quotas q ON q.space_id=s.id WHERE u.lifecycle=1 AND (q.space_id IS NULL "
+        "OR ((NOT " + std::to_string(allowBlockedQuota) + " OR NOT EXISTS(SELECT 1 FROM account_deletions d WHERE d.user_id=u.id AND d.state=1 AND d.reason=1)) AND (q.used_nodes<>(SELECT count(*) FROM nodes n WHERE n.space_id=s.id) "
+        "OR q.used_bytes<>(SELECT coalesce(sum(b.size),0) FROM nodes n JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=s.id)))))");
+    if (!invalid) return invalid.error();
+    if (invalid.value()) return ErrorCode::IntegrityError;
+    auto unreachable = scalar(c,
+        "WITH RECURSIVE active(space,id,depth) AS (SELECT s.id,s.root_node_id,0 FROM spaces s JOIN users u ON u.id=s.owner_id WHERE u.lifecycle=1 "
+        "UNION ALL SELECT a.space,n.id,a.depth+1 FROM active a JOIN nodes n ON n.parent_id=a.id AND n.space_id=a.space WHERE n.trashed=0 AND a.depth<128) "
+        "SELECT EXISTS(SELECT 1 FROM spaces s JOIN users u ON u.id=s.owner_id WHERE u.lifecycle=1 AND "
+        "(SELECT count(*) FROM active a WHERE a.space=s.id)<>(SELECT count(*) FROM nodes n WHERE n.space_id=s.id AND n.trashed=0))");
+    if (!unreachable) return unreachable.error();
+    return unreachable.value() ? Result<void>(ErrorCode::IntegrityError) : Result<void>{};
+}
+
+Result<void> verifySqliteDeletionEvidence(SqliteConnection& c) { return checkDeletionEvidence(c, false); }
 
 Result<void> createSqliteDatabase(const std::filesystem::path& path, SqliteOptions options) {
     const auto name = path.string();

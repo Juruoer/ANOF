@@ -4,7 +4,7 @@
 
 | 目录                                 | 主要内容                               |
 |--------------------------------------|----------------------------------------|
-| [identity](identity/README.md)       | 用户、会话、邀请和秘密值               |
+| [identity](identity/README.md)       | 账户生命周期、会话、邀请和秘密值               |
 | [drive](drive/README.md)             | 文件树、空间、额度、回收站和内容状态   |
 | [transfer](transfer/README.md)       | 上传记录、偏移、状态变化和存储预算     |
 | [maintenance](maintenance/README.md) | 检查结果、修复计划、动作证据和备份清单 |

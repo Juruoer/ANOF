@@ -241,3 +241,39 @@ BOOST_AUTO_TEST_CASE(cookie_session_has_absolute_expiry_without_request_renewal)
     status(logout, 401);
     cleared(logout);
 }
+
+BOOST_AUTO_TEST_CASE(self_deletion_revokes_cookie_bearer_and_racing_login) {
+    BrowserFixture f;
+    f.start();
+    const auto admin = f.cookieLogin();
+    auto invite = f.send("POST", "/api/v1/admin/invites", Json::object(), admin + same);
+    status(invite, 201);
+    auto member = f.send("POST", "/api/v1/auth/register", registration("retiring", body(invite)["token"]), same);
+    status(member, 201);
+    const auto cookie = f.cookieLogin("retiring", "203.0.113.2");
+    auto bearer = f.send("POST", "/api/v1/auth/sessions", loginBody("retiring"), {}, {}, "203.0.113.3");
+    status(bearer, 201);
+    const auto token = body(bearer).at("access_token").get<std::string>();
+    auto me = f.send("GET", "/api/v1/users/me", nullptr, cookie);
+    status(me, 200);
+    Client concurrent(*f.server->port());
+    auto login = request("POST", "/api/v1/auth/sessions", loginBody("retiring"), {},
+                         "X-Forwarded-For: 203.0.113.4\r\nX-Forwarded-Proto: https\r\n");
+    login.replace(login.find("Host: localhost"), 15, "Host: cloud.test");
+    concurrent.send(login);
+    auto accepted = f.send("POST", "/api/v1/users/me/deletion", {{"current_password", "fixture-password-only"}},
+                           cookie + same + "If-Match: " + header(me, "etag") + "\r\n", {}, "203.0.113.2");
+    status(accepted, 202);
+    cleared(accepted);
+    status(f.send("GET", "/api/v1/users/me", nullptr, cookie), 401);
+    status(f.send("GET", "/api/v1/users/me", nullptr, {}, token), 401);
+    BOOST_REQUIRE(drive(f.loop, [&] { concurrent.read(); return concurrent.eof; }));
+    if (concurrent.bytes.rfind("HTTP/1.1 201 ", 0) == 0) {
+        auto issued = body(concurrent.bytes).at("access_token").get<std::string>();
+        status(f.send("GET", "/api/v1/users/me", nullptr, {}, issued), 401);
+    } else {
+        status(concurrent.bytes, 401);
+    }
+    status(f.send("GET", "/api/v1/admin/users/" + body(member).at("id").get<std::string>() + "/deletion",
+                  nullptr, admin), 200);
+}

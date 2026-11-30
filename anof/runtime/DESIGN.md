@@ -119,7 +119,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 每次 `pull` 最多返回一个 64 KiB 块。HTTP writer 接纳多少字节，就通过 `consumed` 确认多少；上一块没有全部确认前不能继续 pull。零字节不刷新无进展期限。`blobPinned()` 只供观察，内容删除仍要取得注册表的排他资格。
 
-取消回调在 owner loop 调用；注册时若流已经取消，可以同步调用，因此回调必须幂等并弱引用请求状态。请求结束或流析构只发起停止，读资格要保持到文件在所属通道关闭并消费完成结果。已授权下载不随登出结束，但确认禁用账户会取消它；未知禁用先重新核对账户状态。
+取消回调在 owner loop 调用；注册时若流已经取消，可以同步调用，因此回调必须幂等并弱引用请求状态。请求结束或流析构只发起停止，读资格要保持到文件在所属通道关闭并消费完成结果。已授权下载不随登出结束，但确认禁用账户或受理注销后，协调器会取消该用户的活动读流。提交结果未知时先重新核对账户状态。
 
 ## 启动恢复与后台清理
 
@@ -144,7 +144,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 ## 离线装配与诊断
 
-[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 6。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
+[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 7。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
 
 [InstancePasswordPolicy](InstancePasswordPolicy.h) 统一新建与验证策略：Argon2id v19，65536 KiB、2 次迭代、parallelism=1；验证上限相同。测试使用的小参数不能改变生产装配策略。
 
@@ -171,3 +171,9 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 [BrowseExecutor](BrowseExecutor.h) 复用 MetadataExecutor 的队列和完成存储，最多保留 128 个未退休任务，不另建线程。读任务异常返回 InternalError；隐藏和恢复等写任务异常按 CommitOutcomeUnknown 处理。取消只能与任务开始竞争，运行中的事务仍须完成；回调抛出也会归还名额。
 
 InstanceServer 通过 `browseDispatcher()` 暴露该入口，并在停止时关闭其准入。metadata worker 退出并处理完完成回调后，才满足实例停止屏障。`cursorAuthenticator()` 返回本实例独有的签名器，密钥不持久化，生命周期覆盖 HTTP 对象及其回调清理。签名器构造失败使实例创建失败。
+
+## 账户注销与传输恢复
+
+`InstanceServer::accountDeletionDispatcher()` 借用实例持有的身份执行器。密码 worker 验证操作者的当前密码，元数据 worker 重新鉴权并提交。提交结果未知时，下一项元数据工作先重开连接，后台通过未完成任务和未清传输责任恢复进度。
+
+上传执行器完成启动扫描后，按用户 ID 轮流处理注销。每次只占一个上传租约或推进一个数据库批次。已有读流收到取消通知，写入中的文件等其 worker 归还租约后再处理。恢复 COMMITTING 上传时先定位暂存文件或候选对象，核对已移动对象后才能确认清理、释放物理预留。清理遇到存储故障会延后重试；完整性受阻的任务在下次启动复核。停止时，正在处理的批次计入同一个排空屏障。

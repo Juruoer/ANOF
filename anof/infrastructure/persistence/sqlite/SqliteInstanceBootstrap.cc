@@ -9,11 +9,13 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == InitializationIdentity::schemaVersion);
+
 class SqliteInstanceBootstrap final : public InstanceBootstrap {
 public:
     SqliteInstanceBootstrap(SqliteBootstrapOptions options, detail::BootstrapHook hook) : options_(options), hook_(hook) {}
     InitResult<InitReceipt> createCurrent(const InstanceLease& lease, const TransferBootstrapSeed& input) override {
+        if (InitializationIdentity::schemaVersion != kSqliteSchemaVersion || InitializationIdentity::formatVersion != kSqliteSchemaVersion)
+            return InitFailure{ InitError::IntegrityError, InitStage::Validate };
         const auto& seed = input.identity;
         auto stage = InitStage::Validate;
         try {

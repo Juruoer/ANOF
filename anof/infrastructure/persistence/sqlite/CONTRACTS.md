@@ -6,7 +6,7 @@
 
 连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。
 
-[current.sql](schema/current.sql) 与 [browse.sql](schema/browse.sql) 共同构成当前 schema 6 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 7 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -14,7 +14,7 @@
 
 ## 读快照和写事务
 
-读快照启用 query-only 并开始读事务；一致视图在第一次实际读取时建立。随后读取身份、空间、节点和额度时使用同一视图，另一个 WAL 连接的提交不会改变它。跨多个快照分页则没有同一时刻的保证。Metadata、Transfer、Drive、Browse 视图共用活动标记，不能相互嵌套。
+读快照启用 query-only 并开始读事务；一致视图在第一次实际读取时建立。随后读取身份、空间、节点和额度时使用同一视图，另一个 WAL 连接的提交不会改变它。跨多个快照分页则没有同一时刻的保证。同一 Store 上的 Metadata、Transfer、Drive、Browse 和 AccountDeletion 视图共用活动标记，不能相互嵌套。
 
 写事务使用 `BEGIN IMMEDIATE`。仓储调用失败会污染事务，后续 commit 不能提交此前的局部写入。未提交事务在析构时回滚；清理失败会使连接不可继续使用。提交前还检查文件树、回收站、上传结果和 Blob 持有关系，避免仅满足外键却违反业务结构。
 
@@ -22,7 +22,7 @@
 
 ## 身份与账户更新
 
-授权读取同时核对凭据所属 Bearer/Cookie 模式、会话撤销与到期、账户启用状态和凭据 epoch。正常的无效凭据返回 `Unauthenticated`，不合法持久行返回完整性错误。用户列表按 ID seek，每页最多 200 项并多读一行判断后续页；包含停用账户和管理员，不读取密码编码。
+授权读取同时核对凭据所属 Bearer/Cookie 模式、会话撤销与到期、账户启用状态和凭据 epoch。正常的无效凭据返回 `Unauthenticated`，不合法持久行返回完整性错误。用户列表按 ID seek，每页最多 200 项并多读一行判断后续页；只返回在册账户，包括停用账户和管理员。注销任务按原用户 ID 单独查询，见[账户注销持久化](ACCOUNT-DELETION.md)。
 
 显示名和启用状态更新先比较预期 revision，再判断是否无变化或触及管理员保护。停用推进 epoch 和 revision，重新启用只推进 revision。密码更新复核账户启用状态及相关版本，即使新编码相同也按密码变更推进版本。更新时间取本次时间、创建时间和旧更新时间的最大值；无变化操作保留旧时间和版本。
 

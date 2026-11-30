@@ -140,6 +140,8 @@ private:
         return BackupFileDigest{ length, Sha256(digest) };
     }
     MaintenanceResult<void> prepareRestore(const MaintenanceContext& c, const MaintenanceDestination& d, InstanceId id) override {
+        if (InitializationIdentity::schemaVersion != kSqliteSchemaVersion || InitializationIdentity::formatVersion != kSqliteSchemaVersion)
+            return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
         auto verified = verifyBackup(c, d);
         if (!verified) return verified.error();
         auto db = copyDatabase(d);

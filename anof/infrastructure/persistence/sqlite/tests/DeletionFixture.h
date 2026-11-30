@@ -1,0 +1,61 @@
+#pragma once
+#include <anof/infrastructure/config/internal/ConfigurationText.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
+#include <anof/infrastructure/persistence/sqlite/tests/BootstrapFixture.h>
+#include <tests/persistence_contract/TestAccountDeletionBackend.h>
+
+#include <cstdlib>
+#include <fstream>
+
+namespace anof::infrastructure::sqlite::testing {
+struct DeletionFixture {
+    std::filesystem::path root;
+    anof::testing::DeletionFixtureAccounts accounts;
+    DeletionFixture() : accounts{ bootstrapId<UserId>(2),
+                                  { bootstrapId<UserId>(8), LoginName::parse("member").value(), DisplayName::parse("Member").value(), UserRole::Member, true, {}, {}, UtcTime{ std::chrono::microseconds{ 200 } }, UtcTime{ std::chrono::microseconds{ 200 } } },
+                                  bootstrapId<SpaceId>(9),
+                                  { SessionDigest(std::array<std::uint8_t, 32>{}), CredentialMode::Bearer },
+                                  UtcTime{ std::chrono::microseconds{ 200 } } } {
+        char path[] = "/tmp/anof-deletion-XXXXXX";
+        auto* p = mkdtemp(path);
+        BOOST_REQUIRE(p);
+        root = p;
+        std::filesystem::create_directory(root / ".anof");
+        std::filesystem::permissions(root / ".anof", std::filesystem::perms::owner_all);
+        for (const auto* name : { "objects", "uploads", "quarantine" }) {
+            std::filesystem::create_directory(root / ".anof" / name);
+            std::filesystem::permissions(root / ".anof" / name, std::filesystem::perms::owner_all);
+        }
+        InstanceConfiguration config;
+        config.developmentHttp = true;
+        auto text = anof::infrastructure::config::detail::serializeConfiguration(config);
+        BOOST_REQUIRE(text);
+        std::ofstream(root / ".anof/config.toml") << text.value();
+        std::ofstream(root / ".anof/instance.lock").close();
+        for (const auto* name : { "config.toml", "instance.lock" })
+            std::filesystem::permissions(root / ".anof" / name, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        createBootstrappedTestDatabase(database());
+        std::ofstream(root / ".anof/instance.json") << "{\"format_version\":7,\"instance_id\":\"" << bootstrapId<InstanceId>(12).toString() << "\"}\n";
+        std::filesystem::permissions(root / ".anof/instance.json", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        auto store = openSqliteAccountDeletionStore(database(), { bootstrapBudget, {} });
+        BOOST_REQUIRE(store);
+        auto tx = store.value()->beginDeletionWrite();
+        BOOST_REQUIRE(tx);
+        auto seed = bootstrapSeed();
+        BOOST_REQUIRE(tx.value()->users().insert({ accounts.member, std::move(seed.encodedPassword), {} }));
+        BOOST_REQUIRE(tx.value()->spaces().insert({ accounts.privateSpace, SpaceKind::Private, accounts.member.id, bootstrapId<NodeId>(10) }));
+        BOOST_REQUIRE(tx.value()->nodes().insertRoot({ bootstrapId<NodeId>(10), accounts.privateSpace, accounts.member.id, accounts.now }));
+        const QuotaDelta limit{ ByteCount::from(100000).value(), NodeCount::from(10000).value() };
+        BOOST_REQUIRE(tx.value()->quotas().insert(SpaceQuota{ accounts.privateSpace }, { { limit, { {}, NodeCount::from(1).value() }, {} }, {} }));
+        BOOST_REQUIRE(tx.value()->quotas().insert(PublicContributionQuota{ seed.publicSpaceId, accounts.member.id }, { { limit, {}, {} }, {} }));
+        BOOST_REQUIRE(tx.value()->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
+        BOOST_REQUIRE(tx.value()->sessions().insert({ accounts.memberSession.digest, accounts.member.id, {}, CredentialMode::Bearer, accounts.now, accounts.now + std::chrono::hours(1) }));
+        BOOST_REQUIRE(tx.value()->commit());
+    }
+    std::filesystem::path database() const { return root / ".anof/metadata.sqlite3"; }
+    ~DeletionFixture() {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+    }
+};
+}  // namespace anof::infrastructure::sqlite::testing

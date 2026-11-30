@@ -14,6 +14,7 @@ add_library(anof_application STATIC
         drive/DriveService.cc
         drive/DriveCommands.cc
         drive/CreateDirectory.cc
+        identity/AccountDeletionCleanup.cc
         identity/AccountService.cc
         identity/IdentityService.cc
         maintenance/InitializeInstance.cc

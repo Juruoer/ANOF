@@ -4,6 +4,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS schema/browse.sql
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/browse.sql" ANOF_SQLITE_BROWSE_ADDITIONS)
 set(ANOF_SQLITE_SCHEMA "${ANOF_SQLITE_SCHEMA}
 ${ANOF_SQLITE_BROWSE_ADDITIONS}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS schema/deletion.sql)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/deletion.sql" ANOF_SQLITE_DELETION_ADDITIONS)
+string(APPEND ANOF_SQLITE_SCHEMA "\n${ANOF_SQLITE_DELETION_ADDITIONS}")
 configure_file(SqliteSchemaSql.h.in generated/SqliteSchemaSql.h @ONLY)
 
 # 复用同一基础实现，低层校验可独立构建，不依赖尚在适配的仓储或 transport。
@@ -36,6 +39,7 @@ target_compile_features(anof_sqlite_identity PUBLIC cxx_std_17)
 target_compile_options(anof_sqlite_identity PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
 add_library(anof_infrastructure STATIC
+        SqliteAccountDeletionRepository.cc
         SqliteBrowseRepositories.cc
         SqliteListingReader.cc
         SqliteMaintenanceRead.cc

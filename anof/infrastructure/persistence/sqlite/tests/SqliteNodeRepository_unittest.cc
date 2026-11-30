@@ -51,7 +51,7 @@ struct Database {
         BOOST_REQUIRE(opened);
         connection = std::move(opened).value();
         BOOST_REQUIRE(connection->beginWrite());
-        sql("INSERT INTO users VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0)");
+        sql("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0)");
         sql("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)");
         sql("INSERT INTO spaces VALUES (" + quoted(kSpace) + ", 1, NULL, " + quoted(kRoot) + ")");
         sql("INSERT INTO spaces VALUES (" + quoted(kOtherSpace) + ", 0, " + quoted(kUser) + ", " + quoted(kOtherRoot) + ")");

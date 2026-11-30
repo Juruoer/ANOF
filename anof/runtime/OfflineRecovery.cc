@@ -5,6 +5,7 @@
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/OfflineRecovery.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 namespace anof::runtime {
 namespace {
 using namespace maintenance;
@@ -47,6 +48,14 @@ class Recovery final : public MaintenanceRecovery {
             auto inspect = value(c, infrastructure::storage::makeLocalMaintenanceFileStore());
             UploadService service(*store, *r.clock, *r.transferIds, *r.nodeIds);
             auto u = value(c, service.read(p.id));
+            {
+                auto* deletion = dynamic_cast<AccountDeletionStore*>(store);
+                if (!deletion) throw failure(c, MaintenanceError::InternalError);
+                auto view = value(c, deletion->beginDeletionRead());
+                auto owner = value(c, view->deletions().lifecycle(u.userId));
+                if (!owner || (*owner != AccountLifecycle::Registered && !isTerminal(u.state) && !u.cancelRequested))
+                    throw failure(c, MaintenanceError::IntegrityError);
+            }
             if (u.generation.value() < p.generation.value()) throw failure(c, MaintenanceError::StalePlan);
             auto request = RequestId::parse(u.id.toString()).value();
             auto observe = [&](MaintenanceFileKey key, InspectionMode mode) { return take(inspect->observe(c, lease, key, mode)); };

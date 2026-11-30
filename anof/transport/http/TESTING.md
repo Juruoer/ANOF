@@ -8,7 +8,7 @@
 
 | 目标与源码 | 主要覆盖 |
 | --- | --- |
-| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | Cookie 界限与模式、Host/来源/Origin/CSRF、安全配置、登录/注册、me 实例 ID、异常清除、上传与下载 |
+| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销的受理快照、管理员进度、Cookie 清除、请求拒绝与迟到完成，Cookie 界限与模式、Host/来源/Origin/CSRF、安全配置、登录/注册、me 实例 ID、异常清除、上传与下载 |
 | `anof_http_drive_protocol_unittest`：[DriveProtocol_unittest.cc](tests/DriveProtocol_unittest.cc) | Node/Trash 条件种类、严格 JSON/查询/游标、Trash DTO、上传删除证据、GC/节点统计和错误映射 |
 | `anof_http_drive_handlers_unittest`：[DriveHandlers_unittest.cc](tests/DriveHandlers_unittest.cc) | 八个类型化入口、异类条件交应用、成功头/204、过载/停止/迟到/超时、共享容量和 keep-alive |
 | `anof_http_download_protocol_unittest`：[DownloadProtocol_unittest.cc](tests/DownloadProtocol_unittest.cc) | 条件优先级、重复头、Range/If-Range、Unicode 附件名、HEAD/304/416、合成 1 TiB 长度 |
@@ -47,6 +47,10 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 [IdentityDispatcherFixture](tests/IdentityDispatcherFixture.h) 用 Queued、Password、FinalTransaction、Ready、Delivered 阶段模拟任务。同步拒绝不回调，接纳结果延后交付，名额到回调返回才归还，销毁句柄不自动取消。它不创建真实密码线程或事务。[UploadTestSupport](tests/UploadTestSupport.h) 和 [DownloadTestSupport](tests/DownloadTestSupport.h) 门控 prepare／feed／finish／pull，检查唯一缓冲移交、归还和迟到结果处理。
 
 生命周期测试刻意覆盖 HTTP 名额归还而 worker 槽位仍占用、取消已排队结果、最终事务不能取消、强制／优雅停止、keep-alive 上下文隔离，以及 ready／提交／观测异常。错误 task ID 和重复 completion 是端口违约故障注入，用于验证防御路径；它们不改变“接纳后延后恰一次完成”的端口要求。writer 弱引用到期只证明这些回调没有强留请求状态，不是通用内存泄漏检测。
+
+### 如何验证注销后的迟到完成
+
+[BrowserSecurity 回环测试](tests/BrowserSecurity_unittest.cc) 将可控任务推进到最终事务阶段并准备好受理快照。超时用例先观察 `ResponseTimeout`，再交付结果，检查客户端收到的字节不再变化。断连用例先用 TCP RST 关闭客户端，再交付结果。两例均检查已进入最终阶段的任务未被取消、只提交一次、完成回调和 HTTP 交换各结束一次，以及后续管理员查询能取得释放的名额。夹具模拟受理结果，持久清理任务是否跨重启继续需要真实实例验证。
 
 ## 背压与集成边界
 

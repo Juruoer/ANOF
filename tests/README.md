@@ -20,7 +20,7 @@
 | [persistence_contract](persistence_contract/CMakeLists.txt) | 实际后端必须满足的事务和仓储语义 |
 | [integration](integration/CMakeLists.txt) | 应用、调度、HTTP、本地命令与恢复的组合行为 |
 | [support](support/README.md) | 事件循环有限等待及诊断辅助 |
-| [deployment](deployment/README.md) | 显式配置的 nginx/TLS 与安装夹具 |
+| [deployment](deployment/README.md) | 账户注销的进程重启与离线恢复，以及可选的 nginx/TLS 和安装测试 |
 | [build](build/CMakeLists.txt) | 启动时拒绝不合要求的运行依赖 |
 | [diagnostics](diagnostics/README.md) | 独立时钟诊断工具 |
 

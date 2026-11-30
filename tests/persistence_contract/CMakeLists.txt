@@ -20,3 +20,8 @@ add_library(anof_maintenance_contract_cases OBJECT MaintenanceContract_unittest.
 target_link_libraries(anof_maintenance_contract_cases PUBLIC anof_application Boost::unit_test_framework)
 target_compile_definitions(anof_maintenance_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_maintenance_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+add_library(anof_account_deletion_contract_cases OBJECT AccountDeletionContract_unittest.cc)
+target_link_libraries(anof_account_deletion_contract_cases PUBLIC anof_application Boost::unit_test_framework)
+target_compile_definitions(anof_account_deletion_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
+target_compile_options(anof_account_deletion_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)

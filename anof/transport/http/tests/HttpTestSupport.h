@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/AccountDeletionDispatcher.h>
 #include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/HttpApi.h>
 #include <sys/socket.h>
@@ -35,8 +36,16 @@ public:
     }
 };
 // 现有 mkdir/health 不应提交身份任务；误调用立即使测试失败。
-class UnexpectedIdentityDispatcher final : public IdentityDispatcher {
+class UnexpectedIdentityDispatcher final : public IdentityDispatcher, public AccountDeletionDispatcher {
 public:
+    TaskSubmission submit(RequestContext, RequestAccountDeletion, Completion<AccountDeletionStatus>) override {
+        BOOST_ERROR("Unexpected deletion submission");
+        return SubmitError::InternalError;
+    }
+    TaskSubmission submit(RequestContext, GetAccountDeletion, Completion<AccountDeletionStatus>) override {
+        BOOST_ERROR("Unexpected deletion submission");
+        return SubmitError::InternalError;
+    }
     TaskSubmission submit(RequestId, RegisterCommand, Completion<UserProfile>) override {
         BOOST_ERROR("Unexpected identity submission: RegisterCommand");
         return SubmitError::InternalError;

@@ -8,7 +8,7 @@
 namespace anof::infrastructure::sqlite {
 namespace detail {
 // 业务 Store 的数据库完整性门禁；文件发布和实例配置匹配由维护入口负责。
-Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHashLimits limits, bool initial) {
+Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHashLimits limits, bool initial, bool reopenDeletion) {
     bool active = false;
     SqliteTransactionContext context(connection, active);
     auto begun = context.beginRead();
@@ -23,15 +23,15 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
                                "SELECT EXISTS(SELECT 1 FROM node_accounting WHERE singleton=1 AND used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)) "
                                "AND (SELECT count(*) FROM users WHERE role=1 AND enabled=1)=1 "
                                "AND (SELECT count(*) FROM spaces WHERE kind=1)=1 "
-                               "AND (SELECT count(*) FROM users)<=?1 "
-                               "AND NOT EXISTS(SELECT 1 FROM users u WHERE NOT EXISTS(SELECT 1 FROM spaces s WHERE s.kind=0 AND s.owner_id=u.id)) "
+                               "AND (SELECT count(*) FROM users WHERE lifecycle=0)<=?1 "
+                               "AND NOT EXISTS(SELECT 1 FROM users u WHERE u.lifecycle<>2 AND NOT EXISTS(SELECT 1 FROM spaces s WHERE s.kind=0 AND s.owner_id=u.id)) "
                                "AND NOT EXISTS(SELECT 1 FROM spaces s LEFT JOIN nodes n ON n.id=s.root_node_id LEFT JOIN space_quotas q ON q.space_id=s.id "
                                "WHERE n.id IS NULL OR n.space_id<>s.id OR n.parent_id IS NOT NULL OR n.name<>'' OR n.kind<>0 OR n.trashed<>0 OR n.blob_id IS NOT NULL "
-                               "OR q.space_id IS NULL OR q.used_nodes<1 OR (s.kind=0 AND n.created_by<>s.owner_id) "
+                               "OR q.space_id IS NULL OR (q.used_nodes<1 AND NOT (?2 AND s.kind=0 AND EXISTS(SELECT 1 FROM account_deletions d WHERE d.user_id=s.owner_id AND d.state=1 AND d.reason=1))) OR (s.kind=0 AND n.created_by<>s.owner_id) "
                                "OR (s.kind=1 AND n.created_by<>(SELECT id FROM users WHERE role=1))) "
                                "AND NOT EXISTS(SELECT 1 FROM users u CROSS JOIN spaces s LEFT JOIN public_contribution_quotas q ON q.space_id=s.id AND q.user_id=u.id "
                                "WHERE s.kind=1 AND (q.user_id IS NULL OR (u.role=1 AND q.used_nodes<1)))",
-                               { stored.value()->maxUsers.value() });
+                               { stored.value()->maxUsers.value(), std::int64_t(reopenDeletion) });
     if (!check) return check.error();
     auto row = check.value()->step();
     if (!row) return row.error();
@@ -39,7 +39,7 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
     auto valid = readBoolean(*check.value(), 0);
     if (!valid || !valid.value()) return ErrorCode::IntegrityError;
     SqliteUserRepository users(context, limits);
-    auto ids = detail::query(context, "SELECT id FROM users");
+    auto ids = detail::query(context, "SELECT id FROM users WHERE lifecycle=0");
     if (!ids) return ids.error();
     for (;;) {
         row = ids.value()->step();

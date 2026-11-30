@@ -23,7 +23,7 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 ```cpp
 CreateDirectoryHandler handler(directoryDispatcher, ready, taskObserver);
 HttpApi api(codec, requestIdentity, ready, handler.stream(),
-            identityDispatcher, transferDispatcher, driveDispatcher,
+            identityDispatcher, accountDeletionDispatcher, transferDispatcher, driveDispatcher,
             browseDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
@@ -37,6 +37,8 @@ api.configure(server);
 ## 代码如何分工
 
 [HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest`、`BrowseProtocol` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
+
+账户永久注销由 [AccountDeletionHandler](internal/AccountDeletionHandler.cc) 将本人或管理员的请求提交给 [AccountDeletionDispatcher](../../application/ports/AccountDeletionDispatcher.h)。受理后，管理员可按原用户 ID 查询后台清理进度。三个入口的调用顺序及响应字段见[永久注销账户](WIRE.md#永久注销账户)。
 
 大多数控制请求使用 [makeIdentityStream](IdentityStream.h)，由一份每请求状态负责收体、提交和发送。创建目录保留 [CreateDirectoryHandler](CreateDirectoryHandler.h) 的事务诊断接口。大块数据走 [UploadStream](UploadStream.h) 和 [DownloadStream](DownloadStream.h)，让网络与文件任务之间始终只有有限缓冲。
 

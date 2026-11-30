@@ -33,7 +33,7 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
     std::size_t userIndex = 0;
     for (const auto& user : seed.users) {
         auto p = SqliteStatement::prepare(connection,
-                                          "INSERT INTO users VALUES (?1, ?2, ?3, ?4, ?5, 'Fixture user', '"
+                                          "INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'Fixture user', '"
                                           "$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 1, 1, 0, 0)");
         if (!p) return p.error();
         auto& s = *p.value();

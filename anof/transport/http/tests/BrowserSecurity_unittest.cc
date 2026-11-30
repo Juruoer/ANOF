@@ -91,7 +91,7 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -438,7 +438,7 @@ BOOST_AUTO_TEST_CASE(disabledCookiesAndCanonicalIpv6Sources) {
     }
 }
 
-BOOST_AUTO_TEST_CASE(all42OperationsShareOriginProtectionBeforeDispatch) {
+BOOST_AUTO_TEST_CASE(all45OperationsShareOriginProtectionBeforeDispatch) {
     Fixture f;
     const std::pair<const char*, const char*> routes[] = {
         { "POST", "/api/v1/nodes" },
@@ -456,6 +456,9 @@ BOOST_AUTO_TEST_CASE(all42OperationsShareOriginProtectionBeforeDispatch) {
         { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001" },
         { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/children" },
         { "POST", "/api/v1/users/me/password" },
+        { "POST", "/api/v1/users/me/deletion" },
+        { "POST", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/deletion" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/deletion" },
         { "GET", "/api/v1/admin/users" },
         { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001" },
         { "PATCH", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001" },
@@ -493,4 +496,172 @@ BOOST_AUTO_TEST_CASE(all42OperationsShareOriginProtectionBeforeDispatch) {
     BOOST_CHECK(f.dispatcher.jobs.empty());
     BOOST_CHECK(f.uploadDispatcher.jobs.empty());
     BOOST_CHECK_EQUAL(f.codec.calls, 0);
+}
+
+namespace {
+using DeleteJob = Fake::TypedJob<RequestAccountDeletion, AccountDeletionStatus>;
+using QueryDeletionJob = Fake::TypedJob<GetAccountDeletion, AccountDeletionStatus>;
+const std::string ownDeletion = "/api/v1/users/me/deletion";
+const std::string managedDeletion = "/api/v1/admin/users/" + uid.toString() + "/deletion";
+const std::string deletionBody = R"({"current_password":"secret.pass"})";
+AccountDeletionStatus acceptedDeletion() { return { uid, ProcessingDeletion{ DeletionPhase::Transfers }, UtcTime{}, UtcTime{} }; }
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(deletionAcceptUsesActorCredentialAndClearsOnlyOwnConfirmedCookie) {
+    Fixture f;
+    for (bool own : { true, false })
+        for (bool browser : { true, false }) {
+            const auto index = f.dispatcher.jobs.size();
+            Client c(f.server.listenAddress());
+            c.send(request("POST", own ? ownDeletion : managedDeletion, (browser ? cookie + same : auth) + userCondition, deletionBody));
+            f.until([&] { return f.dispatcher.jobs.size() > index; });
+            auto job = f.job<DeleteJob>(index);
+            BOOST_REQUIRE(job->command);
+            const auto& cmd = *job->command;
+            BOOST_CHECK(job->context.credential.mode == (browser ? CredentialMode::Cookie : CredentialMode::Bearer));
+            BOOST_CHECK(cmd.currentPassword.view() == "secret.pass");
+            BOOST_CHECK(cmd.source == AuthenticationSource::ipv4({ 203, 0, 113, 7 }));
+            BOOST_CHECK(std::holds_alternative<DeleteOwnAccount>(cmd.scope) == own);
+            if (!own) BOOST_CHECK(std::get<DeleteManagedAccount>(cmd.scope).target == uid);
+            BOOST_CHECK(std::get<UserCondition>(cmd.expected).id == uid);
+            BOOST_CHECK_EQUAL(std::get<UserCondition>(cmd.expected).revision.value(), 1);
+            job->result.emplace(acceptedDeletion());
+            f.dispatcher.release(job);
+            f.until([&] {c.read();return c.eof; });
+            status(c.bytes, "202 Accepted");
+            cleared(c.bytes, own && browser);
+            Json expected{ { "user_id", uid.toString() }, { "state", "PROCESSING" }, { "phase", "TRANSFERS" }, { "reason", nullptr }, { "accepted_at", "1970-01-01T00:00:00.000000Z" }, { "updated_at", "1970-01-01T00:00:00.000000Z" } };
+            BOOST_CHECK(body(c.bytes) == expected);
+            BOOST_CHECK(c.bytes.find("secret.pass") == std::string::npos);
+            BOOST_CHECK(c.bytes.find(token) == std::string::npos);
+            BOOST_REQUIRE(!f.finished.empty());
+            BOOST_CHECK(f.finished.back().route == (own ? "/api/v1/users/me/deletion" : "/api/v1/admin/users/:user_id/deletion"));
+            BOOST_CHECK(c.bytes.find("cache-control: no-store") != std::string::npos);
+            BOOST_CHECK(c.bytes.find(job->context.requestId.toString()) != std::string::npos);
+        }
+}
+BOOST_AUTO_TEST_CASE(deletionRejectsMalformedInputBeforeSubmission) {
+    Fixture f;
+    auto reject = [&](std::string input, int code) {
+        auto wire = f.exchange(input);
+        BOOST_CHECK_EQUAL(wire.substr(0, 12), "HTTP/1.1 " + std::to_string(code));
+        cleared(wire, false);
+        BOOST_CHECK(wire.find("secret.pass") == std::string::npos);
+    };
+    for (const auto& path : { ownDeletion, managedDeletion }) {
+        for (auto invalid : { "{}", "[]", R"({"current_password":7})", R"({"current_password":"short"})", R"({"current_password":"secret.pass","current_password":"secret.pass"})", R"({"current_password":"secret.pass","target":"x"})" })
+            reject(request("POST", path, cookie + same + userCondition, invalid), 400);
+        reject(request("POST", path, cookie + same, deletionBody), 428);
+        reject(request("POST", path, cookie + same + "If-Match: *\r\n", deletionBody), 400);
+        reject(request("POST", path, cookie + same + userCondition + userCondition, deletionBody), 400);
+        reject(request("POST", path, cookie + "Origin: https://drive.example\r\n" + userCondition, deletionBody), 403);
+        reject(request("POST", path, auth + cookie + same + userCondition, deletionBody), 400);
+        reject(request("POST", path, userCondition, deletionBody), 401);
+        reject(request("POST", path + "?x=1", auth + userCondition, deletionBody), 400);
+        reject(request("POST", path, auth + userCondition, std::string(65537, 'x')), 413);
+        auto media = request("POST", path, auth + userCondition, deletionBody);
+        media.replace(media.find("application/json"), 16, "text/plain");
+        reject(media, 415);
+    }
+    reject(request("GET", managedDeletion + "?x=1", auth), 400);
+    reject(request("GET", managedDeletion, auth, "x"), 413);
+    reject(request("GET", managedDeletion, auth + "Trailer: X-Test\r\n"), 400);
+    reject(request("GET", "/api/v1/admin/users/bad/deletion", auth), 400);
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0);
+}
+BOOST_AUTO_TEST_CASE(deletionBusinessErrorsAndInvalidAcceptanceNeverClearCookie) {
+    Fixture f;
+    for (const auto& path : { ownDeletion, managedDeletion }) {
+        struct Failure {
+            ErrorCode code;
+            const char* statusLine;
+            const char* wireCode;
+        };
+        for (auto failure : { Failure{ ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" },
+                              Failure{ ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
+                              Failure{ ErrorCode::PreconditionFailed, "412 Precondition Failed", "PRECONDITION_FAILED" },
+                              Failure{ ErrorCode::RateLimited, "429 Too Many Requests", "RATE_LIMITED" },
+                              Failure{ ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error", "COMMIT_OUTCOME_UNKNOWN" } }) {
+            auto wire = f.success<DeleteJob>(request("POST", path, cookie + same + userCondition, deletionBody), failure.code);
+            status(wire, failure.statusLine);
+            BOOST_CHECK_EQUAL(body(wire)["error"]["code"], failure.wireCode);
+            cleared(wire, false);
+        }
+        auto invalid = acceptedDeletion();
+        invalid.progress = CompletedDeletion{};
+        auto wire = f.success<DeleteJob>(request("POST", path, cookie + same + userCondition, deletionBody), invalid);
+        status(wire, "500 Internal Server Error");
+        cleared(wire, false);
+    }
+    const auto index = f.dispatcher.jobs.size();
+    Client c(f.server.listenAddress());
+    c.send(request("POST", managedDeletion, auth + "If-Match: \"quota-space-" + uid.toString() + "-9\"\r\n", deletionBody));
+    f.until([&] { return f.dispatcher.jobs.size() > index; });
+    auto job = f.job<DeleteJob>(index);
+    BOOST_CHECK(std::holds_alternative<QuotaCondition>(job->command->expected));
+    job->result.emplace(ErrorCode::Forbidden);
+    f.dispatcher.release(job);
+    f.until([&] {c.read();return c.eof; });
+    status(c.bytes, "403 Forbidden");
+    f.dispatcher.rejection = SubmitError::QueueFull;
+    status(f.exchange(request("POST", ownDeletion, auth + userCondition, deletionBody)), "503 Service Unavailable");
+    BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), index + 1);
+}
+BOOST_AUTO_TEST_CASE(deletionAdminQueryReturnsPublicSnapshot) {
+    Fixture f;
+    auto check = [&](DeletionProgress progress, const char* state, const char* phase, Json reason) {
+        auto value = acceptedDeletion();
+        value.progress = progress;
+        value.updatedAt += std::chrono::microseconds(1);
+        auto wire = f.success<QueryDeletionJob>(request("GET", managedDeletion, cookie + "If-None-Match: *\r\n"), value);
+        status(wire, "200 OK");
+        cleared(wire, false);
+        auto obj = body(wire);
+        BOOST_CHECK_EQUAL(obj.size(), 6);
+        BOOST_CHECK_EQUAL(obj["user_id"], uid.toString());
+        BOOST_CHECK_EQUAL(obj["state"], state);
+        BOOST_CHECK_EQUAL(obj["phase"], phase);
+        BOOST_CHECK(obj["reason"] == reason);
+        BOOST_CHECK_EQUAL(obj["updated_at"], "1970-01-01T00:00:00.000001Z");
+    };
+    check(ProcessingDeletion{ DeletionPhase::PrivateTree }, "PROCESSING", "PRIVATE_TREE", nullptr);
+    check(BlockedDeletion{ DeletionPhase::Transfers, DeletionBlockReason::StorageUnavailable }, "BLOCKED", "TRANSFERS", "STORAGE_UNAVAILABLE");
+    check(BlockedDeletion{ DeletionPhase::Finalize, DeletionBlockReason::IntegrityError }, "BLOCKED", "FINALIZE", "INTEGRITY_ERROR");
+    check(CompletedDeletion{}, "COMPLETED", "DONE", nullptr);
+    for (auto [code, http] : { std::pair{ ErrorCode::NotFound, "404 Not Found" }, { ErrorCode::Forbidden, "403 Forbidden" } })
+        status(f.success<QueryDeletionJob>(request("GET", managedDeletion, auth), code), http);
+}
+BOOST_AUTO_TEST_CASE(deletionTimeoutAndDisconnectRetireLateAdmissionExactlyOnce) {
+    for (bool disconnect : { false, true }) {
+        Fixture f({ 1, 1, 0.08 });
+        Client c(f.server.listenAddress());
+        c.send(request("POST", ownDeletion, cookie + same + userCondition, deletionBody));
+        f.until([&] { return !f.dispatcher.jobs.empty(); });
+        auto job = f.job<DeleteJob>();
+        BOOST_REQUIRE(f.dispatcher.startFinal(job));
+        job->result.emplace(acceptedDeletion());
+        if (disconnect) {
+            // 发送 RST；单纯半关闭仍允许服务器等待任务结果。
+            linger reset{ 1, 0 };
+            BOOST_REQUIRE_EQUAL(::setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+            ::close(c.fd);
+            c.fd = -1;
+        }
+        if (!disconnect) {
+            f.until([&] { c.read(); return !f.finished.empty() && c.eof; });
+            BOOST_CHECK(f.finished.back().reason == HttpCancelReason::ResponseTimeout);
+            cleared(c.bytes, false);
+            BOOST_CHECK(c.bytes.find("202 Accepted") == std::string::npos);
+        }
+        const auto wire = c.bytes;
+        f.dispatcher.release(job);
+        f.until([&] { return f.dispatcher.deliveries == 1 && !f.finished.empty(); });
+        BOOST_CHECK(!job->cancelled);
+        if (!disconnect) c.read();
+        BOOST_CHECK_EQUAL(wire, c.bytes);
+        BOOST_CHECK_EQUAL(f.finished.size(), 1);
+        BOOST_CHECK(!job->command);
+        BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1);
+        status(f.success<QueryDeletionJob>(request("GET", managedDeletion), acceptedDeletion()), "200 OK");
+    }
 }

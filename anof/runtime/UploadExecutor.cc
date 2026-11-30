@@ -1,4 +1,4 @@
-#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/identity/AccountDeletionCleanup.h>
 #include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/transfer/UploadService.h>
@@ -6,6 +6,7 @@
 #include <muduox/net/EventLoop.h>
 
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <map>
 #include <set>
@@ -81,18 +82,26 @@ void watchProgress(muduox::net::EventLoop& loop, std::weak_ptr<State> weak, std:
             watchProgress(loop, weak, cancel);
     });
 }
+// 已退出账户的文件恢复由持久注销任务负责，保留原分页位置以便继续遍历其他用户。
+Result<void> selectRegularRecovery(TransferReadSnapshot& read, std::vector<Upload>& rows) {
+    auto* view = dynamic_cast<AccountDeletionReadSnapshot*>(&read);
+    if (!view) return {};
+    std::vector<Upload> regular;
+    for (auto& row : rows) {
+        auto owner = view->deletions().lifecycle(row.userId);
+        if (!owner) return owner.error();
+        if (!owner.value()) return ErrorCode::IntegrityError;
+        if (*owner.value() == AccountLifecycle::Registered) regular.push_back(std::move(row));
+        else if (*owner.value() != AccountLifecycle::Deleting || (!row.cancelRequested && !row.cleanupPending))
+            return ErrorCode::IntegrityError;
+    }
+    rows = std::move(regular);
+    return {};
+}
 Result<UploadService> service(MetadataWorkerResources& r) {
     auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
     if (!store || !r.transferIds) return ErrorCode::InternalError;
     return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds);
-}
-Result<void> reopen(MetadataWorkerResources& r) {
-    if (!r.reopenTransfer) return ErrorCode::IntegrityError;
-    auto fresh = r.reopenTransfer();
-    if (!fresh) return fresh.error();
-    if (!fresh.value()) return ErrorCode::IntegrityError;
-    r.metadata = std::move(fresh).value();
-    return {};
 }
 }  // namespace
 struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
@@ -159,7 +168,7 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
                 if (!s) return s.error();
                 *result = work(s.value());
                 if (!*result && result->error().code == ErrorCode::CommitOutcomeUnknown) {
-                    auto fresh = reopen(r);
+                    auto fresh = r.reopenConnection();
                     if (!fresh) return fresh;
                 }
                 return {};
@@ -252,6 +261,17 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     void sweep();
     void sampleStorage(Result<StorageView>, std::function<void(Result<StorageView>)>);
     void periodic();
+    void runDeletionBatch();
+    std::optional<UserId> deletionAfter;
+    bool firstDeletionScan = true;
+    bool deletionRoundProgress = false;
+    std::chrono::steady_clock::time_point nextDeletionWarning{};
+    void warnDeletionFailure() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < nextDeletionWarning) return;
+        nextDeletionWarning = now + std::chrono::minutes(1);
+        std::fputs("account_deletion: background operation failed\n", stderr);
+    }
 };
 struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
     std::shared_ptr<Impl> owner;
@@ -276,7 +296,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
         auto current = std::make_shared<Result<Upload>>(ErrorCode::InternalError);
         owner->meta(
             [self, current](auto& r) -> Result<void> {
-                auto fresh = reopen(r);
+                auto fresh = r.reopenConnection();
                 if (!fresh) return fresh;
                 auto s = service(r);
                 if (!s) return s.error();
@@ -554,7 +574,7 @@ void UploadExecutor::Impl::resolve(UploadId id) {
     auto row = std::make_shared<Result<Upload>>(ErrorCode::InternalError);
     meta(
         [id, row](auto& r) -> Result<void> {
-            auto fresh = reopen(r);
+            auto fresh = r.reopenConnection();
             if (!fresh) return fresh;
             auto s = service(r);
             if (!s) return s.error();
@@ -906,9 +926,11 @@ void UploadExecutor::Impl::recoverOne(Upload u, std::function<void(Result<void>)
                 auto object = fs.open(ObjectFile{ *u.pendingBlobId }, false);
                 const bool t = std::holds_alternative<OwnedTransferFile>(temp),
                            o = std::holds_alternative<OwnedTransferFile>(object);
-                if ((!t && std::get<TransferFileError>(temp) != TransferFileError::NotFound) ||
-                    (!o && std::get<TransferFileError>(object) != TransferFileError::NotFound) || t == o)
-                    return ErrorCode::IntegrityError;
+                if (!t && std::get<TransferFileError>(temp) != TransferFileError::NotFound)
+                    return fileError(std::get<TransferFileError>(temp));
+                if (!o && std::get<TransferFileError>(object) != TransferFileError::NotFound)
+                    return fileError(std::get<TransferFileError>(object));
+                if (t == o) return ErrorCode::IntegrityError;
                 *moved = o;
                 return {};
             },
@@ -1094,7 +1116,8 @@ void UploadExecutor::Impl::recoverPage(UploadScan scan, std::optional<UploadPosi
             auto read = store->beginTransferRead();
             if (!read) return read.error();
             *page = read.value()->uploads().scan(scan, r.clock->now(), PageSize::from(64).value(), after);
-            return {};
+            if (!*page) return page->error();
+            return selectRegularRecovery(*read.value(), page->value().items);
         },
         [self, page, scan, cb](auto read) {
             if (!read || !*page) {
@@ -1144,6 +1167,7 @@ void UploadExecutor::Impl::recover(std::function<void(Result<void>)> cb) {
         if (self->recovered) {
             self->sweep();
             self->periodic();
+            self->runDeletionBatch();
         }
         self->finish();
     };
@@ -1207,6 +1231,99 @@ void UploadExecutor::Impl::sampleStorage(Result<StorageView> view, std::function
                 });
         });
 }
+// 每次只选一个用户、一个文件责任或一个元数据批次，跨轮按用户 ID 轮转。
+void UploadExecutor::Impl::runDeletionBatch() {
+    if (stopping) return;
+    ++backgrounds;
+    auto self = shared_from_this();
+    auto task = std::make_shared<std::optional<AccountDeletionTask>>();
+    auto upload = std::make_shared<std::optional<Upload>>();
+    auto after = deletionAfter;
+    auto retryIntegrity = firstDeletionScan;
+    auto next = [self](double delay) {
+        --self->backgrounds;
+        if (!self->stopping) {
+            auto weak = self->weak_from_this();
+            self->loop.runAfter(delay, [weak] { if (auto owner = weak.lock()) owner->runDeletionBatch(); });
+        }
+        self->finish();
+    };
+    meta([task, upload, after](auto& r) -> Result<void> {
+        auto* store = dynamic_cast<AccountDeletionStore*>(r.metadata.get());
+        if (!store) return ErrorCode::InternalError;
+        auto read = store->beginDeletionRead();
+        if (!read) return read.error();
+        auto page = read.value()->deletions().unfinished(PageSize{}, after);
+        if (!page) return page.error();
+        if (page.value().items.empty()) return {};
+        *task = page.value().items.front();
+        auto owned = read.value()->deletions().transferResponsibilities((*task)->status.userId, PageSize{}, {});
+        if (!owned) return owned.error();
+        if (!owned.value().items.empty()) *upload = std::move(owned.value().items.front());
+        return {};
+    }, [self, task, upload, retryIntegrity, next](auto selected) {
+        if (self->stopping) { next(0); return; }
+        if (!selected && !*task) { self->warnDeletionFailure(); next(5); return; }
+        if (!*task) {
+            self->deletionAfter.reset();
+            self->firstDeletionScan = false;
+            const bool worked = self->deletionRoundProgress;
+            self->deletionRoundProgress = false;
+            next(worked ? .05 : 1);
+            return;
+        }
+        const auto row = **task;
+        const auto user = row.status.userId;
+        self->deletionAfter = user;
+        self->disableReads(user, true);
+        const auto* blocked = std::get_if<BlockedDeletion>(&row.status.progress);
+        if (blocked && blocked->reason == DeletionBlockReason::IntegrityError && !retryIntegrity) { next(.05); return; }
+
+        auto advance = [self, row, next](Result<void> file) {
+            if (self->stopping) { next(0); return; }
+            self->meta([row, file](auto& r) -> Result<void> {
+                auto* store = dynamic_cast<AccountDeletionStore*>(r.metadata.get());
+                if (!store) return ErrorCode::InternalError;
+                r.needsFreshConnection = true;
+                auto result = advanceAccountDeletionBatch(*store, row, r.clock->now(), file);
+                r.needsFreshConnection = !result && result.error().code == ErrorCode::CommitOutcomeUnknown;
+                return result;
+            }, [self, next, file](auto result) {
+                if (!result && result.error().code != ErrorCode::UploadBusy &&
+                    result.error().code != ErrorCode::PreconditionFailed) self->warnDeletionFailure();
+                const bool progressed = file && (result || result.error().code == ErrorCode::UploadBusy);
+                if (progressed) self->deletionRoundProgress = true;
+                next(progressed ? .05 : 2);
+            });
+        };
+        if (!selected) { advance(selected.error()); return; }
+        if (!*upload) { advance({}); return; }
+        const auto phase = blocked ? blocked->phase : std::get<ProcessingDeletion>(row.status.progress).phase;
+        if (phase != DeletionPhase::Transfers) { advance(ErrorCode::IntegrityError); return; }
+        const auto id = (*upload)->id;
+        if (self->busy.count(id) || self->patches.count(id)) {
+            if (auto lease = self->busy.find(id); lease != self->busy.end()) lease->second = false;
+            auto patch = self->patches.find(id);
+            if (patch != self->patches.end()) patch->second->cancel();
+            next(.1);
+            return;
+        }
+        // 持有上传资格后重读，不能凭先前分页的 generation 删除路径。
+        self->busy.emplace(id, true);
+        ++self->backgrounds;
+        self->use<Upload>([id](auto& service) { return service.read(id); },
+            [self, id, advance](auto current) {
+                auto done = [self, id, advance](Result<void> result) {
+                    self->release(id);
+                    advance(result);
+                };
+                if (!current) { done(current.error()); return; }
+                if (isTerminal(current.value().state) && !current.value().cleanupPending) { done({}); return; }
+                if (!current.value().cleanupPending && !current.value().cancelRequested) { done(ErrorCode::IntegrityError); return; }
+                self->recoverOne(current.value(), done);
+            });
+    });
+}
 void UploadExecutor::Impl::periodic() {
     auto weak = weak_from_this();
     loop.runAfter(60, [weak] {
@@ -1239,6 +1356,8 @@ void UploadExecutor::Impl::sweep() {
                                                      scan == UploadScan::CleanupPending ? *cursor : std::nullopt);
                     if (!page) return page.error();
                     if (scan == UploadScan::CleanupPending) *cursor = page.value().next;
+                    auto filtered = selectRegularRecovery(*read.value(), page.value().items);
+                    if (!filtered) return filtered;
                     for (auto& u : page.value().items) rows->push_back(std::move(u));
                 }
             }

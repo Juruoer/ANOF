@@ -9,13 +9,19 @@
 [MetadataStore.h](MetadataStore.h) 分别开启只读 `MetadataReadSnapshot` 和可写 `MetadataTransaction`。同一 store 同时只能存在一个快照或事务；对象及其仓储在 metadata worker 使用，不跨线程。返回值自有，仓储引用只在其所属快照或事务存活期间有效。store 必须最后销毁。读快照只暴露 Reader；写事务提供 Repository 与两类审计，共享一个事务，仓储不能自行提交。写事务未提交析构回滚；提交结果未知不能视为回滚，也不能自动重试。
 
 - `AuthorizationReader` 根据摘要、凭据模式、期限、撤销状态、用户启用状态和 epoch 检查 Session。业务必须在同一快照检查可见性；写用例在修改与提交前复验。
-- `UserReader::list` 返回按规范 UserId 升序的有界资料页，包含管理员与禁用账户，严格晚于给定位置；不读取密码快照，不携带授权或跨页快照。授权由应用在所属快照或事务中完成。
+- `UserReader::list` 返回按规范 UserId 升序的有界资料页，仅列在册用户，包括管理员与禁用账户，严格晚于给定位置；不读取密码快照，不携带授权或跨页快照。授权由应用在所属快照或事务中完成。
 - `UserRepository` 的登录名冲突为 `LoginConflict`。条件写失败为 `PreconditionFailed`。替换密码要求用户启用且密码版本、epoch、用户 revision 均匹配，然后递增三者。禁用管理员被拒绝；禁用实际发生时递增 epoch/revision，再启用只增 revision。撤销 Session 和审计由应用在同事务完成；人数检查与插入也必须在同一写事务。
 - `SessionRepository` 的活跃计数不含到期、撤销或 epoch 失效项。应用在插入事务检查每用户最多 32 个活跃会话，超限为 `SessionLimitReached`。清理按 expires_at/digest 排序、每批最多 200 项。撤销返回实际变更标志，避免重复审计。
 - `InviteRepository` 的消费必须原子递增次数；未知、到期、撤销、耗尽统一为 `InviteUnavailable` ，注册其余步骤失败时一并回滚。列表不包含摘要或明文；撤销不存在项为 `NotFound`，已撤销项返回 false。
 - `SpaceReader::findPrivate` 按用户查私有空间，无匹配返回空值，不执行授权；应用确认用户存在后将必需空间缺失视为 `IntegrityError`。`listAccessible` 返回本人私有空间和公共空间，按 SpaceId 排序；必需空间缺失为 `IntegrityError`。 `NodeReader` 查询前需检查父路径及可见性，children 按 UTF-8 名称字节及 NodeId 排序。`Page` 至多返回请求条数，next 表示仍有后续项，不代表跨页快照。
 - `QuotaRepository` 以 expected revision 修改额度；下调不得低于 used+reserved，否则 `QuotaExceeded`。实际额度或占用变更递增 revision，溢出整体失败。根插入、空间、初始额度由同一事务完成；根初始 revision 为 1。
 - `SettingsRepository::insertBootstrap` 仅用于首次引导。目录审计和身份审计分开访问，身份事件使用封闭 variant，不接受任意 action/JSON，不包含密码、token 或摘要。
+
+## 注销任务
+
+[AccountDeletionStore](AccountDeletionStore.h) 在同一事务中提供会话、账户、上传与注销任务仓储。受理时冻结活动上传、撤销会话、创建唯一任务并写入审计。普通资料查询从此查不到目标；管理员按旧用户 ID 读取任务快照。同一登录名只在最终清理事务提交后释放。
+
+后台按任务版本分批提交。每次文件操作前先结束数据库事务，操作后再确认文件责任和预留。提交结果未知时，调用方须重开连接，用任务和剩余资源核实进度。[AccountDeletionDispatcher](AccountDeletionDispatcher.h) 对外提供受理和查询，HTTP 超时后已提交的任务仍会继续。
 
 ## 密码计算与任务提交
 
@@ -33,7 +39,7 @@
 
 `create` 只接纳新 .anof，持久化 pending；配置、格式发布和 pending 清理各自报告结果。发布不覆盖已有标记；匹配的已发布标记允许验证 no-op。`createCurrent` 只接受不存在的数据库；`verifyComplete` 只核实当前版本已提交的引导与身份，不补数据或重设密码。维护连接在返回前关闭。
 
-[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 6、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
+[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 7、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
 
 ## 端口检查与账户条件
 
@@ -53,7 +59,7 @@
 
 [TransferDispatcher.h](TransferDispatcher.h) 定义创建、查询、完成、取消、PATCH、下载和预算命令，DTO 位于 [TransferCommands.h](../transfer/TransferCommands.h)。PATCH 偏移冲突有独立类型，只在授权后返回当前 offset。feed/pull 接纳后转移唯一缓冲并恰一次延后回调，拒绝时缓冲仍归调用者；finish 成功代表数据同步及元数据确认完成。流取消/析构不等于磁盘或事务结束，协调器必须保留资格直至工作退休。下载流返回前须取得 Blob 读取资格并完成文件检查。`UploadDispatcher` 单独提供上传与 storage 能力，`TransferDispatcher` 继承它并增加下载操作；不要求上传实现提供下载占位方法。[UploadExecutor](../../runtime/UploadExecutor.h) 已实现完整传输端口和监听前恢复。OpenDownloadCommand.metadataOnly 用于 HEAD，完成文件检查及关闭后返回空 stream；GET 返回可 pull 的流。下载块须通过 consumed 报告 writer 实际接纳字节，再读取下一块；setCancellationCallback 用于传播禁用/无进展/停止取消。本地文件适配提供基础操作及 syncPublication。
 
-[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 6，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
+[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 7，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
 
 `anof_contract_headers_check` 独立编译上述公开头文件。共享真实后端用例见 [TestTransferBackend.h](../../../tests/persistence_contract/TestTransferBackend.h) 与 [TransferContract_unittest.cc](../../../tests/persistence_contract/TransferContract_unittest.cc)：创建回滚、同事务提交、旧 generation 拒绝及清理计量原子性。`anof_transfer_contract_cases` 只编译案例；真实 SQLite 工厂把这些案例接到实际数据库；完整初始化和恢复由独立集成测试验证。
 

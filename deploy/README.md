@@ -194,6 +194,16 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 
 输入新密码后，原有登录会话会被撤销，文件内容不变。
 
+## 永久注销账户
+
+普通成员可以提交 `POST /api/v1/users/me/deletion`。管理员代办时使用 `POST /api/v1/admin/users/{user_id}/deletion`，也可以为已禁用的成员办理。两者都需要操作者自己的当前密码，以及目标资料最新的 ETag（通过 `If-Match` 传递）。管理员账户不能注销。
+
+收到 202 后，该成员的会话已经失效。服务会继续清理未完成的上传、私人空间和私人回收站；已有公共文件和公共回收站条目保留原创建者 ID。管理员可用 `GET /api/v1/admin/users/{user_id}/deletion` 查询进度。如果提交时连接中断，也可通过这个地址核实结果。清理完成后，同一登录名可以注册成新账户。
+
+如果查询返回 `BLOCKED`，先看 `reason`。`STORAGE_UNAVAILABLE` 表示遇到了存储故障，服务会延后重试；`INTEGRITY_ERROR` 表示清理时发现数据矛盾，服务会保留现场。管理员可停机执行 `anof fsck` 检查，排障后重新启动，服务会复核原阶段。
+
+注销不改写已有备份。恢复注销前的备份会还原当时的账户；恢复清理中的备份后，启动服务会继续该任务。[HTTP 接口说明](../api/openapi.yaml)
+
 ## 日志和常见问题
 
 ANOF 的日志由 journald 收集，用 `journalctl -u anof` 查看。日志包含事件和请求 ID，不记录密码、令牌或请求正文。

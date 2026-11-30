@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/AccountDeletionDispatcher.h>
 #include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <muduox/net/EventLoop.h>
@@ -8,8 +9,10 @@
 
 namespace anof::http::testing {
 // 所有操作在同一测试 loop；门控阶段模拟密码工作，但不启动线程或访问数据库。
-class IdentityDispatcherFixture final : public BrowseDispatcher, public IdentityDispatcher {
+class IdentityDispatcherFixture final : public BrowseDispatcher, public IdentityDispatcher, public AccountDeletionDispatcher {
 public:
+    TaskSubmission submit(RequestContext ctx, RequestAccountDeletion cmd, Completion<AccountDeletionStatus> cb) override { return accept<RequestAccountDeletion, AccountDeletionStatus>(ctx, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext ctx, GetAccountDeletion cmd, Completion<AccountDeletionStatus> cb) override { return accept<GetAccountDeletion, AccountDeletionStatus>(ctx, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext ctx, BrowseChildrenCommand cmd, Completion<BrowseNodePage> cb) override { return accept<BrowseChildrenCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext ctx, BrowseSearchCommand cmd, Completion<BrowseNodePage> cb) override { return accept<BrowseSearchCommand, BrowseNodePage>(ctx, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext ctx, BrowseTrashCommand cmd, Completion<BrowseTrashPage> cb) override { return accept<BrowseTrashCommand, BrowseTrashPage>(ctx, std::move(cmd), std::move(cb)); }

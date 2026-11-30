@@ -6,7 +6,7 @@
 
 ## 实例布局
 
-以下路径相对调用者提供的实例根目录，当前实例格式和数据库 schema 均为 **6**：
+以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **7**：
 
 ```text
 <instance>/
@@ -21,6 +21,8 @@
     objects/<BlobId 前两位>/<BlobId>
     quarantine/<QuarantineId>
 ```
+
+初始化共享格式常量须与 SQLite 定义一致；不匹配时初始化和普通打开拒绝继续。
 
 备份容器格式仍为 **1**，与实例格式和数据库 schema 分别校验。
 
@@ -73,13 +75,13 @@ schema 创建和业务引导是两个事务。引导失败保留文件和 pendin
 `initialization.pending` 最多 4096 字节，精确包含五个字段。下例仅说明格式，不应手工写入运行中的实例：
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":6,"target_format":6}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":7,"target_format":7}
 ```
 
 `instance.json` 同样最多 4096 字节，只有两个字段：
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":6}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":7}
 ```
 
 解析要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复/未知字段、嵌套字段值、错误类型、越界数字和尾随 JSON；允许前后 JSON 空白。初始化解析区分 `UnsupportedFormat` 与格式损坏；普通启动把不支持或不一致的格式归为 `IntegrityError`。标记只标识实例与格式，不证明数据库已经引导或内容文件完整。
@@ -90,7 +92,9 @@ rename/unlink 已发生但同步无法确认时，返回带阶段的 `Publicatio
 
 ## 普通启动验证到哪里
 
-[SqliteInstanceMaintenance](persistence/sqlite/SqliteInstanceMaintenance.cc) 首先拒绝任何类型的 pending，再核对格式、内容目录、主数据库及伴随文件。它检查 schema 定义、完整性与外键、实例 ID、唯一启用管理员和公共空间、每用户私有空间/根、额度、密码编码读取预算及账本结构。运行后的实例允许合法用户、节点和 revision 变化；历史初始化审计可以按保留策略清理，不要求数据库一直保持初始行数。
+[SqliteInstanceMaintenance](persistence/sqlite/SqliteInstanceMaintenance.cc) 首先拒绝任何类型的 pending，再核对格式、内容目录、主数据库及伴随文件。它检查 schema 定义、完整性与外键、实例 ID、唯一启用管理员和公共空间、活动空间的根与额度、在册用户的密码编码读取预算及账本结构。在册和注销中的账户必须保有私有空间。注销完成后，启动校验要求活动私有空间已移除，并核对保留的历史身份与任务。运行后的实例允许合法用户、节点和 revision 变化；历史初始化审计可以按保留策略清理，不要求数据库一直保持初始行数。
+
+若 `schema_info.version` 高于当前版本，启动校验返回 `IntegrityError` 并保留库中的版本值。此边界由[实例维护测试](persistence/sqlite/tests/SqliteInstanceMaintenance_unittest.cc)覆盖。
 
 安全数据库打开要求主文件有完整 SQLite 头、WAL 读写标记，拒绝空文件、非 WAL 库及存在的 rollback journal。打开前后核对主文件、WAL/SHM 属性；主文件 fd 保留到 SQLite 连接关闭以后，避免提前 close 干扰进程级 POSIX 锁。连接使用既有绝对文件名，以保持 WAL/SHM 命名关系。返回前结束语句、事务并关闭维护连接，业务 worker 后续自行打开 Store。
 

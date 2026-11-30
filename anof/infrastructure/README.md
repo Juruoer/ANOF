@@ -9,6 +9,7 @@ infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。
 | 要接入或修改的行为 | 阅读入口 |
 |---|---|
 | 连接、快照、目录和账户仓储 | [SQLite](persistence/sqlite/README.md)；详细规则见[事务与仓储](persistence/sqlite/CONTRACTS.md) |
+| 账户注销受理、分批清理和任务恢复 | [账户注销持久化](persistence/sqlite/ACCOUNT-DELETION.md) |
 | 实例创建、锁、路径权限和启动检查 | [实例启动契约](InstanceStartupContract.md)；系统工厂见 [system](system/README.md) |
 | TOML 读取、初始化及恢复配置 | [config](config/README.md) |
 | 密码、凭据摘要、请求 ID 和随机实体 ID | [crypto](crypto/README.md) |

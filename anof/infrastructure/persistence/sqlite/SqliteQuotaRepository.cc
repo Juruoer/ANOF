@@ -69,6 +69,13 @@ Result<void> SqliteQuotaRepository::update(const QuotaScope& scope, const QuotaS
 }
 
 Result<QuotaSnapshot> SqliteQuotaRepository::setLimit(const QuotaScope& scope, Revision expected, QuotaDelta limit) {
+    if (const auto* owner = std::get_if<PublicContributionQuota>(&scope)) {
+        auto q = detail::query(context_, "SELECT 1 FROM users WHERE id=?1 AND lifecycle=0", {owner->userId.toString()});
+        if (!q) return q.error();
+        auto row = q.value()->step();
+        if (!row) return context_.fail(row.error());
+        if (!row.value()) return context_.fail(ErrorCode::NotFound);
+    }
     auto current = get(scope);
     if (!current) return current.error();
     auto quota = current.value();

@@ -48,6 +48,8 @@ struct Job {
     virtual ErrorCode exceptionCode() const noexcept {
         return phase == Phase::Read ? ErrorCode::InternalError : ErrorCode::CommitOutcomeUnknown;
     }
+    virtual bool acceptingDeletion() const noexcept { return false; }
+    virtual bool uncertainDeletion() const noexcept { return false; }
     virtual void metadata(IdentityService&, AccountService&) = 0;
     virtual bool admitPassword(AuthenticationLimiter&) { return true; }
     virtual bool cleanupBeforeFinal() const noexcept { return passwordRequest; }
@@ -148,6 +150,35 @@ struct ChangePasswordJob final : TypedJob<void> {
             else hash.emplace(std::move(generated).value());
         }
         newPassword.reset();
+    }
+};
+struct DeletionJob final : TypedJob<AccountDeletionStatus> {
+    RequestContext context;
+    RequestAccountDeletion command;
+    std::optional<PasswordChangePreparation> prepared;
+    bool verified = false;
+    DeletionJob(std::shared_ptr<Control> task, RequestContext ctx, RequestAccountDeletion cmd, Completion<AccountDeletionStatus> cb)
+        : TypedJob(std::move(task), Phase::Read, true, std::move(cb)), context(std::move(ctx)), command(std::move(cmd)) {}
+    bool cleanupBeforeFinal() const noexcept override { return false; }
+    bool acceptingDeletion() const noexcept override { return phase == Phase::Final; }
+    bool uncertainDeletion() const noexcept override { return !result && result.error().code == ErrorCode::CommitOutcomeUnknown; }
+    bool admitPassword(AuthenticationLimiter& limiter) override {
+        return limiter.allow(command.source, prepared->login, std::chrono::steady_clock::now());
+    }
+    void metadata(IdentityService&, AccountService& accounts) override {
+        if (phase == Phase::Final) {
+            result = accounts.completeDeletion(context, command, *prepared, verified);
+            return;
+        }
+        auto snapshot = accounts.prepareDeletion(context, command);
+        if (!snapshot) fail(snapshot.error().code);
+        else prepared.emplace(std::move(snapshot).value());
+    }
+    void password(PasswordWorkerResources& resources) override {
+        auto secret = std::move(command.currentPassword);
+        auto check = resources.hasher->verify(secret, prepared->password.encodedHash);
+        if (!check) fail(check.error().code);
+        else verified = check.value();
     }
 };
 IdentityExecutorOptions checked(IdentityExecutorOptions value) {
@@ -253,7 +284,9 @@ struct IdentityExecutor::Impl {
                     }
                 }
                 AccountService accounts(*resources.metadata, *resources.clock);
+                if (job->acceptingDeletion()) resources.needsFreshConnection = true;
                 job->metadata(service, accounts);
+                if (job->acceptingDeletion()) resources.needsFreshConnection = job->uncertainDeletion();
                 return {};
             }, [this, job](TaskCompletion<void> completion) {
                 if (auto result = std::get_if<Result<void>>(&completion.outcome)) {
@@ -330,7 +363,7 @@ struct IdentityExecutor::Impl {
         loop.assertInLoopThread();
         if (state != MetadataExecutorState::Ready) return SubmitError::Stopping;
         if (!callback || nextId == std::numeric_limits<std::uint64_t>::max()) return SubmitError::InternalError;
-        constexpr bool password = std::is_same_v<J, LoginJob> || std::is_same_v<J, RegisterJob> || std::is_same_v<J, ChangePasswordJob>;
+        constexpr bool password = std::is_same_v<J, LoginJob> || std::is_same_v<J, RegisterJob> || std::is_same_v<J, ChangePasswordJob> || std::is_same_v<J, DeletionJob>;
         if (outstanding == jobs.size() || (password && passwordCount == options.maxPasswordRequests)) return SubmitError::QueueFull;
         try {
             if constexpr (std::is_same_v<J, LoginJob> || std::is_same_v<J, RegisterJob>) if (!limiter.allow(command.source, command.login, std::chrono::steady_clock::now())) return SubmitError::RateLimited;
@@ -373,6 +406,19 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, Command command,
 }
 ANOF_ACCOUNT_SUBMIT(UpdateDisplayNameCommand, UserProfile)
 ANOF_ACCOUNT_SUBMIT(GetUserCommand, AdminUserView)
+ANOF_ACCOUNT_SUBMIT(GetAccountDeletion, AccountDeletionStatus)
+TaskSubmission IdentityExecutor::submit(RequestContext context, RequestAccountDeletion command, Completion<AccountDeletionStatus> callback) {
+    if (!callback) return SubmitError::InternalError;
+    const auto* condition = std::get_if<UserCondition>(&command.expected);
+    auto target = condition ? std::optional<UserId>{condition->id} : std::nullopt;
+    return impl_->submit<DeletionJob>(std::move(context), std::move(command),
+        Completion<AccountDeletionStatus>{[this, target, cb = std::move(callback)](auto completion) {
+            auto result = std::get_if<Result<AccountDeletionStatus>>(&completion.outcome);
+            if (target && result && impl_->userDisabled && (*result || result->error().code == ErrorCode::CommitOutcomeUnknown))
+                impl_->userDisabled(*target, bool(*result));
+            cb(std::move(completion));
+        }});
+}
 void IdentityExecutor::setUserDisabledObserver(std::function<void(UserId, bool)> observer) {
     impl_->loop.assertInLoopThread();impl_->userDisabled=std::move(observer);
 }

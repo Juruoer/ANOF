@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: ANOF HTTP API
-  version: 0.1.2
+  version: 0.2.1
   description: 个人与家庭云盘 HTTP 接口。浏览器通过同源 HTTPS 入口访问服务。
 servers:
 - url: /
@@ -1935,6 +1935,131 @@ paths:
         unsafe-requires-origin-and-request-header: true
         safe-origin-if-present-must-match: true
         forwarded-source: trusted-single-loopback-proxy-only
+  /api/v1/users/me/deletion:
+    post:
+      operationId: requestOwnAccountDeletion
+      tags: [Accounts]
+      summary: 永久注销本人账户
+      x-anof-implementation-status: implemented
+      description: 禁止查询参数。Bearer 或 Cookie；Cookie 写请求须通过同源和 CSRF 检查。严格 JSON，仅接受操作者 current_password。缺少条件 428，格式错误 400，合法条件与目标不符 412。最终事务复核身份、权限、条件、密码快照。错误密码或目标为管理员返回 403 FORBIDDEN。提交结果未知返回 500 COMMIT_OUTCOME_UNKNOWN，不自动重放。本人成功受理后清除当前 Cookie；失败不发清除头。受理后的重复请求使用旧会话返回 401。
+      x-anof-max-body-bytes: 65536
+      x-anof-max-json-depth: 32
+      x-anof-body-timeout-seconds: 15
+      x-anof-response-timeout-seconds: 30
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccountDeletionRequest' }
+      parameters:
+      - { $ref: '#/components/parameters/M5Origin' }
+      - { $ref: '#/components/parameters/M5BrowserRequest' }
+      - name: If-Match
+        in: header
+        required: true
+        schema: { $ref: '#/components/schemas/M2UserCondition' }
+      responses:
+        '202':
+          description: 注销已持久受理，返回受理时的任务快照。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Set-Cookie: { $ref: '#/components/headers/M5SetCookie' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountDeletionAccepted' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/AccountDeletionForbidden' }
+        '405': { $ref: '#/components/responses/M2MethodNotAllowed' }
+        '408': { $ref: '#/components/responses/M2RequestTimeout' }
+        '412': { $ref: '#/components/responses/M2AccountPreconditionFailed' }
+        '413': { $ref: '#/components/responses/M2M2TooLarge' }
+        '415': { $ref: '#/components/responses/M2M2UnsupportedMedia' }
+        '428': { $ref: '#/components/responses/M2AccountPreconditionRequired' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
+        '507': { $ref: '#/components/responses/M2M2StorageFull' }
+        default: { $ref: '#/components/responses/M2ProtocolError' }
+  /api/v1/admin/users/{user_id}/deletion:
+    parameters:
+    - name: user_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/M2InputId' }
+    post:
+      operationId: requestUserAccountDeletion
+      tags: [Accounts]
+      summary: 管理员永久注销普通账户
+      x-anof-implementation-status: implemented
+      description: 禁止查询参数。Bearer 或 Cookie；Cookie 写请求须通过同源和 CSRF 检查。严格 JSON，仅接受操作者 current_password。缺少条件 428，格式错误 400，合法条件与目标不符 412。最终事务复核身份、权限、条件、密码快照。错误密码或目标为管理员返回 403 FORBIDDEN。提交结果未知返回 500 COMMIT_OUTCOME_UNKNOWN，不自动重放。使用管理员当前密码及目标用户 ETag。权限检查先于目标查询；普通目标可已禁用。未知目标 404；已有任务返回 412，包括清理完成后按原条件重放。通过本路径 GET 核实结果。代办不清除管理员 Cookie。
+      x-anof-max-body-bytes: 65536
+      x-anof-max-json-depth: 32
+      x-anof-body-timeout-seconds: 15
+      x-anof-response-timeout-seconds: 30
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccountDeletionRequest' }
+      parameters:
+      - { $ref: '#/components/parameters/M5Origin' }
+      - { $ref: '#/components/parameters/M5BrowserRequest' }
+      - name: If-Match
+        in: header
+        required: true
+        schema: { $ref: '#/components/schemas/M2UserCondition' }
+      responses:
+        '202':
+          description: 注销已持久受理，返回受理时的任务快照。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountDeletionAccepted' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/AccountDeletionForbidden' }
+        '404': { $ref: '#/components/responses/M2M2NotFound' }
+        '405': { $ref: '#/components/responses/M2MethodNotAllowed' }
+        '408': { $ref: '#/components/responses/M2RequestTimeout' }
+        '412': { $ref: '#/components/responses/M2AccountPreconditionFailed' }
+        '413': { $ref: '#/components/responses/M2M2TooLarge' }
+        '415': { $ref: '#/components/responses/M2M2UnsupportedMedia' }
+        '428': { $ref: '#/components/responses/M2AccountPreconditionRequired' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
+        '507': { $ref: '#/components/responses/M2M2StorageFull' }
+        default: { $ref: '#/components/responses/M2ProtocolError' }
+    get:
+      operationId: getUserAccountDeletion
+      tags: [Accounts]
+      summary: 查询账户注销进度
+      x-anof-implementation-status: implemented
+      description: 仅管理员。禁止查询参数及正文；Cookie 的 Origin 若提供须匹配。同一旧用户 ID 在清理完成后仍可查询。未知 ID 和从未受理均返回 404。响应使用 no-store，不返回 304。
+      parameters:
+      - { $ref: '#/components/parameters/M5Origin' }
+      responses:
+        '200':
+          description: 管理员读取该用户 ID 的持久任务状态。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountDeletionStatus' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/AccountDeletionForbidden' }
+        '404': { $ref: '#/components/responses/M2M2NotFound' }
+        '405': { $ref: '#/components/responses/M2MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/M2M2TooLarge' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
+        default: { $ref: '#/components/responses/M2ProtocolError' }
   /api/v1/users/me/password:
     post:
       operationId: changeCurrentPassword
@@ -6385,6 +6510,39 @@ components:
       schema:
         type: string
   schemas:
+    AccountDeletionRequest:
+      type: object
+      additionalProperties: false
+      required: [current_password]
+      properties:
+        current_password: { $ref: '#/components/schemas/M2Password' }
+    AccountDeletionAccepted:
+      description: 受理事务的初始快照，updated_at 等于 accepted_at。
+      allOf:
+      - { $ref: '#/components/schemas/AccountDeletionStatus' }
+      - properties:
+          state: { const: PROCESSING }
+          phase: { const: TRANSFERS }
+    AccountDeletionStatus:
+      type: object
+      additionalProperties: false
+      required: [user_id, state, phase, reason, accepted_at, updated_at]
+      properties:
+        user_id: { $ref: '#/components/schemas/M2OutputId' }
+        state: { enum: [PROCESSING, BLOCKED, COMPLETED] }
+        phase: { enum: [TRANSFERS, PRIVATE_TREE, FINALIZE, DONE] }
+        reason:
+          enum: [null, STORAGE_UNAVAILABLE, INTEGRITY_ERROR]
+          description: BLOCKED 时说明受阻原因；其余状态固定为 null。
+        accepted_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+        updated_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+      allOf:
+      - if: { properties: { state: { const: BLOCKED } } }
+        then: { properties: { reason: { enum: [STORAGE_UNAVAILABLE, INTEGRITY_ERROR] } } }
+        else: { properties: { reason: { type: 'null' } } }
+      - if: { properties: { state: { const: COMPLETED } } }
+        then: { properties: { phase: { const: DONE } } }
+        else: { properties: { phase: { enum: [TRANSFERS, PRIVATE_TREE, FINALIZE] } } }
     M2UserCondition:
       type: string
       pattern: ^"user-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[1-9][0-9]{0,18}"$
@@ -8284,6 +8442,17 @@ components:
         hidden_at:
           $ref: '#/components/schemas/M4Timestamp'
   responses:
+    AccountDeletionForbidden:
+      description: 操作者权限、当前密码或受保护的管理员目标拒绝操作；来源和 Cookie 安全检查可先行拒绝。
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+        Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+      content:
+        application/json:
+          schema:
+            oneOf:
+            - { $ref: '#/components/schemas/M2M2ForbiddenBody' }
+            - { $ref: '#/components/schemas/M5SecurityError' }
     M2AccountPreconditionFailed:
       description: 412 PRECONDITION_FAILED。
       headers:

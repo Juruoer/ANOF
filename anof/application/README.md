@@ -4,7 +4,7 @@
 
 | 目录 | 用例 |
 | --- | --- |
-| [identity](identity/README.md) | 登录、注册、账户与额度管理 |
+| [identity](identity/README.md) | 登录、注册、账户注销与清理、账户与额度管理 |
 | [browse](browse/README.md) | 排序列表、上传历史隐藏与原路径恢复 |
 | [drive](drive/README.md) | 创建目录、移动、复制、回收站和内容清理 |
 | [transfer](transfer/README.md) | 上传、下载准备与存储核对 |

@@ -1,6 +1,7 @@
 #pragma once
 
-#include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
@@ -24,7 +25,7 @@
 namespace anof::infrastructure::sqlite {
 
 // 内部事务实现；生产代码由 MetadataStore 创建，构造本身不启动 SQL 事务。
-class SqliteMetadataTransaction final : public BrowseTransaction {
+class SqliteMetadataTransaction final : public AccountDeletionTransaction {
 public:
     SqliteMetadataTransaction(SqliteConnection& connection, bool& storeActive, PasswordHashLimits limits);
     ~SqliteMetadataTransaction() override;
@@ -50,10 +51,12 @@ public:
     UploadHistoryRepository& uploadHistory() override { return uploadHistory_; }
     TrashPathRepository& trashPaths() override { return trashPaths_; }
     BrowseAuditRepository& browseAudit() override { return browseAudit_; }
+    AccountDeletionRepository& deletions() override { return deletions_; }
     Result<void> commit() override { return context_.commit(); }
 
 private:
     SqliteTransactionContext context_;
+    SqliteAccountDeletionRepository deletions_;
     SqliteTreeRepository tree_;
     SqliteTrashRepository trash_;
     SqliteNodeAccountingRepository nodeAccounting_;

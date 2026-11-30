@@ -128,6 +128,8 @@ InitResult<void> verifyInitializationFiles(const InstanceLease& lease, const Ini
 }
 InitResult<std::unique_ptr<InstanceDatabase>> openInstanceDatabase(const InstanceLease& lease, SqliteOptions options, bool create) {
     const auto stage = create ? InitStage::CreateDatabase : InitStage::Verify;
+    if (InitializationIdentity::schemaVersion != kSqliteSchemaVersion || InitializationIdentity::formatVersion != kSqliteSchemaVersion)
+        return InitFailure{ InitError::UnsupportedFormat, stage };
     auto safe = files::validateInstanceLease(lease);
     if (!safe) return maintenanceFailure(safe.error().code, stage);
     const int directory = files::instanceDirectory(lease).value();

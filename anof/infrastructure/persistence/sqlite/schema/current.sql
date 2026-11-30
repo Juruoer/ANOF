@@ -1,4 +1,4 @@
--- 当前 schema 6；用于新实例建库，无开发版本升级链。
+-- 当前 schema 7；用于新实例建库，无开发版本升级链。
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -23,13 +23,17 @@ CREATE TABLE users
     role INTEGER NOT NULL CHECK (typeof(role) = 'integer' AND role IN (0, 1)),
     enabled INTEGER NOT NULL CHECK (typeof(enabled) = 'integer' AND enabled IN (0, 1)),
     auth_epoch INTEGER NOT NULL CHECK (typeof(auth_epoch) = 'integer' AND auth_epoch >= 0),
-    login TEXT COLLATE BINARY NOT NULL UNIQUE CHECK (typeof(login)='text' AND anof_login(login)),
-    display_name TEXT NOT NULL CHECK (typeof(display_name)='text' AND anof_display_name(display_name)),
-    password_hash TEXT NOT NULL CHECK (typeof(password_hash)='text' AND anof_password_hash(password_hash)),
+    login TEXT COLLATE BINARY UNIQUE CHECK (login IS NULL OR (typeof(login)='text' AND anof_login(login))),
+    display_name TEXT CHECK (display_name IS NULL OR (typeof(display_name)='text' AND anof_display_name(display_name))),
+    password_hash TEXT CHECK (password_hash IS NULL OR (typeof(password_hash)='text' AND anof_password_hash(password_hash))),
     password_version INTEGER NOT NULL CHECK (typeof(password_version)='integer' AND password_version>=1),
     revision INTEGER NOT NULL CHECK (typeof(revision)='integer' AND revision>=1),
     created_at INTEGER NOT NULL CHECK (typeof(created_at)='integer'),
     updated_at INTEGER NOT NULL CHECK (typeof(updated_at)='integer'),
+    lifecycle INTEGER NOT NULL DEFAULT 0 CHECK (typeof(lifecycle)='integer' AND lifecycle IN (0,1,2)),
+    CHECK ((lifecycle IN (0,1) AND login IS NOT NULL AND display_name IS NOT NULL AND password_hash IS NOT NULL)
+        OR (lifecycle=2 AND login IS NULL AND display_name IS NULL AND password_hash IS NULL)),
+    CHECK (lifecycle=0 OR (role=0 AND enabled=0)),
     CHECK (role<>1 OR enabled=1)
 );
 
@@ -38,7 +42,7 @@ CREATE UNIQUE INDEX users_one_administrator ON users (role) WHERE role = 1;
 CREATE TRIGGER users_identity_update
     BEFORE UPDATE OF id, login, role
     ON users
-    WHEN NEW.id <> OLD.id OR NEW.login <> OLD.login OR NEW.role <> OLD.role
+    WHEN NEW.id <> OLD.id OR NEW.role <> OLD.role OR (NEW.login IS NOT OLD.login AND NOT (OLD.lifecycle=1 AND NEW.lifecycle=2 AND NEW.login IS NULL))
 BEGIN
     SELECT RAISE(ABORT, 'user identity is immutable');
 END;
@@ -74,6 +78,9 @@ CREATE TABLE sessions
 CREATE INDEX sessions_user ON sessions (user_id);
 CREATE INDEX sessions_expiry ON sessions (expires_at, token_hash);
 
+CREATE TABLE space_identities (id TEXT PRIMARY KEY CHECK(anof_uuid(id)));
+CREATE TRIGGER space_identity_update BEFORE UPDATE ON space_identities BEGIN SELECT RAISE(ABORT,'space identity is permanent'); END;
+CREATE TRIGGER space_identity_delete BEFORE DELETE ON space_identities BEGIN SELECT RAISE(ABORT,'space identity is permanent'); END;
 CREATE TABLE spaces
 (
     id TEXT COLLATE BINARY NOT NULL PRIMARY KEY CHECK (
@@ -111,6 +118,10 @@ CREATE TABLE spaces
     CHECK ((kind = 0 AND owner_id IS NOT NULL) OR (kind = 1 AND owner_id IS NULL)),
     FOREIGN KEY (id, root_node_id) REFERENCES nodes(space_id, id) DEFERRABLE INITIALLY DEFERRED
 );
+
+CREATE TRIGGER spaces_identity_insert AFTER INSERT ON spaces BEGIN INSERT INTO space_identities(id) VALUES(NEW.id); END;
+CREATE TRIGGER spaces_no_reuse BEFORE INSERT ON spaces WHEN EXISTS(SELECT 1 FROM space_identities WHERE id=NEW.id)
+BEGIN SELECT RAISE(ABORT,'space identity is permanent'); END;
 
 CREATE UNIQUE INDEX spaces_private_owner ON spaces (owner_id) WHERE kind = 0;
 CREATE UNIQUE INDEX spaces_one_public ON spaces (kind) WHERE kind = 1;
@@ -271,6 +282,11 @@ CREATE TRIGGER nodes_root_delete
                  FROM spaces
                  WHERE id = OLD.space_id
                    AND root_node_id = OLD.id)
+    AND NOT EXISTS(SELECT 1 FROM spaces s JOIN users u ON u.id=s.owner_id JOIN account_deletions d ON d.user_id=u.id
+        JOIN space_quotas q ON q.space_id=s.id WHERE s.id=OLD.space_id AND s.kind=0 AND u.lifecycle=1 AND d.state=0 AND d.phase=2
+        AND q.used_nodes=1 AND q.used_bytes=0 AND q.reserved_nodes=0 AND q.reserved_bytes=0
+        AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.space_id=s.id AND n.id<>OLD.id)
+        AND NOT EXISTS(SELECT 1 FROM uploads v WHERE v.user_id=u.id AND (v.state<5 OR v.cleanup_pending=1)))
 BEGIN
     SELECT RAISE(ABORT, 'root is immutable');
 END;
@@ -391,7 +407,7 @@ CREATE TABLE audit_events
             AND replace(actor_id, '-', '') NOT GLOB '*[^0-9a-f]*'
         AND actor_id <> '00000000-0000-0000-0000-000000000000'
 ) ,
-    space_id TEXT COLLATE BINARY NOT NULL REFERENCES spaces(id) CHECK (
+    space_id TEXT COLLATE BINARY NOT NULL REFERENCES space_identities(id) CHECK (
         typeof(space_id) = 'text'
         AND length(CAST(space_id AS BLOB)) = 36
         AND substr(space_id, 9, 1) = '-'
@@ -503,7 +519,7 @@ CREATE TABLE identity_audit_events
     subject_user_id TEXT COLLATE BINARY REFERENCES users (id),
     invite_id       TEXT COLLATE BINARY CHECK (invite_id IS NULL OR anof_uuid(invite_id)),
     instance_id     TEXT COLLATE BINARY REFERENCES instance_settings (instance_id),
-    space_id        TEXT COLLATE BINARY REFERENCES spaces (id),
+    space_id        TEXT COLLATE BINARY REFERENCES space_identities (id),
     user_id         TEXT COLLATE BINARY REFERENCES users (id),
     quota_scope     TEXT CHECK (quota_scope IS NULL OR quota_scope IN ('space', 'contribution')),
     request_id      TEXT COLLATE BINARY NOT NULL CHECK (anof_uuid(request_id)),
@@ -581,7 +597,7 @@ CREATE TABLE uploads
     id                 TEXT PRIMARY KEY CHECK (anof_uuid(id)),
     user_id            TEXT    NOT NULL REFERENCES users (id),
     client_upload_id   TEXT    NOT NULL CHECK (anof_uuid(client_upload_id)),
-    space_id           TEXT    NOT NULL REFERENCES spaces (id),
+    space_id           TEXT    NOT NULL REFERENCES space_identities (id),
     original_parent_id TEXT    NOT NULL CHECK (anof_uuid(original_parent_id)),
     original_name      TEXT    NOT NULL CHECK (anof_node_name(original_name)),
     length             INTEGER NOT NULL CHECK (typeof(length) = 'integer' AND length BETWEEN 0 AND 1099511627776),

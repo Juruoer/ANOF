@@ -6,6 +6,7 @@ add_library(anof_domain STATIC
         drive/DrivePolicy.cc
         drive/DirectoryPolicy.cc
         identity/IdentityValues.cc
+        identity/AccountDeletion.cc
         transfer/TransferValues.cc
         transfer/TransferPolicy.cc
         transfer/Storage.cc

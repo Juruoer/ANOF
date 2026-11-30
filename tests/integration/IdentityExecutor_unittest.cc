@@ -355,3 +355,67 @@ BOOST_AUTO_TEST_CASE(cookie_login_and_current_user_use_the_existing_bounded_work
     BOOST_REQUIRE(f.execute<void>(context, LogoutCommand{}));
     BOOST_CHECK(!f.execute<CurrentUserView>(context, GetMeCommand{}));
 }
+
+BOOST_AUTO_TEST_CASE(administrator_deletion_verifies_callers_password_and_keeps_admin_session) {
+    Fixture f;
+    f.start();
+    auto admin = f.execute<LoginResult>(request(), command());
+    BOOST_REQUIRE(admin);
+    auto codec = infrastructure::crypto::makeSodiumSessionTokenCodec();
+    BOOST_REQUIRE(codec);
+    auto digest = codec.value()->digestBearer(admin.value().accessToken.view());
+    BOOST_REQUIRE(digest);
+    RequestContext ctx{{digest.value(), CredentialMode::Bearer}, request()};
+    auto invite = f.execute<CreatedInvite>(ctx, CreateInviteCommand{InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value()});
+    BOOST_REQUIRE(invite);
+    auto source = AuthenticationSource::ipv4({127, 0, 0, 3});
+    auto member = f.execute<UserProfile>(request(), RegisterCommand{LoginName::parse("remove_member").value(),
+        DisplayName::parse("Member").value(), PasswordInput::parse("member-only-password").value(),
+        InviteTokenText::parse(invite.value().token.view()).value(), source});
+    BOOST_REQUIRE(member);
+    auto id = member.value().id;
+    auto remove = [&](const char* password) {
+        return f.execute<AccountDeletionStatus>(ctx, RequestAccountDeletion{DeleteManagedAccount{id},
+            UserCondition{id, member.value().revision}, PasswordInput::parse(password).value(), source});
+    };
+    auto denied = remove("member-only-password");
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::Forbidden);
+    BOOST_REQUIRE(remove("fixture-password-only"));
+    auto status = f.execute<AccountDeletionStatus>(ctx, GetAccountDeletion{id});
+    BOOST_REQUIRE(status);
+    BOOST_CHECK(std::holds_alternative<ProcessingDeletion>(status.value().progress));
+    auto replay = remove("fixture-password-only");
+    BOOST_REQUIRE(!replay);
+    BOOST_CHECK(replay.error().code == ErrorCode::PreconditionFailed);
+}
+
+BOOST_AUTO_TEST_CASE(metadata_jobs_wait_for_a_fresh_connection_after_an_unknown_commit) {
+    Fixture f;
+    f.start();
+    bool armed = false;
+    auto submitted = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
+        auto open = std::move(resources.reopenTransfer);
+        resources.reopenTransfer = [open = std::move(open), failOnce = true]() mutable
+            -> Result<std::unique_ptr<TransferMetadataStore>> {
+            if (failOnce) {
+                failOnce = false;
+                return ErrorCode::Retryable;
+            }
+            return open();
+        };
+        resources.needsFreshConnection = true;
+        return ErrorCode::CommitOutcomeUnknown;
+    }, [&](auto completion) {
+        BOOST_CHECK(std::get<Result<void>>(completion.outcome).error().code == ErrorCode::CommitOutcomeUnknown);
+        armed = true;
+    });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submitted));
+    BOOST_REQUIRE(drive(f.loop, [&] { return armed; }));
+    auto unavailable = f.execute<LoginResult>(request(), command());
+    BOOST_REQUIRE(!unavailable);
+    BOOST_CHECK(unavailable.error().code == ErrorCode::Retryable);
+    BOOST_CHECK_EQUAL(f.gate.calls.load(), 0U);
+    BOOST_REQUIRE(f.execute<LoginResult>(request(), command()));
+    BOOST_CHECK_EQUAL(f.gate.calls.load(), 1U);
+}

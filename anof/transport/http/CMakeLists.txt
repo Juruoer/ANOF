@@ -16,6 +16,7 @@ add_library(anof_http STATIC
         JsonResponse.cc
         IdentityStream.cc
         AccountResponse.cc
+        internal/AccountDeletionHandler.cc
         AccountRequest.cc
         IdentityRequest.cc
         IdentityResponse.cc

@@ -104,7 +104,7 @@ void InstanceServer::transferInitialized(Result<void> result) {
 void InstanceServer::listen() {
     try {
         http::CreateDirectoryHandler handler(runtime_.dispatcher(), [this] { return ready(); }, taskObservation_);
-        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(muduox::net::HttpServer::DeferredListen{}, &loop_,
                                                             muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port, prepared_.configuration.listenAddress == "::1"), "anof");
         api_->configure(*server_);
@@ -194,6 +194,11 @@ bool InstanceServer::auditRetentionPaused() const {
 TransferDispatcher& InstanceServer::transferDispatcher() {
     loop_.assertInLoopThread();
     return uploads_;
+}
+
+AccountDeletionDispatcher& InstanceServer::accountDeletionDispatcher() {
+    loop_.assertInLoopThread();
+    return identity_;
 }
 
 IdentityDispatcher& InstanceServer::identityDispatcher() {

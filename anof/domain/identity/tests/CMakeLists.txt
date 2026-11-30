@@ -1,2 +1,5 @@
 anof_add_unit_test(anof_identity_values_unittest IdentityValues_unittest.cc)
 set_tests_properties(anof_identity_values_unittest PROPERTIES TIMEOUT 30 LABELS "unit;domain;identity")
+
+anof_add_unit_test(anof_account_deletion_values_unittest AccountDeletion_unittest.cc)
+set_tests_properties(anof_account_deletion_values_unittest PROPERTIES TIMEOUT 30 LABELS "unit;domain;identity")

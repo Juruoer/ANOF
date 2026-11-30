@@ -38,10 +38,11 @@ Result<Principal> authenticate(AuthorizationReader& auth, const RequestContext& 
     return auth.requireActiveSession(ctx.credential, clock.now());
 }
 Result<Principal> background(UserReader& users, const Upload& upload) {
+    if (upload.cancelRequested) return ErrorCode::UploadTerminated;
     auto user = users.find(upload.userId);
     if (!user) return user.error();
     if (!user.value()) return ErrorCode::IntegrityError;
-    if (!user.value()->enabled || upload.cancelRequested) return ErrorCode::UploadTerminated;
+    if (!user.value()->enabled) return ErrorCode::UploadTerminated;
     return Principal{ user.value()->id, user.value()->role, user.value()->authEpoch };
 }
 Result<std::vector<QuotaScope>> scopes(SpaceReader& spaces, const Upload& u) {

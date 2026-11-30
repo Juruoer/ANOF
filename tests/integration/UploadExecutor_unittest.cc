@@ -1,4 +1,7 @@
 #define BOOST_TEST_MODULE UploadExecutorIntegration
+#include <anof/application/identity/AccountDeletionCleanup.h>
+#include <anof/application/identity/AccountService.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/transfer/UploadService.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
@@ -629,4 +632,141 @@ BOOST_AUTO_TEST_CASE(mutation_presentation_failure_is_unknown_and_replay_recover
     BOOST_REQUIRE(replay);
     BOOST_CHECK(replay.value().upload.id == id);
     BOOST_CHECK(replay.value().upload.state == UploadState::Completed);
+}
+
+namespace {
+enum class Candidate { Moved, Corrupt, RemovedBeforeConfirmation };
+void recoverDeletingMember(Candidate candidate) {
+    const bool corruptCandidate = candidate == Candidate::Corrupt;
+    std::optional<UserId> target;
+    std::optional<Upload> pending;
+    Fixture f([&](Fixture& seed) {
+        auto resources = makeInstanceMetadataResources(seed.root / ".anof/metadata.sqlite3");
+        BOOST_REQUIRE(resources);
+        auto& r = resources.value();
+        IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites);
+        auto invite = ids.execute(*seed.context, CreateInviteCommand{InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value()});
+        BOOST_REQUIRE(invite);
+        auto source = AuthenticationSource::ipv4({127, 0, 0, 4});
+        RegisterCommand registration{LoginName::parse("retiring_user").value(), DisplayName::parse("Member").value(),
+            PasswordInput::parse("retiring-password").value(), InviteTokenText::parse(invite.value().token.view()).value(), source};
+        auto crypto = makeInstancePasswordResources();
+        BOOST_REQUIRE(crypto);
+        auto hash = crypto.value().hasher->hash(registration.password);
+        BOOST_REQUIRE(hash);
+        auto member = ids.registerUser(request(), registration, std::move(hash).value());
+        BOOST_REQUIRE(member);
+        target = member.value().id;
+        LoginCommand login{registration.login, PasswordInput::parse("retiring-password").value(), CredentialMode::Bearer, source};
+        auto snapshot = ids.prepareLogin(login.login);
+        BOOST_REQUIRE(snapshot);
+        auto session = ids.completeLogin(request(), login, snapshot.value(), true);
+        BOOST_REQUIRE(session);
+        auto codec = infrastructure::crypto::makeSodiumSessionTokenCodec();
+        BOOST_REQUIRE(codec);
+        auto digest = codec.value()->digestBearer(session.value().accessToken.view());
+        BOOST_REQUIRE(digest);
+        seed.context = RequestContext{{digest.value(), CredentialMode::Bearer}, request()};
+        auto read = r.metadata->beginRead();
+        BOOST_REQUIRE(read);
+        auto space = read.value()->spaces().findPrivate(*target);
+        BOOST_REQUIRE(space && space.value());
+        seed.space = space.value();
+        read.value().reset();
+        pending = seedUpload(seed, UploadState::Committing, !corruptCandidate);
+        if (corruptCandidate) {
+            auto fs = infrastructure::storage::openLocalTransferFileStore(seed.root);
+            auto& files = *std::get<std::unique_ptr<TransferFileStore>>(fs);
+            auto opened = files.open(TemporaryFile{pending->id}, true);
+            BOOST_REQUIRE(std::holds_alternative<OwnedTransferFile>(opened));
+            auto& handle = *std::get<OwnedTransferFile>(opened);
+            TransferBlock changed;
+            changed.size = 1;
+            changed.bytes[0] = 'x';
+            BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.write(handle, {}, changed)));
+            BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.syncData(handle)));
+            std::get<OwnedTransferFile>(opened).reset();
+            BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.publish(pending->id, *pending->pendingBlobId)));
+        }
+
+        AccountService accounts(*r.metadata, *r.clock);
+        RequestAccountDeletion cmd{DeleteOwnAccount{}, UserCondition{*target, member.value().revision},
+            PasswordInput::parse("retiring-password").value(), source};
+        auto prepared = accounts.prepareDeletion(*seed.context, cmd);
+        BOOST_REQUIRE(prepared);
+        BOOST_REQUIRE(accounts.completeDeletion(*seed.context, cmd, prepared.value(), true));
+        if (candidate == Candidate::RemovedBeforeConfirmation) {
+            auto& store = dynamic_cast<AccountDeletionStore&>(*r.metadata);
+            UploadService service(store, *r.clock, *r.transferIds, *r.nodeIds);
+            auto current = service.read(pending->id);
+            BOOST_REQUIRE(current && current.value().cancelRequested);
+            auto marked = service.markObject(pending->id, current.value().generation);
+            BOOST_REQUIRE(marked);
+            auto terminal = service.terminate(pending->id, marked.value().generation, UploadState::Cancelled,
+                                              TransferFailure::UserDisabled, request());
+            BOOST_REQUIRE(terminal && terminal.value().cleanupPending);
+            auto fs = infrastructure::storage::openLocalTransferFileStore(seed.root);
+            auto& files = *std::get<std::unique_ptr<TransferFileStore>>(fs);
+            BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.removeAndSync(ObjectFile{*pending->pendingBlobId})));
+            auto readTask = store.beginDeletionRead();
+            BOOST_REQUIRE(readTask);
+            auto task = readTask.value()->deletions().findTask(*target);
+            BOOST_REQUIRE(task && task.value());
+            readTask.value().reset();
+            auto failed = advanceAccountDeletionBatch(store, *task.value(), r.clock->now(), ErrorCode::Retryable);
+            BOOST_REQUIRE(!failed && failed.error().code == ErrorCode::Retryable);
+            auto inspect = store.beginDeletionRead();
+            BOOST_REQUIRE(inspect);
+            auto persisted = inspect.value()->deletions().findTask(*target);
+            BOOST_REQUIRE(persisted && persisted.value());
+            auto blocked = std::get_if<BlockedDeletion>(&persisted.value()->status.progress);
+            BOOST_REQUIRE(blocked && blocked->reason == DeletionBlockReason::StorageUnavailable);
+        }
+    });
+    auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(r);
+    auto& store = dynamic_cast<AccountDeletionStore&>(*r.value().metadata);
+    BOOST_REQUIRE(test::waitFor(f.loop, [&] {
+        auto view = store.beginDeletionRead();
+        BOOST_REQUIRE(view);
+        if (corruptCandidate) {
+            auto task = view.value()->deletions().findTask(*target);
+            BOOST_REQUIRE(task && task.value());
+            auto* blocked = std::get_if<BlockedDeletion>(&task.value()->status.progress);
+            return blocked && blocked->phase == DeletionPhase::Transfers &&
+                   blocked->reason == DeletionBlockReason::IntegrityError;
+        }
+        auto state = view.value()->deletions().lifecycle(*target);
+        BOOST_REQUIRE(state);
+        return state.value() == AccountLifecycle::Deleted;
+    }, 10));
+    auto read = store.beginDeletionRead();
+    BOOST_REQUIRE(read);
+    auto upload = read.value()->uploads().find(pending->id);
+    BOOST_REQUIRE(upload && upload.value());
+    BOOST_CHECK(!upload.value()->resultNodeId);
+    auto fs = infrastructure::storage::openLocalTransferFileStore(f.root);
+    auto object = std::get<std::unique_ptr<TransferFileStore>>(std::move(fs))->open(ObjectFile{*pending->pendingBlobId}, false);
+    if (corruptCandidate) {
+        BOOST_CHECK(upload.value()->state == UploadState::Committing);
+        BOOST_CHECK(std::holds_alternative<OwnedTransferFile>(object));
+    } else {
+        BOOST_CHECK(upload.value()->state == UploadState::Cancelled);
+        BOOST_CHECK(!upload.value()->cleanupPending);
+        BOOST_REQUIRE(std::holds_alternative<TransferFileError>(object));
+        BOOST_CHECK(std::get<TransferFileError>(object) == TransferFileError::NotFound);
+    }
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(recovery_retires_moved_candidate_before_completing_account_deletion) {
+    recoverDeletingMember(Candidate::Moved);
+}
+
+BOOST_AUTO_TEST_CASE(deletion_preserves_corrupt_candidate_and_reports_blocked_transfers) {
+    recoverDeletingMember(Candidate::Corrupt);
+}
+
+BOOST_AUTO_TEST_CASE(deletion_resumes_blocked_transfer_after_unlink_before_accounting_confirmation) {
+    recoverDeletingMember(Candidate::RemovedBeforeConfirmation);
 }

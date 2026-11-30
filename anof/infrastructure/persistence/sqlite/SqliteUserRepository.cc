@@ -34,7 +34,7 @@ bool validHash(const EncodedPasswordHash& hash, PasswordHashLimits limits) {
 }  // namespace
 
 Result<std::optional<UserProfile>> SqliteUserRepository::find(UserId id) {
-    auto q = detail::query(context_, "SELECT "+std::string(fields)+" FROM users WHERE id=?1", {id.toString() });
+    auto q = detail::query(context_, "SELECT "+std::string(fields)+" FROM users WHERE lifecycle=0 AND id=?1", {id.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
@@ -46,8 +46,8 @@ Result<std::optional<UserProfile>> SqliteUserRepository::find(UserId id) {
 
 Result<Page<UserProfile, UserListPosition>> SqliteUserRepository::list(PageSize size, std::optional<UserListPosition> after) {
     auto q = after
-        ? detail::query(context_, "SELECT " + std::string(fields) + " FROM users WHERE id>?1 ORDER BY id LIMIT ?2", { after->id.toString(), size.value() + 1 })
-        : detail::query(context_, "SELECT " + std::string(fields) + " FROM users ORDER BY id LIMIT ?1", { size.value() + 1 });
+        ? detail::query(context_, "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 AND id>?1 ORDER BY id LIMIT ?2", { after->id.toString(), size.value() + 1 })
+        : detail::query(context_, "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 ORDER BY id LIMIT ?1", { size.value() + 1 });
     if (!q) return q.error();
     Page<UserProfile, UserListPosition> page;
     for (;;) {
@@ -67,7 +67,7 @@ Result<Page<UserProfile, UserListPosition>> SqliteUserRepository::list(PageSize 
 Result<std::optional<PasswordSnapshot>> SqliteUserRepository::password(std::string_view field, std::string_view key) {
     if (limits_.maxMemoryKiB < 8 || limits_.maxMemoryKiB > 262144 || !limits_.maxIterations || limits_.maxIterations > 10 || limits_.maxParallelism != 1) return context_.fail(ErrorCode::InvalidArgument);
     // field 仅由两个内部入口选择，外部输入始终绑定；秘密不经过普通 string 副本。
-    auto q = detail::query(context_, "SELECT id,password_hash,password_version,auth_epoch,revision,enabled FROM users WHERE "+std::string(field)+"=?1", {key });
+    auto q = detail::query(context_, "SELECT id,password_hash,password_version,auth_epoch,revision,enabled FROM users WHERE lifecycle=0 AND "+std::string(field)+"=?1", {key });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
@@ -94,7 +94,7 @@ Result<std::optional<PasswordSnapshot>> SqliteUserRepository::findPasswordById(U
 }
 
 Result<UserCount> SqliteUserRepository::countUsers() {
-    auto q = detail::query(context_, "SELECT count(*) FROM users");
+    auto q = detail::query(context_, "SELECT count(*) FROM users WHERE lifecycle=0");
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());

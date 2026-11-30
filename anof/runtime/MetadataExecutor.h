@@ -36,6 +36,8 @@ struct MetadataWorkerResources {
     std::function<Result<std::unique_ptr<TransferMetadataStore>>()> reopenTransfer{};
     std::unique_ptr<DriveIdGenerator> driveIds{};
     std::unique_ptr<AuditRetention> auditRetention{};
+    bool needsFreshConnection = false;
+    Result<void> reopenConnection();
 };
 
 struct MetadataExecutorOptions {

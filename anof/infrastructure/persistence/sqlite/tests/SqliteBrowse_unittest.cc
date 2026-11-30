@@ -92,7 +92,7 @@ void allPages(const std::vector<Item>& input, Field first, Field last, Fetch fet
 BOOST_AUTO_TEST_CASE(schema_cutover_is_explicit_and_existing_format_is_not_relabelled) {
     BrowseFixture f;
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
-    BOOST_TEST(f.scalar("SELECT version FROM schema_info") == 6);
+    BOOST_TEST(f.scalar("SELECT version FROM schema_info") == kSqliteSchemaVersion);
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
     BOOST_REQUIRE(createSqliteSchema(*f.db));
     auto opened = openSqliteBrowseMetadataStore(f.root / "db", { bootstrapBudget, {} });

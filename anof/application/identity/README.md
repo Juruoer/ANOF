@@ -26,6 +26,12 @@
 
 改密也分成读取、密码计算和最终提交三个阶段。`preparePasswordChange` 返回当前密码快照；调用者验证旧密码并计算新哈希后，`completePasswordChange` 重新检查会话、条件和密码版本，再更新密码并撤销所有会话。旧密码错误也需要经过最终鉴权：会话失效返回 `Unauthenticated`，资料版本冲突返回 `PreconditionFailed`，身份有效但旧密码错误返回 `Forbidden`。成功后不签发新令牌，需要重新登录。
 
+## 注销普通账户
+
+本人注销时验证自己的密码。管理员代办时验证管理员的密码，条件版本取自目标账户。密码验证在事务外执行，最终写入前重新检查操作者的会话、密码版本与目标资料。受理、会话撤销和活动上传的取消标记一起提交。管理员随后可按原用户 ID 查询任务，即使原登录名已被其他人使用。
+
+[注销调度端口](../ports/AccountDeletionDispatcher.h) 返回受理时的快照。[清理用例](AccountDeletionCleanup.cc) 每次推进一个持久阶段或批次；文件操作及停机排空由运行时负责。
+
 ## 接入与测试
 
 命令与返回值见 [IdentityCommands](IdentityCommands.h) 和 [AccountCommands](AccountCommands.h)。HTTP 调用者通过 [IdentityDispatcher](../ports/IdentityDispatcher.h) 提交任务；排队、限流和完成回调由 [IdentityExecutor](../../runtime/IdentityExecutor.h) 实现。

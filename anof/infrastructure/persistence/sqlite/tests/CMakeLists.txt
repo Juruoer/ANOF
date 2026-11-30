@@ -157,7 +157,7 @@ target_sources(anof_sqlite_transfer_unittest PRIVATE
 )
 target_link_libraries(anof_sqlite_transfer_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
 target_compile_options(anof_sqlite_transfer_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
-set(transfer_headers SqliteBrowseRepositories.h SqliteBrowseSchema.h SqliteListingReader.h SqliteTreeRepository.h SqliteTrashRepository.h SqliteNodeAccountingRepository.h SqliteDriveAuditRepository.h SqliteUploadRepository.h SqliteBlobRepository.h SqliteStorageRepository.h SqliteTransferAuditRepository.h)
+set(transfer_headers SqliteAccountDeletionRepository.h SqliteBrowseRepositories.h SqliteBrowseSchema.h SqliteListingReader.h SqliteTreeRepository.h SqliteTrashRepository.h SqliteNodeAccountingRepository.h SqliteDriveAuditRepository.h SqliteUploadRepository.h SqliteBlobRepository.h SqliteStorageRepository.h SqliteTransferAuditRepository.h)
 set(transfer_header_sources)
 foreach (header IN LISTS transfer_headers)
     set(source "${CMAKE_CURRENT_BINARY_DIR}/transfer_headers/${header}.cc")
@@ -196,3 +196,14 @@ set_tests_properties(anof_sqlite_browse_unittest PROPERTIES TIMEOUT 45 LABELS "i
 target_sources(anof_sqlite_browse_unittest PRIVATE SqliteFaultVfs.cc)
 target_link_libraries(anof_sqlite_browse_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
 target_compile_options(anof_sqlite_browse_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sqlite_account_deletion_contract_unittest SqliteTestAccountDeletionBackend.cc)
+set_tests_properties(anof_sqlite_account_deletion_contract_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sqlite;identity;persistence_contract")
+target_link_libraries(anof_sqlite_account_deletion_contract_unittest PRIVATE anof_infrastructure anof_account_deletion_contract_cases SQLite::SQLite3)
+target_compile_options(anof_sqlite_account_deletion_contract_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sqlite_account_deletion_unittest SqliteAccountDeletion_unittest.cc)
+set_tests_properties(anof_sqlite_account_deletion_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sqlite;identity;maintenance")
+target_sources(anof_sqlite_account_deletion_unittest PRIVATE SqliteFaultVfs.cc)
+target_link_libraries(anof_sqlite_account_deletion_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
+target_compile_options(anof_sqlite_account_deletion_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

@@ -18,7 +18,7 @@ Result<void> requireBrowseSchema(SqliteConnection& c) {
     auto row = q.value()->step();
     if (!row || !row.value()) return ErrorCode::IntegrityError;
     auto version = q.value()->integer(0);
-    if (!version || version.value() != BrowseInitializationContract::schemaVersion) return ErrorCode::IntegrityError;
+    if (!version || version.value() != kSqliteSchemaVersion) return ErrorCode::IntegrityError;
     return {};
 }
 }  // namespace
@@ -145,5 +145,31 @@ Result<std::unique_ptr<MetadataStore>> openSqliteMetadataStore(const std::filesy
     auto store = openSqliteTransferMetadataStore(path, options);
     if (!store) return store.error();
     return std::unique_ptr<MetadataStore>(std::move(store).value());
+}
+Result<std::unique_ptr<AccountDeletionTransaction>> detail::MetadataStoreImpl::beginDeletionWrite() {
+    if (active_) return ErrorCode::InvalidArgument;
+    try {
+        auto tx = std::make_unique<SqliteMetadataTransaction>(*connection_, active_, limits_);
+        auto begun = tx->begin();
+        if (!begun) return begun.error();
+        return std::unique_ptr<AccountDeletionTransaction>(std::move(tx));
+    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+}
+Result<std::unique_ptr<AccountDeletionReadSnapshot>> detail::MetadataStoreImpl::beginDeletionRead() {
+    if (active_) return ErrorCode::InvalidArgument;
+    try { return makeSqliteDeletionReadSnapshot(*connection_, active_, limits_); }
+    catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+}
+Result<std::unique_ptr<AccountDeletionStore>> openSqliteAccountDeletionStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
+    if (!detail::validPasswordLimits(options.passwordHashLimits)) return ErrorCode::InvalidArgument;
+    try {
+        auto connection = SqliteConnection::open(path, options.connection, SqliteOpenMode::Inspect);
+        if (!connection) return connection.error();
+        auto schema = verifySqliteSchema(*connection.value(), DeletionInspection::ReopenTask);
+        if (!schema) return schema.error();
+        auto checked = detail::verifyInitialized(*connection.value(), options.passwordHashLimits, false, true);
+        if (!checked) return checked.error();
+        return std::unique_ptr<AccountDeletionStore>(new detail::MetadataStoreImpl(std::move(connection).value(), options.passwordHashLimits));
+    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
 }  // namespace anof::infrastructure::sqlite

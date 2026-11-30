@@ -102,7 +102,9 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
     using State = anof::http::internal::DownloadState;
     using Access = anof::http::internal::DownloadStateTestAccess;
     constexpr std::size_t length = 8 * 1024 * 1024;
-    for (bool cancel : { false, true }) {
+    enum class Action { Complete, Disable, Delete };
+    for (auto action : { Action::Complete, Action::Disable, Action::Delete }) {
+        const bool cancel = action != Action::Complete;
         Fixture f(16 * 1024 * 1024);
         f.start({}, false, false, 2);
         auto admin = f.login();
@@ -172,7 +174,11 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
             BOOST_CHECK(executor.blobPinned(blob));
             if (cancel) {
                 const auto tag = "If-Match: \"user-" + user["id"].get<std::string>() + "-" + user["revision"].get<std::string>() + "\"\r\n";
-                f.call("PATCH", "/api/v1/admin/users/" + user["id"].get<std::string>(), 200, { { "enabled", false } }, admin, tag);
+                const auto target = "/api/v1/admin/users/" + user["id"].get<std::string>();
+                if (action == Action::Disable)
+                    f.call("PATCH", target, 200, { { "enabled", false } }, admin, tag);
+                else
+                    f.call("POST", target + "/deletion", 202, { { "current_password", "fixture-password-only" } }, admin, tag);
             }
             BOOST_REQUIRE(drive(f.loop, [&] { client.read(); return client.eof && !executor.blobPinned(blob); }));
             BOOST_REQUIRE(client.bytes.find("HTTP/1.1 200 ") == 0);

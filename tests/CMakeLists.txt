@@ -69,6 +69,12 @@ add_subdirectory(integration)
 
 # 领域与端口独立于具体后端；每个头文件独立编译。
 set(contract_headers
+        anof/domain/identity/AccountDeletion.h
+        anof/application/identity/AccountDeletionCleanup.h
+        anof/application/identity/AccountDeletionCommands.h
+        anof/application/ports/AccountDeletionDispatcher.h
+        anof/application/ports/AccountDeletionStore.h
+        tests/persistence_contract/TestAccountDeletionBackend.h
         anof/application/transfer/UploadPresentation.h
         anof/domain/drive/Blob.h
         anof/domain/transfer/TransferValues.h

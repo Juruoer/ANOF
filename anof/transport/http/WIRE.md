@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出 42 个方法／路径组合，花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出 45 个方法／路径组合，花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -22,6 +22,9 @@ OPTIONS。
 | `DELETE /api/v1/admin/invites/{invite_id}`                          | 撤销邀请，成功或已撤销为 204                                            |
 | `GET /api/v1/users/me`                                              | 当前用户资料、instance_id 及原用户 ETag                                 |
 | `PATCH /api/v1/users/me`                                            | 修改本人显示名，200 用户资料及 ETag                                     |
+| `POST /api/v1/users/me/deletion` | 本人永久注销，确认受理返回 202，Cookie 模式清除本人 Cookie |
+| `POST /api/v1/admin/users/{user_id}/deletion` | 管理员代办，确认受理返回 202，保留管理员会话 |
+| `GET /api/v1/admin/users/{user_id}/deletion` | 管理员按原用户 ID 读取持久进度，200 |
 | `POST /api/v1/users/me/password`                                    | 改密成功 204，无新 token/ETag                                           |
 | `PATCH /api/v1/admin/users/{user_id}`                               | 启禁用户，200 管理用户详情及 ETag                                       |
 | `GET /api/v1/admin/users`                                           | 管理用户分页，无集合 ETag                                               |
@@ -127,6 +130,22 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 
 用户和额度 ETag 来自返回资源的 revision；列表不生成单资源 ETag。元数据 JSON GET 不实现条件缓存，If-None-Match 不使其返回
 304。改密成功为 204，不返回新 token 或 ETag。旧密码不正确、最终 Session 失效和条件变化分别由应用返回 403、401、412。
+
+## 永久注销账户
+
+普通用户先从 `GET /api/v1/users/me` 取得自己的 ETag，再向 `POST /api/v1/users/me/deletion` 提交。管理员代办时，从 `GET /api/v1/admin/users/{user_id}` 取得**目标账户**的 ETag，再向该用户的 `/deletion` 路径 POST。两个入口均将 ETag 放入 `If-Match`，以 JSON 字符串字段 `current_password` 提交**操作者自己**的当前密码。正文只允许这一个字段，沿用改密的密码和媒体类型要求。三个注销入口均拒绝查询参数。
+
+缺少条件返回 428，条件语法错误返回 400。合法条件交给应用，在鉴权和目标可见性检查后核对种类、ID 和版本。普通用户访问管理员入口、密码错误或试图注销管理员账户均返回 403。管理员可以代办已禁用的普通账户，未知目标返回 404，目标已有任务或条件已变化返回 412。
+
+202 表示受理事务已经提交，目标账户的会话已撤销。此时后台清理仍在进行。响应固定为 `PROCESSING` / `TRANSFERS`，且 `updated_at` 等于 `accepted_at`。若 POST 响应丢失或返回 `500 COMMIT_OUTCOME_UNKNOWN`，管理员应按原用户 ID 调用 `GET /api/v1/admin/users/{user_id}/deletion` 核实结果，避免自动重发 POST。Cookie 的清除条件见[安全说明](SECURITY.md#哪些响应清除-cookie)。
+
+管理员 GET 禁止正文，成功返回 200 和 `Cache-Control: no-store`，即使提供 `If-None-Match` 也返回当前快照。未知用户与从未受理都返回 404。202 和 200 的 JSON 均只包含 `user_id`、`state`、`phase`、`reason`、`accepted_at` 和 `updated_at`。两个时间均为 UTC 微秒时间戳。清理完成后仍可按原 ID 查询。
+
+| state | phase | reason |
+| --- | --- | --- |
+| `PROCESSING` | `TRANSFERS`、`PRIVATE_TREE` 或 `FINALIZE` | `null` |
+| `BLOCKED` | 当前受阻的工作阶段 | `STORAGE_UNAVAILABLE` 或 `INTEGRITY_ERROR` |
+| `COMPLETED` | `DONE` | `null` |
 
 ## 节点与文件管理
 
