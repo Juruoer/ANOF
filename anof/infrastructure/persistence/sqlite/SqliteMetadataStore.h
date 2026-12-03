@@ -1,5 +1,5 @@
 #pragma once
-#include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/application/ports/DeletionListingStore.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/TransferMetadataStore.h>
 #include <anof/domain/identity/Secrets.h>
@@ -28,5 +28,7 @@ Result<std::unique_ptr<TransferMetadataStore>> openSqliteTransferMetadataStore(
     const std::filesystem::path& path, SqliteMetadataOptions options);
 
 Result<std::unique_ptr<AccountDeletionStore>> openSqliteAccountDeletionStore(const std::filesystem::path&, SqliteMetadataOptions options = {});
+
+Result<std::unique_ptr<DeletionListingStore>> openSqliteDeletionListingStore(const std::filesystem::path&, SqliteMetadataOptions options = {});
 
 }  // namespace anof::infrastructure::sqlite

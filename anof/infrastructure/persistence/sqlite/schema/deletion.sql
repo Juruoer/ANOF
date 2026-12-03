@@ -11,6 +11,8 @@ CREATE TABLE account_deletions (
  revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=1),
  CHECK((state=2 AND phase=3 AND reason IS NULL) OR (state=0 AND phase<3 AND reason IS NULL) OR (state=1 AND phase<3 AND reason IS NOT NULL))
 );
+CREATE INDEX deletion_listing ON account_deletions(accepted_at DESC,user_id ASC);
+CREATE INDEX deletion_state_listing ON account_deletions(state,accepted_at DESC,user_id ASC);
 CREATE INDEX deletion_unfinished ON account_deletions(user_id) WHERE state<>2;
 CREATE INDEX deletion_uploads ON uploads(user_id,id) WHERE state<5 OR cleanup_pending=1;
 CREATE TRIGGER deletion_identity BEFORE UPDATE ON account_deletions

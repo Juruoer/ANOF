@@ -1,3 +1,4 @@
+#include <anof/application/batch/BatchSession.h>
 #include <anof/application/drive/DriveService.h>
 #include <anof/application/drive/PurgeTree.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
@@ -60,11 +61,11 @@ Result<void> event(DriveTransaction& tx, const RequestContext& ctx, const Princi
     return tx.driveAudit().append({ ctx.requestId, clock.now(), actor.userId, std::move(action) });
 }
 }  // namespace
-Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const UpdateNodeCommand& c) {
+Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const UpdateNodeCommand& c, const Principal* batchActor) {
     auto opened = store_.beginDriveWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
+    auto actor = requireBatchSession(tx.authorization(), ctx.credential, clock_.now(), batchActor);
     if (!actor) return actor.error();
     auto node = visible(tx.nodes(), tx.spaces(), actor.value(), c.id);
     if (!node) return node.error();
@@ -146,13 +147,13 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyF
     if (!valid) return valid.error();
     return std::move(result).value();
 }
-Result<TrashView> DriveService::execute(const RequestContext& ctx, const TrashNodeCommand& c) {
+Result<TrashView> DriveService::execute(const RequestContext& ctx, const TrashNodeCommand& c, const Principal* batchActor) {
     auto* browse = dynamic_cast<BrowseMetadataStore*>(&store_);
     if (!browse) return ErrorCode::InternalError;
     auto opened = browse->beginBrowseWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
+    auto actor = requireBatchSession(tx.authorization(), ctx.credential, clock_.now(), batchActor);
     if (!actor) return actor.error();
     auto node = visible(tx.nodes(), tx.spaces(), actor.value(), c.id);
     if (!node) return node.error();
@@ -197,11 +198,11 @@ Result<TrashView> DriveService::execute(const RequestContext& ctx, const TrashNo
     if (!valid) return valid.error();
     return result;
 }
-Result<void> DriveService::execute(const RequestContext& ctx, const PurgeTrashCommand& c) {
+Result<void> DriveService::execute(const RequestContext& ctx, const PurgeTrashCommand& c, const Principal* batchActor) {
     auto opened = store_.beginDriveWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
+    auto actor = requireBatchSession(tx.authorization(), ctx.credential, clock_.now(), batchActor);
     if (!actor) return actor.error();
     auto entry = visible(tx.trash(), tx.spaces(), actor.value(), c.id);
     if (!entry) return entry.error();

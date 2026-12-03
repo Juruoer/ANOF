@@ -6,7 +6,7 @@
 
 ## 实例布局
 
-以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **7**：
+以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **8**：
 
 ```text
 <instance>/
@@ -22,9 +22,9 @@
     quarantine/<QuarantineId>
 ```
 
-初始化共享格式常量须与 SQLite 定义一致；不匹配时初始化和普通打开拒绝继续。
+初始化、启动和离线检查使用同一组[实例格式常量](../domain/instance/InstanceFormat.h)。schema 8 要求数据库同时具备按受理时间分页和按状态筛选的两个注销任务索引。即使版本号正确，缺少其中一个索引也会导致结构校验失败。[索引定义](persistence/sqlite/schema/deletion.sql)
 
-备份容器格式仍为 **1**，与实例格式和数据库 schema 分别校验。
+备份清单分别记录 `backup_format=1`、`schema=8` 和 `format=8`。恢复时先核对清单的三个版本，再验证数据库副本的结构与实例身份。[清单解析](storage/local/internal/BackupEncoding.cc) · [副本验证](persistence/sqlite/MAINTENANCE.md)
 
 业务打开和普通启动不创建缺失数据库、不升级或静默重置数据。格式不支持时拒绝打开，不能删除标记或手工改版本号来绕过检查。
 
@@ -75,13 +75,13 @@ schema 创建和业务引导是两个事务。引导失败保留文件和 pendin
 `initialization.pending` 最多 4096 字节，精确包含五个字段。下例仅说明格式，不应手工写入运行中的实例：
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":7,"target_format":7}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":8,"target_format":8}
 ```
 
 `instance.json` 同样最多 4096 字节，只有两个字段：
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":7}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":8}
 ```
 
 解析要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复/未知字段、嵌套字段值、错误类型、越界数字和尾随 JSON；允许前后 JSON 空白。初始化解析区分 `UnsupportedFormat` 与格式损坏；普通启动把不支持或不一致的格式归为 `IntegrityError`。标记只标识实例与格式，不证明数据库已经引导或内容文件完整。

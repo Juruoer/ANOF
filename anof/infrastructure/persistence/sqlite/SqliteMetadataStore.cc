@@ -156,11 +156,21 @@ Result<std::unique_ptr<AccountDeletionTransaction>> detail::MetadataStoreImpl::b
     } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
 Result<std::unique_ptr<AccountDeletionReadSnapshot>> detail::MetadataStoreImpl::beginDeletionRead() {
+    auto snapshot = beginDeletionListingRead();
+    if (!snapshot) return snapshot.error();
+    return std::unique_ptr<AccountDeletionReadSnapshot>(std::move(snapshot).value());
+}
+Result<std::unique_ptr<DeletionListingSnapshot>> detail::MetadataStoreImpl::beginDeletionListingRead() {
     if (active_) return ErrorCode::InvalidArgument;
-    try { return makeSqliteDeletionReadSnapshot(*connection_, active_, limits_); }
+    try { return makeSqliteDeletionListingSnapshot(*connection_, active_, limits_); }
     catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
 Result<std::unique_ptr<AccountDeletionStore>> openSqliteAccountDeletionStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
+    auto store = openSqliteDeletionListingStore(path, options);
+    if (!store) return store.error();
+    return std::unique_ptr<AccountDeletionStore>(std::move(store).value());
+}
+Result<std::unique_ptr<DeletionListingStore>> openSqliteDeletionListingStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
     if (!detail::validPasswordLimits(options.passwordHashLimits)) return ErrorCode::InvalidArgument;
     try {
         auto connection = SqliteConnection::open(path, options.connection, SqliteOpenMode::Inspect);
@@ -169,7 +179,7 @@ Result<std::unique_ptr<AccountDeletionStore>> openSqliteAccountDeletionStore(con
         if (!schema) return schema.error();
         auto checked = detail::verifyInitialized(*connection.value(), options.passwordHashLimits, false, true);
         if (!checked) return checked.error();
-        return std::unique_ptr<AccountDeletionStore>(new detail::MetadataStoreImpl(std::move(connection).value(), options.passwordHashLimits));
+        return std::unique_ptr<DeletionListingStore>(new detail::MetadataStoreImpl(std::move(connection).value(), options.passwordHashLimits));
     } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
 }  // namespace anof::infrastructure::sqlite

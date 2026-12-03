@@ -4,6 +4,7 @@
 #include <anof/runtime/InstanceIdentity.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/integration/InitializedInstance.h>
+#include <tests/integration/UnknownCommitStore.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -418,4 +419,163 @@ BOOST_AUTO_TEST_CASE(metadata_jobs_wait_for_a_fresh_connection_after_an_unknown_
     BOOST_CHECK_EQUAL(f.gate.calls.load(), 0U);
     BOOST_REQUIRE(f.execute<LoginResult>(request(), command()));
     BOOST_CHECK_EQUAL(f.gate.calls.load(), 1U);
+}
+
+namespace {
+UserProfile batchMember(Fixture& f, const RequestContext& ctx, const char* name, unsigned char address) {
+    auto invite = f.execute<CreatedInvite>(ctx, CreateInviteCommand{ {}, InviteLifetimeSeconds::from(3600).value() });
+    BOOST_REQUIRE(invite);
+    auto user = f.execute<UserProfile>(request(), RegisterCommand{ LoginName::parse(name).value(), DisplayName::parse(name).value(),
+        PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.value().token.view()).value(),
+        AuthenticationSource::ipv4({ 127, 0, 0, address }) });
+    BOOST_REQUIRE(user);
+    return user.value();
+}
+UserTargets batchUsers(std::initializer_list<UserProfile> users) {
+    std::vector<ConditionalTarget<UserId, AccountCondition>> items;
+    for (const auto& user : users) items.push_back({ user.id, UserCondition{ user.id, user.revision } });
+    return UserTargets::from(std::move(items)).value();
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(managed_batch_once_only_password_partial_results_and_task_listing) {
+    Fixture f;
+    f.start();
+    auto login = f.execute<LoginResult>(request(), command()).value();
+    const auto ctx = accountContext(login);
+    auto first = batchMember(f, ctx, "batch_first", 2);
+    auto second = batchMember(f, ctx, "batch_second", 3);
+    const auto stale = second;
+    auto disabled = f.execute<BatchReply<UserId>>(ctx, DisableUsersBatch{ batchUsers({ second, login.user }), {} });
+    BOOST_REQUIRE(disabled);
+    BOOST_REQUIRE(std::holds_alternative<std::monostate>(disabled.value()[0].outcome));
+    BOOST_CHECK(std::get<BatchRejected>(disabled.value()[1].outcome).code == ErrorCode::Forbidden);
+    second = f.execute<AdminUserView>(ctx, GetUserCommand{ second.id }).value().user;
+    const auto source = AuthenticationSource::ipv4({ 127, 0, 0, 4 });
+    auto remove = [&](UserTargets targets, const char* password) {
+        return f.execute<BatchReply<UserId, AccountDeletionStatus>>(ctx,
+            DeleteUsersBatch{ std::move(targets), PasswordInput::parse(password).value(), source, {} });
+    };
+    auto before = f.gate.calls.load();
+    auto wrong = remove(batchUsers({ first, second }), "incorrect-password");
+    BOOST_REQUIRE(!wrong);
+    BOOST_CHECK(wrong.error().code == ErrorCode::Forbidden);
+    ListDeletions list{ {}, PageSize::from(1).value(), {} };
+    BOOST_CHECK(f.execute<BoundDeletionPage>(ctx, list).value().items.empty());
+    auto mixed = remove(batchUsers({ first, login.user, stale }), "fixture-password-only");
+    BOOST_REQUIRE(mixed);
+    BOOST_REQUIRE_EQUAL(mixed.value().size(), 3U);
+    BOOST_CHECK(std::get<AccountDeletionStatus>(mixed.value()[0].outcome).userId == first.id);
+    BOOST_CHECK(std::get<BatchRejected>(mixed.value()[1].outcome).code == ErrorCode::Forbidden);
+    BOOST_CHECK(std::get<BatchRejected>(mixed.value()[2].outcome).code == ErrorCode::PreconditionFailed);
+    BOOST_CHECK_EQUAL(f.gate.calls.load(), before + 2);
+    auto wrongAgain = remove(batchUsers({ second }), "incorrect-password");
+    BOOST_REQUIRE(!wrongAgain);
+    auto limited = remove(batchUsers({ second }), "fixture-password-only");
+    BOOST_REQUIRE(!limited);
+    BOOST_CHECK(limited.error().code == ErrorCode::RateLimited);
+    BOOST_CHECK_EQUAL(f.gate.calls.load(), before + 3);
+    auto remaining = f.execute<AdminUserView>(ctx, GetUserCommand{ second.id });
+    BOOST_REQUIRE(remaining);
+    BOOST_CHECK(!remaining.value().user.enabled);
+    auto finish = f.execute<BatchReply<UserId, AccountDeletionStatus>>(ctx,
+        DeleteUsersBatch{ batchUsers({ second }), PasswordInput::parse("fixture-password-only").value(),
+                          AuthenticationSource::ipv4({ 127, 0, 0, 5 }), {} });
+    BOOST_REQUIRE(finish);
+    BOOST_CHECK(std::holds_alternative<AccountDeletionStatus>(finish.value()[0].outcome));
+    auto page = f.execute<BoundDeletionPage>(ctx, list).value();
+    BOOST_REQUIRE(page.next);
+    list.after = page.next;
+    auto next = f.execute<BoundDeletionPage>(ctx, list).value();
+    BOOST_REQUIRE_EQUAL(next.items.size(), 1U);
+    BOOST_CHECK(page.items.front().status.userId != next.items.front().status.userId);
+    BOOST_CHECK(!next.next);
+    list.state = DeletionState::Blocked;
+    auto invalid = f.execute<BoundDeletionPage>(ctx, list);
+    BOOST_REQUIRE(!invalid);
+    BOOST_CHECK(invalid.error().code == ErrorCode::InvalidArgument);
+}
+
+BOOST_AUTO_TEST_CASE(revocation_batch_preserves_results_and_admin_authorization) {
+    Fixture f;
+    f.start();
+    auto login = f.execute<LoginResult>(request(), command()).value();
+    const auto ctx = accountContext(login);
+    const auto member = batchMember(f, ctx, "batch_reader", 2);
+    const auto memberLogin = f.execute<LoginResult>(request(), command(member.login.value())).value();
+    const auto denied = f.execute<BoundDeletionPage>(accountContext(memberLogin), ListDeletions{ {}, {}, {} });
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::Forbidden);
+    const auto created = f.execute<CreatedInvite>(ctx, CreateInviteCommand{ {}, InviteLifetimeSeconds::from(3600).value() }).value().invite.id;
+    const auto absent = InviteId::parse(request().toString()).value();
+    auto revoke = RevokeInvitesBatch{ BatchItems<InviteTarget>::from({ { absent }, { created } }).value(), {} };
+    auto refused = f.execute<BatchReply<InviteId>>(accountContext(memberLogin), revoke);
+    BOOST_REQUIRE(!refused);
+    BOOST_CHECK(refused.error().code == ErrorCode::Forbidden);
+    for (int i = 0; i != 2; ++i) {
+        auto result = f.execute<BatchReply<InviteId>>(ctx, revoke);
+        BOOST_REQUIRE(result);
+        BOOST_CHECK(std::get<BatchRejected>(result.value()[0].outcome).code == ErrorCode::NotFound);
+        BOOST_CHECK(std::holds_alternative<std::monostate>(result.value()[1].outcome));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(deletion_batch_rechecks_caller_between_commits) {
+    Fixture f;
+    f.start();
+    auto login = f.execute<LoginResult>(request(), command()).value();
+    const auto ctx = accountContext(login);
+    auto first = batchMember(f, ctx, "batch_one", 2);
+    auto second = batchMember(f, ctx, "batch_two", 3);
+    bool changed = false;
+    // The notification runs on the loop before scheduling the next target.
+    f.identity.setUserDisabledObserver([&](UserId id, bool confirmed) {
+        BOOST_CHECK(id == first.id && confirmed);
+        auto update = f.identity.submit(ctx, UpdateDisplayNameCommand{ UserCondition{ login.user.id, login.user.revision },
+            DisplayName::parse("Changed administrator").value() }, [&](TaskCompletion<UserProfile> done) {
+            changed = bool(std::get<Result<UserProfile>>(done.outcome));
+        });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(update));
+    });
+    auto result = f.execute<BatchReply<UserId, AccountDeletionStatus>>(ctx,
+        DeleteUsersBatch{ batchUsers({ first, second, login.user }), PasswordInput::parse("fixture-password-only").value(),
+                          AuthenticationSource::ipv4({ 127, 0, 0, 4 }), {} });
+    BOOST_REQUIRE(result);
+    BOOST_CHECK(std::holds_alternative<AccountDeletionStatus>(result.value()[0].outcome));
+    BOOST_CHECK(std::get<BatchRejected>(result.value()[1].outcome).code == ErrorCode::Unauthenticated);
+    BOOST_CHECK(std::get<BatchUnexecuted>(result.value()[2].outcome).reason == BatchStop::AuthorizationChanged);
+    BOOST_REQUIRE(drive(f.loop, [&] { return changed; }));
+    BOOST_REQUIRE(f.execute<AdminUserView>(ctx, GetUserCommand{ second.id }));
+}
+
+BOOST_AUTO_TEST_CASE(disable_batch_stops_on_lost_commit_acknowledgement) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    auto first = batchMember(f, ctx, "unknown_first", 2);
+    auto second = batchMember(f, ctx, "unknown_second", 3);
+    auto last = batchMember(f, ctx, "not_started", 4);
+    std::vector<std::pair<UserId, bool>> notices;
+    f.identity.setUserDisabledObserver([&](UserId id, bool confirmed) {
+        notices.emplace_back(id, confirmed);
+        if (id != first.id) return;
+        auto arm = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
+            resources.metadata = std::make_unique<testing::UnknownStore>(std::move(resources.metadata));
+            return {};
+        }, [](auto done) { BOOST_CHECK(std::get<Result<void>>(done.outcome)); });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(arm));
+    });
+    auto result = f.execute<BatchReply<UserId>>(ctx, DisableUsersBatch{ batchUsers({ first, second, last }), {} });
+    BOOST_REQUIRE(result);
+    BOOST_REQUIRE_EQUAL(result.value().size(), 3U);
+    BOOST_CHECK(std::holds_alternative<std::monostate>(result.value()[0].outcome));
+    BOOST_CHECK(std::holds_alternative<BatchCommitUnknown>(result.value()[1].outcome));
+    BOOST_CHECK(std::get<BatchUnexecuted>(result.value()[2].outcome).reason == BatchStop::CommitUnknown);
+    BOOST_REQUIRE_EQUAL(notices.size(), 2U);
+    BOOST_CHECK(notices[0] == std::make_pair(first.id, true));
+    BOOST_CHECK(notices[1] == std::make_pair(second.id, false));
+    // The injected store cannot open a deletion listing. Success also proves the worker reopened it.
+    BOOST_REQUIRE(f.execute<BoundDeletionPage>(ctx, ListDeletions{}));
+    BOOST_CHECK(!f.execute<AdminUserView>(ctx, GetUserCommand{ second.id }).value().user.enabled);
+    BOOST_CHECK(f.execute<AdminUserView>(ctx, GetUserCommand{ last.id }).value().user.enabled);
 }

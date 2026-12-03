@@ -232,3 +232,46 @@ BOOST_AUTO_TEST_CASE(browse_http_capacity_one_rejects_without_losing_accepted_ta
     BOOST_REQUIRE(drive(f.loop, [&] { return f.server->metadataSnapshot().outstanding == 0; }));
     f.call("GET", path, 200, nullptr, token);
 }
+
+BOOST_AUTO_TEST_CASE(batch_tree_receipts_match_live_nodes_trash_and_blob_accounting) {
+    Fixture f;
+    f.start();
+    const auto token = f.login();
+    const auto s = space(f, token);
+    const auto parent = mkdir(f, token, s, "destination");
+    mkdir(f, token, s, "taken", parent.at("id"));
+    const auto conflict = mkdir(f, token, s, "taken");
+    const auto upload = publish(f, token);
+    auto file = f.call("GET", "/api/v1/nodes/" + node(upload).toString(), 200, nullptr, token);
+    auto target = [](const Json& resource, const char* key = "node_id") -> Json {
+        return {{key, resource.at("id")}, {"if_match", resource.at("etag")}};
+    };
+    auto batch = [&](const char* path, const Json& data) {
+        return f.call("POST", std::string("/api/v1/") + path, 200, data, token).at("items");
+    };
+    auto moved = batch("nodes/batch/move", {{"parent_id", parent.at("id")}, {"items", {target(conflict), target(file)}}});
+    BOOST_CHECK(moved.at(0).at("code") == "NAME_CONFLICT");
+    BOOST_CHECK(moved.at(1).at("outcome") == "SUCCEEDED");
+    file = nodeView(f, token, file);
+    BOOST_CHECK(file.at("parent_id") == parent.at("id"));
+    auto remove = [&] {
+        auto rows = batch("nodes/batch/trash", {{"items", {target(nodeView(f, token, parent)), target(file)}}});
+        BOOST_CHECK(rows.at(1).at("code") == "NOT_FOUND");
+        content(f, token, file, 404);
+        return f.call("GET", "/api/v1/trash/" + rows.at(0).at("trash_id").get<std::string>(), 200, nullptr, token);
+    };
+    auto trash = remove();
+    BOOST_CHECK(trash.at("node_count") == "3");
+    auto entries = [&](const Json& t) -> Json { return {{"items", Json::array({target(t, "trash_id")})}}; };
+    auto restored = batch("trash/batch/restore", entries(trash));
+    BOOST_CHECK(restored.at(0).at("node_id") == parent.at("id"));
+    content(f, token, file, 200);
+    file = nodeView(f, token, file);
+    trash = remove();
+    const auto purged = batch("trash/batch/purge", entries(trash));
+    BOOST_CHECK(purged.at(0).at("outcome") == "SUCCEEDED");
+    f.call("GET", trashUrl(trash), 404, nullptr, token);
+    const auto storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+    BOOST_CHECK(storage.at("pending_gc_bytes") == "3" && storage.at("pending_gc_objects") == "1");
+    BOOST_CHECK(storage.at("used_nodes") == "3");
+}

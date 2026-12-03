@@ -1,0 +1,122 @@
+#include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
+#include <anof/infrastructure/persistence/sqlite/tests/DeletionFixture.h>
+#include <tests/persistence_contract/TestDeletionListingBackend.h>
+
+namespace anof::testing {
+namespace {
+using namespace infrastructure::sqlite;
+using infrastructure::sqlite::testing::bootstrapBudget;
+using infrastructure::sqlite::testing::bootstrapId;
+using infrastructure::sqlite::testing::bootstrapSeed;
+using infrastructure::sqlite::testing::DeletionFixture;
+
+template <typename T>
+T take(Result<T> result) {
+    BOOST_REQUIRE(result);
+    return std::move(result).value();
+}
+
+UserProfile addMember(AccountDeletionTransaction& tx, unsigned n, const char* login, UtcTime at) {
+    auto seed = bootstrapSeed();
+    UserProfile member{ bootstrapId<UserId>(n), take(LoginName::parse(login)), take(DisplayName::parse("Member")),
+                        UserRole::Member, true, {}, {}, at, at };
+    const auto space = bootstrapId<SpaceId>(n);
+    const auto root = bootstrapId<NodeId>(n);
+    const QuotaSnapshot quota{ { seed.quotas.privateSpace, { {}, take(NodeCount::from(1)) }, {} }, {} };
+    BOOST_REQUIRE(tx.users().insert({ member, std::move(seed.encodedPassword), {} }));
+    BOOST_REQUIRE(tx.spaces().insert({ space, SpaceKind::Private, member.id, root }));
+    BOOST_REQUIRE(tx.nodes().insertRoot({ root, space, member.id, at }));
+    BOOST_REQUIRE(tx.quotas().insert(SpaceQuota{ space }, quota));
+    BOOST_REQUIRE(tx.quotas().insert(PublicContributionQuota{ seed.publicSpaceId, member.id }, { { seed.quotas.contribution, {}, {} }, {} }));
+    BOOST_REQUIRE(tx.nodeAccounting().chargeUsed(take(NodeCount::from(1))));
+    return member;
+}
+
+DeletionListingFixture seedListing(const DeletionFixture& fixture) {
+    auto store = take(openSqliteDeletionListingStore(fixture.database(), { bootstrapBudget, {} }));
+    auto tx = take(store->beginDeletionWrite());
+    const auto& accounts = fixture.accounts;
+    const auto later = accounts.now + std::chrono::seconds(1);
+    auto processing = addMember(*tx, 11, "processing", accounts.now);
+    auto blocked = addMember(*tx, 12, "blocked", accounts.now);
+    auto& repo = tx->deletions();
+    auto accept = [&](const UserProfile& user, UtcTime now) {
+        return take(repo.accept({ user.id, user.revision, accounts.administrator, bootstrapId<RequestId>(1), now }));
+    };
+    auto completed = accept(accounts.member, accounts.now);
+    const auto oldId = completed.status.userId;
+    completed = take(repo.finishTransfers({ oldId, completed.revision }, later));
+    completed = take(repo.purgePrivateBatch({ oldId, completed.revision }, later));
+    take(repo.finalize({ oldId, completed.revision }, later));
+    auto replacement = addMember(*tx, 13, "member", later);
+    accept(processing, later);
+    auto blockedTask = accept(blocked, later);
+    take(repo.block({ blocked.id, blockedTask.revision }, DeletionBlockReason::IntegrityError, later));
+    BOOST_REQUIRE(tx->commit());
+    return { std::move(store), { accounts.administrator, UserRole::Administrator, {} }, { replacement.id, UserRole::Member, {} },
+             processing.id, blocked.id, oldId, processing.login, blocked.login };
+}
+}  // namespace
+
+DeletionListingFixture makeDeletionListingFixture() {
+    // 公共夹具只持有 Store；临时目录的寿命覆盖该测试进程中的所有连接。
+    static std::vector<std::unique_ptr<DeletionFixture>> directories;
+    directories.push_back(std::make_unique<DeletionFixture>());
+    return seedListing(*directories.back());
+}
+
+BOOST_AUTO_TEST_CASE(listing_seeks_both_cursor_ranges_without_sorting) {
+    DeletionFixture fixture;
+    auto db = take(openSqliteDatabase(fixture.database()));
+    for (bool filtered : { false, true }) {
+        for (bool after : { false, true }) {
+            auto q = take(SqliteStatement::prepare(*db, "EXPLAIN QUERY PLAN " + infrastructure::sqlite::detail::deletionListingSql(filtered, after)));
+            std::string plan;
+            while (take(q->step())) plan += take(q->text(3)) + "\n";
+            BOOST_TEST_CONTEXT(plan) {
+                const std::string index = filtered ? "deletion_state_listing" : "deletion_listing";
+                BOOST_CHECK(plan.find(index) != std::string::npos);
+                BOOST_CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+                if (after) {
+                    BOOST_CHECK(plan.find("accepted_at=? AND user_id>?") != std::string::npos);
+                    BOOST_CHECK(plan.find("accepted_at<?") != std::string::npos);
+                }
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(listing_keeps_snapshot_across_phase_change_and_enforces_budgets) {
+    DeletionFixture fixture;
+    auto f = seedListing(fixture);
+    DeletionListing query{ f.administrator, DeletionState::Processing, PageSize::from(1).value(), {}, {} };
+    auto read = take(f.store->beginDeletionListingRead());
+    BOOST_REQUIRE(!f.store->beginDeletionWrite());
+    auto before = take(read->listDeletions(query)).items.at(0).status;
+    auto writer = take(openSqliteDeletionListingStore(fixture.database(), { bootstrapBudget, {} }));
+    auto tx = take(writer->beginDeletionWrite());
+    auto task = take(tx->deletions().findTask(f.processing)).value();
+    take(tx->deletions().finishTransfers({ f.processing, task.revision }, task.status.updatedAt + std::chrono::seconds(1)));
+    BOOST_REQUIRE(tx->commit());
+    auto unchanged = take(read->listDeletions(query)).items.at(0).status;
+    BOOST_CHECK(std::get<ProcessingDeletion>(unchanged.progress).phase == DeletionPhase::Transfers);
+    read.reset();
+    read = take(f.store->beginDeletionListingRead());
+    auto changed = take(read->listDeletions(query)).items.at(0).status;
+    BOOST_CHECK(std::get<ProcessingDeletion>(changed.progress).phase == DeletionPhase::PrivateTree);
+    BOOST_CHECK(changed.acceptedAt == before.acceptedAt);
+    BOOST_CHECK(changed.updatedAt > before.updatedAt);
+    query.state.reset();
+    for (bool instructions : { false, true }) {
+        read.reset();
+        read = take(f.store->beginDeletionListingRead());
+        query.budget = {};
+        if (instructions) query.budget.instructions = 1;
+        else query.budget.candidates = 1;
+        auto limited = read->listDeletions(query);
+        BOOST_REQUIRE(!limited);
+        BOOST_CHECK(limited.error().code == ErrorCode::QueryLimitExceeded);
+    }
+}
+}  // namespace anof::testing

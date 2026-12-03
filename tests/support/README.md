@@ -1,4 +1,4 @@
-# 在测试中等待异步结果
+# 异步等待与批量操作测试夹具
 
 异步测试需要让事件循环继续运行，直到条件满足或等待超时。[EventLoopWait.h](EventLoopWait.h) 为此提供 `anof::test::waitFor(loop, predicate, seconds, file, line)`。 它只能在所属 loop 线程、loop 未运行时调用，不支持嵌套事件循环。默认轮询间隔为 1ms，等待上限为 3s；调用方仍应配置有限 CTest 超时，因为 loop 内的阻塞回调无法由定时器抢占。
 
@@ -17,7 +17,13 @@
 
 设置 `ANOF_WAIT_TRACE` 时记录双时钟诊断，格式见 [WaitTrace](../diagnostics/WaitTrace.h)。包装函数应转发默认 `__builtin_FILE()`、`__builtin_LINE()` 参数，以保留真正等待调用点的位置，不要在外层重复执行谓词或记录同一组事件。
 
-## 测试
+## 控制批量操作
+
+测试 HTTP 入口时，[BatchDispatcherFixture](BatchDispatcherFixture.h) 可以同时作为管理和文件调度端口传入。为正在测试的命令设置处理函数，即可检查收到的目标、保留回调，或返回提交拒绝。这样可以先让 HTTP 请求断开，再交回已接纳任务的结果，观察交换怎样结束。
+
+测试目标之间的停止条件时，[BatchExecutionFixture](BatchExecutionFixture.h) 用预设回调表示一次次提交。用例可以推进单调时钟、注入结果，并从 `started` 检查实际开始了几个目标。用法见[批量契约测试](BatchContract_unittest.cc)。
+
+## 等待辅助的回归测试
 
 [回归测试](EventLoopWait_unittest.cc) 使用两个不同的过去单调期限，让真实 TimerQueue 在同一批次收集回调，分别验证完成先发生和超时先发生。另覆盖有副作用的谓词、初始完成、普通超时、外部 quit、异常清理以及再次驱动 loop 时没有旧谓词调用。测试不修改系统时钟，不依赖 sleep 或随机调时。
 

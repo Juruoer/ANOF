@@ -6,7 +6,7 @@ HTTP 收到完整请求时，业务工作往往还没结束。接入层把阻塞
 
 选择器在 HTTP 所属事件循环上同步运行，只做来源、凭据格式、路径、查询和头部检查，不访问数据库、磁盘或密码算法。路由参数、query 和正文都是借用；需要在异步阶段使用的内容，必须先转换为自有命令、条件值或有限头部副本。
 
-多数控制操作使用 [makeIdentityStream](IdentityStream.h)，它接收 dispatcher、自有 RequestId 或 RequestContext、正文种类、parser、formatter、ready 回调和错误映射函数。每次进入流式回调都会建立一份 [AsyncRequestState](internal/AsyncRequestState.h)。收齐请求后，状态拒绝 trailer，再检查 ready，解析正文并最多提交一次任务。
+多数控制操作使用 [makeIdentityStream](IdentityStream.h)，它接收 dispatcher、自有 RequestId 或 RequestContext、正文种类、parser、formatter、ready 回调和错误映射函数。需要通知在途任务的操作还可提供取消回调。每次进入流式回调都会建立一份 [AsyncRequestState](internal/AsyncRequestState.h)。收齐请求后，状态拒绝 trailer，再检查 ready，解析正文并最多提交一次任务。
 
 ```mermaid
 sequenceDiagram
@@ -94,7 +94,7 @@ prepare／feed 拒绝时可能还留有未消费输入。小型错误响应自�
 
 ### 注销受理后的断连
 
-本人及管理员的注销 POST 都只提交一次 `RequestAccountDeletion`。请求正文中的密码由 `PasswordInput` 随命令移交，HTTP 只等待受理快照。事务提交后，持久清理任务由 runtime 继续推进，客户端断开或响应超时都不能撤销它。
+本人及管理员的单项注销 POST 都只提交一次 `RequestAccountDeletion`。请求正文中的密码由 `PasswordInput` 随命令移交，HTTP 只等待受理快照。事务提交后，持久清理任务由 runtime 继续推进，客户端断开或响应超时都不能撤销它。
 
 收齐正文并等待应用结果时，muduox 会暂停读事件，客户端断连可能到下一次写出或响应期限才被发现。如果 HTTP 已结束，迟到的完成回调仍须退休，不能再次发送 202 或清除 Cookie。若已开始写响应，writer 接纳字节也不代表浏览器收到清除头。管理员按原 ID 查询的方式见[永久注销账户](WIRE.md#永久注销账户)。
 
@@ -109,3 +109,9 @@ route 字段根据登记路径形状生成静态模板，去除 query；未知�
 排序列表、历史记录查询、隐藏和原路径恢复均经 `makeIdentityStream` 接入 `BrowseDispatcher`。选择器只解析有限参数和验证内存签名；数据库与路径解析留给 worker。参数和正文形成自有命令，输出仍使用同一 owner-loop writer 和部分写入状态。
 
 Browse 任务同样区分 HTTP 完成和外部任务退出。取消、超时或停止后的迟到结果不会再次序列化、签名或发送；签名器及 dispatcher 的借用寿命必须覆盖所有回调退休。页面过大时不发送部分成功，也不生成跨过未返回项的游标。上传变更结果包含必填 UploadPresentation，来自 runtime 的同一授权快照。HTTP 只消费该结果，不串接第二个任务；已确认写入后展示读取失败的 CommitOutcomeUnknown 原样映射为 500，不能据此推断写入回滚。
+
+## 批次如何停止
+
+执行器每次只处理一个目标，每项在独立事务中完成。首项开始时启动 5 秒单调时钟预算，项间检查期限并让出元数据 worker。预算耗尽时保留已有结果，将剩余项标为 `NOT_EXECUTED / BUDGET_EXCEEDED`。这段预算与 HTTP 收体和响应期限分别计时。[批量进度实现](../../application/batch/BatchProgress.h)
+
+批量写入在选择路由时创建每请求的 `BatchStopSignal`，把同一信号交给命令和 HTTP 取消回调。断连、响应超时或停机触发取消时，HTTP 请求停止后续目标，并通过任务句柄尝试取消尚未开始的首项。已经运行的事务可以完成。dispatcher 负责在所属 loop 交付整批的唯一完成回调，HTTP 仅在交换仍活动时序列化结果。shutdown 仍需等待执行器退休和清理通知。

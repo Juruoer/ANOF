@@ -3,10 +3,12 @@
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/identity/IdentityService.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/transfer/UploadService.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <tests/integration/InitializedInstance.h>
+#include <tests/integration/UnknownCommitStore.h>
 #include <unistd.h>
 
 #include <boost/test/unit_test.hpp>
@@ -20,39 +22,8 @@ LoginCommand loginCommand(std::string name = "administrator") {
     return { LoginName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, source() };
 }
 // 模拟真实提交成功后确认丢失；证明应用不会返回 token，也不自动重试。
-struct UnknownTransaction : TransferTransaction {
-    std::unique_ptr<MetadataTransaction> inner;
-    explicit UnknownTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)) {}
-    NodeAccountingRepository& nodeAccounting() override { return inner->nodeAccounting(); }
-    AuthorizationReader& authorization() override { return inner->authorization(); }
-    UserRepository& users() override { return inner->users(); }
-    SessionRepository& sessions() override { return inner->sessions(); }
-    InviteRepository& invites() override { return inner->invites(); }
-    SpaceRepository& spaces() override { return inner->spaces(); }
-    FileNodeRepository& nodes() override { return dynamic_cast<TransferTransaction&>(*inner).nodes(); }
-    ReservationQuotaRepository& quotas() override { return dynamic_cast<TransferTransaction&>(*inner).quotas(); }
-    UploadRepository& uploads() override { return dynamic_cast<TransferTransaction&>(*inner).uploads(); }
-    BlobRepository& blobs() override { return dynamic_cast<TransferTransaction&>(*inner).blobs(); }
-    StorageRepository& storage() override { return dynamic_cast<TransferTransaction&>(*inner).storage(); }
-    TransferAuditRepository& transferAudit() override { return dynamic_cast<TransferTransaction&>(*inner).transferAudit(); }
-    SettingsRepository& settings() override { return inner->settings(); }
-    AuditRepository& directoryAudit() override { return inner->directoryAudit(); }
-    IdentityAuditRepository& identityAudit() override { return inner->identityAudit(); }
-    Result<void> commit() override {
-        auto result = inner->commit();
-        return result ? Result<void>{ ErrorCode::CommitOutcomeUnknown } : result;
-    }
-};
-struct UnknownStore final : MetadataStore {
-    MetadataStore& inner;
-    explicit UnknownStore(MetadataStore& value) : inner(value) {}
-    Result<std::unique_ptr<MetadataReadSnapshot>> beginRead() override { return inner.beginRead(); }
-    Result<std::unique_ptr<MetadataTransaction>> beginWrite() override {
-        auto result = inner.beginWrite();
-        if (!result) return result.error();
-        return std::unique_ptr<MetadataTransaction>(new UnknownTransaction(std::move(result).value()));
-    }
-};
+using anof::testing::UnknownStore;
+using anof::testing::UnknownTransaction;
 struct AuditControl {
     unsigned calls = 0;
     bool fail = false;
@@ -630,4 +601,31 @@ BOOST_AUTO_TEST_CASE(self_deletion_rechecks_target_and_revokes_own_session) {
     BOOST_REQUIRE(f.accounts->completeDeletion(caller, cmd, fresh.value(), true));
     errorIs(f.accounts->prepareDeletion(caller, cmd), ErrorCode::Unauthenticated);
     BOOST_REQUIRE(f.accounts->execute(admin, GetAccountDeletion{member.value().id}));
+}
+
+BOOST_AUTO_TEST_CASE(batch_deletion_retains_first_commit_after_caller_logout_or_password_change) {
+    for (bool changePassword : { false, true }) {
+        Fixture f;
+        auto admin = f.login();
+        const auto ctx = f.context(admin);
+        auto invite = f.invite(ctx);
+        const auto first = f.registerUser("first_member", invite).value();
+        const auto second = f.registerUser("second_member", invite).value();
+        const auto prepared = f.accounts->prepareBatchDeletion(ctx).value();
+        auto verified = VerifiedDeletionAdministrator::verify(*f.password->hasher, loginCommand("administrator").password, prepared.password);
+        BOOST_REQUIRE(verified);
+        BOOST_REQUIRE(f.accounts->completeBatchDeletion(ctx, { first.id, condition(first) }, verified.value()));
+        if (changePassword) {
+            auto expected = condition(admin.user);
+            auto password = f.accounts->preparePasswordChange(ctx, expected).value();
+            BOOST_REQUIRE(f.accounts->completePasswordChange(ctx, expected, password, newHash(f)));
+        } else {
+            BOOST_REQUIRE(f.service->execute(ctx, LogoutCommand{}));
+        }
+        errorIs(f.accounts->completeBatchDeletion(ctx, { second.id, condition(second) }, verified.value()), ErrorCode::Unauthenticated);
+        auto view = dynamic_cast<AccountDeletionStore&>(*f.resources->metadata).beginDeletionRead();
+        BOOST_REQUIRE(view);
+        BOOST_REQUIRE(view.value()->deletions().findTask(first.id).value());
+        BOOST_CHECK(!view.value()->deletions().findTask(second.id).value());
+    }
 }

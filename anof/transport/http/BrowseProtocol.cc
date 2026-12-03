@@ -1,4 +1,5 @@
 #include <anof/transport/http/BrowseProtocol.h>
+#include <anof/transport/http/internal/BatchHandler.h>
 #include <anof/transport/http/internal/FlatJson.h>
 #include <muduox/net/http/HttpQueryParams.h>
 
@@ -179,10 +180,16 @@ Result<BrowsePageCommand<F, Id>> pageQuery(const Query& q, ListingOrder<F> order
     }
     return out;
 }
-}  // namespace
-
-template <class F, class Id>
-Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, const CursorAuthenticator& auth) {
+Result<std::string> signCursor(const Json& j, const CursorAuthenticator& auth) {
+    auto payload = j.dump();
+    if (payload.size() > kListingCursorPayloadBytes) return ErrorCode::InternalError;
+    auto tag = auth.sign(payload);
+    if (!tag) return ErrorCode::InternalError;
+    auto out = base64(payload) + "." + base64(std::string_view(reinterpret_cast<const char*>(tag.value().data()), tag.value().size()));
+    if (out.size() > kListingCursorBytes) return ErrorCode::InternalError;
+    return out;
+}
+Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth, const std::set<std::string>& names) {
     if (input.size() > kListingCursorBytes) return ErrorCode::InvalidArgument;
     const auto dot = input.find('.');
     if (dot == std::string_view::npos) return ErrorCode::InvalidArgument;
@@ -193,7 +200,6 @@ Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, co
     auto verified = auth.verify(payload.value(), bytes);
     if (!verified) return ErrorCode::InternalError;
     if (!verified.value()) return ErrorCode::InvalidArgument;
-    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id", "space_id", "parent_id", "root_node_id", "q", "sort_by", "sort_order", "limit", "as_of", "key", "id" };
     std::set<std::string> seen;
     bool valid = true;
     Json j;
@@ -206,10 +212,20 @@ Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, co
             if (event == Json::parse_event_t::array_start || (event == Json::parse_event_t::object_start && depth != 0)) valid = false;
             return true;
         });
-    } catch (const Json::parse_error&) {
+    } catch (const Json::exception&) {
         return ErrorCode::InvalidArgument;
     }
     if (!valid || !j.is_object() || seen != names || !j["v"].is_number_integer() || j["v"] != 2 || !j["limit"].is_number_integer()) return ErrorCode::InvalidArgument;
+    return j;
+}
+}  // namespace
+
+template <class F, class Id>
+Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, const CursorAuthenticator& auth) {
+    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id", "space_id", "parent_id", "root_node_id", "q", "sort_by", "sort_order", "limit", "as_of", "key", "id" };
+    auto parsed = readCursor(input, auth, names);
+    if (!parsed) return parsed.error();
+    auto& j = parsed.value();
     auto instance = idValue<InstanceId>(j["instance_id"]);
     auto user = idValue<UserId>(j["user_id"]);
     auto id = idValue<Id>(j["id"]);
@@ -269,13 +285,66 @@ Result<std::string> encodeListingCursor(const BoundListingCursor<F, Id>& c, cons
     if (auto s = std::get_if<std::string>(&c.position.key)) key = *s;
     if (auto n = std::get_if<std::int64_t>(&c.position.key)) key = std::to_string(*n);
     Json j{ { "v", 2 }, { "scope", scopeName(b.scope) }, { "instance_id", b.instance.toString() }, { "user_id", b.user.toString() }, { "space_id", b.space ? Json(b.space->toString()) : Json(nullptr) }, { "parent_id", b.parent ? Json(b.parent->toString()) : Json(nullptr) }, { "root_node_id", b.root ? Json(b.root->toString()) : Json(nullptr) }, { "q", b.search ? Json(b.search->value()) : Json(nullptr) }, { "sort_by", fields<F>()[static_cast<std::size_t>(c.order.field)] }, { "sort_order", c.order.direction == SortDirection::Ascending ? "asc" : "desc" }, { "limit", c.size.value() }, { "as_of", b.inviteAsOf ? Json(std::to_string(b.inviteAsOf->time_since_epoch().count())) : Json(nullptr) }, { "key", key }, { "id", c.position.id.toString() } };
-    auto payload = j.dump();
-    if (payload.size() > kListingCursorPayloadBytes) return ErrorCode::InternalError;
-    auto tag = auth.sign(payload);
-    if (!tag) return ErrorCode::InternalError;
-    auto out = base64(payload) + "." + base64(std::string_view(reinterpret_cast<const char*>(tag.value().data()), tag.value().size()));
-    if (out.size() > kListingCursorBytes) return ErrorCode::InternalError;
-    return out;
+    return signCursor(j, auth);
+}
+namespace {
+const char* stateName(DeletionState state) {
+    switch (state) {
+    case DeletionState::Processing:
+        return "PROCESSING";
+    case DeletionState::Blocked:
+        return "BLOCKED";
+    case DeletionState::Completed:
+        return "COMPLETED";
+    }
+    throw std::logic_error("Invalid deletion state");
+}
+Result<DeletionState> readState(const Json& value) {
+    for (auto state : { DeletionState::Processing, DeletionState::Blocked, DeletionState::Completed })
+        if (value == stateName(state)) return state;
+    return ErrorCode::InvalidArgument;
+}
+}  // namespace
+Result<std::string> internal::encodeDeletionCursor(const DeletionListCursor& c, const CursorAuthenticator& auth) {
+    return signCursor({ { "v", 2 }, { "scope", "user_deletions" }, { "instance_id", c.instance.toString() }, { "user_id", c.actor.toString() }, { "state", c.state ? Json(stateName(*c.state)) : Json(nullptr) }, { "limit", c.size.value() }, { "accepted_at", std::to_string(c.position.acceptedAt.time_since_epoch().count()) }, { "id", c.position.userId.toString() } }, auth);
+}
+Result<ListDeletions> internal::parseDeletionList(std::string_view input, const CursorAuthenticator& auth) {
+    auto query = queryValues(input, { "state" });
+    if (!query) return query.error();
+    const auto& q = query.value();
+    if (q.count("sort_by") || q.count("sort_order")) return ErrorCode::InvalidArgument;
+    ListDeletions command{ {}, PageSize::from(100).value(), {} };
+    if (q.count("limit")) {
+        auto n = decimal(q.at("limit"));
+        if (!n) return n.error();
+        auto size = PageSize::from(n.value());
+        if (!size) return size.error();
+        command.size = size.value();
+    }
+    if (q.count("state")) {
+        auto state = readState(q.at("state"));
+        if (!state) return state.error();
+        command.state = state.value();
+    }
+    if (!q.count("cursor")) return command;
+    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id", "state", "limit", "accepted_at", "id" };
+    auto parsed = readCursor(q.at("cursor"), auth, names);
+    if (!parsed) return parsed.error();
+    const auto& j = parsed.value();
+    auto instance = idValue<InstanceId>(j.at("instance_id"));
+    auto actor = idValue<UserId>(j.at("user_id"));
+    auto id = idValue<UserId>(j.at("id"));
+    auto time = decimal(j.at("accepted_at"));
+    if (j.at("scope") != "user_deletions" || !instance || !actor || !id || !time ||
+        j.at("limit") < 1 || j.at("limit") > 200) return ErrorCode::InvalidArgument;
+    std::optional<DeletionState> state;
+    if (!j.at("state").is_null()) {
+        auto value = readState(j.at("state"));
+        if (!value) return value.error();
+        state = value.value();
+    }
+    command.after = DeletionListCursor{ instance.value(), actor.value(), state, PageSize::from(j.at("limit").get<int>()).value(), { UtcTime(std::chrono::microseconds(time.value())), id.value() } };
+    return command;
 }
 Result<BrowseChildrenCommand> parseBrowseChildren(std::string_view parent, std::string_view input, const CursorAuthenticator& a) {
     auto id = idValue<NodeId>(std::string(parent));

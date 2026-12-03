@@ -19,7 +19,7 @@
 | --- | --- |
 | [persistence_contract](persistence_contract/CMakeLists.txt) | 实际后端必须满足的事务和仓储语义 |
 | [integration](integration/CMakeLists.txt) | 应用、调度、HTTP、本地命令与恢复的组合行为 |
-| [support](support/README.md) | 事件循环有限等待及诊断辅助 |
+| [support](support/README.md) | 事件循环等待、可控批量调度和提交夹具 |
 | [deployment](deployment/README.md) | 账户注销的进程重启与离线恢复，以及可选的 nginx/TLS 和安装测试 |
 | [build](build/CMakeLists.txt) | 启动时拒绝不合要求的运行依赖 |
 | [diagnostics](diagnostics/README.md) | 独立时钟诊断工具 |
@@ -41,6 +41,12 @@
 | 检查、修复、备份与恢复 | 维护共享契约、Fsck、MaintenanceStartup 和 OfflineMaintenance 分别检查端口、修复证据、启动拒绝和命令执行 |
 
 例如，上传 HTTP 测试通过网络检查偏移和响应，UploadExecutor 测试直接控制磁盘任务与恢复阶段。即使都上传了同样的小文件，它们也不能互相替代。部署测试另行检查 TLS 代理和安装目录。
+
+排查批量操作时，可以从失败的现象选测试：
+
+- 注销列表漏项、同名账户串到旧任务，先看[列表仓储契约](persistence_contract/DeletionListingContract_unittest.cc)。Cookie、筛选游标及列表与单查是否一致，由[真实 HTTP 身份测试](integration/HttpBrowserSecurity_unittest.cc)覆盖。
+- 批量操作的回执与文件树不符，看[文件 HTTP 测试](integration/HttpDrive_unittest.cc)。要控制两项之间发生的授权变化、预算耗尽或提交结果未知，看[文件执行器](integration/DriveExecutor_unittest.cc)和[身份执行器](integration/IdentityExecutor_unittest.cc)的集成测试。
+- 丢失批量注销回执后如何核实，或清理中途退出后是否恢复，见[注销进程测试](deployment/README.md#注销与离线恢复)。
 
 共享头文件检查也有不同的链接范围：只依赖应用端口的目标可以发现后端类型泄漏，完整装配的目标检查公开入口是否能独立包含。不要仅因为包含了同一个头文件就合并它们。
 

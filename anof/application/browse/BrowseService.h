@@ -17,7 +17,7 @@ public:
     Result<UploadHistoryView> execute(const RequestContext&, const FindUploadHistoryCommand&);
     Result<HistoricalTrashView> execute(const RequestContext&, const GetHistoricalTrashCommand&);
     Result<UploadHistoryVisibility> execute(const RequestContext&, const HideUploadHistoryCommand&);
-    Result<NodeDetails> execute(const RequestContext&, const RestoreOriginalPathCommand&);
+    Result<NodeDetails> execute(const RequestContext&, const RestoreOriginalPathCommand&, const Principal* batchActor = nullptr);
 
 private:
     BrowseMetadataStore& store_;

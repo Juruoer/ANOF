@@ -4,6 +4,12 @@
 
 应用在事务外验证密码，在最终写事务内重新检查操作者会话、角色、目标资料版本和密码快照，然后调用 `deletions().accept()`。该操作将普通目标置为 DELETING，禁用并推进 epoch/revision，撤销全部会话，同时写入按用户 ID 唯一的任务和受理审计。资料查询、密码查询、人数统计及展示列表只包含在册用户。登录名在完成前仍受唯一约束保护。
 
+## 管理员任务列表
+
+应用在每页的 `beginDeletionListingRead()` 快照中验证管理员会话、读取实例 ID，并核对游标绑定的实例、操作者、状态筛选及页大小，然后调用 `listDeletions`。改变筛选或页大小时从首页重新读取。SQLite 在一条查询中按原用户 ID 关联任务与登录名，覆盖本人注销和管理员代办。完成后登录名为空，同名重新注册仍使用新的用户 ID。[账户用例](../../../application/identity/AccountService.cc)
+
+列表按受理时间降序、同一时间内用户 ID 升序排列。无筛选时使用 `deletion_listing`，按任务状态筛选时使用 `deletion_state_listing`。续页分别读取同一受理时间内 ID 更大的记录和更早的记录，合并后多读一项判断是否还有下一页。候选行预算包括这项探测，指令数或时间超限也会使整页返回 `QueryLimitExceeded`。阶段推进只改变任务快照，各页重新读取时状态可能变化。
+
 ## 阶段推进
 
 任务更新按用户 ID 和任务 revision 比较；任务版本与账户资料版本不同。陈旧条件或不适用阶段返回 PreconditionFailed，仓储失败使所属事务不能提交。任务时间不倒退。
@@ -18,7 +24,7 @@ SQL 事务不跨文件删除、密码计算或 worker 等待。已有本地文�
 
 ## 格式与恢复
 
-SQLite 定义为 schema 7，要求实例格式同为 7。建库定义由 current.sql、browse.sql 和 deletion.sql 共同生成；初始化、启动必须使用相同的共享格式常量，不匹配时明确拒绝。备份容器仍为 1，没有旧实例升级或自动重建。
+SQLite 定义为 schema 8，要求实例格式同为 8。建库定义由 current.sql、browse.sql 和 deletion.sql 共同生成；初始化、启动必须使用相同的共享格式常量，不匹配时明确拒绝。备份容器仍为 1，没有旧实例升级或自动重建。
 
 `users.lifecycle` 区分在册、注销中和已注销。`space_identities` 保存永久空间 ID，`spaces` 只保存有活动根和额度的空间。上传历史、目录和身份审计的空间外键引用永久 ID；节点、回收站和空间额度仍引用活动空间。历史 ID 禁止复用或删除。
 
@@ -27,5 +33,7 @@ SQLite 定义为 schema 7，要求实例格式同为 7。建库定义由 current
 备份保留注销任务与历史身份。仅在副本中删除会话、邀请、上传及按既有策略排除的内容并重算账目；恢复后的 TRANSFERS 阶段根据实际空集合推进，不使用源实例的旧计数重复扣账。完成前后的同格式副本分别保留当时的账户状态。物理 GC 和 UNAVAILABLE/隔离证据的处置仍遵循[维护契约](MAINTENANCE.md)。
 
 提交返回 CommitOutcomeUnknown 后，应销毁旧 Store、重新打开连接，通过 `findTask()`、`lifecycle()` 及相关资源责任确认效果，不能重放 accept 或扣账。最终任务永久按原用户 ID 查询；审计按现有保留策略清理，任务不依赖审计行长期存在。
+
+[列表共享用例](../../../../tests/persistence_contract/DeletionListingContract_unittest.cc)验证同一受理时间的跨页顺序、状态筛选和登录名复用。[SQLite 列表测试](tests/SqliteTestDeletionListingBackend.cc)检查两类索引的首页与续页查询计划、快照期间的阶段变化和预算超限。
 
 局部测试见 [SqliteAccountDeletion_unittest.cc](tests/SqliteAccountDeletion_unittest.cc)，共享测试后端见 [SqliteTestAccountDeletionBackend.cc](tests/SqliteTestAccountDeletionBackend.cc)。局部测试覆盖事务和数据库副本。[真实进程测试](../../../../tests/deployment/account_deletion.py)覆盖受理后重启、从注销前和清理中的备份恢复、同名重新注册以及公共节点的历史归属。

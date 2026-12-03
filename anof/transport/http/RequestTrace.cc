@@ -9,6 +9,14 @@ std::string_view route(const std::optional<std::string>& target) {
     std::string_view path = *target;
     path = path.substr(0, path.find('?'));
     static constexpr std::string_view patterns[] = {
+        "/api/v1/admin/user-deletions",
+        "/api/v1/admin/user-deletions/batch",
+        "/api/v1/admin/users/batch/disable",
+        "/api/v1/admin/invites/batch/revoke",
+        "/api/v1/nodes/batch/move",
+        "/api/v1/nodes/batch/trash",
+        "/api/v1/trash/batch/restore",
+        "/api/v1/trash/batch/purge",
         "/api/v1/admin/invites",
         "/api/v1/admin/invites/:invite_id",
         "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota",

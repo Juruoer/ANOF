@@ -1,5 +1,6 @@
 #include <anof/runtime/internal/ShutdownTrace.h>
 #include <anof/runtime/IdentityExecutor.h>
+#include <anof/application/batch/BatchProgress.h>
 #include <anof/runtime/AuthenticationLimiter.h>
 #include <anof/runtime/CompletionPump.h>
 #include <anof/application/identity/IdentityService.h>
@@ -48,8 +49,10 @@ struct Job {
     virtual ErrorCode exceptionCode() const noexcept {
         return phase == Phase::Read ? ErrorCode::InternalError : ErrorCode::CommitOutcomeUnknown;
     }
-    virtual bool acceptingDeletion() const noexcept { return false; }
-    virtual bool uncertainDeletion() const noexcept { return false; }
+    virtual void requestStop() noexcept {}
+    virtual bool continueAfterItem(const std::function<void(UserId, bool)>&) { return false; }
+    virtual bool guardUncertainWrite() const noexcept { return false; }
+    virtual bool uncertainWrite() const noexcept { return false; }
     virtual void metadata(IdentityService&, AccountService&) = 0;
     virtual bool admitPassword(AuthenticationLimiter&) { return true; }
     virtual bool cleanupBeforeFinal() const noexcept { return passwordRequest; }
@@ -160,8 +163,8 @@ struct DeletionJob final : TypedJob<AccountDeletionStatus> {
     DeletionJob(std::shared_ptr<Control> task, RequestContext ctx, RequestAccountDeletion cmd, Completion<AccountDeletionStatus> cb)
         : TypedJob(std::move(task), Phase::Read, true, std::move(cb)), context(std::move(ctx)), command(std::move(cmd)) {}
     bool cleanupBeforeFinal() const noexcept override { return false; }
-    bool acceptingDeletion() const noexcept override { return phase == Phase::Final; }
-    bool uncertainDeletion() const noexcept override { return !result && result.error().code == ErrorCode::CommitOutcomeUnknown; }
+    bool guardUncertainWrite() const noexcept override { return phase == Phase::Final; }
+    bool uncertainWrite() const noexcept override { return !result && result.error().code == ErrorCode::CommitOutcomeUnknown; }
     bool admitPassword(AuthenticationLimiter& limiter) override {
         return limiter.allow(command.source, prepared->login, std::chrono::steady_clock::now());
     }
@@ -181,6 +184,116 @@ struct DeletionJob final : TypedJob<AccountDeletionStatus> {
         else verified = check.value();
     }
 };
+// Each Final dispatch runs one target and returns to the owner loop for notification and scheduling.
+template <class Command, class Id, class Success = std::monostate>
+struct ManagementJob : TypedJob<BatchReply<Id, Success>> {
+    using Reply = BatchReply<Id, Success>;
+    using Base = TypedJob<Reply>;
+    RequestContext context;
+    Command command;
+    BatchProgress<Id, Success> progress;
+    std::optional<Principal> administrator;
+    std::optional<std::pair<UserId, bool>> notice;
+    bool startedItem = false;
+    bool unknown = false;
+
+    ManagementJob(std::shared_ptr<Control> c, RequestContext ctx, Command cmd, Completion<Reply> cb)
+        : Base(std::move(c), Phase::Read, std::is_same_v<Command, DeleteUsersBatch>, std::move(cb)),
+          context(std::move(ctx)), command(std::move(cmd)), progress(command.targets.items().size()) {}
+
+    bool cleanupBeforeFinal() const noexcept override { return false; }
+    bool guardUncertainWrite() const noexcept override { return this->phase == Phase::Final; }
+    bool uncertainWrite() const noexcept override { return unknown; }
+    void requestStop() noexcept override { command.stop.requestStop(); }
+
+    virtual Result<void> prepare(AccountService& accounts) {
+        auto actor = accounts.batchAdministrator(context);
+        if (!actor) return actor.error();
+        administrator = actor.value();
+        return {};
+    }
+    virtual Result<Success> writeItem(IdentityService&, AccountService&, std::size_t index) = 0;
+
+    void record(Result<Success> outcome) {
+        unknown = !outcome && outcome.error().code == ErrorCode::CommitOutcomeUnknown;
+        if constexpr (std::is_same_v<Id, UserId>) {
+            if (unknown || outcome) notice.emplace(command.targets.items()[progress.size()].id, bool(outcome));
+        }
+        progress.record(command.targets, std::move(outcome));
+        startedItem = false;
+    }
+
+    void metadata(IdentityService& identity, AccountService& accounts) override {
+        if (this->phase == Phase::Read) {
+            auto prepared = prepare(accounts);
+            if (!prepared) this->fail(prepared.error().code);
+            return;
+        }
+        if (progress.begin(command.targets, command.stop, std::chrono::steady_clock::now())) {
+            startedItem = true;
+            record(writeItem(identity, accounts, progress.size()));
+        }
+    }
+
+    void fail(ErrorCode error) noexcept override {
+        if (this->phase != Phase::Final) { Base::fail(error); return; }
+        if (startedItem) record(error);
+        progress.stop(command.targets, BatchStop::ServiceUnavailable);
+    }
+
+    bool continueAfterItem(const std::function<void(UserId, bool)>& observer) override {
+        if (notice && observer) {
+            try { observer(notice->first, notice->second); }
+            catch (...) { command.stop.requestStop(); }
+        }
+        notice.reset();
+        if (progress.size() < command.targets.items().size()) return true;
+        this->result = progress.take();
+        return false;
+    }
+};
+struct DisableBatchJob final : ManagementJob<DisableUsersBatch, UserId> {
+    using ManagementJob::ManagementJob;
+    Result<std::monostate> writeItem(IdentityService&, AccountService& accounts, std::size_t index) override {
+        const auto& item = command.targets.items()[index];
+        auto outcome = accounts.execute(context, SetUserEnabledCommand{ item.id, item.expected, false }, &*administrator);
+        if (!outcome) return outcome.error();
+        return std::monostate{};
+    }
+};
+struct RevokeBatchJob final : ManagementJob<RevokeInvitesBatch, InviteId> {
+    using ManagementJob::ManagementJob;
+    Result<std::monostate> writeItem(IdentityService& identity, AccountService&, std::size_t index) override {
+        auto outcome = identity.execute(context, RevokeInviteCommand{ command.targets.items()[index].id }, &*administrator);
+        if (!outcome) return outcome.error();
+        return std::monostate{};
+    }
+};
+struct DeleteBatchJob final : ManagementJob<DeleteUsersBatch, UserId, AccountDeletionStatus> {
+    using ManagementJob::ManagementJob;
+    std::optional<PasswordChangePreparation> snapshot;
+    std::optional<VerifiedDeletionAdministrator> administratorProof;
+    Result<void> prepare(AccountService& accounts) override {
+        auto value = accounts.prepareBatchDeletion(context);
+        if (!value) return value.error();
+        snapshot.emplace(std::move(value).value());
+        return {};
+    }
+    bool admitPassword(AuthenticationLimiter& limiter) override {
+        return limiter.allow(command.source, snapshot->login, std::chrono::steady_clock::now());
+    }
+    void password(PasswordWorkerResources& resources) override {
+        auto secret = std::move(command.currentPassword);
+        auto verified = VerifiedDeletionAdministrator::verify(*resources.hasher, secret, snapshot->password);
+        snapshot.reset();
+        if (!verified) fail(verified.error().code);
+        else administratorProof.emplace(std::move(verified).value());
+    }
+    Result<AccountDeletionStatus> writeItem(IdentityService&, AccountService& accounts, std::size_t index) override {
+        return accounts.completeBatchDeletion(context, command.targets.items()[index], *administratorProof);
+    }
+};
+
 IdentityExecutorOptions checked(IdentityExecutorOptions value) {
     if (!value.maxOutstanding || value.maxOutstanding > 128 || !value.maxPasswordRequests ||
         value.maxPasswordRequests > 8 || value.maxPasswordRequests > value.maxOutstanding)
@@ -268,7 +381,7 @@ struct IdentityExecutor::Impl {
             auto submission = metadata.submitOperation([this, job](MetadataWorkerResources& resources) -> Result<void> {
                 if (job->phase == Phase::Final) {
                     auto expected = State::Active;
-                    if (!job->control->state.compare_exchange_strong(expected, State::Running)) return {};
+                    if (!job->control->state.compare_exchange_strong(expected, State::Running) && expected != State::Running) return {};
                 } else if (job->control->state.load() == State::Cancelled) return {};
                 if (!resources.identity || !resources.identity->ids || !resources.identity->issuer || !resources.identity->invites)
                     return ErrorCode::InternalError;
@@ -284,9 +397,9 @@ struct IdentityExecutor::Impl {
                     }
                 }
                 AccountService accounts(*resources.metadata, *resources.clock);
-                if (job->acceptingDeletion()) resources.needsFreshConnection = true;
+                if (job->guardUncertainWrite()) resources.needsFreshConnection = true;
                 job->metadata(service, accounts);
-                if (job->acceptingDeletion()) resources.needsFreshConnection = job->uncertainDeletion();
+                if (job->guardUncertainWrite()) resources.needsFreshConnection = job->uncertainWrite();
                 return {};
             }, [this, job](TaskCompletion<void> completion) {
                 if (auto result = std::get_if<Result<void>>(&completion.outcome)) {
@@ -318,13 +431,16 @@ struct IdentityExecutor::Impl {
             ++drained;
             auto job = slot;
             if (!job->failed && job->control->state.load() != State::Cancelled && job->phase != Phase::Final) {
-                if (job->phase == Phase::Read) {
+                if (job->phase == Phase::Read && job->passwordRequest) {
                     try { if (!job->admitPassword(limiter)) job->fail(ErrorCode::RateLimited); }
                     catch (...) { job->fail(ErrorCode::InternalError); }
                     if (job->failed) publish(job);
                     else { job->phase = Phase::Password; queuePassword(job); }
                 }
                 else { job->phase = Phase::Final; queueMetadata(job); }
+            } else if (!job->failed && job->control->state.load() != State::Cancelled &&
+                       job->continueAfterItem(userDisabled)) {
+                queueMetadata(job);
             } else {
                 try { job->deliver(); } catch (...) {}
                 // 完成及闭包销毁后才归还外层名额，防止回调重入绕开限制。
@@ -354,7 +470,7 @@ struct IdentityExecutor::Impl {
         if (state == MetadataExecutorState::Created) { state = MetadataExecutorState::Stopped; return; }
         internal::shutdownTrace("identity", "stop_requested", &pump);
         state = MetadataExecutorState::Stopping;
-        for (const auto& job : jobs) if (job) { auto expected = State::Active; job->control->state.compare_exchange_strong(expected, State::Cancelled); }
+        for (const auto& job : jobs) if (job) { job->requestStop(); auto expected = State::Active; job->control->state.compare_exchange_strong(expected, State::Cancelled); }
         { std::lock_guard<std::mutex> lock(mutex); stopping = true; }
         changed.notify_one(); pump.notify();
     }
@@ -363,7 +479,7 @@ struct IdentityExecutor::Impl {
         loop.assertInLoopThread();
         if (state != MetadataExecutorState::Ready) return SubmitError::Stopping;
         if (!callback || nextId == std::numeric_limits<std::uint64_t>::max()) return SubmitError::InternalError;
-        constexpr bool password = std::is_same_v<J, LoginJob> || std::is_same_v<J, RegisterJob> || std::is_same_v<J, ChangePasswordJob> || std::is_same_v<J, DeletionJob>;
+        constexpr bool password = std::is_same_v<J, LoginJob> || std::is_same_v<J, RegisterJob> || std::is_same_v<J, ChangePasswordJob> || std::is_same_v<J, DeletionJob> || std::is_same_v<J, DeleteBatchJob>;
         if (outstanding == jobs.size() || (password && passwordCount == options.maxPasswordRequests)) return SubmitError::QueueFull;
         try {
             if constexpr (std::is_same_v<J, LoginJob> || std::is_same_v<J, RegisterJob>) if (!limiter.allow(command.source, command.login, std::chrono::steady_clock::now())) return SubmitError::RateLimited;
@@ -407,6 +523,7 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, Command command,
 ANOF_ACCOUNT_SUBMIT(UpdateDisplayNameCommand, UserProfile)
 ANOF_ACCOUNT_SUBMIT(GetUserCommand, AdminUserView)
 ANOF_ACCOUNT_SUBMIT(GetAccountDeletion, AccountDeletionStatus)
+ANOF_ACCOUNT_SUBMIT(ListDeletions, BoundDeletionPage)
 TaskSubmission IdentityExecutor::submit(RequestContext context, RequestAccountDeletion command, Completion<AccountDeletionStatus> callback) {
     if (!callback) return SubmitError::InternalError;
     const auto* condition = std::get_if<UserCondition>(&command.expected);
@@ -438,6 +555,15 @@ TaskSubmission IdentityExecutor::submit(RequestContext context,SetUserEnabledCom
 }
 ANOF_ACCOUNT_SUBMIT(GetQuotaCommand, ManagedQuota)
 ANOF_ACCOUNT_SUBMIT(SetQuotaLimitCommand, ManagedQuota)
+TaskSubmission IdentityExecutor::submit(RequestContext context, DeleteUsersBatch command, Completion<BatchReply<UserId, AccountDeletionStatus>> callback) {
+    return impl_->submit<DeleteBatchJob>(context, std::move(command), std::move(callback));
+}
+TaskSubmission IdentityExecutor::submit(RequestContext context, DisableUsersBatch command, Completion<BatchReply<UserId>> callback) {
+    return impl_->submit<DisableBatchJob>(context, std::move(command), std::move(callback));
+}
+TaskSubmission IdentityExecutor::submit(RequestContext context, RevokeInvitesBatch command, Completion<BatchReply<InviteId>> callback) {
+    return impl_->submit<RevokeBatchJob>(context, std::move(command), std::move(callback));
+}
 #undef ANOF_ACCOUNT_SUBMIT
 #define ANOF_IDENTITY_SUBMIT(Command, ...) \
 TaskSubmission IdentityExecutor::submit(RequestContext context, Command command, Completion<__VA_ARGS__> callback) { \

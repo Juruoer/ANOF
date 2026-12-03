@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: ANOF HTTP API
-  version: 0.2.1
+  version: 0.2.2
   description: 个人与家庭云盘 HTTP 接口。浏览器通过同源 HTTPS 入口访问服务。
 servers:
 - url: /
@@ -11,6 +11,500 @@ security:
 - BearerSession: []
 - CookieSession: []
 paths:
+  /api/v1/admin/user-deletions:
+    get:
+      operationId: listUserDeletions
+      x-anof-implementation-status: implemented
+      summary: 管理员分页查看已受理的注销任务
+      description: 本人及代办任务永久按原用户 ID 留存。未完成时按 ID 读取尚存登录名，完成后固定 null。固定 accepted_at 降序、user_id 升序，无跨请求快照。签名游标绑定本集合、实例、操作者、筛选和页大小；未知、重复参数或失效游标返回
+        400。列表缺席不能用于核实写入。响应正文上限 128 KiB。
+      parameters:
+      - name: state
+        in: query
+        schema:
+          type: string
+          enum:
+          - PROCESSING
+          - BLOCKED
+          - COMPLETED
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+          default: 100
+      - name: cursor
+        in: query
+        schema:
+          $ref: '#/components/schemas/BrowseCursor'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletionListPage'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          description: 查询预算耗尽或服务暂不可用。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/M4Error'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/admin/user-deletions/batch:
+    post:
+      operationId: deleteUsersBatch
+      x-anof-implementation-status: implemented
+      summary: 管理员批量注销普通成员
+      description: 管理员密码只验证一次并计入现有限流。每项目标提交前复核密码快照，已禁用目标可受理。成功返回初始快照，按原 ID 查询任务核对。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - current_password
+              - items
+              properties:
+                current_password:
+                  $ref: '#/components/schemas/M2Password'
+                items:
+                  $ref: '#/components/schemas/BatchUserTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchDeletionReply'
+              examples:
+                mixed:
+                  value:
+                    items:
+                    - id: 00000000-0000-4000-8000-000000000001
+                      outcome: SUCCEEDED
+                      task:
+                        user_id: 00000000-0000-4000-8000-000000000001
+                        state: PROCESSING
+                        phase: TRANSFERS
+                        reason: null
+                        accepted_at: '2026-12-01T10:00:00.000000Z'
+                        updated_at: '2026-12-01T10:00:00.000000Z'
+                    - id: 00000000-0000-4000-8000-000000000002
+                      outcome: REJECTED
+                      code: PRECONDITION_FAILED
+                unknown:
+                  value:
+                    items:
+                    - id: 00000000-0000-4000-8000-000000000001
+                      outcome: SUCCEEDED
+                      task:
+                        user_id: 00000000-0000-4000-8000-000000000001
+                        state: PROCESSING
+                        phase: TRANSFERS
+                        reason: null
+                        accepted_at: '2026-12-01T10:00:00.000000Z'
+                        updated_at: '2026-12-01T10:00:00.000000Z'
+                    - id: 00000000-0000-4000-8000-000000000002
+                      outcome: UNKNOWN
+                      code: COMMIT_OUTCOME_UNKNOWN
+                    - id: 00000000-0000-4000-8000-000000000003
+                      outcome: NOT_EXECUTED
+                      code: COMMIT_OUTCOME_UNKNOWN
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          description: 写入前整批拒绝。管理员目标的业务拒绝列在 200 的逐项结果内。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/M2M2ForbiddenBody'
+                - $ref: '#/components/schemas/M5SecurityError'
+              example:
+                error:
+                  code: FORBIDDEN
+                  message: Operation forbidden
+                  request_id: 00000000-0000-4000-8000-000000000004
+                  details: {}
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '429':
+          $ref: '#/components/responses/M2M2RateLimited'
+  /api/v1/admin/users/batch/disable:
+    post:
+      operationId: disableUsersBatch
+      x-anof-implementation-status: implemented
+      summary: 管理员批量禁用普通成员
+      description: 逐项按资料条件禁用并撤销会话；读取原用户资料核对。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - items
+              properties:
+                items:
+                  $ref: '#/components/schemas/BatchUserTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchWriteReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+  /api/v1/admin/invites/batch/revoke:
+    post:
+      operationId: revokeInvitesBatch
+      x-anof-implementation-status: implemented
+      summary: 管理员批量撤销邀请
+      description: 已撤销为成功，未知 ID 为 NOT_FOUND。在管理员邀请列表按原 ID 核对撤销时间。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - items
+              properties:
+                items:
+                  $ref: '#/components/schemas/BatchInviteTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchWriteReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+  /api/v1/nodes/batch/move:
+    post:
+      operationId: moveNodesBatch
+      x-anof-implementation-status: implemented
+      summary: 移动所选节点到同一目录
+      description: 仅同空间移动；按原 ID 核对节点的父目录。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - parent_id
+              - items
+              properties:
+                parent_id:
+                  $ref: '#/components/schemas/M2InputId'
+                items:
+                  $ref: '#/components/schemas/BatchNodeTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchWriteReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+  /api/v1/nodes/batch/trash:
+    post:
+      operationId: trashNodesBatch
+      x-anof-implementation-status: implemented
+      summary: 将所选节点移入回收站
+      description: 成功给出 trash_id。失联后按原 root_node_id 筛选回收站核对。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - items
+              properties:
+                items:
+                  $ref: '#/components/schemas/BatchNodeTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchTrashNodeReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+  /api/v1/trash/batch/restore:
+    post:
+      operationId: restoreTrashBatch
+      x-anof-implementation-status: implemented
+      summary: 按原路径恢复所选条目
+      description: 成功给出恢复的根 node_id。按原条目及已知根节点核对，单凭条目消失无法证明恢复。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - items
+              properties:
+                items:
+                  $ref: '#/components/schemas/BatchTrashTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchRestorationReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+  /api/v1/trash/batch/purge:
+    post:
+      operationId: purgeTrashBatch
+      x-anof-implementation-status: implemented
+      summary: 永久删除所选条目
+      description: 保留单项目录树上限。核对回收站和原根节点；后续恢复、删除或到期会影响判断，缺席不能证明本次提交。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - items
+              properties:
+                items:
+                  $ref: '#/components/schemas/BatchTrashTargets'
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchWriteReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
   /api/v1/nodes:
     post:
       operationId: createDirectory
@@ -6510,6 +7004,346 @@ components:
       schema:
         type: string
   schemas:
+    DeletionListItem:
+      type: object
+      additionalProperties: false
+      required:
+      - user_id
+      - state
+      - phase
+      - reason
+      - accepted_at
+      - updated_at
+      - login_name
+      properties:
+        user_id:
+          $ref: '#/components/schemas/M2OutputId'
+        state:
+          enum:
+          - PROCESSING
+          - BLOCKED
+          - COMPLETED
+        phase:
+          enum:
+          - TRANSFERS
+          - PRIVATE_TREE
+          - FINALIZE
+          - DONE
+        reason:
+          enum:
+          - null
+          - STORAGE_UNAVAILABLE
+          - INTEGRITY_ERROR
+          description: BLOCKED 时说明受阻原因；其余状态固定为 null。
+        accepted_at:
+          $ref: '#/components/schemas/M2UtcTimestamp'
+        updated_at:
+          $ref: '#/components/schemas/M2UtcTimestamp'
+        login_name:
+          anyOf:
+          - $ref: '#/components/schemas/M2LoginName'
+          - type: 'null'
+      allOf:
+      - if:
+          properties:
+            state:
+              const: BLOCKED
+        then:
+          properties:
+            reason:
+              enum:
+              - STORAGE_UNAVAILABLE
+              - INTEGRITY_ERROR
+        else:
+          properties:
+            reason:
+              type: 'null'
+      - if:
+          properties:
+            state:
+              const: COMPLETED
+        then:
+          properties:
+            phase:
+              const: DONE
+            login_name:
+              type: 'null'
+        else:
+          properties:
+            phase:
+              enum:
+              - TRANSFERS
+              - PRIVATE_TREE
+              - FINALIZE
+    DeletionListPage:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      - next_cursor
+      properties:
+        items:
+          type: array
+          minItems: 0
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/DeletionListItem'
+        next_cursor:
+          anyOf:
+          - $ref: '#/components/schemas/BrowseCursor'
+          - type: 'null'
+    BatchAccountCondition:
+      oneOf:
+      - $ref: '#/components/schemas/M2UserCondition'
+      - $ref: '#/components/schemas/M2SpaceQuotaCondition'
+      - $ref: '#/components/schemas/M2ContributionQuotaCondition'
+    BatchDriveCondition:
+      oneOf:
+      - $ref: '#/components/schemas/M4NodeCondition'
+      - $ref: '#/components/schemas/M4TrashCondition'
+    BatchUserTargets:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        type: object
+        additionalProperties: false
+        required:
+        - user_id
+        - if_match
+        properties:
+          user_id:
+            $ref: '#/components/schemas/M2InputId'
+          if_match:
+            $ref: '#/components/schemas/BatchAccountCondition'
+      description: 批次规则：64 KiB JSON，禁止查询参数、请求级 If-Match、未知或重复字段、规范化后重复 ID。缺失或非法项字段整批 400，合法条件与目标不符逐项 PRECONDITION_FAILED。整批结构与授权通过后逐项按输入顺序各自提交，业务拒绝后继续。首项开始起单调时钟
+        5 秒，仅在项间检查；超预算、停机、授权变化或未知提交停止后续项。已开始的事务允许结束。能回复时返回 200 和每个输入的结果，正文不超过 64 KiB。断连不自动重放。
+    BatchNodeTargets:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        type: object
+        additionalProperties: false
+        required:
+        - node_id
+        - if_match
+        properties:
+          node_id:
+            $ref: '#/components/schemas/M2InputId'
+          if_match:
+            $ref: '#/components/schemas/BatchDriveCondition'
+      description: 批次规则：64 KiB JSON，禁止查询参数、请求级 If-Match、未知或重复字段、规范化后重复 ID。缺失或非法项字段整批 400，合法条件与目标不符逐项 PRECONDITION_FAILED。整批结构与授权通过后逐项按输入顺序各自提交，业务拒绝后继续。首项开始起单调时钟
+        5 秒，仅在项间检查；超预算、停机、授权变化或未知提交停止后续项。已开始的事务允许结束。能回复时返回 200 和每个输入的结果，正文不超过 64 KiB。断连不自动重放。
+    BatchTrashTargets:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        type: object
+        additionalProperties: false
+        required:
+        - trash_id
+        - if_match
+        properties:
+          trash_id:
+            $ref: '#/components/schemas/M2InputId'
+          if_match:
+            $ref: '#/components/schemas/BatchDriveCondition'
+      description: 批次规则：64 KiB JSON，禁止查询参数、请求级 If-Match、未知或重复字段、规范化后重复 ID。缺失或非法项字段整批 400，合法条件与目标不符逐项 PRECONDITION_FAILED。整批结构与授权通过后逐项按输入顺序各自提交，业务拒绝后继续。首项开始起单调时钟
+        5 秒，仅在项间检查；超预算、停机、授权变化或未知提交停止后续项。已开始的事务允许结束。能回复时返回 200 和每个输入的结果，正文不超过 64 KiB。断连不自动重放。
+    BatchInviteTargets:
+      type: array
+      minItems: 1
+      maxItems: 100
+      items:
+        type: object
+        additionalProperties: false
+        required:
+        - invite_id
+        properties:
+          invite_id:
+            $ref: '#/components/schemas/M2InputId'
+      description: 批次规则：64 KiB JSON，禁止查询参数、请求级 If-Match、未知或重复字段、规范化后重复 ID。缺失或非法项字段整批 400，合法条件与目标不符逐项 PRECONDITION_FAILED。整批结构与授权通过后逐项按输入顺序各自提交，业务拒绝后继续。首项开始起单调时钟
+        5 秒，仅在项间检查；超预算、停机、授权变化或未知提交停止后续项。已开始的事务允许结束。能回复时返回 200 和每个输入的结果，正文不超过 64 KiB。断连不自动重放。
+    BatchRejectedResult:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - outcome
+      - code
+      properties:
+        id:
+          $ref: '#/components/schemas/M2OutputId'
+        outcome:
+          const: REJECTED
+        code:
+          type: string
+          enum:
+          - INVALID_ARGUMENT
+          - INVALID_NAME
+          - UNAUTHENTICATED
+          - FORBIDDEN
+          - PRECONDITION_FAILED
+          - NOT_FOUND
+          - PARENT_NOT_DIRECTORY
+          - DEPTH_LIMIT_EXCEEDED
+          - NAME_CONFLICT
+          - QUOTA_EXCEEDED
+          - CONCURRENT_MODIFICATION
+          - CROSS_SPACE_MOVE
+          - DIRECTORY_CYCLE
+          - TREE_LIMIT_EXCEEDED
+          - NODE_LIMIT_REACHED
+          - RESTORE_TARGET_UNAVAILABLE
+          - STORAGE_FULL
+          - TEMPORARILY_UNAVAILABLE
+          - INTEGRITY_ERROR
+          - INTERNAL_ERROR
+          - QUERY_LIMIT_EXCEEDED
+    BatchUnknownResult:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - outcome
+      - code
+      properties:
+        id:
+          $ref: '#/components/schemas/M2OutputId'
+        outcome:
+          const: UNKNOWN
+        code:
+          const: COMMIT_OUTCOME_UNKNOWN
+    BatchUnexecutedResult:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - outcome
+      - code
+      properties:
+        id:
+          $ref: '#/components/schemas/M2OutputId'
+        outcome:
+          const: NOT_EXECUTED
+        code:
+          type: string
+          enum:
+          - AUTHORIZATION_CHANGED
+          - BUDGET_EXCEEDED
+          - SERVICE_UNAVAILABLE
+          - COMMIT_OUTCOME_UNKNOWN
+    BatchWriteReply:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: SUCCEEDED
+            - $ref: '#/components/schemas/BatchRejectedResult'
+            - $ref: '#/components/schemas/BatchUnknownResult'
+            - $ref: '#/components/schemas/BatchUnexecutedResult'
+    BatchDeletionReply:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              - task
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: SUCCEEDED
+                task:
+                  $ref: '#/components/schemas/AccountDeletionAccepted'
+            - $ref: '#/components/schemas/BatchRejectedResult'
+            - $ref: '#/components/schemas/BatchUnknownResult'
+            - $ref: '#/components/schemas/BatchUnexecutedResult'
+    BatchTrashNodeReply:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              - trash_id
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: SUCCEEDED
+                trash_id:
+                  $ref: '#/components/schemas/M2OutputId'
+            - $ref: '#/components/schemas/BatchRejectedResult'
+            - $ref: '#/components/schemas/BatchUnknownResult'
+            - $ref: '#/components/schemas/BatchUnexecutedResult'
+    BatchRestorationReply:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              - node_id
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: SUCCEEDED
+                node_id:
+                  $ref: '#/components/schemas/M2OutputId'
+            - $ref: '#/components/schemas/BatchRejectedResult'
+            - $ref: '#/components/schemas/BatchUnknownResult'
+            - $ref: '#/components/schemas/BatchUnexecutedResult'
     AccountDeletionRequest:
       type: object
       additionalProperties: false
@@ -8442,6 +9276,17 @@ components:
         hidden_at:
           $ref: '#/components/schemas/M4Timestamp'
   responses:
+    ManagementAccessForbidden:
+      description: 当前身份无权执行此操作，或浏览器安全检查拒绝请求。
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+        Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+      content:
+        application/json:
+          schema:
+            oneOf:
+            - { $ref: '#/components/schemas/M2M2ForbiddenBody' }
+            - { $ref: '#/components/schemas/M5SecurityError' }
     AccountDeletionForbidden:
       description: 操作者权限、当前密码或受保护的管理员目标拒绝操作；来源和 Cookie 安全检查可先行拒绝。
       headers:

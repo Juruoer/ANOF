@@ -176,16 +176,18 @@ private:
 class DeletionView final : public AccountDeletionReader {
     SqliteAccountDeletionRepository impl_;
 public:
+    Result<DeletionListPage> listDeletions(const DeletionListing& query) { return impl_.listDeletions(query); }
     explicit DeletionView(SqliteTransactionContext& c) : impl_(c) {}
     Result<std::optional<AccountLifecycle>> lifecycle(UserId u) override { return impl_.lifecycle(u); }
     Result<std::optional<AccountDeletionTask>> findTask(UserId u) override { return impl_.findTask(u); }
     Result<Page<AccountDeletionTask, UserId>> unfinished(PageSize s, std::optional<UserId> p) override { return impl_.unfinished(s,p); }
     Result<Page<Upload, UploadId>> transferResponsibilities(UserId u, PageSize s, std::optional<UploadId> p) override { return impl_.transferResponsibilities(u,s,p); }
 };
-class Snapshot final : public AccountDeletionReadSnapshot {
+class Snapshot final : public DeletionListingSnapshot {
 public:
     Snapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits)
         : context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_), listings_(context_, limits), history_(context_), paths_(context_), deletions_(context_) {}
+    Result<DeletionListPage> listDeletions(const DeletionListing& query) override { return deletions_.listDeletions(query); }
     AccountDeletionReader& deletions() override { return deletions_; }
     Result<void> begin() { return context_.beginRead(); }
     AuthorizationReader& authorization() override { return authorization_; }
@@ -234,14 +236,14 @@ private:
 };
 }  // namespace
 
-Result<std::unique_ptr<AccountDeletionReadSnapshot>> makeSqliteDeletionReadSnapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits) {
+Result<std::unique_ptr<DeletionListingSnapshot>> makeSqliteDeletionListingSnapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits) {
     auto snapshot = std::make_unique<Snapshot>(connection, active, limits);
     auto begun = snapshot->begin();
     if (!begun) return begun.error();
-    return std::unique_ptr<AccountDeletionReadSnapshot>(std::move(snapshot));
+    return std::unique_ptr<DeletionListingSnapshot>(std::move(snapshot));
 }
 Result<std::unique_ptr<BrowseReadSnapshot>> makeSqliteBrowseReadSnapshot(SqliteConnection& c, bool& active, PasswordHashLimits limits) {
-    auto s = makeSqliteDeletionReadSnapshot(c, active, limits);
+    auto s = makeSqliteDeletionListingSnapshot(c, active, limits);
     if (!s) return s.error();
     return std::unique_ptr<BrowseReadSnapshot>(std::move(s).value());
 }

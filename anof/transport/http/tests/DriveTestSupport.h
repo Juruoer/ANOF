@@ -1,3 +1,4 @@
+#include <tests/support/BatchDispatcherFixture.h>
 #pragma once
 #include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/transport/http/DriveRequest.h>
@@ -54,11 +55,12 @@ public:
     DriveFake dispatcher{ loop };
     bool ready = true, stopped = false;
     std::size_t finished = 0;
+    anof::testing::BatchDispatcherFixture batches;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "drive-test" };
-    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, transfers, dispatcher, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, transfers, dispatcher, dispatcher, batches, batches, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

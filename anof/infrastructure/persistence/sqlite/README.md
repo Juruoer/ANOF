@@ -6,7 +6,7 @@ SQLite 保存账户、空间、节点、上传和维护记录。本目录把应�
 
 ## 接入入口
 
-[SqliteMetadataStore.h](SqliteMetadataStore.h) 提供 Metadata、Transfer、Drive、Browse 和 AccountDeletion 的类型化工厂。每次打开都会创建独立连接，调用者按所需端口选择工厂。打开参数显式指定密码编码读取预算；数据库必须已完成引导。Store opener 不获取实例锁，也不代替配置、格式文件和启动恢复检查。
+[SqliteMetadataStore.h](SqliteMetadataStore.h) 提供 Metadata、Transfer、Drive、Browse、AccountDeletion 和 DeletionListing 的类型化工厂。每次打开都会创建独立连接，调用者按所需端口选择工厂。打开参数显式指定密码编码读取预算；数据库必须已完成引导。Store opener 不获取实例锁，也不代替配置、格式文件和启动恢复检查。
 
 Store 独占连接，快照和事务借用 Store；这些对象都在所属元数据线程使用，先销毁快照或事务，再销毁 Store。一次只能有一个活动读写作用域。仓储返回自有值，不向调用者暴露 SQLite 行缓冲区或 SQL。
 
@@ -24,6 +24,6 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 
 维护和传输测试保留提交未知、取消、故障 VFS 与文件证据等边界；根侧用例测试不能替代这些故障检查。构建和执行入口统一见 [BUILDING](../../../../BUILDING.md#测试)，不在这里维护通过数量或重复构建配置。
 
-展示查询、上传历史隐藏和删除时路径通过 [Browse 适配](BROWSE.md) 接入。该入口复用 Store 的单活动事务纪律，使用当前 schema 7，并要求删除时路径证据随事务写入。
+展示查询、上传历史隐藏和删除时路径通过 [Browse 适配](BROWSE.md) 接入。该入口复用 Store 的单活动事务纪律，使用当前 schema 8，并要求删除时路径证据随事务写入。
 
-账户注销通过 [AccountDeletionStore 适配](ACCOUNT-DELETION.md) 接入，提供受理、任务扫描、私有树分批清理及原子完成；历史身份和空间 ID 保留引用，文件责任由应用协调。
+生产元数据 worker 使用 `openSqliteDeletionListingStore` 打开或重开连接。该 Store 同时支持管理员任务分页、单项注销及后台清理。分页使用受理时间和原用户 ID，后台扫描按用户 ID 查找未完成任务。两者的读取条件见[账户注销持久化](ACCOUNT-DELETION.md)。

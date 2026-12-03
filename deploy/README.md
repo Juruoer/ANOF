@@ -200,6 +200,8 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 
 收到 202 后，该成员的会话已经失效。服务会继续清理未完成的上传、私人空间和私人回收站；已有公共文件和公共回收站条目保留原创建者 ID。管理员可用 `GET /api/v1/admin/users/{user_id}/deletion` 查询进度。如果提交时连接中断，也可通过这个地址核实结果。清理完成后，同一登录名可以注册成新账户。
 
+管理员换设备或重新登录后，可用 `GET /api/v1/admin/user-deletions` 查找已有任务。批量代办使用 `POST /api/v1/admin/user-deletions/batch`，一次提交管理员密码，每个目标分别携带自己的 ETag。收到 200 后逐项查看回执，只有带受理快照的成功项确认开始清理。
+
 如果查询返回 `BLOCKED`，先看 `reason`。`STORAGE_UNAVAILABLE` 表示遇到了存储故障，服务会延后重试；`INTEGRITY_ERROR` 表示清理时发现数据矛盾，服务会保留现场。管理员可停机执行 `anof fsck` 检查，排障后重新启动，服务会复核原阶段。
 
 注销不改写已有备份。恢复注销前的备份会还原当时的账户；恢复清理中的备份后，启动服务会继续该任务。[HTTP 接口说明](../api/openapi.yaml)

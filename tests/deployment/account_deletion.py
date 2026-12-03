@@ -192,6 +192,29 @@ def exercise(exe, base):
         disabled = api.call("PATCH", target, 200, old_admin, {"enabled": False}, user_match(user))
         api.call("POST", task, 202, old_admin, {"current_password": PASSWORD}, user_match(disabled["user"]))
         api.wait(task, old_admin, "COMPLETED")
+
+    batch_root = base / "batch-restart"
+    offline("restore", "--root", batch_root, "--backup", before, "--config", config)
+    with serving(exe, batch_root) as (api, proc):
+        old_admin = api.login()
+        old_member = api.login(True)
+        for i in range(8):
+            api.upload(old_member, private, f"batch-pending-{i}", 3)
+        disabled = api.call("PATCH", target, 200, old_admin, {"enabled": False}, user_match(user))
+        api.call("POST", "/admin/user-deletions/batch", 200, old_admin, {
+            "current_password": PASSWORD,
+            "items": [{"user_id": user["id"], "if_match": user_match(disabled["user"])["If-Match"]}],
+        }, discard=True)
+        in_progress = api.call("GET", task, auth=old_admin)
+        require(in_progress["state"] == "PROCESSING", "missing accepted batch task")
+        proc.kill()
+        proc.wait(timeout=5)
+    with serving(exe, batch_root) as (api, _):
+        final = api.wait(task, old_admin, "COMPLETED")
+        require(final["accepted_at"] == in_progress["accepted_at"], "batch acceptance changed after restart")
+        page = api.call("GET", "/admin/user-deletions?state=COMPLETED", auth=old_admin)
+        require(page == {"items": [dict(final, login_name=None)], "next_cursor": None},
+                "lost batch receipt did not reconcile to exactly one task")
     for dest in [root, resumed]:
         with serving(exe, dest) as (api, _):
             administrator = api.login()

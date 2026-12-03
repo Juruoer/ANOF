@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 7);
+static_assert(kSqliteSchemaVersion == 8);
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}

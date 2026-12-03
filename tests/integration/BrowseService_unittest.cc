@@ -312,14 +312,14 @@ BOOST_AUTO_TEST_CASE(format_six_fsck_backup_restore_preserves_trash_paths_and_no
     BOOST_REQUIRE_MESSAGE(inspection, "FSCK failed");
     BOOST_CHECK(inspection.value().report.status() == MaintenanceReportStatus::Healthy);
     BOOST_REQUIRE(inspection.value().plan);
-    BOOST_CHECK_EQUAL(inspection.value().plan->schemaVersion, 7);
-    BOOST_CHECK_EQUAL(inspection.value().plan->formatVersion, 7);
+    BOOST_CHECK_EQUAL(inspection.value().plan->schemaVersion, 8);
+    BOOST_CHECK_EQUAL(inspection.value().plan->formatVersion, 8);
     auto config = maintenance.configuration(call, f.root);
     BOOST_REQUIRE(config);
     auto backup = maintenance.backups().backup(call, { f.root, work / "backup", work, false });
     BOOST_REQUIRE_MESSAGE(backup, "backup failed");
-    BOOST_CHECK_EQUAL(backup.value().manifest.schemaVersion, 7);
-    BOOST_CHECK_EQUAL(backup.value().manifest.formatVersion, 7);
+    BOOST_CHECK_EQUAL(backup.value().manifest.schemaVersion, 8);
+    BOOST_CHECK_EQUAL(backup.value().manifest.formatVersion, 8);
     auto restored = maintenance.backups().restore(call, { work / "backup", work / "restored", config.value() });
     BOOST_REQUIRE_MESSAGE(restored, "restore failed");
     auto verified = maintenance.fsck().inspect(call, { work / "restored", work, InspectionMode::Full, true });

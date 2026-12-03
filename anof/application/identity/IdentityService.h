@@ -18,7 +18,7 @@ public:
     Result<void> execute(const RequestContext&, LogoutCommand);
     Result<CurrentUserView> execute(const RequestContext&, GetMeCommand);
     Result<CreatedInvite> execute(const RequestContext&, CreateInviteCommand);
-    Result<void> execute(const RequestContext&, RevokeInviteCommand);
+    Result<void> execute(const RequestContext&, RevokeInviteCommand, const Principal* batchActor = nullptr);
     Result<std::vector<SpaceView>> execute(const RequestContext&, ListSpacesCommand);
     Result<NodeDetails> execute(const RequestContext&, GetNodeCommand);
 

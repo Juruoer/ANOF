@@ -5,6 +5,7 @@
 
 namespace anof::http {
 // 仅检查标签语法；保留完整绑定，不与路由或当前用户比较。
+Parsed<AccountCondition> parseAccountTag(std::string_view);
 Parsed<AccountCondition> parseAccountCondition(const muduox::net::HttpHeaders& headers);
 Parsed<GetUserCommand> parseGetUser(std::string_view id);
 Parsed<QuotaScope> parseQuotaScope(std::string_view spaceId, std::optional<std::string_view> userId = std::nullopt);

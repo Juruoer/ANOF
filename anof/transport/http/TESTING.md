@@ -8,7 +8,7 @@
 
 | 目标与源码 | 主要覆盖 |
 | --- | --- |
-| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销的受理快照、管理员进度、Cookie 清除、请求拒绝与迟到完成，Cookie 界限与模式、Host/来源/Origin/CSRF、安全配置、登录/注册、me 实例 ID、异常清除、上传与下载 |
+| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销与任务分页、七项批量写入、断连和超时、Cookie 清除与保留、Host/Origin/CSRF、登录/注册、me 实例 ID、上传与下载 |
 | `anof_http_drive_protocol_unittest`：[DriveProtocol_unittest.cc](tests/DriveProtocol_unittest.cc) | Node/Trash 条件种类、严格 JSON/查询/游标、Trash DTO、上传删除证据、GC/节点统计和错误映射 |
 | `anof_http_drive_handlers_unittest`：[DriveHandlers_unittest.cc](tests/DriveHandlers_unittest.cc) | 八个类型化入口、异类条件交应用、成功头/204、过载/停止/迟到/超时、共享容量和 keep-alive |
 | `anof_http_download_protocol_unittest`：[DownloadProtocol_unittest.cc](tests/DownloadProtocol_unittest.cc) | 条件优先级、重复头、Range/If-Range、Unicode 附件名、HEAD/304/416、合成 1 TiB 长度 |
@@ -65,3 +65,16 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 六类列表、回收站详情与恢复通过真实 HTTP 路由断言 Browse 命令；上传详情 GET 使用 GetUploadHistoryCommand，HEAD 使用 GetUploadCommand。两种详情均检查鉴权和未知结果，HEAD 另检查错误正文抑制。DriveHandlers 的取消、超时、强制停止和迟到完成覆盖移入回收站、原路径恢复与历史详情。
 
 DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行。邀请列表用例将时间边界与实际输出的 `as_of` 比对。游标用例给 `created_at` 键传入已经签名的日期文本，检查接入层会拒绝十进制微秒以外的表示。
+
+## 批量写入与注销任务分页
+
+[BrowserSecurity 回环测试](tests/BrowserSecurity_unittest.cc) 通过实际 HTTP 路由向两个可控批量端口提交命令。用例核对七种写入的成功字段、目标 ID 顺序、条件标签、逐项拒绝、提交未知和停止后的回执。拒绝用例检查派发计数，涵盖 Cookie 保护、重复目标、末项非法、数量与正文大小边界。断连和超时用例让首项保持运行，观察共享停止信号，再交付迟到结果并核对任务退休和交换次数。
+
+列表用例以签名夹具翻页，检查状态筛选、授权错误、游标篡改与绑定、最大页及空末页。要检查生产端口和持久化效果，可按场景使用以下测试。
+
+| 场景 | 覆盖 |
+| --- | --- |
+| 管理员 Cookie 与任务分页 | 错密、限流、混合受理、成员会话撤销、重启后分页、复用登录名及受阻任务与单查一致。[身份 HTTP 集成测试](../../../tests/integration/HttpBrowserSecurity_unittest.cc) |
+| Bearer 文件操作 | 同批移动遇到重名后继续、父子依次移入回收站、恢复内容、清除子树后的节点与 Blob 计量。[文件 HTTP 集成测试](../../../tests/integration/HttpDrive_unittest.cc) |
+| 提交未知与执行预算 | 用受控提交结果、授权变化和时钟推进检查执行器何时停止，以及哪些项已经生效。[身份执行器测试](../../../tests/integration/IdentityExecutor_unittest.cc)、[文件执行器测试](../../../tests/integration/DriveExecutor_unittest.cc) |
+| 批量注销回执丢失 | 独立服务进程中丢弃响应正文，按原 ID 查询，重启后核对同一受理时间和唯一完成记录。[部署测试](../../../tests/deployment/account_deletion.py) |

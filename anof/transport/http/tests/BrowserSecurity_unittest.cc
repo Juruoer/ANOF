@@ -1,3 +1,4 @@
+#include <tests/support/BatchDispatcherFixture.h>
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE BrowserSecurity
 #include <anof/transport/http/BrowserSecurity.h>
@@ -7,6 +8,7 @@
 
 #include <boost/test/unit_test.hpp>
 #include <nlohmann/json.hpp>
+#include <tuple>
 
 #include "HttpTestSupport.h"
 #include "IdentityDispatcherFixture.h"
@@ -84,6 +86,7 @@ public:
     std::vector<HttpTraceRecord> finished;
     UploadFake uploadDispatcher{ loop };
     UnexpectedDriveDispatcher driveDispatcher;
+    anof::testing::BatchDispatcherFixture batches;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
@@ -91,7 +94,18 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+        auto accept = [this](auto ctx, auto cmd, auto completion) {
+            return dispatcher.accept(ctx, std::move(cmd), std::move(completion));
+        };
+        batches.list = accept;
+        batches.deleteUsers = accept;
+        batches.disableUsers = accept;
+        batches.revokeInvites = accept;
+        batches.move = accept;
+        batches.trash = accept;
+        batches.restore = accept;
+        batches.purge = accept;
         api.configure(server);
         server.start();
     }
@@ -663,5 +677,267 @@ BOOST_AUTO_TEST_CASE(deletionTimeoutAndDisconnectRetireLateAdmissionExactlyOnce)
         BOOST_CHECK(!job->command);
         BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1);
         status(f.success<QueryDeletionJob>(request("GET", managedDeletion), acceptedDeletion()), "200 OK");
+    }
+}
+
+namespace {
+const std::string deletionsPath = "/api/v1/admin/user-deletions";
+const std::string disablePath = "/api/v1/admin/users/batch/disable";
+const std::string passwordMarker = "batch-password-marker";
+using PageJob = Fake::TypedJob<ListDeletions, BoundDeletionPage>;
+using DisableJob = Fake::TypedJob<DisableUsersBatch, BatchReply<UserId>>;
+using BatchDeletionJob = Fake::TypedJob<DeleteUsersBatch, BatchReply<UserId, AccountDeletionStatus>>;
+std::string targetId(unsigned n) {
+    auto id = uid.toString();
+    const auto suffix = std::to_string(n);
+    id.replace(id.size() - suffix.size(), suffix.size(), suffix);
+    return id;
+}
+Json userBatch(unsigned count) {
+    Json items = Json::array();
+    for (unsigned i = 0; i < count; ++i) {
+        auto id = targetId(i + 1);
+        items.push_back({ { "user_id", id }, { "if_match", "\"user-" + id + "-1\"" } });
+    }
+    return { { "items", std::move(items) } };
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(batchRejectsWholeInputBeforeAdmission) {
+    Fixture f;
+    const auto valid = userBatch(1);
+    auto reject = [&](const std::string& data, const std::string& path = disablePath, const std::string& headers = auth) {
+        status(f.exchange(request("POST", path, headers, data)), "400 Bad Request");
+    };
+    reject(valid.dump(), disablePath + "?x=1");
+    reject(valid.dump(), disablePath, auth + userCondition);
+    reject(valid.dump() + std::string(1, '\0') + "trailing");
+    reject(userBatch(0).dump());
+    reject(userBatch(101).dump());
+    for (auto tag : std::vector<std::string>{ "*", "W/\"user-x\"", "\"user-" + uid.toString() + "-9223372036854775808\"" }) {
+        auto invalid = valid;
+        invalid["items"][0]["if_match"] = tag;
+        reject(invalid.dump());
+    }
+    auto late = userBatch(100);
+    late["items"][99].erase("if_match");
+    reject(late.dump());
+    auto duplicate = userBatch(2);
+    duplicate["items"][0]["user_id"] = "abcdef00-0000-4000-8000-000000000001";
+    duplicate["items"][1]["user_id"] = "ABCDEF00-0000-4000-8000-000000000001";
+    reject(duplicate.dump());
+    reject("{\"items\":" + valid["items"].dump() + ",\"items\":" + valid["items"].dump() + "}");
+    auto missing = valid;
+    reject(missing.dump(), deletionsPath + "/batch");
+    missing["current_password"] = "x";
+    reject(missing.dump(), deletionsPath + "/batch");
+    auto text = valid.dump();
+    text.insert(text.find("\"if_match\""), "\"if_match\":" + valid["items"][0]["if_match"].dump() + ",");
+    reject(text);
+    auto unknown = valid;
+    unknown["items"][0]["extra"] = true;
+    reject(unknown.dump());
+    status(f.exchange(request("POST", disablePath, cookie + "Origin: https://drive.example\r\n", valid.dump())), "403 Forbidden");
+    status(f.exchange(request("POST", disablePath, "", valid.dump())), "401 Unauthorized");
+    status(f.exchange(request("POST", disablePath, auth, std::string(kMaxJsonBytes + 1, ' '))), "413 Content Too Large");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+BOOST_AUTO_TEST_CASE(batchDeletionMaximumAndOrderedMixedReply) {
+    Fixture f;
+    auto input = userBatch(100);
+    input["current_password"] = passwordMarker;
+    BatchReply<UserId, AccountDeletionStatus> reply;
+    for (const auto& target : input["items"]) {
+        auto task = acceptedDeletion();
+        task.userId = UserId::parse(target["user_id"].get<std::string>()).value();
+        reply.push_back({ task.userId, task });
+    }
+    auto data = input.dump();
+    data.resize(kMaxJsonBytes, ' ');
+    auto forward = f.batches.deleteUsers;
+    f.batches.deleteUsers = [forward](auto ctx, DeleteUsersBatch cmd, auto complete) {
+        BOOST_CHECK(cmd.currentPassword.view() == passwordMarker);
+        BOOST_CHECK(cmd.source == AuthenticationSource::ipv4({ 203, 0, 113, 7 }));
+        return forward(ctx, std::move(cmd), std::move(complete));
+    };
+    auto wire = f.success<BatchDeletionJob>(request("POST", deletionsPath + "/batch", cookie + same, data), reply);
+    status(wire, "200 OK");
+    cleared(wire, false);
+    BOOST_CHECK(wire.find(passwordMarker) == std::string::npos);
+    BOOST_CHECK_EQUAL(f.finished.back().route, deletionsPath + "/batch");
+    auto items = body(wire)["items"];
+    BOOST_REQUIRE_EQUAL(items.size(), 100u);
+    BOOST_CHECK(body(wire).dump().size() <= kMaxJsonBytes);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        BOOST_CHECK(items[i]["task"]["user_id"] == input["items"][i]["user_id"]);
+        BOOST_CHECK(items[i]["task"]["phase"] == "TRANSFERS");
+    }
+    input = userBatch(4);
+    input["current_password"] = passwordMarker;
+    reply.resize(4, reply.front());
+    reply[1].outcome = BatchRejected{ ErrorCode::PreconditionFailed };
+    reply[2].outcome = BatchCommitUnknown{};
+    reply[3].outcome = BatchUnexecuted{ BatchStop::CommitUnknown };
+    wire = f.success<BatchDeletionJob>(request("POST", deletionsPath + "/batch", auth, input.dump()), reply);
+    items = body(wire)["items"];
+    BOOST_REQUIRE_EQUAL(items.size(), 4u);
+    for (std::size_t i = 0; i < 4; ++i) BOOST_CHECK(items[i]["id"] == input["items"][i]["user_id"]);
+    BOOST_CHECK(items[1]["outcome"] == "REJECTED" && items[1]["code"] == "PRECONDITION_FAILED");
+    BOOST_CHECK(items[2]["outcome"] == "UNKNOWN" && items[2]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+    BOOST_CHECK(items[3]["outcome"] == "NOT_EXECUTED" && items[3]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+    for (auto [error, expected, code] : { std::tuple{ ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
+                                          { ErrorCode::RateLimited, "429 Too Many Requests", "RATE_LIMITED" },
+                                          { ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error", "COMMIT_OUTCOME_UNKNOWN" } }) {
+        wire = f.success<BatchDeletionJob>(request("POST", deletionsPath + "/batch", cookie + same, input.dump()), error);
+        status(wire, expected);
+        cleared(wire, false);
+        BOOST_CHECK(body(wire)["error"]["code"] == code);
+        BOOST_CHECK(wire.find(passwordMarker) == std::string::npos);
+    }
+    std::swap(reply[0], reply[1]);
+    status(f.success<BatchDeletionJob>(request("POST", deletionsPath + "/batch", auth, input.dump()), reply), "500 Internal Server Error");
+}
+
+BOOST_AUTO_TEST_CASE(batchSuccessShapesAndPerItemConditions) {
+    Fixture f;
+    auto call = [&](const std::string& path, const Json& input, auto jobTag, auto reply) {
+        using Job = std::remove_pointer_t<decltype(jobTag)>;
+        const auto wire = f.success<Job>(request("POST", path, auth, input.dump()), std::move(reply));
+        status(wire, "200 OK");
+        return body(wire)["items"].at(0);
+    };
+    Json bare{ { "id", uid.toString() }, { "outcome", "SUCCEEDED" } };
+    auto users = userBatch(1);
+    users["items"][0]["if_match"] = "\"quota-space-" + uid.toString() + "-9\"";
+    Client client(f.server.listenAddress());
+    client.send(request("POST", disablePath, auth, users.dump()));
+    f.until([&] { return !f.dispatcher.jobs.empty(); });
+    auto job = f.job<DisableJob>();
+    BOOST_CHECK(std::holds_alternative<QuotaCondition>(job->command->targets.items()[0].expected));
+    job->result.emplace(BatchReply<UserId>{ { uid, {} } });
+    f.dispatcher.release(job);
+    f.until([&] {client.read();return client.eof; });
+    BOOST_CHECK(body(client.bytes)["items"][0] == bare);
+    using InviteJob = Fake::TypedJob<RevokeInvitesBatch, BatchReply<InviteId>>;
+    const auto invite = InviteId::parse(uid.toString()).value();
+    Json invites{ { "items", Json::array({ { { "invite_id", uid.toString() } } }) } };
+    BOOST_CHECK(call("/api/v1/admin/invites/batch/revoke", invites, (InviteJob*)nullptr, BatchReply<InviteId>{ { invite, {} } }) == bare);
+    const auto node = NodeId::parse(uid.toString()).value();
+    const auto trash = TrashId::parse(uid.toString()).value();
+    Json nodes{ { "items", Json::array({ { { "node_id", uid.toString() }, { "if_match", "\"trash-" + uid.toString() + "-1\"" } } }) } };
+    auto move = nodes;
+    move["parent_id"] = targetId(2);
+    using MoveJob = Fake::TypedJob<MoveNodesBatch, BatchReply<NodeId>>;
+    BOOST_CHECK(call("/api/v1/nodes/batch/move", move, (MoveJob*)nullptr, BatchReply<NodeId>{ { node, {} } }) == bare);
+    using TrashJob = Fake::TypedJob<TrashNodesBatch, BatchReply<NodeId, TrashId>>;
+    auto trashed = bare;
+    trashed["trash_id"] = targetId(2);
+    BOOST_CHECK(call("/api/v1/nodes/batch/trash", nodes, (TrashJob*)nullptr, BatchReply<NodeId, TrashId>{ { node, TrashId::parse(targetId(2)).value() } }) == trashed);
+    Json entries{ { "items", Json::array({ { { "trash_id", uid.toString() }, { "if_match", "\"node-" + uid.toString() + "-2\"" } } }) } };
+    using RestoreJob = Fake::TypedJob<RestoreTrashBatch, BatchReply<TrashId, NodeId>>;
+    auto restored = bare;
+    restored["node_id"] = targetId(2);
+    BOOST_CHECK(call("/api/v1/trash/batch/restore", entries, (RestoreJob*)nullptr, BatchReply<TrashId, NodeId>{ { trash, NodeId::parse(targetId(2)).value() } }) == restored);
+    using PurgeJob = Fake::TypedJob<PurgeTrashBatch, BatchReply<TrashId>>;
+    BOOST_CHECK(call("/api/v1/trash/batch/purge", entries, (PurgeJob*)nullptr, BatchReply<TrashId>{ { trash, {} } }) == bare);
+}
+
+BOOST_AUTO_TEST_CASE(deletionPagesAuthorizeAndVerifySignedCursor) {
+    Fixture f;
+    const auto instance = InstanceId::parse(targetId(9)).value();
+    const auto path = deletionsPath + "?state=PROCESSING&limit=1";
+    const auto statusValue = acceptedDeletion();
+    DeletionListCursor cursor{ instance, uid, DeletionState::Processing, PageSize::from(1).value(), { statusValue.acceptedAt, uid } };
+    BoundDeletionPage page{ { { statusValue, LoginName::parse("alice").value() } }, cursor };
+    auto wire = f.success<PageJob>(request("GET", path), page);
+    status(wire, "200 OK");
+    BOOST_CHECK(body(wire)["items"][0]["login_name"] == "alice");
+    const auto tokenValue = body(wire)["next_cursor"].get<std::string>();
+    auto tampered = tokenValue;
+    tampered[0] = tampered[0] == 'A' ? 'B' : 'A';
+    const auto submissions = f.dispatcher.submissions;
+    for (const auto& query : std::vector<std::string>{ "limit=0", "limit=201", "limit=1&limit=1", "sort_by=accepted_at", "state=bad", "cursor=" + tampered })
+        status(f.exchange(request("GET", deletionsPath + "?" + query)), "400 Bad Request");
+    const auto wrong = encodeListingCursor(listingCursor(uid, ListingScope::Users, kUserOrder, std::string("alice"), uid), f.cursors);
+    BOOST_REQUIRE(wrong);
+    status(f.exchange(request("GET", deletionsPath + "?cursor=" + wrong.value())), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, submissions);
+    // 应用先授权，再在同一读视图中核对游标与本次请求；HTTP 完整传递绑定。
+    auto continuation = [&](const std::string& query, InstanceId current, UserId actor, bool valid) {
+        const auto index = f.dispatcher.jobs.size();
+        Client client(f.server.listenAddress());
+        client.send(request("GET", query + "&cursor=" + tokenValue));
+        f.until([&] { return f.dispatcher.jobs.size() > index; });
+        auto job = f.job<PageJob>(index);
+        auto position = deletionListAfter(*job->command, current, actor);
+        BOOST_REQUIRE_EQUAL(bool(position), valid);
+        if (valid) {
+            BOOST_REQUIRE(position.value());
+            BOOST_CHECK(position.value()->userId == uid);
+            job->result.emplace(BoundDeletionPage{});
+        } else
+            job->result.emplace(position.error());
+        f.dispatcher.release(job);
+        f.until([&] {client.read();return client.eof; });
+        status(client.bytes, valid ? "200 OK" : "400 Bad Request");
+        if (valid) BOOST_CHECK(body(client.bytes) == (Json{ { "items", Json::array() }, { "next_cursor", nullptr } }));
+    };
+    continuation(path, instance, uid, true);
+    continuation(path, InstanceId::parse(targetId(8)).value(), uid, false);
+    continuation(path, instance, UserId::parse(targetId(8)).value(), false);
+    continuation(deletionsPath + "?limit=1", instance, uid, false);
+    continuation(deletionsPath + "?state=PROCESSING&limit=2", instance, uid, false);
+    for (auto [error, expected] : { std::pair{ ErrorCode::Forbidden, "403 Forbidden" }, { ErrorCode::Unauthenticated, "401 Unauthorized" }, { ErrorCode::QueryLimitExceeded, "503 Service Unavailable" } })
+        status(f.success<PageJob>(request("GET", path), error), expected);
+    page.next.reset();
+    page.items.clear();
+    for (unsigned i = 0; i < 200; ++i) {
+        auto task = statusValue;
+        task.userId = UserId::parse(targetId(i + 1)).value();
+        task.progress = BlockedDeletion{ DeletionPhase::PrivateTree, DeletionBlockReason::StorageUnavailable };
+        page.items.push_back({ task, LoginName::parse(std::string(32, 'a')).value() });
+    }
+    page.items.back().status.progress = CompletedDeletion{};
+    page.items.back().loginName.reset();
+    wire = f.success<PageJob>(request("GET", deletionsPath + "?limit=200"), page);
+    status(wire, "200 OK");
+    BOOST_CHECK_EQUAL(body(wire)["items"].size(), 200u);
+    BOOST_CHECK(body(wire)["items"].front()["reason"] == "STORAGE_UNAVAILABLE");
+    BOOST_CHECK(body(wire)["items"].back()["login_name"].is_null());
+    BOOST_CHECK(body(wire).dump().size() <= 128 * 1024);
+    page.items.push_back(page.items.front());
+    status(f.success<PageJob>(request("GET", deletionsPath + "?limit=200"), page), "500 Internal Server Error");
+}
+
+BOOST_AUTO_TEST_CASE(batchCancellationStopsLaterTargetsAndRetiresLateCompletion) {
+    for (bool disconnect : { false, true }) {
+        Fixture f({ 1, 1, 0.08 });
+        Client client(f.server.listenAddress());
+        client.send(request("POST", disablePath, auth, userBatch(2).dump()));
+        f.until([&] { return !f.dispatcher.jobs.empty(); });
+        auto job = f.job<DisableJob>();
+        auto stop = job->command->stop;
+        BOOST_REQUIRE(f.dispatcher.startFinal(job));
+        BOOST_CHECK(!stop.requested());
+        if (disconnect) {
+            linger reset{ 1, 0 };
+            BOOST_REQUIRE_EQUAL(::setsockopt(client.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+            ::close(client.fd);
+            client.fd = -1;
+        }
+        f.until([&] { return stop.requested() && !f.finished.empty(); });
+        if (!disconnect) {
+            BOOST_CHECK(f.finished.back().reason == HttpCancelReason::ResponseTimeout);
+            f.until([&] {client.read();return client.eof; });
+        }
+        const auto wire = client.bytes;
+        job->result.emplace(BatchReply<UserId>{ { uid, {} }, { UserId::parse(targetId(2)).value(), BatchUnexecuted{ BatchStop::ServiceUnavailable } } });
+        f.dispatcher.release(job);
+        f.until([&] { return f.dispatcher.deliveries == 1; });
+        BOOST_CHECK(!job->command && !job->cancelled);
+        BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+        BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+        BOOST_CHECK_EQUAL(client.bytes, wire);
     }
 }

@@ -1,11 +1,15 @@
 #pragma once
-#include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/application/ports/DeletionListingStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTransactionContext.h>
 
 namespace anof::infrastructure::sqlite {
+namespace detail {
+std::string deletionListingSql(bool filtered, bool after);
+}
 class SqliteAccountDeletionRepository final : public AccountDeletionRepository {
 public:
     explicit SqliteAccountDeletionRepository(SqliteTransactionContext& context) : context_(context) {}
+    Result<DeletionListPage> listDeletions(const DeletionListing&);
     Result<std::optional<AccountLifecycle>> lifecycle(UserId) override;
     Result<std::optional<AccountDeletionTask>> findTask(UserId) override;
     Result<Page<AccountDeletionTask, UserId>> unfinished(PageSize, std::optional<UserId>) override;

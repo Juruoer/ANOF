@@ -9,9 +9,11 @@ Result<UtcTime> later(UtcTime now, std::int64_t seconds) {
     if (now.time_since_epoch().count() > std::numeric_limits<std::int64_t>::max() - delta) return ErrorCode::IntegrityError;
     return UtcTime{std::chrono::microseconds{now.time_since_epoch().count() + delta}};
 }
-Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false) {
+Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false, const Principal* expected = nullptr) {
     auto user = reader.requireActiveSession(context.credential, clock.now());
     if (!user) return user.error();
+    if (expected && (user.value().userId != expected->userId || user.value().authEpoch != expected->authEpoch ||
+                     user.value().role != expected->role)) return ErrorCode::Unauthenticated;
     if (admin && user.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
     return user;
 }
@@ -185,12 +187,12 @@ Result<CreatedInvite> IdentityService::execute(const RequestContext& context, Cr
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
 }
-Result<void> IdentityService::execute(const RequestContext& context, RevokeInviteCommand command) {
+Result<void> IdentityService::execute(const RequestContext& context, RevokeInviteCommand command, const Principal* batchActor) {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();
     auto tx = std::move(opened).value();
     if (!tx) return ErrorCode::InternalError;
-    auto user = authorize(tx->authorization(), context, clock_, true);
+    auto user = authorize(tx->authorization(), context, clock_, true, batchActor);
     if (!user) return user.error();
     auto changed = tx->invites().revoke(command.id, clock_.now());
     if (!changed) return changed.error();

@@ -1,3 +1,4 @@
+#include <tests/support/BatchDispatcherFixture.h>
 #pragma once
 #include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/transport/http/TransferResponse.h>
@@ -185,11 +186,12 @@ public:
     std::size_t finished = 0;
     std::vector<std::shared_ptr<PatchGate>> gates;
     UnexpectedDriveDispatcher drives;
+    anof::testing::BatchDispatcherFixture batches;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "upload-test" };
-    explicit UploadFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, dispatcher, drives, dispatcher, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit UploadFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, dispatcher, drives, dispatcher, batches, batches, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

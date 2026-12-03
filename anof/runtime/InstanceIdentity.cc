@@ -13,7 +13,7 @@
 namespace anof::runtime {
 Result<MetadataWorkerResources> makeInstanceMetadataResources(const std::filesystem::path& database) {
     auto reopen = [database]() -> Result<std::unique_ptr<TransferMetadataStore>> {
-        auto store = infrastructure::sqlite::openSqliteAccountDeletionStore(database, {instancePasswordPolicy().verification, {}});
+        auto store = infrastructure::sqlite::openSqliteDeletionListingStore(database, {instancePasswordPolicy().verification, {}});
         if (!store) return store.error();
         return std::unique_ptr<TransferMetadataStore>(std::move(store).value());
     };

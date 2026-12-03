@@ -23,6 +23,14 @@
 
 后台按任务版本分批提交。每次文件操作前先结束数据库事务，操作后再确认文件责任和预留。提交结果未知时，调用方须重开连接，用任务和剩余资源核实进度。[AccountDeletionDispatcher](AccountDeletionDispatcher.h) 对外提供受理和查询，HTTP 超时后已提交的任务仍会继续。
 
+[DeletionListingStore](DeletionListingStore.h) 提供注销列表专用读快照。应用在快照内验证管理员身份，核对游标中的实例、操作者、状态筛选和页大小，再读取任务。仓储返回条目及末项位置，查询预算耗尽时返回错误。翻下一页会打开新的快照。
+
+## 批量命令
+
+[BatchDispatcher.h](BatchDispatcher.h) 定义两个入口。管理端口接收注销列表查询以及批量注销、禁用和撤邀；文件端口接收移动、移入回收站、恢复和永久删除。写命令持有 1～100 个按输入顺序排列的目标，规范化后的 ID 必须互异。撤邀只需邀请 ID，其他操作每项携带自己的版本条件。[命令与结果类型](../batch/BatchCommands.h)
+
+一次接纳对应一个完成回调，每个目标各自提交事务。收到逐项回执时，调用方按原位置及 ID 对应目标：成功项给出该操作的结果，拒绝项给出已确认无写入的原因。提交结果未知时，该项可能已生效，余项标为未执行。断连或超时时，调用方通过命令共享的 `BatchStopSignal` 通知执行器；正在执行的事务仍可能提交。丢失回执后按资源 ID 查询当前状态，注销可按原用户 ID 查询永久任务记录。
+
 ## 密码计算与任务提交
 
 [PasswordHasher.h](PasswordHasher.h) 只在独立密码 worker 执行，调用前释放数据库快照/事务。`EncodedPasswordHash` 的结构校验要求调用者提供明确的参数预算；它不执行密码验证。`CredentialIssuer` 返回只移动的秘密明文及独立摘要，随机生成在 worker 或离线初始化执行。邀请摘要与 Session 摘要是不同类型。失败或不确定提交不得返回新秘密。
@@ -39,7 +47,7 @@
 
 `create` 只接纳新 .anof，持久化 pending；配置、格式发布和 pending 清理各自报告结果。发布不覆盖已有标记；匹配的已发布标记允许验证 no-op。`createCurrent` 只接受不存在的数据库；`verifyComplete` 只核实当前版本已提交的引导与身份，不补数据或重设密码。维护连接在返回前关闭。
 
-[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 7、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
+[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 8、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
 
 ## 端口检查与账户条件
 
@@ -59,7 +67,7 @@
 
 [TransferDispatcher.h](TransferDispatcher.h) 定义创建、查询、完成、取消、PATCH、下载和预算命令，DTO 位于 [TransferCommands.h](../transfer/TransferCommands.h)。PATCH 偏移冲突有独立类型，只在授权后返回当前 offset。feed/pull 接纳后转移唯一缓冲并恰一次延后回调，拒绝时缓冲仍归调用者；finish 成功代表数据同步及元数据确认完成。流取消/析构不等于磁盘或事务结束，协调器必须保留资格直至工作退休。下载流返回前须取得 Blob 读取资格并完成文件检查。`UploadDispatcher` 单独提供上传与 storage 能力，`TransferDispatcher` 继承它并增加下载操作；不要求上传实现提供下载占位方法。[UploadExecutor](../../runtime/UploadExecutor.h) 已实现完整传输端口和监听前恢复。OpenDownloadCommand.metadataOnly 用于 HEAD，完成文件检查及关闭后返回空 stream；GET 返回可 pull 的流。下载块须通过 consumed 报告 writer 实际接纳字节，再读取下一块；setCancellationCallback 用于传播禁用/无进展/停止取消。本地文件适配提供基础操作及 syncPublication。
 
-[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 7，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
+[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 8，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
 
 `anof_contract_headers_check` 独立编译上述公开头文件。共享真实后端用例见 [TestTransferBackend.h](../../../tests/persistence_contract/TestTransferBackend.h) 与 [TransferContract_unittest.cc](../../../tests/persistence_contract/TransferContract_unittest.cc)：创建回滚、同事务提交、旧 generation 拒绝及清理计量原子性。`anof_transfer_contract_cases` 只编译案例；真实 SQLite 工厂把这些案例接到实际数据库；完整初始化和恢复由独立集成测试验证。
 

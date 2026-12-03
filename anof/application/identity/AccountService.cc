@@ -1,11 +1,13 @@
 #include <anof/application/identity/AccountService.h>
-#include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/application/ports/DeletionListingStore.h>
 
 namespace anof {
 namespace {
-Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false) {
+Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false, const Principal* expected = nullptr) {
     auto user = reader.requireActiveSession(context.credential, clock.now());
     if (!user) return user.error();
+    if (expected && (user.value().userId != expected->userId || user.value().authEpoch != expected->authEpoch ||
+                     user.value().role != expected->role)) return ErrorCode::Unauthenticated;
     if (admin && user.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
     return user;
 }
@@ -51,8 +53,8 @@ Result<ManagedQuota> quota(UserReader& users, SpaceReader& spaces, QuotaReader& 
     return ManagedQuota{ scope, found.value() };
 }
 template <class View>
-Result<UserProfile> deletionTarget(View& view, const Principal& actor, const RequestAccountDeletion& command) {
-    const auto* managed = std::get_if<DeleteManagedAccount>(&command.scope);
+Result<UserProfile> deletionTarget(View& view, const Principal& actor, const std::variant<DeleteOwnAccount, DeleteManagedAccount>& scope, const AccountCondition& expected) {
+    const auto* managed = std::get_if<DeleteManagedAccount>(&scope);
     if (managed && actor.role != UserRole::Administrator) return ErrorCode::Forbidden;
     auto id = managed ? managed->target : actor.userId;
     auto state = view.deletions().lifecycle(id);
@@ -62,9 +64,28 @@ Result<UserProfile> deletionTarget(View& view, const Principal& actor, const Req
     auto user = profile(view.users(), id, ErrorCode::IntegrityError);
     if (!user) return user.error();
     if (user.value().role == UserRole::Administrator) return ErrorCode::Forbidden;
-    auto condition = match(command.expected, user.value());
+    auto condition = match(expected, user.value());
     if (!condition) return condition.error();
     return user;
+}
+Result<PasswordChangePreparation> passwordPreparation(UserReader& users, const Principal& actor) {
+    auto caller = profile(users, actor.userId, ErrorCode::IntegrityError);
+    if (!caller) return caller.error();
+    auto password = users.findPasswordById(actor.userId);
+    if (!password) return password.error();
+    if (!password.value()) return ErrorCode::IntegrityError;
+    return PasswordChangePreparation{ std::move(caller.value().login), std::move(*password.value()) };
+}
+Result<AccountDeletionStatus> acceptDeletion(AccountDeletionTransaction& tx, const RequestContext& context,
+                                            const Principal& actor, const UserProfile& target, UtcTime now) {
+    // 同一提交冻结在途 generation。在线与离线恢复均使用这个持久意图决定是否允许发布。
+    auto cancelled = tx.uploads().requestUserCancellation(target.id);
+    if (!cancelled) return cancelled.error();
+    auto task = tx.deletions().accept({ target.id, target.revision, actor.userId, context.requestId, now });
+    if (!task) return task.error();
+    auto committed = tx.commit();
+    if (!committed) return committed.error();
+    return task.value().status;
 }
 }  // namespace
 Result<UserProfile> AccountService::execute(const RequestContext& context, UpdateDisplayNameCommand command) {
@@ -95,12 +116,12 @@ Result<AdminUserView> AccountService::execute(const RequestContext& context, Get
     if (!actor) return actor.error();
     return adminView(read->users(), read->spaces(), command.id);
 }
-Result<AdminUserView> AccountService::execute(const RequestContext& context, SetUserEnabledCommand command) {
+Result<AdminUserView> AccountService::execute(const RequestContext& context, SetUserEnabledCommand command, const Principal* batchActor) {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();
     auto tx = std::move(opened).value();
     if (!tx) return ErrorCode::InternalError;
-    auto actor = authorize(tx->authorization(), context, clock_, true);
+    auto actor = authorize(tx->authorization(), context, clock_, true, batchActor);
     if (!actor) return actor.error();
     auto before = adminView(tx->users(), tx->spaces(), command.id);
     if (!before) return before.error();
@@ -221,14 +242,9 @@ Result<PasswordChangePreparation> AccountService::prepareDeletion(const RequestC
     auto& r = *view.value();
     auto actor = authorize(r.authorization(), context, clock_);
     if (!actor) return actor.error();
-    auto target = deletionTarget(r, actor.value(), command);
+    auto target = deletionTarget(r, actor.value(), command.scope, command.expected);
     if (!target) return target.error();
-    auto caller = profile(r.users(), actor.value().userId, ErrorCode::IntegrityError);
-    if (!caller) return caller.error();
-    auto password = r.users().findPasswordById(actor.value().userId);
-    if (!password) return password.error();
-    if (!password.value()) return ErrorCode::IntegrityError;
-    return PasswordChangePreparation{ std::move(caller.value().login), std::move(*password.value()) };
+    return passwordPreparation(r.users(), actor.value());
 }
 
 Result<AccountDeletionStatus> AccountService::completeDeletion(const RequestContext& context, const RequestAccountDeletion& command,
@@ -242,7 +258,7 @@ Result<AccountDeletionStatus> AccountService::completeDeletion(const RequestCont
     if (!actor) return actor.error();
     const auto& prior = prepared.password;
     if (actor.value().userId != prior.userId || actor.value().authEpoch != prior.authEpoch) return ErrorCode::Unauthenticated;
-    auto target = deletionTarget(tx, actor.value(), command);
+    auto target = deletionTarget(tx, actor.value(), command.scope, command.expected);
     if (!target) return target.error();
     auto current = tx.users().findPasswordById(prior.userId);
     if (!current) return current.error();
@@ -251,13 +267,72 @@ Result<AccountDeletionStatus> AccountService::completeDeletion(const RequestCont
     if (!verified) return ErrorCode::Forbidden;
     auto valid = recheck(tx, context, clock_, actor.value());
     if (!valid) return valid.error();
-    // 同一提交冻结在途 generation。在线与离线恢复均使用这个持久意图决定是否允许发布。
-    auto cancelled = tx.uploads().requestUserCancellation(target.value().id);
-    if (!cancelled) return cancelled.error();
-    auto task = tx.deletions().accept({ target.value().id, target.value().revision, actor.value().userId, context.requestId, clock_.now() });
-    if (!task) return task.error();
-    auto committed = tx.commit();
-    if (!committed) return committed.error();
-    return task.value().status;
+    return acceptDeletion(tx, context, actor.value(), target.value(), clock_.now());
+}
+Result<Principal> AccountService::batchAdministrator(const RequestContext& context) {
+    auto read = store_.beginRead();
+    if (!read) return read.error();
+    return authorize(read.value()->authorization(), context, clock_, true);
+}
+
+Result<PasswordChangePreparation> AccountService::prepareBatchDeletion(const RequestContext& context) {
+    auto read = store_.beginRead();
+    if (!read) return read.error();
+    auto actor = authorize(read.value()->authorization(), context, clock_, true);
+    if (!actor) return actor.error();
+    return passwordPreparation(read.value()->users(), actor.value());
+}
+
+Result<VerifiedDeletionAdministrator> VerifiedDeletionAdministrator::verify(PasswordHasher& hasher, const PasswordInput& password,
+                                                                           const PasswordSnapshot& snapshot) {
+    auto checked = hasher.verify(password, snapshot.encodedHash);
+    if (!checked) return checked.error();
+    if (!checked.value()) return ErrorCode::Forbidden;
+    return VerifiedDeletionAdministrator(snapshot);
+}
+
+Result<AccountDeletionStatus> AccountService::completeBatchDeletion(const RequestContext& context,
+    const ConditionalTarget<UserId, AccountCondition>& item, const VerifiedDeletionAdministrator& verified) {
+    auto* store = dynamic_cast<AccountDeletionStore*>(&store_);
+    if (!store) return ErrorCode::InternalError;
+    auto opened = store->beginDeletionWrite();
+    if (!opened) return opened.error();
+    auto& tx = *opened.value();
+    const auto& prior = verified.expected;
+    Principal expected{ verified.userId, UserRole::Administrator, prior.authEpoch };
+    auto valid = recheck(tx, context, clock_, expected);
+    if (!valid) return valid.error();
+    auto current = tx.users().findPasswordById(verified.userId);
+    if (!current) return current.error();
+    if (!current.value() || !current.value()->enabled || current.value()->passwordVersion != prior.passwordVersion ||
+        current.value()->userRevision != prior.userRevision || current.value()->authEpoch != prior.authEpoch)
+        return ErrorCode::Unauthenticated;
+    auto target = deletionTarget(tx, expected, DeleteManagedAccount{ item.id }, item.expected);
+    if (!target) return target.error();
+    valid = recheck(tx, context, clock_, expected);
+    if (!valid) return valid.error();
+    return acceptDeletion(tx, context, expected, target.value(), clock_.now());
+}
+
+Result<BoundDeletionPage> AccountService::execute(const RequestContext& context, ListDeletions command) {
+    auto* store = dynamic_cast<DeletionListingStore*>(&store_);
+    if (!store) return ErrorCode::InternalError;
+    auto opened = store->beginDeletionListingRead();
+    if (!opened) return opened.error();
+    auto& view = *opened.value();
+    auto actor = authorize(view.authorization(), context, clock_, true);
+    if (!actor) return actor.error();
+    auto settings = view.settings().get();
+    if (!settings) return settings.error();
+    if (!settings.value()) return ErrorCode::IntegrityError;
+    auto instance = settings.value()->instanceId;
+    auto after = deletionListAfter(command, instance, actor.value().userId);
+    if (!after) return after.error();
+    auto page = view.listDeletions({ actor.value(), command.state, command.size, after.value(), {} });
+    if (!page) return page.error();
+    BoundDeletionPage result{ std::move(page.value().items), {} };
+    if (page.value().next)
+        result.next = DeletionListCursor{ instance, actor.value().userId, command.state, command.size, *page.value().next };
+    return result;
 }
 }  // namespace anof

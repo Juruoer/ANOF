@@ -10,6 +10,9 @@ Parsed<DriveCondition> parseDriveCondition(const muduox::net::HttpHeaders& heade
     auto tag = field.value;
     while (!tag.empty() && (tag.front() == ' ' || tag.front() == '\t')) tag.remove_prefix(1);
     while (!tag.empty() && (tag.back() == ' ' || tag.back() == '\t')) tag.remove_suffix(1);
+    return parseDriveTag(tag);
+}
+Parsed<DriveCondition> parseDriveTag(std::string_view tag) {
     if (tag.size() < 2 || tag.front() != '"' || tag.back() != '"') return ProtocolError::InvalidArgument;
     tag.remove_prefix(1);
     tag.remove_suffix(1);

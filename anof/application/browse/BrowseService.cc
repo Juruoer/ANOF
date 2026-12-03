@@ -1,3 +1,4 @@
+#include <anof/application/batch/BatchSession.h>
 #include <anof/application/browse/BrowseService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 
@@ -305,11 +306,11 @@ Result<UploadHistoryVisibility> BrowseService::execute(const RequestContext& ctx
     if (!committed) return committed.error();
     return result;
 }
-Result<NodeDetails> BrowseService::execute(const RequestContext& ctx, const RestoreOriginalPathCommand& c) {
+Result<NodeDetails> BrowseService::execute(const RequestContext& ctx, const RestoreOriginalPathCommand& c, const Principal* batchActor) {
     auto opened = store_.beginBrowseWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
-    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
+    auto actor = requireBatchSession(tx.authorization(), ctx.credential, clock_.now(), batchActor);
     if (!actor) return actor.error();
     auto entry = visible(tx.trash(), tx.spaces(), actor.value(), c.id);
     if (!entry) return entry.error();

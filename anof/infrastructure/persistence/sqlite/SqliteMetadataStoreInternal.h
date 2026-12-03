@@ -1,11 +1,11 @@
 #pragma once
 
-#include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/application/ports/DeletionListingStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteConnection.h>
 
 namespace anof::infrastructure::sqlite::detail {
 // SQLite 内部连接装配。业务调用方只能使用经过引导校验的公开打开工厂。
-class MetadataStoreImpl final : public AccountDeletionStore {
+class MetadataStoreImpl final : public DeletionListingStore {
 public:
     MetadataStoreImpl(std::unique_ptr<SqliteConnection> connection, PasswordHashLimits limits)
         : connection_(std::move(connection)), limits_(limits) {}
@@ -20,6 +20,7 @@ public:
     Result<std::unique_ptr<BrowseTransaction>> beginBrowseWrite() override;
     Result<std::unique_ptr<BrowseReadSnapshot>> beginBrowseRead() override;
 
+    Result<std::unique_ptr<DeletionListingSnapshot>> beginDeletionListingRead() override;
     Result<std::unique_ptr<AccountDeletionReadSnapshot>> beginDeletionRead() override;
     Result<std::unique_ptr<AccountDeletionTransaction>> beginDeletionWrite() override;
 

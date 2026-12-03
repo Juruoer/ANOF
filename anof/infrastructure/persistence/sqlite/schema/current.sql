@@ -1,4 +1,4 @@
--- 当前 schema 7；用于新实例建库，无开发版本升级链。
+-- 当前 schema 8；用于新实例建库，无开发版本升级链。
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),

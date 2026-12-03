@@ -83,6 +83,7 @@ JsonResponse internal::jsonResponse(int status, const char* reason, RequestId re
     return result;
 }
 
+const char* internal::wireErrorCode(ProtocolError error) { return describe(error).code; }
 using internal::jsonResponse;
 
 ProtocolError protocolError(ErrorCode code) {

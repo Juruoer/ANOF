@@ -20,7 +20,8 @@ const char* phaseName(DeletionPhase phase) {
     return nullptr;
 }
 
-Result<JsonResponse> statusResponse(const AccountDeletionStatus& value, RequestId id, bool accepted) {
+}  // namespace
+Result<nlohmann::json> deletionStatusJson(const AccountDeletionStatus& value, bool accepted) {
     auto start = formatUtcTimestamp(value.acceptedAt);
     auto update = formatUtcTimestamp(value.updatedAt);
     if (!start || !update || value.updatedAt < value.acceptedAt) return ErrorCode::InternalError;
@@ -50,9 +51,13 @@ Result<JsonResponse> statusResponse(const AccountDeletionStatus& value, RequestI
         phase = "DONE";
     }
     if (!phase) return ErrorCode::InternalError;
-    return jsonResponse(accepted ? 202 : 200, accepted ? "Accepted" : "OK", id, { { "user_id", value.userId.toString() }, { "state", state }, { "phase", phase }, { "reason", reason }, { "accepted_at", start.value() }, { "updated_at", update.value() } });
+    return nlohmann::json{ { "user_id", value.userId.toString() }, { "state", state }, { "phase", phase }, { "reason", reason }, { "accepted_at", start.value() }, { "updated_at", update.value() } };
 }
-}  // namespace
+static Result<JsonResponse> statusResponse(const AccountDeletionStatus& value, RequestId id, bool accepted) {
+    auto json = deletionStatusJson(value, accepted);
+    if (!json) return json.error();
+    return jsonResponse(accepted ? 202 : 200, accepted ? "Accepted" : "OK", id, json.value());
+}
 
 muduox::net::HttpRequestDecision accountDeletionDecision(const muduox::net::HttpRequest& request, RequestContext ctx,
                                                          std::optional<UserId> target, AuthenticationSource source, AccountDeletionDispatcher& dispatcher, const std::function<bool()>& ready) {

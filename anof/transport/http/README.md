@@ -24,7 +24,8 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 CreateDirectoryHandler handler(directoryDispatcher, ready, taskObserver);
 HttpApi api(codec, requestIdentity, ready, handler.stream(),
             identityDispatcher, accountDeletionDispatcher, transferDispatcher, driveDispatcher,
-            browseDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
+            browseDispatcher, managementBatchDispatcher, driveBatchDispatcher,
+            cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
 
@@ -44,4 +45,6 @@ api.configure(server);
 
 [RequestTrace](RequestTrace.h) 把交换与服务端请求 ID 关联，向调用方提供提交和结束事件。它只输出静态路由模板，不输出原始路径、查询、凭据或正文；观测回调必须快速返回且限制存储量。日志队列和业务审计由其他模块负责。
 
-列表和历史记录通过 [BrowseHandlers](BrowseHandlers.cc) 提交给 `BrowseDispatcher`。[BrowseProtocol](BrowseProtocol.h) 负责排序参数和签名游标，[BrowseResponse](BrowseResponse.h) 只序列化应用返回的页面和路径。签名器由实例提供，不能用默认密钥或未签名游标替代。
+[BatchHandler](internal/BatchHandler.cc) 将注销任务分页及三项管理员批量写入交给 `ManagementBatchDispatcher`，将四项文件批量写入交给 `DriveBatchDispatcher`。生产实例分别用 `IdentityExecutor` 和 `DriveExecutor` 实现这两个端口，注销任务分页复用实例的游标签名器。一次批量写入提交一个命令，执行器按目标分别提交事务，HTTP 最后按输入顺序返回回执。见[生产装配](../../runtime/InstanceServer.cc)和[协议说明](WIRE.md#批量操作与注销任务分页)。
+
+六类可排序列表和历史记录通过 [BrowseHandlers](BrowseHandlers.cc) 提交给 `BrowseDispatcher`。[BrowseProtocol](BrowseProtocol.h) 负责排序参数和签名游标，[BrowseResponse](BrowseResponse.h) 只序列化应用返回的页面和路径。签名器由实例提供，不能用默认密钥或未签名游标替代。

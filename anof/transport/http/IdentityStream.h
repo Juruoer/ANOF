@@ -14,7 +14,7 @@ namespace anof::http {
 // 依赖和 ready 的引用资源须覆盖全部任务完成及 HTTP 清理；不依赖具体 executor。
 template <typename Command, typename Value, typename Context, typename Parser, typename Formatter, typename Dispatcher>
 muduox::net::HttpStreamCallback makeIdentityStream(Dispatcher& dispatcher, Context context,
-                                                   RequestBody bodyKind, Parser parser, Formatter formatter, std::function<bool()> ready, ProtocolError (*mapError)(ErrorCode) = protocolError) {
+                                                   RequestBody bodyKind, Parser parser, Formatter formatter, std::function<bool()> ready, ProtocolError (*mapError)(ErrorCode) = protocolError, std::function<void()> onCancel = {}) {
     static_assert(std::is_same_v<Context, RequestId> || std::is_same_v<Context, RequestContext>);
     if (!ready || !mapError) throw std::invalid_argument("Identity stream requires readiness callback and error mapper");
     const RequestId id = [&] {
@@ -23,9 +23,10 @@ muduox::net::HttpStreamCallback makeIdentityStream(Dispatcher& dispatcher, Conte
         else
             return context.requestId;
     }();
-    return [&dispatcher, context, id, bodyKind, parser = std::move(parser), formatter = std::move(formatter), ready = std::move(ready), mapError](const muduox::net::HttpRequest&, const std::shared_ptr<muduox::net::HttpResponseWriter>& writer) {
+    return [&dispatcher, context, id, bodyKind, parser = std::move(parser), formatter = std::move(formatter), ready = std::move(ready), mapError, onCancel](const muduox::net::HttpRequest&, const std::shared_ptr<muduox::net::HttpResponseWriter>& writer) {
         using State = internal::AsyncRequestState;
         auto requestState = std::make_shared<State>(id, bodyKind, writer, ready);
+        requestState->onCancel = onCancel;
         return requestState->callbacks([&dispatcher, context, id, parser, formatter, mapError](std::string_view body, std::weak_ptr<State> weak) -> State::Submission {
             auto command = parser(body);
             if (const auto* error = std::get_if<ProtocolError>(&command)) return *error;

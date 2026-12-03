@@ -8,6 +8,8 @@
 
 长路径可能让一页超过响应预算。应用逐项补充路径，保守预留 JSON 转义、固定字段和游标空间；分页位置始终指向实际返回的最后一项。transport 还须检查编码后响应的大小。
 
+管理员查询注销任务时，固定按受理时间和原用户 ID 翻页。这项查询由[账户服务](../identity/README.md#注销普通账户)负责。
+
 ## 隐藏与恢复
 
 隐藏只适用于自己的终态上传记录。首次隐藏时间与审计一起提交，重复请求保留原时间；记录、创建键、计数和清理责任不变。普通列表排除隐藏项，按 ID 或创建键仍可查询。
@@ -16,4 +18,4 @@
 
 路径证据、目录、父版本、额度、树恢复和审计共用一个 `BrowseTransaction`。提交结果未知时，调用者应查询条目和原根节点，不能直接重试或根据条目消失推断恢复成功。
 
-调度入口是 [BrowseDispatcher](../ports/BrowseDispatcher.h)，由 [BrowseExecutor](../../runtime/BrowseExecutor.h) 实现。应用回归见 [BrowseService_unittest.cc](../../../tests/integration/BrowseService_unittest.cc)，队列与生命周期回归见 [BrowseExecutor_unittest.cc](../../../tests/integration/BrowseExecutor_unittest.cc)。
+单项浏览和恢复的调度入口是 [BrowseDispatcher](../ports/BrowseDispatcher.h)，由 [BrowseExecutor](../../runtime/BrowseExecutor.h) 实现。应用回归见 [BrowseService_unittest.cc](../../../tests/integration/BrowseService_unittest.cc)，队列与生命周期回归见 [BrowseExecutor_unittest.cc](../../../tests/integration/BrowseExecutor_unittest.cc)。

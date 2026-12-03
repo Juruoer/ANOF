@@ -35,7 +35,7 @@ struct DeletionFixture {
         for (const auto* name : { "config.toml", "instance.lock" })
             std::filesystem::permissions(root / ".anof" / name, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         createBootstrappedTestDatabase(database());
-        std::ofstream(root / ".anof/instance.json") << "{\"format_version\":7,\"instance_id\":\"" << bootstrapId<InstanceId>(12).toString() << "\"}\n";
+        std::ofstream(root / ".anof/instance.json") << "{\"format_version\":8,\"instance_id\":\"" << bootstrapId<InstanceId>(12).toString() << "\"}\n";
         std::filesystem::permissions(root / ".anof/instance.json", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         auto store = openSqliteAccountDeletionStore(database(), { bootstrapBudget, {} });
         BOOST_REQUIRE(store);

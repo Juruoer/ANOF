@@ -146,6 +146,7 @@ private:
         }
         std::uint64_t id() const noexcept override { return job->id; }
     };
+public:
     template <typename Command, typename Value, typename Context>
     TaskSubmission accept(Context context, Command command, Completion<Value> completion) {
         loop_.assertInLoopThread();
@@ -158,6 +159,7 @@ private:
         jobs.push_back(job);
         return AcceptedTask{ std::make_unique<Handle>(*this, job) };
     }
+private:
     muduox::net::EventLoop& loop_;
 };
 }  // namespace anof::http::testing

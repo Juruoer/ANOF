@@ -1,6 +1,7 @@
 #pragma once
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <anof/application/ports/AccountDeletionDispatcher.h>
+#include <anof/application/ports/BatchDispatcher.h>
 #include <anof/application/ports/PasswordHasher.h>
 #include <anof/runtime/MetadataExecutor.h>
 
@@ -14,7 +15,7 @@ struct IdentityExecutorOptions {
     // 包含读快照、排队、计算及最终事务，直到完成回调退出。
     std::size_t maxPasswordRequests = 8;
 };
-class IdentityExecutor final : public IdentityDispatcher, public AccountDeletionDispatcher {
+class IdentityExecutor final : public IdentityDispatcher, public AccountDeletionDispatcher, public ManagementBatchDispatcher {
 public:
     using Factory = std::function<Result<PasswordWorkerResources>()>;
     IdentityExecutor(muduox::net::EventLoop&, MetadataExecutor&, IdentityExecutorOptions = {});
@@ -24,6 +25,10 @@ public:
     void requestStop();
     void setUserDisabledObserver(std::function<void(UserId, bool)>);
     bool stopped() const;
+    TaskSubmission submit(RequestContext, ListDeletions, Completion<BoundDeletionPage>) override;
+    TaskSubmission submit(RequestContext, DeleteUsersBatch, Completion<BatchReply<UserId, AccountDeletionStatus>>) override;
+    TaskSubmission submit(RequestContext, DisableUsersBatch, Completion<BatchReply<UserId>>) override;
+    TaskSubmission submit(RequestContext, RevokeInvitesBatch, Completion<BatchReply<InviteId>>) override;
     TaskSubmission submit(RequestContext, RequestAccountDeletion, Completion<AccountDeletionStatus>) override;
     TaskSubmission submit(RequestContext, GetAccountDeletion, Completion<AccountDeletionStatus>) override;
     TaskSubmission submit(RequestId, RegisterCommand, Completion<UserProfile>) override;

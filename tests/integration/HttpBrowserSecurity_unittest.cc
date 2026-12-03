@@ -1,4 +1,5 @@
 #define BOOST_TEST_MODULE HttpBrowserSecurityIntegration
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <tests/integration/HttpInstanceFixture.h>
 namespace {
 const std::string same = "Origin: https://cloud.test\r\nX-ANOF-Request: 1\r\n";
@@ -276,4 +277,121 @@ BOOST_AUTO_TEST_CASE(self_deletion_revokes_cookie_bearer_and_racing_login) {
     }
     status(f.send("GET", "/api/v1/admin/users/" + body(member).at("id").get<std::string>() + "/deletion",
                   nullptr, admin), 200);
+}
+
+BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
+    BrowserFixture f;
+    f.controlledUtc = std::make_shared<std::atomic<std::int64_t>>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    f.start();
+    auto admin = f.cookieLogin();
+    auto call = [&](std::string method, std::string path, int expected, Json data, std::string headers, std::string source = "203.0.113.2") {
+        auto wire = f.send(method, path, data, headers, {}, source);
+        status(wire, expected);
+        return body(wire);
+    };
+    const std::string list = "/api/v1/admin/user-deletions";
+    const auto invite = call("POST", "/api/v1/admin/invites", 201, {{"max_uses", 5}}, admin + same);
+    auto member = [&](const char* name) {
+        return call("POST", "/api/v1/auth/register", 201, registration(name, invite.at("token")), same);
+    };
+    const auto alice = member("alice"), bob = member("bob"), carol = member("carol");
+    auto target = [](const Json& u) -> Json {
+        return {{"user_id", u.at("id")}, {"if_match", "\"user-" + u.at("id").get<std::string>() + "-" + u.at("revision").get<std::string>() + "\""}};
+    };
+    auto aliceCookie = f.cookieLogin("alice", "203.0.113.3");
+    auto bobCookie = f.cookieLogin("bob", "203.0.113.4");
+    const auto me = call("GET", "/api/v1/users/me", 200, nullptr, admin);
+    call("GET", list, 401, nullptr, {});
+    call("GET", list, 403, nullptr, aliceCookie);
+    const auto disabled = call("POST", "/api/v1/admin/users/batch/disable", 200,
+                               {{"items", {target(me), target(bob)}}}, admin + same);
+    BOOST_CHECK(disabled.at("items").at(0).at("code") == "FORBIDDEN");
+    BOOST_CHECK(disabled.at("items").at(1).at("outcome") == "SUCCEEDED");
+    call("GET", "/api/v1/users/me", 401, nullptr, bobCookie);
+    const auto currentBob = call("GET", "/api/v1/admin/users/" + bob.at("id").get<std::string>(), 200, nullptr, admin);
+    auto stale = target(carol);
+    stale["if_match"] = target(bob).at("if_match");
+    Json batch{{"items", {target(alice), target(me), stale, target(currentBob.at("user"))}}, {"current_password", "incorrect-password"}};
+    for (int i = 0; i < 3; ++i)
+        call("POST", list + "/batch", 403, batch, admin + same, "203.0.113.5");
+    batch["current_password"] = "fixture-password-only";
+    call("POST", list + "/batch", 429, batch, admin + same, "203.0.113.5");
+    BOOST_REQUIRE(call("GET", list, 200, nullptr, admin).at("items").empty());
+    const auto receipts = call("POST", list + "/batch", 200, batch, admin + same, "203.0.113.6").at("items");
+    BOOST_REQUIRE_EQUAL(receipts.size(), 4U);
+    BOOST_CHECK(receipts[0].at("task").at("user_id") == alice.at("id"));
+    BOOST_CHECK(receipts[1].at("code") == "FORBIDDEN");
+    BOOST_CHECK(receipts[2].at("code") == "PRECONDITION_FAILED");
+    BOOST_CHECK(receipts[3].at("task").at("user_id") == bob.at("id"));
+    call("GET", "/api/v1/users/me", 401, nullptr, aliceCookie);
+    call("GET", "/api/v1/users/me", 200, nullptr, admin);
+    auto carolCookie = f.cookieLogin("carol", "203.0.113.7");
+    call("POST", "/api/v1/users/me/deletion", 202, {{"current_password", "fixture-password-only"}},
+         carolCookie + same + "If-Match: " + target(carol).at("if_match").get<std::string>() + "\r\n");
+
+    f.stop();
+    f.start();
+    admin = f.cookieLogin();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (call("GET", list + "?state=COMPLETED", 200, nullptr, admin).at("items").size() != 3)
+        BOOST_REQUIRE(std::chrono::steady_clock::now() < deadline);
+    const auto reused = member("alice");
+    BOOST_CHECK(reused.at("id") != alice.at("id"));
+    std::vector<std::string> ids{alice.at("id"), bob.at("id"), carol.at("id")};
+    std::sort(ids.begin(), ids.end());
+    const auto firstPage = list + "?state=COMPLETED&limit=1";
+    auto path = firstPage;
+    for (const auto& id : ids) {
+        const auto page = call("GET", path, 200, nullptr, admin);
+        BOOST_REQUIRE_EQUAL(page.at("items").size(), 1U);
+        auto row = page.at("items").at(0);
+        BOOST_CHECK(row.at("user_id") == id && row.at("login_name").is_null());
+        row.erase("login_name");
+        BOOST_CHECK(row == call("GET", "/api/v1/admin/users/" + id + "/deletion", 200, nullptr, admin));
+        if (id == ids.back()) {
+            BOOST_CHECK(page.at("next_cursor").is_null());
+        } else {
+            const auto cursor = page.at("next_cursor").get<std::string>();
+            call("GET", list + "?state=BLOCKED&limit=1&cursor=" + cursor, 400, nullptr, admin);
+            path = firstPage + "&cursor=" + cursor;
+        }
+    }
+    const Json revoke{{"items", {{{"invite_id", alice.at("id")}}, {{"invite_id", invite.at("invite").at("id")}}}}};
+    for (int i = 0; i < 2; ++i) {
+        auto result = call("POST", "/api/v1/admin/invites/batch/revoke", 200, revoke, admin + same);
+        BOOST_CHECK(result.at("items")[0].at("code") == "NOT_FOUND");
+        BOOST_CHECK(result.at("items")[1].at("outcome") == "SUCCEEDED");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(blocked_deletion_list_matches_individual_task) {
+    Fixture f;
+    f.start();
+    const auto token = f.login();
+    const auto admin = f.call("GET", "/api/v1/users/me", 200, nullptr, token);
+    const auto invite = f.call("POST", "/api/v1/admin/invites", 201, Json::object(), token);
+    const auto member = f.call("POST", "/api/v1/auth/register", 201, registration("blocked_member", invite.at("token")));
+    const auto memberId = UserId::parse(member.at("id").get<std::string>()).value();
+    // 在同一夹具事务中固定故障证据，两次 HTTP 查询都从真实实例读取。
+    {
+        auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+        BOOST_REQUIRE(resources);
+        auto& store = dynamic_cast<AccountDeletionStore&>(*resources.value().metadata);
+        auto tx = store.beginDeletionWrite();
+        BOOST_REQUIRE(tx);
+        const auto now = resources.value().clock->now();
+        auto accepted = tx.value()->deletions().accept({memberId, Revision::from(std::stoll(member.at("revision").get<std::string>())).value(),
+            UserId::parse(admin.at("id").get<std::string>()).value(), RequestId::parse("12345678-1234-4234-8234-123456789abc").value(), now});
+        BOOST_REQUIRE(accepted);
+        BOOST_REQUIRE(tx.value()->deletions().block({memberId, accepted.value().revision}, DeletionBlockReason::IntegrityError, now));
+        BOOST_REQUIRE(tx.value()->commit());
+    }
+    auto page = f.call("GET", "/api/v1/admin/user-deletions?state=BLOCKED", 200, nullptr, token);
+    BOOST_REQUIRE_EQUAL(page.at("items").size(), 1U);
+    auto row = page.at("items").at(0);
+    BOOST_CHECK(row.at("login_name") == "blocked_member");
+    row.erase("login_name");
+    BOOST_CHECK(row.at("state") == "BLOCKED" && row.at("reason") == "INTEGRITY_ERROR");
+    BOOST_CHECK(row == f.call("GET", "/api/v1/admin/users/" + memberId.toString() + "/deletion", 200, nullptr, token));
 }

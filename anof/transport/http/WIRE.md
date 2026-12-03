@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出 45 个方法／路径组合，花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出健康检查、单项操作和原有集合查询，另有八条[批量操作与注销任务分页](#批量操作与注销任务分页)路由。花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -91,7 +91,7 @@ challenge。普通错误形状如下，ID 仅为格式示例：
 错误不回显秘密或当前资源值。只有授权后的 PATCH 偏移冲突专用结果会在 `details` 中给出 `offset`。框架错误、HEAD 与连接中止不保证
 JSON；客户端不能无条件解析正文。204 无正文和 Content-Type，仍保留缓存与请求关联头。
 
-分页和身份类 JSON 响应整体最多 512 KiB，不受请求的 64 KiB 上限约束；发送时再分块。`JsonResponse` 将正文与头分开保存，不自行指定
+分页和身份类 JSON 响应的公共上限为 512 KiB。注销任务页另限 128 KiB，批量回执限 64 KiB。发送器按块发送。`JsonResponse` 将正文与头分开保存，不自行指定
 Content-Length 或 Transfer-Encoding，由缓冲响应或流式发送器处理定界。转换器校验结果形状失败只表示不能生成正常响应，不能据此推断应用事务已回滚。
 
 ## 身份、账户和条件写入
@@ -133,7 +133,7 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 
 ## 永久注销账户
 
-普通用户先从 `GET /api/v1/users/me` 取得自己的 ETag，再向 `POST /api/v1/users/me/deletion` 提交。管理员代办时，从 `GET /api/v1/admin/users/{user_id}` 取得**目标账户**的 ETag，再向该用户的 `/deletion` 路径 POST。两个入口均将 ETag 放入 `If-Match`，以 JSON 字符串字段 `current_password` 提交**操作者自己**的当前密码。正文只允许这一个字段，沿用改密的密码和媒体类型要求。三个注销入口均拒绝查询参数。
+普通用户先从 `GET /api/v1/users/me` 取得自己的 ETag，再向 `POST /api/v1/users/me/deletion` 提交。管理员代办时，从 `GET /api/v1/admin/users/{user_id}` 取得**目标账户**的 ETag，再向该用户的 `/deletion` 路径 POST。两个入口均将 ETag 放入 `If-Match`，以 JSON 字符串字段 `current_password` 提交**操作者自己**的当前密码。正文只允许这一个字段，沿用改密的密码和媒体类型要求。这两个写入口和按原用户 ID 单查进度的 GET 均拒绝查询参数。管理员要按状态发现任务，可使用[注销任务分页](#批量操作与注销任务分页)。
 
 缺少条件返回 428，条件语法错误返回 400。合法条件交给应用，在鉴权和目标可见性检查后核对种类、ID 和版本。普通用户访问管理员入口、密码错误或试图注销管理员账户均返回 403。管理员可以代办已禁用的普通账户，未知目标返回 404，目标已有任务或条件已变化返回 412。
 
@@ -293,3 +293,26 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 六类排序列表统一经 BrowseDispatcher；回收站详情和恢复分别提交 GetHistoricalTrashCommand 与 RestoreOriginalPathCommand。DriveDispatcher 负责节点修改、复制、移入回收站和永久删除。恢复条件仍完整交给应用，在身份和可见性检查后判断条件类型与版本。
 
 上传详情 GET 经 BrowseDispatcher 提交 GetUploadHistoryCommand；HEAD 经 UploadDispatcher 提交 GetUploadCommand，并仅使用 uploadHeadResponse 输出上传头。创建、重放和完成响应继续使用 runtime 提供的 UploadView，展示字段共用白名单序列化。
+
+## 批量操作与注销任务分页
+
+以下路径以 `/api/v1` 为前缀。写入都接受 JSON 对象，`items` 按输入顺序包含 1～100 个不同目标。每项的 ID 可用大小写，重复检查使用规范化后的 ID。
+
+| 方法与路径 | 命令 | 输入及成功回执 |
+| --- | --- | --- |
+| GET `/admin/user-deletions` | `ListDeletions` | 按状态筛选，返回 `items` 与 `next_cursor` |
+| POST `/admin/user-deletions/batch` | `DeleteUsersBatch` | 每项 `user_id`、`if_match`，根字段 `current_password`，成功项含受理快照 `task` |
+| POST `/admin/users/batch/disable` | `DisableUsersBatch` | 每项 `user_id`、`if_match` |
+| POST `/admin/invites/batch/revoke` | `RevokeInvitesBatch` | 每项仅含 `invite_id` |
+| POST `/nodes/batch/move` | `MoveNodesBatch` | 每项 `node_id`、`if_match`，根字段 `parent_id` 指定共同目的地 |
+| POST `/nodes/batch/trash` | `TrashNodesBatch` | 每项 `node_id`、`if_match`，成功项含 `trash_id` |
+| POST `/trash/batch/restore` | `RestoreTrashBatch` | 每项 `trash_id`、`if_match`，成功项含 `node_id` |
+| POST `/trash/batch/purge` | `PurgeTrashBatch` | 每项 `trash_id`、`if_match` |
+
+前四条路由提交给 `ManagementBatchDispatcher`，后四条提交给 `DriveBatchDispatcher`。列表仅接受 `state`、`limit`（默认 100，范围 1～200）和签名 `cursor`。`state` 可取 `PROCESSING`、`BLOCKED` 或 `COMPLETED`。每次翻页重新授权、读取当时的快照，按受理时间降序、同时间原用户 ID 升序排列。完成任务的 `login_name` 为 null。末页的 `next_cursor` 为 null，空页的 `items` 为 []。游标限 2048 字节，HTTP 验签并校验集合，应用复核实例、操作者、筛选和页大小。切换状态或页大小时，从无游标的首页重新查询。正文上限为 128 KiB。
+
+批量写入禁止查询参数和请求级 If-Match。除撤邀外，每项必填 `if_match`，值为包含双引号的强 ETag 字符串。缺字段或标签语法错误会整批返回 400；语法合法但绑定或版本不匹配，可在该目标的回执中返回 `REJECTED / PRECONDITION_FAILED`。HTTP 校验整份输入后提交，目标可见性及条件是否匹配由应用逐项判断。Cookie 写入需要通过同源和 CSRF 检查。管理员代办注销保留自己的 Cookie。
+
+批量请求和回执各限 64 KiB。有逐项结果时返回 200，每项含原目标 `id` 和 `outcome`。成功项为 `SUCCEEDED`，另三种状态用 `code` 说明原因：`REJECTED` 表示已确认该项没有写入，`UNKNOWN` 表示提交结果未知，`NOT_EXECUTED` 表示该项未开始。单项目标冲突可以与后续成功同时出现。提交未知项的 `code` 固定为 `COMMIT_OUTCOME_UNKNOWN`，剩余项以相同的码标记为 `NOT_EXECUTED`。其他未执行项用 `AUTHORIZATION_CHANGED`、`BUDGET_EXCEEDED` 或 `SERVICE_UNAVAILABLE` 表明停止原因。
+
+回执丢失后，管理员可用原用户 ID 单查永久注销任务；禁用查目标用户的当前状态，移动查节点当前父目录。回收站条目可能因恢复、清除或到期而消失，单凭缺席无法判定是哪次写入生效。请求 ID 用于关联诊断和审计，不提供幂等保证，应先核对目标再决定下一次操作。各路由的核对方式见 [OpenAPI](../../../api/openapi.yaml)。

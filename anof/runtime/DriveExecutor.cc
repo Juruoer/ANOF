@@ -4,13 +4,13 @@
 #include <stdexcept>
 #include <type_traits>
 namespace anof::runtime {
-DriveExecutor::DriveExecutor(muduox::net::EventLoop& loop, MetadataExecutor& metadata, std::size_t limit)
-    : loop_(loop), metadata_(metadata), limit_(limit) {
+DriveExecutor::DriveExecutor(muduox::net::EventLoop& loop, MetadataExecutor& metadata, std::size_t limit, BatchNow batchNow)
+    : batchNow_(std::move(batchNow)), loop_(loop), metadata_(metadata), limit_(limit) {
     loop_.assertInLoopThread();
-    if (!limit || limit > 128) throw std::invalid_argument("Invalid drive capacity");
+    if (!batchNow_ || !limit || limit > 128) throw std::invalid_argument("Invalid drive capacity");
 }
 DriveExecutor::~DriveExecutor() { loop_.assertInLoopThread(); if (outstanding_) std::terminate(); }
-void DriveExecutor::requestStop() { loop_.assertInLoopThread(); stopping_ = true; }
+void DriveExecutor::requestStop() { loop_.assertInLoopThread(); stopping_ = true; shutdown_.requestStop(); }
 bool DriveExecutor::stopped() const { loop_.assertInLoopThread(); return stopping_ && !outstanding_; }
 std::size_t DriveExecutor::outstanding() const { loop_.assertInLoopThread(); return outstanding_; }
 template<class C, class T> TaskSubmission DriveExecutor::enqueue(RequestContext context, C command, Completion<T> callback) {

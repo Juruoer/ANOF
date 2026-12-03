@@ -3,6 +3,7 @@ add_library(anof_runtime STATIC
         LogSink.cc
         AuthenticationLimiter.cc
         IdentityExecutor.cc
+        DriveBatchExecutor.cc
         DriveExecutor.cc
         BrowseExecutor.cc
         BlobAccessRegistry.cc

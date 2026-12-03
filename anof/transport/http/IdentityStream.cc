@@ -95,6 +95,7 @@ void AsyncRequestState::cancel() {
     loop_->assertInLoopThread();
     if (cancelled_) return;
     cancelled_ = true;
+    if (onCancel) onCancel();
     body_.clear();
     operation_ = {};
     if (task_) { task_->cancelBeforeStart(); task_.reset(); }

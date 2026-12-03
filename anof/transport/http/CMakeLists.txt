@@ -1,4 +1,5 @@
 add_library(anof_http STATIC
+        internal/BatchHandler.cc
         BrowseProtocol.cc
         BrowseResponse.cc
         BrowseHandlers.cc

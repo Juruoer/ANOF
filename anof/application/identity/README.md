@@ -32,6 +32,10 @@
 
 [注销调度端口](../ports/AccountDeletionDispatcher.h) 返回受理时的快照。[清理用例](AccountDeletionCleanup.cc) 每次推进一个持久阶段或批次；文件操作及停机排空由运行时负责。
 
+管理员可以用 `ListDeletions` 翻查本实例的任务。AccountService 在同一个读快照中验证管理员会话、核对游标绑定、读取这一页。每一页都会重新鉴权。已完成条目保留原用户 ID 和任务状态，登录名为空。同名重新注册后，旧任务仍指向原 ID。
+
+批量代办只验证一次管理员密码。每个目标的写事务仍会复核管理员会话、验密时的密码版本和目标自己的 ETag。一个目标的条件过时，其他成员仍可受理。批量禁用和撤邀也分别调用单项用例；再次撤销已撤销的邀请会成功，审计只记录首次变更。三个命令共用[管理批量调度端口](../ports/BatchDispatcher.h)。
+
 ## 接入与测试
 
 命令与返回值见 [IdentityCommands](IdentityCommands.h) 和 [AccountCommands](AccountCommands.h)。HTTP 调用者通过 [IdentityDispatcher](../ports/IdentityDispatcher.h) 提交任务；排队、限流和完成回调由 [IdentityExecutor](../../runtime/IdentityExecutor.h) 实现。

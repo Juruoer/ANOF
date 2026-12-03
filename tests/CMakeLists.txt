@@ -69,6 +69,13 @@ add_subdirectory(integration)
 
 # 领域与端口独立于具体后端；每个头文件独立编译。
 set(contract_headers
+        anof/domain/identity/DeletionListing.h
+        anof/application/batch/BatchCommands.h
+        anof/application/batch/BatchProgress.h
+        anof/application/batch/BatchSession.h
+        anof/application/ports/BatchDispatcher.h
+        anof/application/ports/DeletionListingStore.h
+        tests/persistence_contract/TestDeletionListingBackend.h
         anof/domain/identity/AccountDeletion.h
         anof/application/identity/AccountDeletionCleanup.h
         anof/application/identity/AccountDeletionCommands.h

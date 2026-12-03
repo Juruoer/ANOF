@@ -3,6 +3,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeAccountingRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteQuotaRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteQueryBudget.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSpaceRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTrashRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTreeRepository.h>
@@ -61,6 +62,57 @@ Result<void> audit(SqliteTransactionContext& c, const AccountDeletionTask& t, st
     return detail::one(c, w);
 }
 }  // namespace
+std::string detail::deletionListingSql(bool filtered, bool after) {
+    std::string select = "SELECT d.user_id,d.actor_id,d.request_id,d.accepted_at,d.updated_at,d.state,d.phase,d.reason,d.revision,u.login "
+                         "FROM account_deletions d JOIN users u ON u.id=d.user_id";
+    if (filtered) select += " WHERE d.state=?2";
+    std::string sql = select;
+    if (after) {
+        // 两个不相交的索引范围，既能跳过同一时刻的前缀，也能 seek 到更早的记录。
+        select += filtered ? " AND " : " WHERE ";
+        sql = select + "d.accepted_at=?3 AND d.user_id>?4 UNION ALL " + select + "d.accepted_at<?3";
+    }
+    return sql + " ORDER BY 4 DESC,1 ASC LIMIT ?1";
+}
+
+Result<DeletionListPage> SqliteAccountDeletionRepository::listDeletions(const DeletionListing& input) {
+    if (input.actor.role != UserRole::Administrator) return context_.fail(ErrorCode::Forbidden);
+    if (!validateQueryBudget(input.budget)) return context_.fail(ErrorCode::InvalidArgument);
+    detail::QueryGuard guard(context_.connection(), input.budget);
+    const auto sql = detail::deletionListingSql(input.state.has_value(), input.after.has_value());
+    const auto limit = input.size.value() + 1;
+    const auto state = static_cast<std::int64_t>(input.state.value_or(DeletionState::Processing));
+    auto q = input.after ? query(context_, sql, { limit, state, input.after->acceptedAt.time_since_epoch().count(), input.after->userId.toString() })
+                         : input.state ? query(context_, sql, { limit, state }) : query(context_, sql, { limit });
+    if (!q) return context_.fail(guard.error(q.error()));
+
+    DeletionListPage page;
+    for (;;) {
+        auto row = q.value()->step();
+        if (!row) return context_.fail(guard.error(row.error()));
+        if (guard.exceeded()) return context_.fail(ErrorCode::QueryLimitExceeded);
+        if (!row.value()) return page;
+        if (page.items.size() >= input.budget.candidates) return context_.fail(ErrorCode::QueryLimitExceeded);
+        if (page.items.size() == static_cast<std::size_t>(input.size.value())) {
+            const auto& last = page.items.back().status;
+            page.next = DeletionPosition{ last.acceptedAt, last.userId };
+            return page;
+        }
+        auto record = task(*q.value());
+        auto missing = q.value()->isNull(9);
+        if (!record || !missing || missing.value() != std::holds_alternative<CompletedDeletion>(record.value().status.progress))
+            return context_.fail(ErrorCode::IntegrityError);
+        std::optional<LoginName> login;
+        if (!missing.value()) {
+            auto text = q.value()->text(9);
+            if (!text) return context_.fail(text.error());
+            auto parsed = LoginName::parse(text.value());
+            if (!parsed || parsed.value().value() != text.value()) return context_.fail(ErrorCode::IntegrityError);
+            login = std::move(parsed).value();
+        }
+        page.items.push_back({ std::move(record).value().status, std::move(login) });
+    }
+}
 Result<std::optional<AccountLifecycle>> SqliteAccountDeletionRepository::lifecycle(UserId id) {
     auto q = query(context_, "SELECT lifecycle FROM users WHERE id=?1", { id.toString() });
     if (!q) return q.error();

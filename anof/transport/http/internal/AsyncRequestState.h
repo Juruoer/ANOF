@@ -20,6 +20,7 @@ public:
     AsyncRequestState(RequestId id, RequestBody body, std::shared_ptr<muduox::net::HttpResponseWriter> writer, std::function<bool()> ready);
     muduox::net::HttpStreamCallbacks callbacks(Operation operation);
     // 完成回调可能晚于 HTTP 终态；通过此检查后才可转换结果（尤其是秘密结果）。
+    std::function<void()> onCancel;
     bool beginCompletion(std::uint64_t taskId);
     void respond(Result<JsonResponse> response);
     void fail(ProtocolError error, bool close = false);
