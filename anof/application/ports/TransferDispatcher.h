@@ -1,5 +1,6 @@
 #pragma once
 #include <anof/application/ports/TaskDispatcher.h>
+#include <anof/application/ports/TransferByteAllowance.h>
 #include <anof/application/ports/TransferFileStore.h>
 #include <anof/application/transfer/TransferCommands.h>
 
@@ -26,6 +27,7 @@ struct PreparedPatch {
     UploadOffset offset;
     UploadGeneration generation;
     std::unique_ptr<PatchStream> stream;
+    std::unique_ptr<TransferByteAllowance> allowance{};
 };
 // 只有已授权的偏移冲突返回 offset；不能放进未授权通用错误 envelope。
 struct PatchOffsetConflict {
@@ -52,6 +54,7 @@ public:
 struct OpenedDownload {
     DownloadDescriptor descriptor;
     std::unique_ptr<DownloadStream> stream;
+    std::unique_ptr<TransferByteAllowance> allowance{};
 };
 class UploadDispatcher {
 public:

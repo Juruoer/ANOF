@@ -32,7 +32,7 @@ ctest --test-dir cmake-build-debug --output-on-failure -R '^anof_tls_proxy_integ
 
 启用安装并随附 SQLite 时，`anof_server_install_test` 会安装并移动整个 Runtime 目录，检查程序版本、SQLite 加载路径、初始化、就绪和停机解锁。它只需本机回环 HTTP。
 
-另外指定 nginx 后，`anof_install_deployment_test` 会使用安装的代理模板验证 HTTPS 就绪、未配置路径返回 404、Cookie 登录与来源校验、上传、范围下载和日志脱敏。停止实例后，它还会运行完整检查、备份并恢复到新目录，确认旧会话失效且下载内容一致。
+另外指定 nginx 后，`anof_install_deployment_test` 会使用安装的代理模板验证 HTTPS 就绪、未配置路径返回 404、Cookie 登录与来源校验、上传、范围下载和日志脱敏。停止实例后，它还会运行完整检查、备份并恢复到新目录，确认旧会话失效且下载内容一致。[传输策略用例](transfer_policy.py)在代理后验证并发名额和同账户多连接共享带宽；[安装测试](install_smoke.py)还核对目录复制结果，以及恢复后的策略值和版本条件。
 
 ```sh
 cmake --preset debug-tests -DANOF_ENABLE_INSTALL=ON -DANOF_BUNDLE_SQLITE=ON -DANOF_TEST_NGINX=/absolute/path/to/nginx

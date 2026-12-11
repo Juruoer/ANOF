@@ -1,8 +1,9 @@
 #include <anof/application/transfer/DownloadService.h>
+#include <anof/application/transfer/PolicyService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/application/ports/DriveMetadataStore.h>
 namespace anof {
-Result<DownloadGrant> prepareDownload(TransferMetadataStore& store, Clock& clock, const RequestContext& context, NodeId id) {
+Result<DownloadGrant> prepareDownload(TransferMetadataStore& store, Clock& clock, const RequestContext& context, NodeId id, const TransferPolicySettings& cfg) {
     auto opened = store.beginTransferRead();
     if (!opened) return opened.error();
     auto& read = *opened.value();
@@ -37,6 +38,10 @@ Result<DownloadGrant> prepareDownload(TransferMetadataStore& store, Clock& clock
     const auto& content = std::get<FileContentMetadata>(node.value()->content);
     if (content.size.value() != blob.value()->size.value() || content.sha256 != blob.value()->sha256.bytes())
         return ErrorCode::IntegrityError;
-    return DownloadGrant{ actor.value().userId, { id, node.value()->metadata.name, *blob.value() } };
+    auto* policies = dynamic_cast<TransferPolicyReader*>(&read);
+    if (!policies) return ErrorCode::InternalError;
+    auto policy = readAdmission(*policies, actor.value().userId, cfg);
+    if (!policy) return policy.error();
+    return DownloadGrant{ actor.value().userId, { id, node.value()->metadata.name, *blob.value() }, policy.value() };
 }
 }  // namespace anof

@@ -152,6 +152,13 @@ Result<std::vector<DriveEvent>> SqliteTestDriveBackend::readDriveAudit() {
         case 7:
             action = GcFinished{ BlobId::parse(first.value()).value() };
             break;
+        case 8: {
+            auto source = readId<NodeId>(s, 5);
+            auto result = readId<NodeId>(s, 6);
+            if (!source || !result) return ErrorCode::IntegrityError;
+            action = DirectoryCopied{ source.value(), result.value() };
+            break;
+        }
         default:
             return ErrorCode::IntegrityError;
         }

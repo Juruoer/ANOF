@@ -3,6 +3,8 @@
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/transfer/UploadService.h>
 #include <anof/runtime/UploadExecutor.h>
+#include <anof/runtime/TransferRateBucket.h>
+#include <anof/application/transfer/PolicyService.h>
 #include <muduox/net/EventLoop.h>
 
 #include <atomic>
@@ -72,14 +74,15 @@ public:
     }
 };
 template <class State>
-void watchProgress(muduox::net::EventLoop& loop, std::weak_ptr<State> weak, std::function<void()> cancel) {
-    loop.runAfter(1, [&loop, weak, cancel] {
+void watchProgress(muduox::net::EventLoop& loop, std::weak_ptr<State> weak, std::function<void()> cancel,
+                   std::function<bool(const State&)> waiting = {}) {
+    loop.runAfter(1, [&loop, weak, cancel, waiting] {
         auto state = weak.lock();
         if (!state || state->retired) return;
-        if (std::chrono::steady_clock::now() - state->progress >= std::chrono::seconds(120))
+        if ((!waiting || !waiting(*state)) && std::chrono::steady_clock::now() - state->progress >= std::chrono::seconds(120))
             cancel();
         else
-            watchProgress(loop, weak, cancel);
+            watchProgress<State>(loop, weak, cancel, waiting);
     });
 }
 // 已退出账户的文件恢复由持久注销任务负责，保留原分页位置以便继续遍历其他用户。
@@ -98,10 +101,10 @@ Result<void> selectRegularRecovery(TransferReadSnapshot& read, std::vector<Uploa
     rows = std::move(regular);
     return {};
 }
-Result<UploadService> service(MetadataWorkerResources& r) {
+Result<UploadService> service(MetadataWorkerResources& r, TransferPolicySettings cfg = {}) {
     auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
     if (!store || !r.transferIds) return ErrorCode::InternalError;
-    return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds);
+    return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds, cfg);
 }
 }  // namespace
 struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
@@ -109,6 +112,7 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     MetadataExecutor& metadata;
     DiskExecutor& disk;
     DiskSafetyPolicy safety;
+    TransferPolicySettings settings;
     BlobAccessRegistry access;
     bool stopping = false, finished = false, verification = false, recovered = false, recovering = false,
          sweeping = false;
@@ -120,14 +124,17 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     std::uint64_t nextRead = 1;
     std::size_t readSlots = 0;
     std::size_t userReads(UserId) const;
+    std::shared_ptr<RateStream> streamBudget(UserId, TransferRate, bool upload);
+    void updateRates(std::optional<UserId>, TransferRates, TransferRateOverrides);
+    void invalidateRates(std::optional<UserId>);
     void disableReads(UserId, bool);
     struct Patch;
     std::map<UploadId, std::shared_ptr<Patch>> patches;
     std::map<UploadId, bool> busy;
     std::set<UploadId> frozen;
     std::optional<UploadPosition> cleanupAfter;
-    Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s)
-        : loop(l), metadata(m), disk(d), safety(s), access(l) {}
+    Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg)
+        : loop(l), metadata(m), disk(d), safety(s), settings(cfg), access(l) {}
     void finish() {
         if (!stopping || finished || commands || backgrounds || !patches.empty() || !reads.empty()) return;
         finished = true;
@@ -163,8 +170,8 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     void use(F work, std::function<void(Result<T>)> cb) {
         auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
         meta(
-            [result, work](auto& r) -> Result<void> {
-                auto s = service(r);
+            [result, work, cfg = settings](auto& r) -> Result<void> {
+                auto s = service(r, cfg);
                 if (!s) return s.error();
                 *result = work(s.value());
                 if (!*result && result->error().code == ErrorCode::CommitOutcomeUnknown) {
@@ -176,6 +183,35 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
             [result, cb = std::move(cb)](auto done) mutable {
                 cb(done ? std::move(*result) : Result<T>{ done.error() });
             });
+    }
+    template<class T, class C>
+    TaskSubmission policy(RequestContext ctx, C cmd, Completion<T> callback) {
+        auto self = shared_from_this();
+        return command<T>(std::move(callback), [self, ctx, cmd](auto done) {
+            auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
+            self->meta([ctx, cmd, cfg = self->settings, result](auto& r) -> Result<void> {
+                auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
+                if (!store) return ErrorCode::InternalError;
+                constexpr bool writes = std::is_same_v<C, SetUploadConcurrency> ||
+                                        std::is_same_v<C, SetRateDefaults> || std::is_same_v<C, SetUserRates>;
+                if constexpr (writes) r.needsFreshConnection = true;
+                *result = PolicyService(*store, *r.clock, cfg).execute(ctx, cmd);
+                if constexpr (writes)
+                    r.needsFreshConnection = !*result && result->error().code == ErrorCode::CommitOutcomeUnknown;
+                return {};
+            }, [self, cmd, result, done](auto status) {
+                if (!status) *result = status.error();
+                if constexpr (std::is_same_v<C, SetUserRates>) {
+                    if (*result) self->updateRates(cmd.target, result->value().defaults, result->value().overrides);
+                    else if (result->error().code == ErrorCode::CommitOutcomeUnknown) self->invalidateRates(cmd.target);
+                }
+                if constexpr (std::is_same_v<C, SetRateDefaults>) {
+                    if (*result) self->updateRates({}, result->value().effective, {});
+                    else if (result->error().code == ErrorCode::CommitOutcomeUnknown) self->invalidateRates({});
+                }
+                done(std::move(*result));
+            });
+        });
     }
     template <class T, class F>
     TaskSubmission command(Completion<T> callback, F work, std::function<void()> onCancel = {}) {
@@ -278,6 +314,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
     RequestContext context;
     UploadPatch patch;
     OwnedTransferFile file;
+    std::shared_ptr<RateStream> rate;
     UploadOffset written;
     bool inFlight = false, cancelled = false, finishing = false, retired = false;
     std::chrono::steady_clock::time_point progress = std::chrono::steady_clock::now();
@@ -285,6 +322,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
         : owner(std::move(o)), context(std::move(c)), patch(std::move(p)), written(patch.upload.durableOffset) {}
     void retire() {
         retired = true;
+        rate->cancel();
         owner->busy.erase(patch.upload.id);
         owner->patches.erase(patch.upload.id);
         owner->finish();
@@ -326,6 +364,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
     }
     void cancel() {
         cancelled = true;
+        rate->cancel();
         if (!inFlight && !retired) close(true);
     }
     void watch() {
@@ -333,7 +372,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
         owner->loop.runAfter(1, [weak] {
             if (auto self = weak.lock()) {
                 if (self->retired) return;
-                if (std::chrono::steady_clock::now() - self->progress >= std::chrono::seconds(120))
+                if (!self->rate->waiting() && std::chrono::steady_clock::now() - self->progress >= std::chrono::seconds(120))
                     self->cancel();
                 else
                     self->watch();
@@ -1439,6 +1478,7 @@ void UploadExecutor::Impl::sweep() {
 }
 struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     std::shared_ptr<Impl> owner;
+    std::shared_ptr<RateStream> rate;
     DownloadGrant grant;
     std::uint64_t id;
     bool slot, inFlight = true, cancelled = false, retired = false, closing = false;
@@ -1462,6 +1502,7 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
                 // 清理队列在协调器停止前仍可用；失败不能在loop销毁worker句柄。
                 if (!result) std::terminate();
                 self->retired = true;
+                if (self->rate) self->rate->cancel();
                 self->lease.reset();
                 if (self->slot) --self->owner->readSlots;
                 self->owner->reads.erase(self->id);
@@ -1472,6 +1513,7 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     }
     void cancel() {
         auto self = shared_from_this();
+        if (rate) rate->cancel();
         const bool first = !cancelled;
         cancelled = true;
         if (!inFlight) close();
@@ -1484,6 +1526,34 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
         }
     }
 };
+std::shared_ptr<RateStream> UploadExecutor::Impl::streamBudget(UserId user, TransferRate rate, bool upload) {
+    std::shared_ptr<TransferRateBucket> bucket;
+    if (upload) {
+        for (const auto& [id, p] : patches)
+            if (p->patch.upload.userId == user && p->rate && (bucket = p->rate->bucket())) break;
+    } else {
+        for (const auto& [id, r] : reads)
+            if (r->grant.user == user && r->rate && (bucket = r->rate->bucket())) break;
+    }
+    if (!bucket) bucket = std::make_shared<TransferRateBucket>(loop, rate);
+    return std::make_shared<RateStream>(std::move(bucket));
+}
+void UploadExecutor::Impl::updateRates(std::optional<UserId> target, TransferRates defaults, TransferRateOverrides overrides) {
+    auto update = [&](UserId user, auto& policy, const auto& rate, bool upload) {
+        if ((target && user != *target) || !rate || !rate->bucket()) return;
+        if (target) policy.userRates = overrides;
+        policy.rates = resolveRates(defaults, policy.userRates);
+        rate->bucket()->configure(upload ? policy.rates.upload : policy.rates.download);
+    };
+    for (auto& [id, p] : patches) update(p->patch.upload.userId, p->patch.policy, p->rate, true);
+    for (auto& [id, r] : reads) update(r->grant.user, r->grant.policy, r->rate, false);
+}
+void UploadExecutor::Impl::invalidateRates(std::optional<UserId> target) {
+    for (auto& [id, p] : patches) if (!target || p->patch.upload.userId == *target) p->cancel();
+    std::vector<std::shared_ptr<Read>> affected;
+    for (auto& [id, r] : reads) if (!target || r->grant.user == *target) affected.push_back(r);
+    for (auto& r : affected) r->cancel();
+}
 std::size_t UploadExecutor::Impl::userReads(UserId user) const {
     std::size_t count = 0;
     for (const auto& entry : reads)
@@ -1612,10 +1682,10 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
     return s->command<OpenedDownload>(std::move(cb), [s, context, command](auto done) {
         auto grant = std::make_shared<Result<DownloadGrant>>(ErrorCode::InternalError);
         s->meta(
-            [grant, context, command](auto& r) -> Result<void> {
+            [grant, context, command, cfg = s->settings](auto& r) -> Result<void> {
                 auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
                 if (!store) return ErrorCode::InternalError;
-                *grant = prepareDownload(*store, *r.clock, context, command.id);
+                *grant = prepareDownload(*store, *r.clock, context, command.id, cfg);
                 return {};
             },
             [s, grant, context, command, done](auto result) {
@@ -1632,9 +1702,8 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     return;
                 }
                 std::size_t user = s->userReads(grant->value().user);
-                for (const auto& p : s->patches)
-                    if (p.second->patch.upload.userId == grant->value().user) ++user;
-                if (!command.metadataOnly && (s->patches.size() + s->readSlots >= 4 || user >= 2)) {
+                if (!command.metadataOnly && (s->patches.size() + s->readSlots >= static_cast<std::size_t>(s->settings.instanceMax.value()) ||
+                                               user >= static_cast<std::size_t>(s->settings.downloadsPerUser.value()))) {
                     done(ErrorCode::Retryable);
                     return;
                 }
@@ -1644,13 +1713,14 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     return;
                 }
                 auto read = std::make_shared<Impl::Read>(s, grant->value(), s->nextRead++, !command.metadataOnly);
+                if (read->slot) read->rate = s->streamBudget(read->grant.user, read->grant.policy.rates.download, false);
                 read->lease = std::move(lease);
                 s->reads.emplace(read->id, read);  // pin在磁盘open前取得，close退休后释放。
                 if (read->slot) ++s->readSlots;
-                s->meta([read, context, command](auto& r) -> Result<void> {
+                s->meta([read, context, command, cfg = s->settings](auto& r) -> Result<void> {
                     auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
                     if (!store) return ErrorCode::InternalError;
-                    auto current = prepareDownload(*store, *r.clock, context, command.id);
+                    auto current = prepareDownload(*store, *r.clock, context, command.id, cfg);
                     if (!current) return current.error();
                     if (current.value().descriptor.blob.id != read->grant.descriptor.blob.id) return ErrorCode::Conflict;
                     return {}; }, [s, read, command, done](auto checked) {
@@ -1687,11 +1757,29 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                         auto weak = std::weak_ptr<Impl::Read>(read);
                         watchProgress<Impl::Read>(read->owner->loop, weak, [weak] {
                             if (auto r = weak.lock()) r->cancel();
-                        });
-                        done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read) });
+                        }, [](const auto& r) { return r.rate->waiting(); });
+                        done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read), std::make_unique<RateAllowance>(read->rate) });
                     }); });
             });
     });
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, GetUploadConcurrency cmd, Completion<UploadConcurrencyView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, SetUploadConcurrency cmd, Completion<UploadConcurrencyView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, GetUserRates cmd, Completion<UserRatesView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, SetUserRates cmd, Completion<UserRatesView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, GetRateDefaults cmd, Completion<RateDefaultsView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, SetRateDefaults cmd, Completion<RateDefaultsView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
 }
 void UploadExecutor::recover(std::function<void(Result<void>)> cb) {
     impl_->loop.assertInLoopThread();
@@ -1711,8 +1799,8 @@ void UploadExecutor::Impl::stop(std::function<void()> cb) {
     for (auto& entry : active) entry.second->cancel();
     finish();
 }
-UploadExecutor::UploadExecutor(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s)
-    : impl_(std::make_shared<Impl>(l, m, d, s)) {}
+UploadExecutor::UploadExecutor(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg)
+    : impl_(std::make_shared<Impl>(l, m, d, s, cfg)) {}
 UploadExecutor::~UploadExecutor() {
     if (impl_->commands || impl_->backgrounds || !impl_->patches.empty() || !impl_->reads.empty()) std::terminate();
 }
@@ -1943,14 +2031,19 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, PreparePatchCommand cm
                     done(ErrorCode::UploadBusy);
                     return;
                 }
-                std::size_t user = s->userReads(prepared.value().upload.userId);
+                std::size_t user = 0;
                 for (const auto& p : s->patches)
                     if (p.second->patch.upload.userId == prepared.value().upload.userId) ++user;
-                if (s->patches.size() + s->readSlots >= 4 || user >= 2) {
+                if (user >= static_cast<std::size_t>(prepared.value().policy.uploads.value())) {
+                    done(ErrorCode::UploadConcurrencyLimitReached);
+                    return;
+                }
+                if (s->patches.size() + s->readSlots >= static_cast<std::size_t>(s->settings.instanceMax.value())) {
                     done(ErrorCode::Retryable);
                     return;
                 }
                 auto patch = std::make_shared<Impl::Patch>(s, ctx, prepared.value());
+                patch->rate = s->streamBudget(prepared.value().upload.userId, prepared.value().policy.rates.upload, true);
                 s->patches.emplace(cmd.id, patch);
                 s->busy.emplace(cmd.id, true);
                 patch->inFlight = true;
@@ -1981,7 +2074,7 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, PreparePatchCommand cm
                         }
                         patch->watch();
                         done(PatchPreparation{ PreparedPatch{ patch->written, patch->patch.upload.generation,
-                                                              std::make_unique<Stream<Impl::Patch>>(patch) } });
+                                                              std::make_unique<Stream<Impl::Patch>>(patch), std::make_unique<RateAllowance>(patch->rate) } });
                     });
             });
     });

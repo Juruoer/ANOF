@@ -8,3 +8,8 @@ anof_add_unit_test(anof_batch_contract_unittest BatchContract_unittest.cc)
 set_tests_properties(anof_batch_contract_unittest PROPERTIES TIMEOUT 10 LABELS "unit;application")
 target_link_libraries(anof_batch_contract_unittest PRIVATE anof_application)
 target_compile_options(anof_batch_contract_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_transfer_settings_unittest TransferSettings_unittest.cc)
+set_tests_properties(anof_transfer_settings_unittest PROPERTIES TIMEOUT 10 LABELS "unit;application")
+target_link_libraries(anof_transfer_settings_unittest PRIVATE anof_application)
+target_compile_options(anof_transfer_settings_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

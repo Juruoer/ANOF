@@ -13,6 +13,7 @@ namespace anof::http::internal {
 void clearText(std::string& text) noexcept;
 enum class FieldType { Text,
                        Integer,
+                       NullableInteger,
                        Boolean };
 struct Field {
     Field(std::string_view fieldName, FieldType fieldType = FieldType::Text, bool isRequired = true)
@@ -21,6 +22,7 @@ struct Field {
     FieldType type = FieldType::Text;
     bool required = true;
     bool seen = false;
+    bool isNull = false;
     std::string text;
     std::int64_t integer = 0;
     bool boolean = false;
@@ -34,7 +36,7 @@ public:
     FlatJson& operator=(const FlatJson&) = delete;
     std::optional<ProtocolError> parse(std::string_view body, std::size_t limit = kMaxJsonBytes);
     const Field& operator[](std::size_t index) const { return fields_.at(index); }
-    bool null() override { return false; }
+    bool null() override;
     bool boolean(bool value) override;
     bool number_integer(number_integer_t value) override;
     bool number_unsigned(number_unsigned_t value) override;

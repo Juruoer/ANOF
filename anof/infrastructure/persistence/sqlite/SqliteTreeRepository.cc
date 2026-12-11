@@ -1,4 +1,6 @@
 #include <anof/domain/drive/DirectoryPolicy.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteDriveAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteQueryBudget.h>
@@ -8,6 +10,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
 
 #include <map>
+#include <set>
 namespace anof::infrastructure::sqlite {
 namespace {
 constexpr const char* columns = "n.id,n.space_id,n.parent_id,n.name,n.created_by,n.revision,n.created_at,n.updated_at,n.kind,n.blob_id,b.size,b.sha256,b.state";
@@ -156,6 +159,63 @@ Result<TreeSnapshot> SqliteTreeRepository::trashSubtree(TrashId id, QueryBudget 
     }
     if (guard.exceeded() || out.members.size() > budget.candidates) return context_.fail(ErrorCode::QueryLimitExceeded);
     return out;
+}
+Result<NodeDetails> SqliteTreeRepository::copyDirectory(const DirectoryCopyPlan& plan, RequestId request) {
+    auto tree = activeSubtree(plan.expected.id, {});
+    if (!tree) return tree.error();
+    auto same = matches(plan.source, tree.value(), plan.expected);
+    if (!same) return context_.fail(same.error());
+    auto summary = validateDirectoryCopyPlan(plan);
+    if (!summary) return context_.fail(summary.error());
+    SqliteNodeRepository nodes(context_);
+    auto path = nodes.findActiveDirectoryPath(plan.destinationSpace, plan.destinationParent.id);
+    if (!path) return path.error();
+    if (path.value().empty()) return context_.fail(ErrorCode::NotFound);
+    const auto& parent = path.value().back();
+    if (parent.revision != plan.destinationParent.revision) return context_.fail(ErrorCode::PreconditionFailed);
+    if (path.value().size() + summary.value().height > kMaxDirectoryDepth) return context_.fail(ErrorCode::DepthLimitExceeded);
+    auto conflict = detail::query(context_, "SELECT 1 FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name=?3 AND trashed=0",
+                                  {plan.destinationSpace.toString(), parent.id.toString(), plan.name});
+    if (!conflict) return conflict.error();
+    auto exists = conflict.value()->step();
+    if (!exists) return context_.fail(exists.error());
+    if (exists.value()) return context_.fail(ErrorCode::NameConflict);
+
+    std::map<NodeId, const TreeMember*> members;
+    std::map<NodeId, NodeId> destinations;
+    auto at = std::max({plan.observedAt, parent.updatedAt, summary.value().latestEvent});
+    SqliteBlobRepository blobs(context_);
+    std::set<BlobId> checked;
+    for (const auto& member : tree.value().members) {
+        members.emplace(member.node.metadata.id, &member);
+        if (!member.blobId || !checked.insert(*member.blobId).second) continue;
+        auto blob = blobs.record(*member.blobId);
+        if (!blob) return blob.error();
+        if (!blob.value() || blob.value()->state != BlobState::Available || blob.value()->unreferencedAt)
+            return context_.fail(ErrorCode::IntegrityError);
+        at = std::max(at, blob.value()->createdAt);
+    }
+    for (const auto& entry : plan.mapping) {
+        const auto& member = *members.at(entry.source);
+        const bool root = entry.source == plan.expected.id;
+        auto destParent = root ? parent.id : destinations.at(*member.node.metadata.parentId);
+        const auto& name = root ? plan.name : member.node.metadata.name;
+        auto write = detail::one(context_, detail::write(context_,
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,1,0,?8,?8)",
+            {entry.destination.toString(), plan.destinationSpace.toString(), destParent.toString(), name,
+             static_cast<std::int64_t>(member.blobId.has_value()), plan.creator.toString(),
+             member.blobId ? detail::Parameter(member.blobId->toString()) : detail::Parameter(nullptr), at.time_since_epoch().count()}));
+        if (!write) return write.error();
+        destinations.emplace(entry.source, entry.destination);
+    }
+    auto advanced = nodes.advanceRevision(parent.id, parent.revision, at);
+    if (!advanced) return advanced.error();
+    const auto newRoot = plan.mapping.front().destination;
+    SqliteDriveAuditRepository audit(context_);
+    auto appended = audit.append({ request, plan.observedAt, plan.creator, DirectoryCopied{ plan.expected.id, newRoot } });
+    if (!appended) return appended.error();
+    return result(context_, newRoot);
 }
 Result<NodeDetails> SqliteTreeRepository::move(const TreeMutationPlan& plan) {
     auto tree = activeSubtree(plan.expected.root, {});

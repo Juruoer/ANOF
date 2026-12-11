@@ -14,10 +14,10 @@
 #include <boost/test/unit_test.hpp>
 #include <cerrno>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 namespace anof::infrastructure::system {
 namespace {
@@ -250,10 +250,16 @@ BOOST_AUTO_TEST_CASE(pending_json_is_bounded_exact_canonical_and_versioned) {
                               std::string("{\"path\":\"../other\"}") }) {
         errorIs(detail::parsePending(text, InitStage::Verify), InitError::IntegrityError, InitStage::Verify);
     }
-    for (const auto* key : { "version", "target_schema", "target_format" }) {
+    BOOST_REQUIRE(detail::parsePending(valid, InitStage::Verify));
+    for (const auto& [key, current] : { std::pair<std::string, int>{ "version", 1 },
+                                        { "target_schema", InitializationIdentity::schemaVersion },
+                                        { "target_format", InitializationIdentity::formatVersion } }) {
         auto text = valid;
-        const auto offset = text.find(std::string("\"") + key + "\":") + std::strlen(key) + 3;
-        text[offset] = '9';
+        const auto prefix = "\"" + key + "\":";
+        const auto field = prefix + std::to_string(current);
+        const auto offset = text.find(field);
+        BOOST_REQUIRE(offset != std::string::npos);
+        text.replace(offset, field.size(), prefix + std::to_string(current + 1));
         errorIs(detail::parsePending(text, InitStage::Verify), InitError::UnsupportedFormat, InitStage::Verify);
     }
     auto duplicate = valid;

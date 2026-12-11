@@ -6,7 +6,7 @@
 
 连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。
 
-[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 8 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 9 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -51,9 +51,19 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 额度上限更新先检查预期 revision，再判断无变化，并要求新上限不低于 used 加 reserved。逻辑空间额度、公共贡献额度和物理容量分别记账，算术溢出视为完整性错误。节点账本的 used 加 reserved 上限为 100000，charge、reserve、publish、release 不代替 Node 或 Upload 写入。调用者在同一事务中组合实体变更、计费和审计。
 
+## 传输策略与目录复制
+
+调用方可从任一元数据读快照取得 `TransferPolicyReader`，从写事务取得 `TransferPolicyRepository`。授权、读取实例在线默认、核对用户策略 revision 和写入共享同一事务。用户策略按在册用户 ID 读取，停用期间保留，进入注销生命周期时清除。历史审计继续引用原 ID。缺记录时返回继承值和 revision 1。清除覆盖仍保留新版本，相同值只有在版本匹配时才成功，实际变更与前后值审计一起提交。[策略适配器](SqliteTransferPolicy.cc)
+
+账户上传 PATCH 并发数未设置覆盖时继承 TOML 默认值，有效并发数取该值与实例上限中的较小值。上传与下载速率各自按用户覆盖、实例在线覆盖、TOML 默认值的顺序解析。SQL NULL 表示继承，数值 0 表示显式不限速。备份副本保留在线策略与 revision，恢复时 TOML 回退值来自恢复配置。[配置说明](../../config/README.md)
+
+复制目录时，在同一 Drive 写事务内用 `tree().activeSubtree` 读取源，再通过 `DirectoryCopyRepository::copyDirectory` 提交父节点在前的 ID 映射。应用检查源与目的权限，按整树向目标空间、公共贡献者及全局节点账本计费，提交前复核会话。适配器复验活动树、源及目标父版本、名称和深度，创建新节点并共享已有可用 Blob，推进目标父版本一次。源树最多 1000 个节点（含源根），复制后的深度上限为 128。递归查询最多取 1001 项以识别超限，并受候选行、VM 指令数和耗时预算限制。活动文件引用不可用或正在删除的 Blob 时返回 `IntegrityError`，整笔事务回滚。[树仓储](SqliteTreeRepository.cc)
+
+复制整树只追加一条类型化 Drive 事件 `DirectoryCopied{source, result}`（SQLite `kind=8`）。两个 ID 分别指向源根和副本根；事件携带操作者、请求 ID 和原始观察时间。若提交结果未知，应重开连接核对副本和审计后再决定是否重试。[审计写入](SqliteDriveAuditRepository.cc) · [类型化读回测试](tests/SqliteDrive_unittest.cc)
+
 ## 上传与物理计量
 
-上传保留不可变原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消不可逆，包括 COMMITTING；实际变化推进 generation，重复取消不推进。创建时原子检查每用户/全局活动数 8/64、保留数 512/4096，不驱逐历史记录。分页按创建时间和 ID seek；到期扫描排除 COMMITTING，保留清理只删除终态、无 cleanup pending 且超过七天的记录。
+上传保留不可变原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消不可逆，包括 COMMITTING；实际变化推进 generation，重复取消不推进。创建上传时在写事务内检查活动记录数（每账户 32 条、全实例 64 条）和保留记录数（每账户 512 条、全实例 4096 条）。活动记录进入终态后释放登记名额，历史记录继续计入保留上限。PATCH 并发设置独立控制同时传输的请求数。分页按创建时间和 ID seek；到期扫描排除 COMMITTING，保留清理只删除终态、无 cleanup pending 且超过七天的记录。
 
 物理账本 P 表示已计费内容，R 表示预留；发布将 R 转入 P，清理释放相应预留。已超预算的实例仍可读取和清理，但不能新增超额预留。COMPLETED 上传中的 Node/Blob ID 是历史结果，不阻止内容永久删除；删除事务同时写入 `result_deleted_at` 并推进 generation。Node 到 Blob 仍是强引用。
 

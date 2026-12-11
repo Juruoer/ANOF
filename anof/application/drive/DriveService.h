@@ -10,7 +10,7 @@ public:
     DriveService(DriveMetadataStore& store, Clock& clock, NodeIdGenerator& nodes, DriveIdGenerator& ids)
         : store_(store), clock_(clock), nodes_(nodes), ids_(ids) {}
     Result<NodeDetails> execute(const RequestContext&, const UpdateNodeCommand&, const Principal* batchActor = nullptr);
-    Result<NodeDetails> execute(const RequestContext&, const CopyFileCommand&);
+    Result<NodeDetails> execute(const RequestContext&, const CopyNodeCommand&);
     Result<TrashView> execute(const RequestContext&, const TrashNodeCommand&, const Principal* batchActor = nullptr);
     Result<void> execute(const RequestContext&, const PurgeTrashCommand&, const Principal* batchActor = nullptr);
 

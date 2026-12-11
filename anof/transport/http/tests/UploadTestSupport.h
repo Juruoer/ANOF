@@ -187,11 +187,12 @@ public:
     std::vector<std::shared_ptr<PatchGate>> gates;
     UnexpectedDriveDispatcher drives;
     anof::testing::BatchDispatcherFixture batches;
+    PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "upload-test" };
-    explicit UploadFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, dispatcher, drives, dispatcher, batches, batches, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit UploadFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, dispatcher, drives, dispatcher, batches, batches, policy, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }
@@ -215,12 +216,12 @@ public:
         BOOST_REQUIRE(value);
         return value;
     }
-    std::shared_ptr<PatchGate> prepare(std::size_t index = 0) {
+    std::shared_ptr<PatchGate> prepare(std::size_t index = 0, std::shared_ptr<CreditGate> credit = std::make_shared<CreditGate>()) {
         auto value = job<PreparePatchCommand, PatchPreparation>(index);
         value->running = true;
         auto gate = std::make_shared<PatchGate>(loop);
         gates.push_back(gate);
-        value->result.emplace(PatchPreparation{ PreparedPatch{ value->command.offset, UploadGeneration::from(1).value(), std::make_unique<GatePatch>(gate) } });
+        value->result.emplace(PatchPreparation{ PreparedPatch{ value->command.offset, UploadGeneration::from(1).value(), std::make_unique<GatePatch>(gate), std::make_unique<GateAllowance>(credit) } });
         dispatcher.release(value);
         return gate;
     }

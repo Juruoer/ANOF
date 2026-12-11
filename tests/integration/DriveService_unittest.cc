@@ -1,5 +1,6 @@
 #define BOOST_TEST_MODULE DriveServiceIntegration
 #include <anof/application/transfer/DownloadService.h>
+#include <anof/application/transfer/PolicyService.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <tests/integration/DriveFixture.h>
 #include <tests/integration/MaintenanceStateFixture.h>
@@ -20,7 +21,9 @@ BOOST_AUTO_TEST_CASE(rename_move_noop_stale_cycle_and_private_target) {
     auto a = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "a");
     auto b = f.mkdir(*f.admin, *f.personal, a.metadata.id, "b");
     a = f.node(a.metadata.id);
-    error(s.execute(*f.admin, CopyFileCommand{ a.metadata.id, tag(a), f.personal->id, f.personal->rootNodeId, "directory-copy" }), ErrorCode::NotAFile);
+    auto copied = take(s.execute(*f.admin, CopyNodeCommand{ a.metadata.id, tag(a), f.common->id, f.common->rootNodeId, "directory-copy" }));
+    BOOST_CHECK(copied.metadata.id != a.metadata.id);
+    BOOST_CHECK(copied.metadata.parentId == f.common->rootNodeId);
     auto unchanged = take(s.execute(*f.admin, UpdateNodeCommand{ a.metadata.id, tag(a), {}, "a" }));
     BOOST_CHECK(unchanged.metadata.revision == a.metadata.revision);
     error(s.execute(*f.admin, UpdateNodeCommand{ a.metadata.id, tag(a), b.metadata.id, {} }), ErrorCode::DirectoryCycle);
@@ -38,7 +41,7 @@ BOOST_AUTO_TEST_CASE(copy_trash_restore_purge_preserves_physical_and_upload_hist
     auto s = f.service();
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "source", 7));
     auto source = f.node(*u.resultNodeId);
-    auto copy = take(s.execute(*f.admin, CopyFileCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }));
+    auto copy = take(s.execute(*f.admin, CopyNodeCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }));
     auto trashed = take(s.execute(*f.admin, TrashNodeCommand{ source.metadata.id, tag(source) }));
     auto hidden = take(f.browse().execute(*f.admin, BrowseSearchCommand{ { kNodeOrder, {}, {} }, f.personal->id, SearchText::parse("source").value() }));
     BOOST_CHECK(hidden.items.empty());
@@ -161,7 +164,7 @@ BOOST_AUTO_TEST_CASE(copy_quota_failure_rolls_back_and_full_physical_budget_allo
         take(tx->storage().setBudget(storage.revision, ByteCount::from(7).value()));
         BOOST_REQUIRE(tx->commit());
     }
-    error(f.service().execute(*f.admin, CopyFileCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }), ErrorCode::QuotaExceeded);
+    error(f.service().execute(*f.admin, CopyNodeCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }), ErrorCode::QuotaExceeded);
     BOOST_CHECK(f.node(f.personal->rootNodeId).metadata.revision == parent.metadata.revision);
     {
         auto tx = take(f.store().beginDriveWrite());
@@ -170,7 +173,7 @@ BOOST_AUTO_TEST_CASE(copy_quota_failure_rolls_back_and_full_physical_budget_allo
         take(tx->quotas().setLimit(SpaceQuota{ f.personal->id }, q.revision, { ByteCount::from(14).value(), NodeCount::from(100).value() }));
         BOOST_REQUIRE(tx->commit());
     }
-    take(f.service().execute(*f.admin, CopyFileCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }));
+    take(f.service().execute(*f.admin, CopyNodeCommand{ source.metadata.id, tag(source), f.personal->id, f.personal->rootNodeId, "copy" }));
     f.reopen();
     auto r = take(f.store().beginDriveRead());
     BOOST_CHECK_EQUAL(take(r->storage().get()).retained.value(), 7);
@@ -292,7 +295,7 @@ BOOST_AUTO_TEST_CASE(condition_kind_is_preserved_until_authorized_and_never_muta
     // UUID和revision完全相同，仅资源种类不同，不能降格为同类条件。
     const TrashCondition wrongNode{ TrashId::parse(node.metadata.id.toString()).value(), node.metadata.revision };
     const UpdateNodeCommand update{ node.metadata.id, wrongNode, {}, "changed" };
-    const CopyFileCommand copy{ node.metadata.id, wrongNode, f.personal->id, f.personal->rootNodeId, "copy" };
+    const CopyNodeCommand copy{ node.metadata.id, wrongNode, f.personal->id, f.personal->rootNodeId, "copy" };
     const TrashNodeCommand trash{ node.metadata.id, wrongNode };
     for (const auto* ctx : { &*f.admin, &member }) {
         auto code = ctx == &*f.admin ? ErrorCode::PreconditionFailed : ErrorCode::NotFound;
@@ -338,7 +341,7 @@ BOOST_AUTO_TEST_CASE(zero_byte_cross_space_copy_charges_creator_node_without_phy
     auto alice = f.member("alice");
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "empty"));
     auto source = f.node(*u.resultNodeId);
-    auto shared = take(f.service().execute(*f.admin, CopyFileCommand{
+    auto shared = take(f.service().execute(*f.admin, CopyNodeCommand{
                                                          source.metadata.id, tag(source), f.common->id, f.common->rootNodeId, "shared-empty" }));
     Space personal = *f.personal;
     std::optional<UserId> creator;
@@ -347,7 +350,7 @@ BOOST_AUTO_TEST_CASE(zero_byte_cross_space_copy_charges_creator_node_without_phy
         creator = take(read->authorization().requireActiveSession(alice.credential, f.resources.clock->now())).userId;
         personal = *take(read->spaces().findPrivate(*creator));
     }
-    auto copy = take(f.service().execute(alice, CopyFileCommand{
+    auto copy = take(f.service().execute(alice, CopyNodeCommand{
                                                     shared.metadata.id, tag(shared), personal.id, personal.rootNodeId, "my-empty" }));
     BOOST_CHECK(copy.metadata.id != shared.metadata.id);
     BOOST_CHECK(copy.metadata.createdBy == *creator);
@@ -384,7 +387,7 @@ BOOST_AUTO_TEST_CASE(unavailable_nodes_keep_metadata_charge_and_reject_content_o
     auto node = f.node(*uploaded.resultNodeId);
     auto denied = prepareDownload(f.store(), *f.resources.clock, *f.admin, node.metadata.id);
     error(std::move(denied), ErrorCode::IntegrityError);
-    error(f.service().execute(*f.admin, CopyFileCommand{ node.metadata.id, tag(node), f.personal->id, f.personal->rootNodeId, "copy" }), ErrorCode::IntegrityError);
+    error(f.service().execute(*f.admin, CopyNodeCommand{ node.metadata.id, tag(node), f.personal->id, f.personal->rootNodeId, "copy" }), ErrorCode::IntegrityError);
     auto outsider = f.member("outsider");
     error(prepareDownload(f.store(), *f.resources.clock, outsider, node.metadata.id), ErrorCode::NotFound);
     auto storage = take(f.uploads().storage(*f.admin));
@@ -401,4 +404,58 @@ BOOST_AUTO_TEST_CASE(unavailable_nodes_keep_metadata_charge_and_reject_content_o
     BOOST_CHECK_EQUAL(storage.accounting.retained.value(), 3);
     BOOST_CHECK_EQUAL(storage.gc.unavailableObjects.value(), 1);
     BOOST_CHECK_EQUAL(storage.gc.pendingObjects.value(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(public_subtree_copy_uses_read_permission_and_charges_the_new_creator) {
+    Fixture f;
+    auto member = f.member("alice");
+    auto root = f.mkdir(*f.admin, *f.common, f.common->rootNodeId, "published");
+    auto nested = f.mkdir(member, *f.common, root.metadata.id, "nested");
+    root = f.node(root.metadata.id);
+    auto copy = take(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.common->id,
+                                                                  f.common->rootNodeId, "duplicate"}));
+    auto read = take(f.store().beginDriveRead());
+    auto tree = take(read->tree().activeSubtree(copy.metadata.id, {}));
+    BOOST_REQUIRE_EQUAL(tree.members.size(), 2U);
+    for (const auto& entry : tree.members) {
+        BOOST_CHECK(entry.node.metadata.createdBy == nested.metadata.createdBy);
+        BOOST_CHECK(entry.node.metadata.id != nested.metadata.id && entry.node.metadata.id != root.metadata.id);
+    }
+    read.reset();
+    error(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.common->id,
+                                                       nested.metadata.id, "cycle"}), ErrorCode::DirectoryCycle);
+    error(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.personal->id,
+                                                      f.personal->rootNodeId, "private"}), ErrorCode::NotFound);
+    const auto destination = f.node(f.common->rootNodeId);
+    {
+        auto tx = take(f.store().beginDriveWrite());
+        auto scope = SpaceQuota{f.common->id};
+        auto quota = take(tx->quotas().get(scope));
+        auto limit = quota.state.used;
+        limit.nodes = NodeCount::from(limit.nodes.value() + 1).value();
+        take(tx->quotas().setLimit(scope, quota.revision, limit));
+        BOOST_REQUIRE(tx->commit());
+    }
+    error(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.common->id,
+                                                      destination.metadata.id, "too-large"}), ErrorCode::QuotaExceeded);
+    BOOST_CHECK(f.node(destination.metadata.id).metadata.revision == destination.metadata.revision);
+    auto personal = f.node(f.personal->rootNodeId);
+    error(f.service().execute(*f.admin, CopyNodeCommand{personal.metadata.id, tag(personal), f.common->id,
+                                                         f.common->rootNodeId, "space"}), ErrorCode::Forbidden);
+}
+BOOST_AUTO_TEST_CASE(self_policy_and_admin_target_have_distinct_authorization) {
+    Fixture f;
+    auto alice = f.member("alice");
+    PolicyService service(f.store(), *f.resources.clock, {});
+    auto self = take(service.execute(alice, GetUploadConcurrency{}));
+    error(service.execute(alice, GetUploadConcurrency{self.tag.user}), ErrorCode::Forbidden);
+    error(service.execute(alice, SetUploadConcurrency{self.tag.user, self.tag, {}}), ErrorCode::Forbidden);
+    error(service.execute(alice, GetRateDefaults{}), ErrorCode::Forbidden);
+    auto rates = take(service.execute(alice, GetUserRates{}));
+    error(service.execute(*f.admin, SetUploadConcurrency{self.tag.user, rates.tag, {}}), ErrorCode::PreconditionFailed);
+    auto changed = take(service.execute(*f.admin, SetUploadConcurrency{self.tag.user, self.tag, TransferCount::from(16).value()}));
+    BOOST_CHECK_EQUAL(changed.effective.value(), 5);
+    auto cleared = take(service.execute(*f.admin, SetUploadConcurrency{self.tag.user, changed.tag, {}}));
+    BOOST_CHECK(!cleared.overrideValue);
+    BOOST_CHECK_EQUAL(cleared.effective.value(), 2);
 }

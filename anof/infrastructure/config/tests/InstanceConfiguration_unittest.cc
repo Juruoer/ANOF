@@ -326,3 +326,30 @@ BOOST_AUTO_TEST_CASE(m5_strict_configuration_modes_and_values) {
     f.write(enabled + "listen_address='::1'\naudit_retention_days=7\naudit_batch_size=1\n");
     BOOST_CHECK(f.loader->load(*f.lease));
 }
+
+BOOST_AUTO_TEST_CASE(transfer_policy_configuration_roundtrip_and_ranges) {
+    auto initial = config::detail::parseConfiguration(enabled);
+    BOOST_REQUIRE(initial);
+    const auto defaults = initial.value().transferPolicy;
+    BOOST_CHECK_EQUAL(defaults.instanceMax.value(), 5);
+    BOOST_CHECK_EQUAL(defaults.defaultUploads.value(), 2);
+    BOOST_CHECK_EQUAL(defaults.downloadsPerUser.value(), 2);
+    BOOST_CHECK_EQUAL(defaults.defaultRates.upload.value(), 0);
+    BOOST_CHECK_EQUAL(defaults.defaultRates.download.value(), 0);
+    for (int n : {1, 10, 16}) {
+        auto value = initial.value();
+        auto count = TransferCount::from(n).value();
+        value.transferPolicy = {count,count,count,{TransferRate::from(1048576).value(),TransferRate::from(1).value()}};
+        auto text = config::detail::serializeConfiguration(value);
+        BOOST_REQUIRE(text);
+        auto restored = config::detail::parseConfiguration(text.value(),true);
+        BOOST_REQUIRE(restored);
+        BOOST_CHECK(config::detail::sameConfiguration(value,restored.value()));
+    }
+    for (auto key : {"max_concurrent_transfers","default_concurrent_uploads","max_concurrent_downloads_per_user"})
+        for (auto invalid : {"0","17","1.0","true"})
+            BOOST_CHECK(!config::detail::parseConfiguration(enabled + key + "=" + invalid));
+    for (auto key : {"default_upload_rate_kib_s","default_download_rate_kib_s"})
+        for (auto invalid : {"-1","1048577","1.0","false"})
+            BOOST_CHECK(!config::detail::parseConfiguration(enabled + key + "=" + invalid));
+}

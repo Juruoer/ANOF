@@ -62,6 +62,14 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 配置检查通过后再继续。也可以用 `config show --root /var/lib/anof/instance` 查看配置。ANOF 只需监听回环地址，不必向外开放
 8080 端口。
 
+### 控制并发和带宽
+
+默认情况下，整个实例最多同时处理 5 条传输正文（`max_concurrent_transfers`），每个账户最多同时上传 2 个文件（`default_concurrent_uploads`）、下载 2 个文件（`max_concurrent_downloads_per_user`）。这三项都可设为 1～16。一个成员在多台设备登录也共用同一份名额，实例总上限始终生效。登记任务时另行检查活动上传数，每账户最多 32 条、全实例 64 条。
+
+`default_upload_rate_kib_s` 和 `default_download_rate_kib_s` 分别设置每个账户的上传和下载速率。默认均为 0，表示不限速；也可填写 1～1048576，单位为 KiB/s。同账户同方向的传输共享这份带宽。
+
+管理员可通过 [HTTP API](../api/openapi.yaml) 在线调整某个成员的上传并发数，也可以调整默认速率或单独设置成员速率。清除成员的速率覆盖后，该方向重新继承实例在线默认值；清除在线默认值后，使用启动时读取的配置。
+
 ## 配置 nginx
 
 以 [nginx/anof.conf](nginx/anof.conf) 为模板，替换服务域名、证书和私钥路径。若监听端口有调整，同步修改 `proxy_pass`。

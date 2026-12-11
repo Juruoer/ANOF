@@ -104,11 +104,12 @@ public:
     std::weak_ptr<internal::DownloadState> state;
     UnexpectedDriveDispatcher drives;
     anof::testing::BatchDispatcherFixture batches;
+    PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "download-test" };
-    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, identities, dispatcher, drives, unexpectedBrowse, batches, batches, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {
@@ -144,13 +145,13 @@ public:
         BOOST_REQUIRE(value);
         return value;
     }
-    std::shared_ptr<ReadGate> open(DownloadDescriptor value = descriptor(), std::size_t index = 0, bool automatic = false) {
+    std::shared_ptr<ReadGate> open(DownloadDescriptor value = descriptor(), std::size_t index = 0, bool automatic = false, std::shared_ptr<CreditGate> credit = std::make_shared<CreditGate>()) {
         auto gate = std::make_shared<ReadGate>(loop);
         gates.push_back(gate);
         gate->autoRead = automatic;
         auto work = job(index);
         work->running = true;
-        work->result.emplace(OpenedDownload{ std::move(value), work->command.metadataOnly ? nullptr : std::make_unique<GateDownload>(gate) });
+        work->result.emplace(OpenedDownload{ std::move(value), work->command.metadataOnly ? nullptr : std::make_unique<GateDownload>(gate), work->command.metadataOnly ? nullptr : std::make_unique<GateAllowance>(credit) });
         dispatcher.release(work);
         return gate;
     }

@@ -156,10 +156,14 @@ BOOST_AUTO_TEST_CASE(expiry_is_capped_and_checked) {
 }
 
 BOOST_AUTO_TEST_CASE(record_limits_are_checked_without_flooding) {
-    BOOST_CHECK(requireUploadCapacity({ 7, 63, 511, 4095 }));
-    BOOST_CHECK(!requireUploadCapacity({ 8, 63, 511, 4095 }));
-    BOOST_CHECK(!requireUploadCapacity({ 7, 64, 511, 4095 }));
-    BOOST_CHECK(!requireUploadCapacity({ 7, 63, 512, 4095 }));
-    BOOST_CHECK(!requireUploadCapacity({ 7, 63, 511, 4096 }));
-    BOOST_CHECK(!requireUploadCapacity({ 7, 6, 511, 4095 }));
+    BOOST_CHECK(requireUploadCapacity({ 31, 63, 511, 4095 }));
+    for (const auto counts : { UploadCounts{ 32, 63, 511, 4095 }, UploadCounts{ 7, 64, 511, 4095 },
+                               UploadCounts{ 7, 63, 512, 4095 }, UploadCounts{ 7, 63, 511, 4096 } }) {
+        auto result = requireUploadCapacity(counts);
+        BOOST_REQUIRE(!result);
+        BOOST_CHECK(result.error().code == ErrorCode::UploadLimitReached);
+    }
+    auto inconsistent = requireUploadCapacity({ 7, 6, 511, 4095 });
+    BOOST_REQUIRE(!inconsistent);
+    BOOST_CHECK(inconsistent.error().code == ErrorCode::IntegrityError);
 }

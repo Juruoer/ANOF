@@ -36,6 +36,9 @@ private:
     std::shared_ptr<muduox::net::HttpResponseWriter> writer_;
     // 局部 shared 所有权只用于保护 consumed/setCancellationCallback 的同步重入。
     std::shared_ptr<anof::DownloadStream> stream_;
+    std::unique_ptr<TransferByteAllowance> allowance_;
+    bool waitingCredit_ = false;
+    bool writingContent_ = false, abortAfterWrite_ = false;
     std::unique_ptr<TaskHandle> task_;
     OwnedTransferBlock buffer_;
     TransferBlock* expectedBuffer_ = nullptr;

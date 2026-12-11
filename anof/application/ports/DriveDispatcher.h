@@ -7,7 +7,7 @@ class DriveDispatcher {
 public:
     virtual ~DriveDispatcher() = default;
     virtual TaskSubmission submit(RequestContext, UpdateNodeCommand, Completion<NodeDetails>) = 0;
-    virtual TaskSubmission submit(RequestContext, CopyFileCommand, Completion<NodeDetails>) = 0;
+    virtual TaskSubmission submit(RequestContext, CopyNodeCommand, Completion<NodeDetails>) = 0;
     virtual TaskSubmission submit(RequestContext, TrashNodeCommand, Completion<TrashView>) = 0;
     virtual TaskSubmission submit(RequestContext, PurgeTrashCommand, Completion<void>) = 0;
 };

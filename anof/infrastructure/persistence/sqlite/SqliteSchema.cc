@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 8);
+static_assert(kSqliteSchemaVersion == 9);
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}
@@ -89,6 +89,11 @@ Result<void> verifyInside(SqliteConnection& connection, const char* ddl = kSchem
     auto version = record.value()->integer(0);
     auto matches = record.value()->integer(1);
     if (!version || !matches || version.value() != expectedVersion || matches.value() != 1) return ErrorCode::IntegrityError;
+    auto policyOwners = scalar(connection,
+        "SELECT NOT EXISTS(SELECT 1 FROM transfer_policy p JOIN users u ON p.user_id=u.id WHERE u.lifecycle<>0) "
+        "AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events e JOIN users u ON e.actor_id=u.id WHERE u.role<>1)");
+    if (!policyOwners) return policyOwners.error();
+    if (policyOwners.value() != 1) return ErrorCode::IntegrityError;
     auto foreignKeys = SqliteStatement::prepare(connection, "PRAGMA foreign_key_check");
     if (!foreignKeys) return foreignKeys.error();
     row = foreignKeys.value()->step();

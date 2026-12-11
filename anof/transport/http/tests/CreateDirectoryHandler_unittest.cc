@@ -124,6 +124,7 @@ public:
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
     anof::testing::BatchDispatcherFixture batches;
+    PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
@@ -133,7 +134,7 @@ public:
     explicit Fixture(HttpApiOptions options = {}, bool failHeaders = false)
         : api(codec, identity, [this] { return ready; }, [this, stream = handler.stream()](auto context, const auto& request, const auto& writer) {
                   writers.push_back(writer);
-                  return stream(context, request, writer); }, identityDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, cursors, developmentConfiguration(), { {}, [this](auto record) {
+                  return stream(context, request, writer); }, identityDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, cursors, developmentConfiguration(), { {}, [this](auto record) {
                   exchanges.push_back(std::move(record));
                   if (throwHttpObserver) throw std::runtime_error("injected HTTP observer failure"); } }, options) {
         api.configure(server);

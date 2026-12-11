@@ -41,7 +41,7 @@ public:
     UploadFake queue;
     explicit DriveFake(EventLoop& loop) : queue(loop) {}
     TaskSubmission submit(RequestContext context, UpdateNodeCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<UpdateNodeCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
-    TaskSubmission submit(RequestContext context, CopyFileCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<CopyFileCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
+    TaskSubmission submit(RequestContext context, CopyNodeCommand cmd, Completion<NodeDetails> cb) override { return queue.accept<CopyNodeCommand, NodeDetails>(context, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext context, TrashNodeCommand cmd, Completion<TrashView> cb) override { return queue.accept<TrashNodeCommand, TrashView>(context, std::move(cmd), std::move(cb)); }
     TaskSubmission submit(RequestContext context, PurgeTrashCommand cmd, Completion<void> cb) override { return queue.accept<PurgeTrashCommand, void>(context, std::move(cmd), std::move(cb)); }
 };
@@ -56,11 +56,12 @@ public:
     bool ready = true, stopped = false;
     std::size_t finished = 0;
     anof::testing::BatchDispatcherFixture batches;
+    PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "drive-test" };
-    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, transfers, dispatcher, dispatcher, batches, batches, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, transfers, dispatcher, dispatcher, batches, batches, policy, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

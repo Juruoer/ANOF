@@ -25,7 +25,7 @@ CreateDirectoryHandler handler(directoryDispatcher, ready, taskObserver);
 HttpApi api(codec, requestIdentity, ready, handler.stream(),
             identityDispatcher, accountDeletionDispatcher, transferDispatcher, driveDispatcher,
             browseDispatcher, managementBatchDispatcher, driveBatchDispatcher,
-            cursorAuthenticator, instanceConfiguration, httpObservation);
+            transferPolicyDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
 
@@ -38,6 +38,8 @@ api.configure(server);
 ## 代码如何分工
 
 [HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest`、`BrowseProtocol` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
+
+[TransferPolicyHandler](internal/TransferPolicyHandler.cc) 将本人或管理员的策略读写提交给 `TransferPolicyDispatcher`。生产实例通过 `InstanceServer::transferPolicyDispatcher()` 传入同一个 [UploadExecutor](../../runtime/UploadExecutor.h)，它同时实现策略调度端口和传输调度端口。PATCH 和内容 GET 从已授权的打开结果取得字节额度，按 feed 或 writer 实际接纳的字节数结算。策略字段、重置和并发拒绝见[传输策略](WIRE.md#传输策略)。
 
 账户永久注销由 [AccountDeletionHandler](internal/AccountDeletionHandler.cc) 将本人或管理员的请求提交给 [AccountDeletionDispatcher](../../application/ports/AccountDeletionDispatcher.h)。受理后，管理员可按原用户 ID 查询后台清理进度。三个入口的调用顺序及响应字段见[永久注销账户](WIRE.md#永久注销账户)。
 

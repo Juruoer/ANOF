@@ -1,5 +1,7 @@
 #pragma once
 #include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/TransferPolicyRepository.h>
+#include <anof/application/ports/DirectoryCopyRepository.h>
 
 #include <atomic>
 namespace anof::test {
@@ -11,10 +13,26 @@ struct CommitFault {
     std::atomic<bool> failBrowseAfterCommit{ false };
 };
 class TransferFaultStore final : public BrowseMetadataStore {
-    struct Transaction final : BrowseTransaction {
+    struct Transaction final : BrowseTransaction, TransferPolicyRepository, DirectoryCopyRepository {
         std::unique_ptr<BrowseTransaction> tx;
         CommitFault& fault;
         Transaction(std::unique_ptr<BrowseTransaction> t, CommitFault& f) : tx(std::move(t)), fault(f) {}
+        TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*tx); }
+        Result<UploadLimitSetting> uploadLimit(UserId user) override { return policies().uploadLimit(user); }
+        Result<RateSetting> instanceRates() override { return policies().instanceRates(); }
+        Result<RateSetting> userRates(UserId user) override { return policies().userRates(user); }
+        Result<UploadLimitSetting> setUploadLimit(UserId id, Revision rev, std::optional<TransferCount> v, PolicyChangeActor actor) override {
+            return policies().setUploadLimit(id, rev, v, actor);
+        }
+        Result<RateSetting> setInstanceRates(Revision rev, TransferRateOverrides v, PolicyChangeActor actor) override {
+            return policies().setInstanceRates(rev, v, actor);
+        }
+        Result<RateSetting> setUserRates(UserId id, Revision rev, TransferRateOverrides v, PolicyChangeActor actor) override {
+            return policies().setUserRates(id, rev, v, actor);
+        }
+        Result<NodeDetails> copyDirectory(const DirectoryCopyPlan& plan, RequestId request) override {
+            return dynamic_cast<DirectoryCopyRepository&>(*tx).copyDirectory(plan, request);
+        }
         UploadHistoryRepository& uploadHistory() override { return tx->uploadHistory(); }
         TrashPathRepository& trashPaths() override { return tx->trashPaths(); }
         BrowseAuditRepository& browseAudit() override { return tx->browseAudit(); }

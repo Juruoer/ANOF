@@ -36,7 +36,7 @@ BOOST_AUTO_TEST_CASE(report_and_plan_never_hide_incomplete_checks) {
     p.actions.push_back(p.actions.front());
     BOOST_CHECK(!validateMaintenancePlan(p));
     p = plan();
-    p.schemaVersion = 4;
+    p.schemaVersion = 8;
     BOOST_CHECK(!validateMaintenancePlan(p));
     p = plan();
     p.actions.resize(kMaintenanceActionLimit + 1, p.actions.front());
@@ -148,9 +148,13 @@ BOOST_AUTO_TEST_CASE(storage_subsets_are_disjoint_checked_counts_not_extra_charg
 BOOST_AUTO_TEST_CASE(backup_manifest_rejects_old_formats_and_unbounded_index) {
     BackupManifest m{ 1, "sqlite", "0.1.0", kInstanceSchemaVersion, kInstanceFormatVersion, id<BackupId>(), id<InstanceId>(), UtcTime{}, { bytes(4096), hash() }, { bytes(100), hash() }, { { bytes(0), hash() }, {}, {} }, {} };
     BOOST_REQUIRE(validateBackupManifest(m));
-    m.schemaVersion = 4;
+    m.schemaVersion = 8;
+    BOOST_CHECK(!validateBackupManifest(m));
+    m.formatVersion = 8;
     BOOST_CHECK(!validateBackupManifest(m));
     m.schemaVersion = kInstanceSchemaVersion;
+    BOOST_CHECK(!validateBackupManifest(m));
+    m.formatVersion = kInstanceFormatVersion;
     m.configuration.size = bytes(65537);
     BOOST_CHECK(!validateBackupManifest(m));
     m.configuration.size = bytes(100);

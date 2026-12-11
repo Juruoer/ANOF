@@ -20,7 +20,7 @@ public:
     TaskSubmission submit(RequestContext, RestoreTrashBatch, Completion<BatchReply<TrashId, NodeId>>) override;
     TaskSubmission submit(RequestContext, PurgeTrashBatch, Completion<BatchReply<TrashId>>) override;
     TaskSubmission submit(RequestContext, UpdateNodeCommand, Completion<NodeDetails>) override;
-    TaskSubmission submit(RequestContext, CopyFileCommand, Completion<NodeDetails>) override;
+    TaskSubmission submit(RequestContext, CopyNodeCommand, Completion<NodeDetails>) override;
     TaskSubmission submit(RequestContext, TrashNodeCommand, Completion<TrashView>) override;
     TaskSubmission submit(RequestContext, PurgeTrashCommand, Completion<void>) override;
 

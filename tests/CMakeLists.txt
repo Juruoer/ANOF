@@ -43,6 +43,7 @@ set(public_headers
         anof/runtime/CompletionPump.h
         anof/runtime/MetadataExecutor.h
         anof/runtime/DiskExecutor.h
+        anof/runtime/TransferRateBucket.h
         anof/runtime/UploadExecutor.h
         anof/application/transfer/DownloadService.h
         anof/application/transfer/UploadService.h
@@ -69,6 +70,13 @@ add_subdirectory(integration)
 
 # 领域与端口独立于具体后端；每个头文件独立编译。
 set(contract_headers
+        anof/domain/transfer/TransferPolicySettings.h
+        anof/application/ports/TransferPolicyRepository.h
+        anof/application/transfer/PolicyService.h
+        anof/application/ports/TransferPolicyDispatcher.h
+        anof/application/ports/TransferByteAllowance.h
+        anof/application/ports/DirectoryCopyRepository.h
+        tests/persistence_contract/TestTransferPolicyBackend.h
         anof/domain/identity/DeletionListing.h
         anof/application/batch/BatchCommands.h
         anof/application/batch/BatchProgress.h

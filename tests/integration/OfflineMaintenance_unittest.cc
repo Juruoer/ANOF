@@ -279,7 +279,7 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     file(object, bytes);
     BOOST_REQUIRE_EQUAL(::chmod(object.c_str(), 0600), 0);
     auto node = drive.node(*uploaded.resultNodeId);
-    auto copy = anof::testing::drive::take(drive.service().execute(*drive.admin, CopyFileCommand{ node.metadata.id, NodeCondition{ node.metadata.id, node.metadata.revision }, drive.personal->id, drive.personal->rootNodeId, "copy" }));
+    auto copy = anof::testing::drive::take(drive.service().execute(*drive.admin, CopyNodeCommand{ node.metadata.id, NodeCondition{ node.metadata.id, node.metadata.revision }, drive.personal->id, drive.personal->rootNodeId, "copy" }));
     anof::testing::drive::take(drive.service().execute(*drive.admin, TrashNodeCommand{ copy.metadata.id, NodeCondition{ copy.metadata.id, copy.metadata.revision } }));
     auto active = drive.createUpload(drive.personal->rootNodeId, "unfinished", 3);
     auto part = drive.root / ".anof/uploads" / (active.id.toString() + ".part");

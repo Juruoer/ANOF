@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """安装到私有前缀，演练实际部署示例及停机备份/新目录恢复；不启用主机服务。"""
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import argparse
 import ctypes
 import hashlib
@@ -174,6 +176,72 @@ def run(args):
             require(h['content-disposition'].startswith('attachment'),'attachment missing')
             call('HEAD',content,200,headers=read);_,b=call('GET',content,206,headers={**read,'Range':'bytes=1-3','If-Range':h['etag']});require(b==payload[1:4],'range changed')
             call('GET',content,304,headers={**read,'If-None-Match':h['etag']})
+            def node_call(method, path, status, body=None, tag=None):
+                fields = dict(write if method != 'GET' else read)
+                if tag:
+                    fields['If-Match'] = tag
+                h, b = call(method, '/api/v1/nodes' + path, status, body, fields)
+                return h, json.loads(b) if b else None
+
+            dest = {'space_id': space['id'], 'parent_id': space['root_node_id']}
+            _, source = node_call('POST', '', 201, {**dest, 'name': 'source'})
+            source_path = '/' + source['id']
+            inside = {**dest, 'parent_id': source['id']}
+            node_call('POST', '', 201, {**inside, 'name': 'empty'})
+            _, left = node_call('POST', '', 201, {**inside, 'name': 'left'})
+            _, right = node_call('POST', '', 201, {**inside, 'name': 'right'})
+            _, marker = node_call('POST', '', 201, {**inside, 'parent_id': left['id'], 'name': 'marker'})
+            _, marker = node_call('GET', '/' + marker['id'], 200)
+            _, file_node = node_call('GET', '/' + u['result_node_id'], 200)
+            for name in ('one', 'two'):
+                node_call('POST', '/' + file_node['id'] + '/copy', 201, {**inside, 'name': name}, file_node['etag'])
+            _, source = node_call('GET', source_path, 200)
+            node_call('POST', source_path + '/copy', 409, {**inside, 'name': 'cycle'}, source['etag'])
+            gate = Barrier(2)
+            def move_marker():
+                gate.wait(timeout=3)
+                node_call('PATCH', '/' + marker['id'], 200, {'parent_id': right['id']}, marker['etag'])
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                moving = pool.submit(move_marker)
+                gate.wait(timeout=3)
+                h, copied = node_call('POST', source_path + '/copy', 201, {**dest, 'name': 'copy'}, source['etag'])
+                moving.result()
+            require(h['etag'] == copied['etag'] and h['location'].endswith('/' + copied['id']), 'copy root headers')
+            node_call('POST', source_path + '/copy', 409, {**dest, 'name': 'copy'}, source['etag'])
+            _, children = node_call('GET', '/' + copied['id'] + '/children', 200)
+            _, originals = node_call('GET', source_path + '/children', 200)
+            old_ids = {n['id'] for n in originals['items']}
+            require({n['name'] for n in children['items']} == {'empty', 'left', 'right', 'one', 'two'}, 'copy members')
+            require(all(n['id'] not in old_ids and n['parent_id'] == copied['id'] for n in children['items']), 'copy mapping')
+            markers = []
+            for parent in children['items']:
+                if parent['name'] in ('empty', 'left', 'right'):
+                    _, page = node_call('GET', '/' + parent['id'] + '/children', 200)
+                    if parent['name'] == 'empty':
+                        require(not page['items'], 'empty directory copy')
+                    for item in page['items']:
+                        require(item['parent_id'] == parent['id'] and item['id'] != marker['id'], 'copied descendant identity')
+                        markers.append(item['name'])
+            require(markers == ['marker'], 'concurrent move duplicated or lost the marker')
+            _, trash = node_call('DELETE', source_path, 200, tag=source['etag'])
+            call('DELETE', '/api/v1/trash/' + trash['id'], 204, headers={**write, 'If-Match': trash['etag']})
+            copied_files = ['/api/v1/nodes/' + n['id'] + '/content' for n in children['items'] if n['name'] in ('one', 'two')]
+            for file_path in copied_files:
+                require(call('GET', file_path, 200, headers=read)[1] == payload, 'copy after source purge')
+            _, b = call('GET', '/api/v1/users/me/upload-concurrency', 200, headers=read)
+            policy_path = '/api/v1/admin/users/' + json.loads(b)['user_id'] + '/upload-concurrency'
+            h, _ = call('GET', policy_path, 200, headers=read)
+            h, b = call('PUT', policy_path, 200, {'override': 4}, {**write, 'If-Match': h['etag']})
+            expected_policy = json.loads(b)
+            expected_tag = h['etag']
+            saved_rates = {}
+            for path, setting in (('/api/v1/admin/transfer-rate-defaults', {'upload_kib_s': 128, 'download_kib_s': None}),
+                                  (policy_path.replace('upload-concurrency', 'transfer-rates'),
+                                   {'upload_kib_s': None, 'download_kib_s': 256})):
+                h, _ = call('GET', path, 200, headers=read)
+                h, b = call('PUT', path, 200, setting, {**write, 'If-Match': h['etag']})
+                saved_rates[path] = (h['etag'], json.loads(b))
             call('GET','/api/unknown?secret_query_marker',404)
             logs+=stop(proxy,signal.SIGQUIT);proxy=None
             logs+=stop(server);server=None
@@ -189,7 +257,31 @@ def run(args):
             call('GET','/api/v1/users/me',401,headers=read)
             read={'Cookie':login()};_,b=call('GET','/api/v1/users/me',200,headers=read);require(json.loads(b)['instance_id']==instance,'restore changed instance identity')
             _,b=call('GET',content,200,headers=read);require(b==payload,'restored download differs')
+            for path, saved in saved_rates.items():
+                h, b = call('GET', path, 200, headers=read)
+                require((h['etag'], json.loads(b)) == saved, 'restored rate values or revision changed')
+            for file_path in copied_files:
+                require(call('GET', file_path, 200, headers=read)[1] == payload, 'restored copy content')
+            h, b = call('GET', policy_path, 200, headers=read)
+            require(json.loads(b) == expected_policy and h['etag'] == expected_tag, 'restored transfer policy')
             logs+=stop(proxy,signal.SIGQUIT);proxy=None;logs+=stop(server);server=None
+            restored_config = restored / '.anof/config.toml'
+            text, count = re.subn(r'^default_concurrent_uploads = 2$', 'default_concurrent_uploads = 3',
+                                  restored_config.read_text(), flags=re.M)
+            require(count == 1, 'restored default upload setting')
+            restored_config.write_text(text)
+            server = subprocess.Popen([str(executable), 'serve', '--root', str(restored)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            backend, startup = ready(server)
+            logs += startup
+            proxy = proxy_start(backend)
+            read = {'Cookie': login()}
+            h, b = call('GET', policy_path, 200, headers=read)
+            require(json.loads(b) == {**expected_policy, 'default': 3} and h['etag'] != expected_tag,
+                    'startup configuration changed without updating effective policy representation')
+            call('PUT', policy_path, 412, {'override': None}, {**read, **same, 'If-Match': expected_tag})
+            logs += stop(proxy, signal.SIGQUIT); proxy = None
+            logs += stop(server); server = None
             logs+=(base/'access.log').read_bytes()+(base/'startup.log').read_bytes()
             for secret in secrets+['secret_query_marker']:
                 require(secret.encode() not in logs,'sensitive data in logs')

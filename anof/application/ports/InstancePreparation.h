@@ -1,6 +1,7 @@
 #pragma once
 
 #include <anof/core/Result.h>
+#include <anof/domain/transfer/TransferPolicySettings.h>
 #include <anof/domain/identity/PublicOrigin.h>
 #include <anof/domain/maintenance/MaintenanceValues.h>
 #include <anof/domain/transfer/TransferValues.h>
@@ -27,6 +28,7 @@ struct InstanceConfiguration {
     std::vector<std::string> trustedProxies;
     AuditRetentionDays auditRetentionDays = AuditRetentionDays::from(90).value();
     AuditBatchSize auditBatchSize = AuditBatchSize::from(200).value();
+    TransferPolicySettings transferPolicy{};
 };
 
 // 成功取得后独占整个实例，析构释放；不得删除锁文件或以 PID 文件代替内核锁。

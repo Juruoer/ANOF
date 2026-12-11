@@ -213,7 +213,8 @@ BOOST_AUTO_TEST_CASE(value_decoding_rejects_corrupt_persistent_values) {
 
 BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
     const std::pair<const char*, ErrorCode> changes[] = {
-        { "UPDATE schema_info SET version=9", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=10", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=8", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=7", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=5", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=4", ErrorCode::IntegrityError },
@@ -222,6 +223,8 @@ BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
         { "DELETE FROM schema_info", ErrorCode::IntegrityError },
         { "DROP INDEX nodes_active_name", ErrorCode::IntegrityError },
         { "DROP INDEX deletion_listing", ErrorCode::IntegrityError },
+        { "DROP INDEX transfer_policy_default", ErrorCode::IntegrityError },
+        { "DROP TRIGGER retire_transfer_policy", ErrorCode::IntegrityError },
         { "DROP INDEX deletion_state_listing", ErrorCode::IntegrityError },
         { "DROP TRIGGER nodes_shape_insert", ErrorCode::IntegrityError }
     };

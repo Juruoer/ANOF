@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/domain/transfer/TransferPolicySettings.h>
 #include <anof/application/ports/NodeIdGenerator.h>
 #include <anof/application/ports/TransferIdGenerator.h>
 #include <anof/application/ports/TransferMetadataStore.h>
@@ -12,12 +13,14 @@ struct UploadCreation {
 struct UploadPatch {
     Upload upload;
     UploadOffset end;
+    TransferAdmissionPolicy policy{};
 };
 // 每次调用只持有短 metadata 事务，不做磁盘、哈希或等待。跨阶段必须匹配 generation。
 class UploadService {
 public:
-    UploadService(TransferMetadataStore& store, Clock& clock, TransferIdGenerator& ids, NodeIdGenerator& nodes)
-        : store_(store), clock_(clock), ids_(ids), nodes_(nodes) {}
+    UploadService(TransferMetadataStore& store, Clock& clock, TransferIdGenerator& ids, NodeIdGenerator& nodes,
+                  TransferPolicySettings settings = {})
+        : store_(store), clock_(clock), ids_(ids), nodes_(nodes), settings_(settings) {}
     Result<std::optional<Upload>> findReplay(const RequestContext&, const CreateUploadCommand&);
     Result<UploadCreation> create(const RequestContext&, const CreateUploadCommand&, ByteCount free, ByteCount margin);
     Result<UploadView> get(const RequestContext&, UploadId);
@@ -45,5 +48,6 @@ private:
     Clock& clock_;
     TransferIdGenerator& ids_;
     NodeIdGenerator& nodes_;
+    TransferPolicySettings settings_;
 };
 }  // namespace anof

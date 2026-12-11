@@ -5,5 +5,5 @@ namespace anof::http {
 Parsed<DriveCondition> parseDriveTag(std::string_view);
 Parsed<DriveCondition> parseDriveCondition(const muduox::net::HttpHeaders&);
 Parsed<UpdateNodeCommand> parseUpdateNode(std::string_view, NodeId, DriveCondition);
-Parsed<CopyFileCommand> parseCopyFile(std::string_view, NodeId, DriveCondition);
+Parsed<CopyNodeCommand> parseCopyNode(std::string_view, NodeId, DriveCondition);
 }  // namespace anof::http

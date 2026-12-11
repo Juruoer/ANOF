@@ -87,6 +87,7 @@ public:
     UploadFake uploadDispatcher{ loop };
     UnexpectedDriveDispatcher driveDispatcher;
     anof::testing::BatchDispatcherFixture batches;
+    PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
@@ -94,10 +95,16 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         auto accept = [this](auto ctx, auto cmd, auto completion) {
             return dispatcher.accept(ctx, std::move(cmd), std::move(completion));
         };
+        policy.getUploadConcurrency = accept;
+        policy.setUploadConcurrency = accept;
+        policy.getRateDefaults = accept;
+        policy.setRateDefaults = accept;
+        policy.getUserRates = accept;
+        policy.setUserRates = accept;
         batches.list = accept;
         batches.deleteUsers = accept;
         batches.disableUsers = accept;
@@ -940,4 +947,157 @@ BOOST_AUTO_TEST_CASE(batchCancellationStopsLaterTargetsAndRetiresLateCompletion)
         BOOST_CHECK_EQUAL(f.finished.size(), 1u);
         BOOST_CHECK_EQUAL(client.bytes, wire);
     }
+}
+
+BOOST_AUTO_TEST_CASE(transferPolicyRepresentationsConditionsAndAuthorization) {
+    Fixture f;
+    const auto user = "/api/v1/admin/users/" + uid.toString();
+    const auto concurrency = user + "/upload-concurrency";
+    const auto ratesPath = user + "/transfer-rates";
+    const std::string defaultsPath = "/api/v1/admin/transfer-rate-defaults";
+    const auto count = TransferCount::from(3).value();
+    const auto max = TransferCount::from(5).value();
+    const auto revision = Revision::from(2).value();
+    const TransferRates pair{ TransferRate{}, TransferRate::from(512).value() };
+    const UploadConcurrencyView limit{ { instanceId, uid, revision, count, max }, {}, count };
+    const RateDefaultsView defaults{ { instanceId, revision, pair }, {}, pair };
+    const UserRatesView ratesView{ { defaults.tag, uid, revision }, pair, {}, pair };
+    const std::string uc = "\"uc." + instanceId.toString() + "." + uid.toString() + ".2.3.5\"";
+    const std::string rd = "\"rd." + instanceId.toString() + ".2.0.512\"";
+    const std::string ur = "\"ur." + instanceId.toString() + "." + uid.toString() + ".2.2.0.512\"";
+    using GetCount = Fake::TypedJob<GetUploadConcurrency, UploadConcurrencyView>;
+    using PutCount = Fake::TypedJob<SetUploadConcurrency, UploadConcurrencyView>;
+    using GetDefaults = Fake::TypedJob<GetRateDefaults, RateDefaultsView>;
+    using PutDefaults = Fake::TypedJob<SetRateDefaults, RateDefaultsView>;
+    using GetRates = Fake::TypedJob<GetUserRates, UserRatesView>;
+    using PutRates = Fake::TypedJob<SetUserRates, UserRatesView>;
+    auto check = [&](const auto& wire, const auto& tag) {
+        status(wire, "200 OK");
+        BOOST_CHECK(wire.find("etag: " + tag + "\r\n") != std::string::npos);
+        cleared(wire, false);
+    };
+    std::optional<UserId> expectedTarget;
+    auto checkTarget = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.target == expectedTarget);
+        return f.dispatcher.accept(ctx, std::move(cmd), std::move(done));
+    };
+    f.policy.getUploadConcurrency = checkTarget;
+    f.policy.getUserRates = checkTarget;
+    for (bool self : { false, true }) {
+        expectedTarget = self ? std::nullopt : std::optional<UserId>{uid};
+        auto wire = f.success<GetCount>(request("GET", self ? "/api/v1/users/me/upload-concurrency" : concurrency, self ? cookie : auth), limit);
+        check(wire, uc);
+        BOOST_CHECK(body(wire) == (Json{ { "user_id", uid.toString() }, { "default", 3 }, { "override", nullptr }, { "instance_max", 5 }, { "effective", 3 } }));
+        wire = f.success<GetRates>(request("GET", self ? "/api/v1/users/me/transfer-rates" : ratesPath, auth), ratesView);
+        check(wire, ur);
+        BOOST_CHECK(body(wire)["effective"]["download_kib_s"] == 512);
+        BOOST_CHECK(body(wire)["override"]["upload_kib_s"].is_null());
+    }
+    auto wire = f.success<GetDefaults>(request("GET", defaultsPath), defaults);
+    check(wire, rd);
+    BOOST_CHECK(body(wire)["configured"]["upload_kib_s"] == 0);
+    auto put = [&](const auto& path, const auto& tag, const auto& data) { return request("PUT", path, cookie + same + "If-Match: " + tag + "\r\n", data); };
+    const std::string inherit = R"({"override":null})";
+    const std::string ratesBody = R"({"upload_kib_s":0,"download_kib_s":null})";
+    auto admitted = f.policy.setUserRates;
+    f.policy.setUserRates = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.target == uid && cmd.value.upload && cmd.value.upload->value() == 0 && !cmd.value.download);
+        BOOST_CHECK(std::holds_alternative<UserRatesTag>(cmd.expected));
+        return admitted(ctx, std::move(cmd), std::move(done));
+    };
+    auto explicitRates = ratesView;
+    explicitRates.overrides.upload = TransferRate{};
+    check(f.success<PutRates>(put(ratesPath, ur, ratesBody), explicitRates), ur);
+    auto explicitDefaults = defaults;
+    explicitDefaults.overrides.upload = TransferRate{};
+    check(f.success<PutDefaults>(put(defaultsPath, rd, ratesBody), explicitDefaults), rd);
+    check(f.success<PutCount>(put(concurrency, uc, inherit), limit), uc);
+    auto setCount = f.policy.setUploadConcurrency;
+    std::optional<TransferCount> requested = TransferCount::from(16).value();
+    f.policy.setUploadConcurrency = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.target == uid && cmd.value == requested);
+        return setCount(ctx, std::move(cmd), std::move(done));
+    };
+    auto changed = limit;
+    changed.overrideValue = TransferCount::from(16).value();
+    changed.effective = max;
+    changed.tag.revision = Revision::from(3).value();
+    wire = f.success<PutCount>(put(concurrency, uc, R"({"override":16})"), changed);
+    status(wire, "200 OK");
+    BOOST_CHECK(body(wire)["effective"] == 5 && body(wire)["override"] == 16);
+    BOOST_CHECK(wire.find(uc) == std::string::npos);
+    const auto changedTag = "\"uc." + instanceId.toString() + "." + uid.toString() + ".3.3.5\"";
+    check(f.success<PutCount>(put(concurrency, changedTag, R"({"override":16})"), changed), changedTag);
+    requested.reset();
+    auto reset = limit;
+    reset.tag.revision = Revision::from(4).value();
+    const auto resetTag = "\"uc." + instanceId.toString() + "." + uid.toString() + ".4.3.5\"";
+    check(f.success<PutCount>(put(concurrency, changedTag, inherit), reset), resetTag);
+    status(f.success<PutCount>(put(concurrency, changedTag, inherit), ErrorCode::PreconditionFailed), "412 Precondition Failed");
+    status(f.success<PutCount>(put(concurrency, rd, inherit), ErrorCode::PreconditionFailed), "412 Precondition Failed");
+    expectedTarget = uid;
+    status(f.success<GetRates>(request("GET", ratesPath), ErrorCode::Forbidden), "403 Forbidden");
+    wire = f.success<PutDefaults>(put(defaultsPath, rd, ratesBody), ErrorCode::CommitOutcomeUnknown);
+    BOOST_CHECK(body(wire)["error"]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+
+    const auto before = f.dispatcher.submissions;
+    for (auto invalid : { "{}", R"({"override":0})", R"({"override":17})", R"({"override":1.0})", R"({"override":true})", R"({"override":null,"override":1})", R"({"override":1,"x":2})" })
+        status(f.exchange(put(concurrency, uc, invalid)), "400 Bad Request");
+    for (auto invalid : { R"({"upload_kib_s":0})", R"({"upload_kib_s":-1,"download_kib_s":1})", R"({"upload_kib_s":0,"download_kib_s":1048577})", R"({"upload_kib_s":0,"upload_kib_s":null,"download_kib_s":null})" })
+        status(f.exchange(put(defaultsPath, rd, invalid)), "400 Bad Request");
+    for (const auto& tag : std::vector<std::string>{ "*", "W/" + uc, uc + ", " + uc, "\"rd." + instanceId.toString() + ".01.0.512\"" })
+        status(f.exchange(put(concurrency, tag, inherit)), "400 Bad Request");
+    status(f.exchange(request("PUT", concurrency, auth, inherit)), "428 Precondition Required");
+    status(f.exchange(request("PUT", concurrency, cookie + "Origin: https://drive.example\r\nIf-Match: " + uc + "\r\n", inherit)), "403 Forbidden");
+    status(f.exchange(request("GET", defaultsPath + "?unused=1")), "400 Bad Request");
+    status(f.exchange(request("GET", "/api/v1/admin/users/ABCDEF00-0000-4000-8000-000000000001/transfer-rates")), "400 Bad Request");
+    BOOST_CHECK_EQUAL(before, f.dispatcher.submissions);
+}
+
+BOOST_AUTO_TEST_CASE(cookieAndBearerPatchSpendTheBudgetReturnedByTheDispatcher) {
+    Fixture f({ 128, 15, 30, 1, 1 });
+    Client browser(f.server.listenAddress()), bearer(f.server.listenAddress());
+    auto balance = std::make_shared<std::size_t>(2);
+    auto open = [&](Client& client, const std::string& path, const std::string& credentials, CredentialMode mode) {
+        const auto index = f.uploadDispatcher.jobs.size();
+        client.send(request("PATCH", path, credentials + "Content-Type: application/offset+octet-stream\r\nUpload-Offset: 0\r\nContent-Length: 2\r\n") + "xy");
+        f.until([&] { return f.uploadDispatcher.jobs.size() > index; });
+        using Job = UploadTypedJob<PreparePatchCommand, PatchPreparation>;
+        auto job = std::dynamic_pointer_cast<Job>(f.uploadDispatcher.jobs.at(index));
+        BOOST_REQUIRE(job && job->context.credential.mode == mode);
+        auto gate = std::make_shared<PatchGate>(f.loop);
+        auto credit = std::make_shared<CreditGate>();
+        credit->sharedBytes = balance;
+        job->result.emplace(PatchPreparation{ PreparedPatch{ job->command.offset, UploadGeneration::from(1).value(),
+                                                             std::make_unique<GatePatch>(gate), std::make_unique<GateAllowance>(credit) } });
+        f.uploadDispatcher.release(job);
+        return std::pair{ gate, credit };
+    };
+    auto [first, firstCredit] = open(browser, uploadPath, cookie + same, CredentialMode::Cookie);
+    f.until([&] { return bool(first->feedCallback); });
+    BOOST_REQUIRE_EQUAL(*balance, 0u);
+    std::string another = uploadPath;
+    another.back() = '8';
+    auto [second, secondCredit] = open(bearer, another, auth, CredentialMode::Bearer);
+    f.until([&] { return bool(secondCredit->wake); });
+    BOOST_CHECK_EQUAL(second->feeds, 0u);
+    linger reset{ 1, 0 };
+    BOOST_REQUIRE_EQUAL(::setsockopt(browser.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+    ::close(browser.fd);
+    browser.fd = -1;
+    // 暂停读事件时 RST 可能等到 PATCH 期限才被观察，另一条连接仍可继续。
+    *balance = 2;
+    secondCredit->resume(2);
+    f.until([&] { return bool(second->feedCallback); });
+    second->deliverFeed();
+    f.until([&] { return bool(second->finishCallback); });
+    second->deliverFinish(UploadOffset::from(2).value());
+    f.until([&] {bearer.read();return bearer.eof; });
+    status(bearer.bytes, "204 No Content");
+    f.until([&] { return first->cancelled; });
+    first->deliverFeed();
+    f.until([&] { return first->task->delivered; });
+    BOOST_CHECK(firstCredit->cancelled && secondCredit->cancelled);
+    BOOST_CHECK_EQUAL(first->finishes, 0u);
+    BOOST_CHECK_EQUAL(*balance, 0u);
 }

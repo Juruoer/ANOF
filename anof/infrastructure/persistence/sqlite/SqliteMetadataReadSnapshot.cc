@@ -1,5 +1,6 @@
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInviteRepository.h>
@@ -183,10 +184,13 @@ public:
     Result<Page<AccountDeletionTask, UserId>> unfinished(PageSize s, std::optional<UserId> p) override { return impl_.unfinished(s,p); }
     Result<Page<Upload, UploadId>> transferResponsibilities(UserId u, PageSize s, std::optional<UploadId> p) override { return impl_.transferResponsibilities(u,s,p); }
 };
-class Snapshot final : public DeletionListingSnapshot {
+class Snapshot final : public DeletionListingSnapshot, public TransferPolicyReader {
 public:
     Snapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits)
         : context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_), listings_(context_, limits), history_(context_), paths_(context_), deletions_(context_) {}
+    Result<UploadLimitSetting> uploadLimit(UserId id) override { return policies_.uploadLimit(id); }
+    Result<RateSetting> instanceRates() override { return policies_.instanceRates(); }
+    Result<RateSetting> userRates(UserId id) override { return policies_.userRates(id); }
     Result<DeletionListPage> listDeletions(const DeletionListing& query) override { return deletions_.listDeletions(query); }
     AccountDeletionReader& deletions() override { return deletions_; }
     Result<void> begin() { return context_.beginRead(); }
@@ -233,6 +237,7 @@ private:
     HistoryView history_;
     PathView paths_;
     DeletionView deletions_;
+    SqliteTransferPolicy policies_{context_};
 };
 }  // namespace
 

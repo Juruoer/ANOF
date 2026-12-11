@@ -120,11 +120,29 @@ struct DriveAuditProbe final : DriveAuditRepository {
         return inner.append(event);
     }
 };
-struct UncertainTransaction final : DriveTransaction {
+struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, TransferPolicyRepository {
     std::unique_ptr<MetadataTransaction> inner;
     AuditProbe audit;
     DriveAuditProbe driveAuditProbe;
     explicit UncertainTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)), audit(inner->identityAudit()), driveAuditProbe(dynamic_cast<DriveTransaction&>(*inner).driveAudit()) {}
+    TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*inner); }
+    Result<UploadLimitSetting> uploadLimit(UserId id) override { return policies().uploadLimit(id); }
+    Result<RateSetting> instanceRates() override { return policies().instanceRates(); }
+    Result<RateSetting> userRates(UserId id) override { return policies().userRates(id); }
+    Result<UploadLimitSetting> setUploadLimit(UserId id, Revision rev, std::optional<TransferCount> v, PolicyChangeActor actor) override {
+        return policies().setUploadLimit(id, rev, v, actor);
+    }
+    Result<RateSetting> setInstanceRates(Revision rev, TransferRateOverrides v, PolicyChangeActor actor) override {
+        return policies().setInstanceRates(rev, v, actor);
+    }
+    Result<RateSetting> setUserRates(UserId id, Revision rev, TransferRateOverrides v, PolicyChangeActor actor) override {
+        return policies().setUserRates(id, rev, v, actor);
+    }
+    Result<NodeDetails> copyDirectory(const DirectoryCopyPlan& plan, RequestId request) override {
+        auto copied = dynamic_cast<DirectoryCopyRepository&>(*inner).copyDirectory(plan, request);
+        if (copied) driveAuditProbe.wrote = true;
+        return copied;
+    }
     NodeAccountingRepository& nodeAccounting() override { return inner->nodeAccounting(); }
     TreeRepository& tree() override { return dynamic_cast<DriveTransaction&>(*inner).tree(); }
     TrashRepository& trash() override { return dynamic_cast<DriveTransaction&>(*inner).trash(); }
@@ -186,7 +204,7 @@ struct Fixture {
     anof::test::CommitFault transferFault;
     std::function<void(MetadataWorkerResources&)> configureMetadata;
     std::unique_ptr<InstanceServer> server;
-    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1", std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue) {
+    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1", std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue, TransferPolicySettings policy = {}) {
         char pattern[] = "/tmp/anof-http-identity-XXXXXX";
         auto* path = ::mkdtemp(pattern);
         BOOST_REQUIRE(path);
@@ -195,6 +213,7 @@ struct Fixture {
         options.instance.configuration.shutdownGraceSeconds = 0;
         // 功能测试采用正常配置；容量1的拒绝语义由显式过载用例覆盖。
         options.instance.configuration.metadataQueue = metadataQueue;
+        options.instance.configuration.transferPolicy = policy;
         options.instance.configuration.listenAddress = std::move(listenAddress);
         options.contentBudget = ByteCount::from(budget).value();
         if (browser) {

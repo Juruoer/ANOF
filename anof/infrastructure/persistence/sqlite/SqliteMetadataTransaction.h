@@ -1,6 +1,8 @@
 #pragma once
 
 #include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
@@ -25,11 +27,24 @@
 namespace anof::infrastructure::sqlite {
 
 // 内部事务实现；生产代码由 MetadataStore 创建，构造本身不启动 SQL 事务。
-class SqliteMetadataTransaction final : public AccountDeletionTransaction {
+class SqliteMetadataTransaction final : public AccountDeletionTransaction, public TransferPolicyRepository, public DirectoryCopyRepository {
 public:
     SqliteMetadataTransaction(SqliteConnection& connection, bool& storeActive, PasswordHashLimits limits);
     ~SqliteMetadataTransaction() override;
     Result<void> begin();
+    Result<UploadLimitSetting> uploadLimit(UserId user) override { return policies_.uploadLimit(user); }
+    Result<RateSetting> instanceRates() override { return policies_.instanceRates(); }
+    Result<RateSetting> userRates(UserId user) override { return policies_.userRates(user); }
+    Result<UploadLimitSetting> setUploadLimit(UserId user, Revision expected, std::optional<TransferCount> value, PolicyChangeActor actor) override {
+        return policies_.setUploadLimit(user, expected, value, actor);
+    }
+    Result<RateSetting> setInstanceRates(Revision expected, TransferRateOverrides value, PolicyChangeActor actor) override {
+        return policies_.setInstanceRates(expected, value, actor);
+    }
+    Result<RateSetting> setUserRates(UserId user, Revision expected, TransferRateOverrides value, PolicyChangeActor actor) override {
+        return policies_.setUserRates(user, expected, value, actor);
+    }
+    Result<NodeDetails> copyDirectory(const DirectoryCopyPlan& plan, RequestId request) override { return tree_.copyDirectory(plan, request); }
     AuthorizationReader& authorization() override { return authorization_; }
     SpaceRepository& spaces() override { return spaces_; }
     FileNodeRepository& nodes() override { return nodes_; }
@@ -56,6 +71,7 @@ public:
 
 private:
     SqliteTransactionContext context_;
+    SqliteTransferPolicy policies_{context_};
     SqliteAccountDeletionRepository deletions_;
     SqliteTreeRepository tree_;
     SqliteTrashRepository trash_;

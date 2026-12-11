@@ -1,5 +1,6 @@
 #define BOOST_TEST_MODULE AnofDrivePolicy
 #include <anof/application/drive/DriveCommands.h>
+#include <anof/application/ports/DirectoryCopyRepository.h>
 #include <anof/domain/drive/Blob.h>
 #include <anof/domain/transfer/Storage.h>
 #include <anof/domain/transfer/TransferPolicy.h>
@@ -169,4 +170,28 @@ BOOST_AUTO_TEST_CASE(destination_depth_counts_subtree_and_shared_content_counts_
     BOOST_CHECK_EQUAL(sum.value().total.bytes.value(), 14);
     BOOST_CHECK_EQUAL(sum.value().byCreator.at(id<UserId>(2)).bytes.value(), 7);
     BOOST_CHECK(!sum.value().soleCreator);
+}
+
+BOOST_AUTO_TEST_CASE(copy_plan_requires_fresh_ids_and_parent_first_members) {
+    DirectoryCopyPlan plan{ tree(), { id<NodeId>(2), {} }, id<SpaceId>(9), { id<NodeId>(4), {} },
+                            "copy", id<UserId>(3), time(3),
+                            { { id<NodeId>(2), id<NodeId>(5) }, { id<NodeId>(3), id<NodeId>(6) } } };
+    BOOST_REQUIRE(validateDirectoryCopyPlan(plan));
+    auto bad = plan;
+    bad.mapping.pop_back();
+    BOOST_CHECK(!validateDirectoryCopyPlan(bad));
+    bad = plan;
+    std::swap(bad.mapping.front(), bad.mapping.back());
+    BOOST_CHECK(!validateDirectoryCopyPlan(bad));
+    for (auto collision : { id<NodeId>(2), id<NodeId>(4), id<NodeId>(5) }) {
+        bad = plan;
+        bad.mapping.back().destination = collision;
+        BOOST_CHECK(!validateDirectoryCopyPlan(bad));
+    }
+    bad = plan;
+    bad.destinationParent.id = id<NodeId>(3);
+    BOOST_CHECK(validateDirectoryCopyPlan(bad).error().code == ErrorCode::DirectoryCycle);
+    bad = plan;
+    bad.expected.revision = Revision::from(2).value();
+    BOOST_CHECK(validateDirectoryCopyPlan(bad).error().code == ErrorCode::PreconditionFailed);
 }

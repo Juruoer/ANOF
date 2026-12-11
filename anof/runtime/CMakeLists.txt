@@ -10,6 +10,7 @@ add_library(anof_runtime STATIC
         MaintenanceExecutor.cc
         CompletionPump.cc
         UploadExecutor.cc
+        TransferRateBucket.cc
         DiskExecutor.cc
         MetadataExecutor.cc
         AnofRuntime.cc

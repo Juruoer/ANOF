@@ -18,12 +18,22 @@ bool integer(const toml::node& node, T& destination) {
     return true;
 }
 
+template <typename Quantity>
+bool quantity(const toml::node& node, Quantity& destination) {
+    auto value = node.value_exact<std::int64_t>();
+    if (!value) return false;
+    auto parsed = Quantity::from(*value);
+    if (!parsed) return false;
+    destination = parsed.value();
+    return true;
+}
+
 }  // namespace
 Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool requireComplete) {
     try {
         if (text.size() > 65536) return ErrorCode::InvalidArgument;
         const auto table = toml::parse(text);
-        if (requireComplete && table.size() != 13) return ErrorCode::InvalidArgument;
+        if (requireComplete && table.size() != 18) return ErrorCode::InvalidArgument;
         InstanceConfiguration configuration;
         for (const auto& [key, node] : table) {
             const auto name = key.str();
@@ -63,6 +73,16 @@ Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool req
                 auto parsed = AuditBatchSize::from(*value);
                 if (!parsed) return parsed.error();
                 configuration.auditBatchSize = parsed.value();
+            } else if (name == "max_concurrent_transfers") {
+                if (!quantity(node, configuration.transferPolicy.instanceMax)) return ErrorCode::InvalidArgument;
+            } else if (name == "default_concurrent_uploads") {
+                if (!quantity(node, configuration.transferPolicy.defaultUploads)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_concurrent_downloads_per_user") {
+                if (!quantity(node, configuration.transferPolicy.downloadsPerUser)) return ErrorCode::InvalidArgument;
+            } else if (name == "default_upload_rate_kib_s") {
+                if (!quantity(node, configuration.transferPolicy.defaultRates.upload)) return ErrorCode::InvalidArgument;
+            } else if (name == "default_download_rate_kib_s") {
+                if (!quantity(node, configuration.transferPolicy.defaultRates.download)) return ErrorCode::InvalidArgument;
             } else if (name == "port") {
                 if (!integer(node, configuration.port)) return ErrorCode::InvalidArgument;
             } else if (name == "metadata_queue") {
@@ -122,6 +142,11 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
         text << "shutdown_grace_seconds = " << std::setprecision(std::numeric_limits<double>::max_digits10) << configuration.shutdownGraceSeconds << '\n';
         text << "disk_safety_min_bytes = " << configuration.diskSafety.minimum.value() << '\n';
         text << "disk_safety_percent = " << configuration.diskSafety.percent.value() << '\n';
+        text << "max_concurrent_transfers = " << configuration.transferPolicy.instanceMax.value() << '\n';
+        text << "default_concurrent_uploads = " << configuration.transferPolicy.defaultUploads.value() << '\n';
+        text << "max_concurrent_downloads_per_user = " << configuration.transferPolicy.downloadsPerUser.value() << '\n';
+        text << "default_upload_rate_kib_s = " << configuration.transferPolicy.defaultRates.upload.value() << '\n';
+        text << "default_download_rate_kib_s = " << configuration.transferPolicy.defaultRates.download.value() << '\n';
         return text.str();
     } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
@@ -130,6 +155,11 @@ bool sameConfiguration(const InstanceConfiguration& a, const InstanceConfigurati
            a.metadataQueue == b.metadataQueue && a.httpInFlight == b.httpInFlight && a.shutdownGraceSeconds == b.shutdownGraceSeconds &&
            a.diskSafety.minimum == b.diskSafety.minimum && a.diskSafety.percent == b.diskSafety.percent &&
            a.webEnabled == b.webEnabled && a.publicOrigin == b.publicOrigin && a.trustedProxies == b.trustedProxies &&
-           a.auditRetentionDays == b.auditRetentionDays && a.auditBatchSize == b.auditBatchSize;
+           a.auditRetentionDays == b.auditRetentionDays && a.auditBatchSize == b.auditBatchSize &&
+           a.transferPolicy.instanceMax == b.transferPolicy.instanceMax &&
+           a.transferPolicy.defaultUploads == b.transferPolicy.defaultUploads &&
+           a.transferPolicy.downloadsPerUser == b.transferPolicy.downloadsPerUser &&
+           a.transferPolicy.defaultRates.upload == b.transferPolicy.defaultRates.upload &&
+           a.transferPolicy.defaultRates.download == b.transferPolicy.defaultRates.download;
 }
 }  // namespace anof::infrastructure::config::detail

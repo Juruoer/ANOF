@@ -246,7 +246,8 @@ BOOST_AUTO_TEST_CASE(realWriterWouldBlockRecoveryAndCancellationHoldReturnedBloc
         Client c(f.server.listenAddress(), 8 * 1024 * 1024 + 65536);
         submitted(f, c);
         constexpr std::size_t length = 8 * 1024 * 1024;
-        auto g = f.open(descriptor(length), 0, true);
+        auto credit = std::make_shared<CreditGate>();
+        auto g = f.open(descriptor(length), 0, true, credit);
         std::size_t sent = 0, pending = 0, pulls = 0;
         // quit不撤销同批回调，内核也可能继续接收；在同一观察点核对所有状态并触发取消。
         f.until([&] {
@@ -259,6 +260,7 @@ BOOST_AUTO_TEST_CASE(realWriterWouldBlockRecoveryAndCancellationHoldReturnedBloc
             BOOST_CHECK(sent > 0 && sent < length);
             BOOST_CHECK(pending <= 65536);
             BOOST_CHECK_EQUAL(sent, g->consumedBytes);
+            BOOST_CHECK_EQUAL(sent, credit->charged);
             BOOST_CHECK_EQUAL(pending, g->unconsumed);
             BOOST_CHECK(!g->callback && !g->buffer);
             // GateDownload::pull逐次检查unconsumed==0；不能把跨loop迭代计数不变当作无预读证据。
@@ -331,4 +333,27 @@ BOOST_AUTO_TEST_CASE(runtimeCancellationMayReenterFromConsumed) {
     BOOST_CHECK(g->consumedBytes > 0 && g->consumedBytes <= 65536);
     BOOST_CHECK(g->destroyed);
     BOOST_CHECK(!g->cancellation);
+}
+
+BOOST_AUTO_TEST_CASE(rangeWaitsForCreditAndDropsWakeOnCancellation) {
+    for (bool cancel : { false, true }) {
+        DownloadFixture f;
+        Client c(f.server.listenAddress());
+        submitted(f, c, contentRequest("Range: bytes=2-6\r\n"));
+        auto credit = std::make_shared<CreditGate>();
+        credit->available = 0;
+        auto gate = f.open(descriptor(30), 0, true, credit);
+        f.until([&] { return bool(credit->wake); });
+        BOOST_CHECK_EQUAL(gate->pulls, 1u);
+        BOOST_CHECK_EQUAL(gate->consumedBytes, 0u);
+        if (cancel)
+            gate->cancelFromRuntime();
+        else
+            credit->resume(2);
+        f.until([&] {c.read();return c.eof; });
+        BOOST_CHECK(credit->cancelled && !credit->wake);
+        BOOST_CHECK_EQUAL(credit->charged, gate->consumedBytes);
+        BOOST_CHECK_EQUAL(credit->charged, cancel ? 0u : 5u);
+        if (!cancel) BOOST_CHECK_EQUAL(body(c.bytes), "cdefg");
+    }
 }

@@ -1,5 +1,6 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
+#include <anof/application/ports/TransferPolicyRepository.h>
 #include <anof/infrastructure/persistence/sqlite/tests/DeletionFixture.h>
 #include <tests/persistence_contract/TestDeletionListingBackend.h>
 
@@ -64,6 +65,40 @@ DeletionListingFixture makeDeletionListingFixture() {
     static std::vector<std::unique_ptr<DeletionFixture>> directories;
     directories.push_back(std::make_unique<DeletionFixture>());
     return seedListing(*directories.back());
+}
+
+BOOST_AUTO_TEST_CASE(reused_login_has_fresh_transfer_policy_and_keeps_old_audit_owner) {
+    DeletionFixture fixture;
+    auto store = take(openSqliteDeletionListingStore(fixture.database(), {bootstrapBudget,{}}));
+    const auto& account = fixture.accounts;
+    const auto oldId = account.member.id;
+    PolicyChangeActor actor{account.administrator,bootstrapId<RequestId>(1),account.now};
+    auto tx = take(store->beginDeletionWrite());
+    auto& policies = dynamic_cast<TransferPolicyRepository&>(*tx);
+    take(policies.setUploadLimit(oldId, {}, take(TransferCount::from(16)), actor));
+    take(policies.setUserRates(oldId, {}, {TransferRate{},{}}, actor));
+    auto& repo = tx->deletions();
+    auto task = take(repo.accept({oldId,{},actor.administrator,actor.request,account.now}));
+    task = take(repo.finishTransfers({oldId,task.revision},account.now));
+    task = take(repo.purgePrivateBatch({oldId,task.revision},account.now));
+    take(repo.finalize({oldId,task.revision},account.now));
+    auto replacement = addMember(*tx,13,"member",account.now);
+    BOOST_REQUIRE(tx->commit());
+    tx.reset();
+    auto read = take(store->beginDeletionListingRead());
+    auto& reader = dynamic_cast<TransferPolicyReader&>(*read);
+    auto limit = take(reader.uploadLimit(replacement.id));
+    auto rates = take(reader.userRates(replacement.id));
+    BOOST_CHECK(!limit.value && limit.revision == Revision{});
+    BOOST_CHECK(!rates.value.upload && !rates.value.download && rates.revision == Revision{});
+    read.reset();
+    auto db = take(openSqliteDatabase(fixture.database()));
+    auto query = take(SqliteStatement::prepare(*db,"SELECT (SELECT count(*) FROM transfer_policy WHERE user_id=?1),"
+                                                   "(SELECT count(*) FROM transfer_policy_audit_events WHERE user_id=?1)"));
+    BOOST_REQUIRE(query->bindText(1,oldId.toString()));
+    BOOST_REQUIRE(take(query->step()));
+    BOOST_CHECK_EQUAL(take(query->integer(0)),0);
+    BOOST_CHECK_EQUAL(take(query->integer(1)),2);
 }
 
 BOOST_AUTO_TEST_CASE(listing_seeks_both_cursor_ranges_without_sorting) {

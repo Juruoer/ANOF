@@ -17,6 +17,10 @@ struct FileCopied {
     NodeId source;
     NodeId result;
 };
+struct DirectoryCopied {
+    NodeId source;
+    NodeId result;
+};
 struct TreeTrashed {
     TrashId id;
     NodeId root;
@@ -37,7 +41,7 @@ struct GcFinished {
 };
 struct MaintenanceActor {};
 using DriveActor = std::variant<UserId, MaintenanceActor>;
-using DriveAction = std::variant<NodeRenamed, NodeMoved, FileCopied, TreeTrashed, TreeRestored, TreePurged, GcMarked, GcFinished>;
+using DriveAction = std::variant<NodeRenamed, NodeMoved, FileCopied, TreeTrashed, TreeRestored, TreePurged, GcMarked, GcFinished, DirectoryCopied>;
 struct DriveEvent {
     RequestId requestId;
     UtcTime observedAt;

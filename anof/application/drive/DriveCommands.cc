@@ -8,7 +8,7 @@ Result<void> validateDriveCommand(const UpdateNodeCommand& c) {
     if (c.name) return validateDirectoryName(*c.name);
     return {};
 }
-Result<void> validateDriveCommand(const CopyFileCommand& c) {
+Result<void> validateDriveCommand(const CopyNodeCommand& c) {
     const auto* expected = std::get_if<NodeCondition>(&c.condition);
     if (!expected || expected->id != c.id) return ErrorCode::PreconditionFailed;
     return validateDirectoryName(c.name);

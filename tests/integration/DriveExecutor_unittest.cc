@@ -84,7 +84,7 @@ BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     auto file = f.node(*upload.resultNodeId);
     f.start();
     auto moved = take(f.run<NodeDetails>(UpdateNodeCommand{ file.metadata.id, NodeCondition{ file.metadata.id, file.metadata.revision }, {}, "renamed" }));
-    auto copy = take(f.run<NodeDetails>(CopyFileCommand{ moved.metadata.id, NodeCondition{ moved.metadata.id, moved.metadata.revision }, f.personal->id, f.personal->rootNodeId, "copy" }));
+    auto copy = take(f.run<NodeDetails>(CopyNodeCommand{ moved.metadata.id, NodeCondition{ moved.metadata.id, moved.metadata.revision }, f.personal->id, f.personal->rootNodeId, "copy" }));
     auto search = take(f.run<BrowseNodePage>(f.browse, BrowseSearchCommand{ { kNodeOrder, {}, {} }, f.personal->id, SearchText::parse("copy").value() }));
     BOOST_REQUIRE_EQUAL(search.items.size(), 1);
     auto trash = take(f.run<TrashView>(TrashNodeCommand{ copy.metadata.id, NodeCondition{ copy.metadata.id, copy.metadata.revision } }));

@@ -14,6 +14,7 @@
 #include <anof/transport/http/UploadStream.h>
 #include <anof/transport/http/internal/AccountDeletionHandler.h>
 #include <anof/transport/http/internal/BatchHandler.h>
+#include <anof/transport/http/internal/TransferPolicyHandler.h>
 #include <muduox/net/EventLoop.h>
 #include <muduox/net/middleware/AdmissionLimits.h>
 #include <muduox/net/router/RouterHttpAdapter.h>
@@ -41,7 +42,7 @@ HttpRequestDecision bodylessDecision(Parsed<Command> parsed, IdentityDispatcher&
 }  // namespace
 
 HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity,
-                 std::function<bool()> ready, CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher, AccountDeletionDispatcher& accountDeletionDispatcher, TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher, BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch, DriveBatchDispatcher& driveBatch, const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
+                 std::function<bool()> ready, CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher, AccountDeletionDispatcher& accountDeletionDispatcher, TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher, BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch, DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher, const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
                  HttpObservation observation, HttpApiOptions options)
     : identityDispatcher_(identityDispatcher), transferDispatcher_(transferDispatcher), driveDispatcher_(driveDispatcher), trace_(identity, std::move(observation)) {
     if (!ready || !stream || options.maxInFlight == 0 || options.maxInFlight > 128 ||
@@ -59,7 +60,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     registered(router->addRoute(HttpRequest::kGet, "/health/live", unbound, 0));
     registered(router->addRoute(HttpRequest::kGet, "/health/ready", unbound, 0));
     registered(router->addStreamRoute(HttpRequest::kPost, "/api/v1/nodes", [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP stream"); }, kMaxJsonBytes));
-    for (const auto* path : { "/api/v1/admin/user-deletions", "/api/v1/users/me", "/api/v1/spaces", "/api/v1/nodes/:node_id", "/api/v1/nodes/:node_id/children",
+    for (const auto* path : { "/api/v1/users/me/upload-concurrency", "/api/v1/admin/users/:user_id/upload-concurrency", "/api/v1/users/me/transfer-rates", "/api/v1/admin/transfer-rate-defaults", "/api/v1/admin/users/:user_id/transfer-rates",
+                              "/api/v1/admin/user-deletions", "/api/v1/users/me", "/api/v1/spaces", "/api/v1/nodes/:node_id", "/api/v1/nodes/:node_id/children",
                               "/api/v1/admin/users", "/api/v1/admin/users/:user_id", "/api/v1/admin/users/:user_id/deletion", "/api/v1/admin/spaces/:space_id/quota",
                               "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" }) {
         registered(router->addStreamRoute(HttpRequest::kGet, path, [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks { throw std::logic_error("Unbound HTTP read stream"); }, 0));
@@ -73,6 +75,9 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     }
     for (const auto& route : { std::pair{ HttpRequest::kPatch, "/api/v1/users/me" },
                                std::pair{ HttpRequest::kPost, "/api/v1/users/me/password" },
+                               { HttpRequest::kPut, "/api/v1/admin/users/:user_id/upload-concurrency" },
+                               { HttpRequest::kPut, "/api/v1/admin/transfer-rate-defaults" },
+                               { HttpRequest::kPut, "/api/v1/admin/users/:user_id/transfer-rates" },
                                { HttpRequest::kPost, "/api/v1/users/me/deletion" },
                                { HttpRequest::kPost, "/api/v1/admin/users/:user_id/deletion" },
                                std::pair{ HttpRequest::kPatch, "/api/v1/admin/users/:user_id" },
@@ -101,7 +106,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     RouterHttpOptions routing;
     routing.methodNotAllowed = true;
     RouterHttpAdapter adapter(router, [](const auto&, auto* response) { response->setStatusCode(HttpResponse::k404NotFound); }, routing);
-    auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, &accountDeletionDispatcher, uploads = &transferDispatcher_, drive = &driveDispatcher_, &browseDispatcher, &managementBatch, &driveBatch, &cursorAuthenticator, security, ready = std::move(ready), stream = std::move(stream), options](const HttpRequest& request, const HttpRequestMetadata& metadata, const BrowserRequest& browser) {
+    auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, &accountDeletionDispatcher, uploads = &transferDispatcher_, drive = &driveDispatcher_, &browseDispatcher, &managementBatch, &driveBatch, &policyDispatcher, &cursorAuthenticator, security, ready = std::move(ready), stream = std::move(stream), options](const HttpRequest& request, const HttpRequestMetadata& metadata, const BrowserRequest& browser) {
         const auto id = trace.requestId(metadata.exchange);
         // onMiss 无 metadata；在本次选择中把 ID 绑定到 404，保留 Router 的 405 分支。
         bool missed = false;
@@ -157,6 +162,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                         }
                         return internal::accountDeletionDecision(head, context, target, browser.source, accountDeletionDispatcher, ready);
                     }
+                    if (auto policy = internal::policyDecision(head, pattern, Router::findParam(selection->match.params, "user_id"), context, policyDispatcher, ready)) return std::move(*policy);
                     if (auto batch = internal::batchDecision(head, pattern, context, browser.source, managementBatch, driveBatch, cursorAuthenticator, ready)) return std::move(*batch);
                     auto browseId = Router::findParam(selection->match.params, "node_id");
                     if (!browseId) browseId = Router::findParam(selection->match.params, "upload_id");

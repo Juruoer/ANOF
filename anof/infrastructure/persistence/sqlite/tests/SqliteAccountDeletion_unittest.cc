@@ -5,6 +5,7 @@
 #include <anof/infrastructure/persistence/sqlite/tests/DeletionFixture.h>
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteFaultVfs.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
+#include <anof/application/ports/TransferPolicyRepository.h>
 #include <sqlite3.h>
 
 using namespace anof;
@@ -248,6 +249,13 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         DeletionFixture destinationOwner;
         auto store = connect(f);
         auto tx = take(store->beginDeletionWrite());
+        auto& policies = dynamic_cast<TransferPolicyRepository&>(*tx);
+        const auto admin = f.accounts.administrator;
+        const PolicyChangeActor actor{admin, bootstrapId<RequestId>(11), f.accounts.now};
+        const auto limited = take(TransferRate::from(45));
+        auto online = take(policies.setInstanceRates({}, {limited, {}}, actor));
+        auto user = take(policies.setUserRates(admin, {}, {TransferRate{}, limited}, actor));
+        auto limit = take(policies.setUploadLimit(admin, {}, take(TransferCount::from(10)), actor));
         auto t = take(tx->deletions().accept(request(f)));
         if (phase > 0) t = take(tx->deletions().finishTransfers({ t.status.userId, t.revision }, f.accounts.now));
         if (phase > 1) t = take(tx->deletions().purgePrivateBatch({ t.status.userId, t.revision }, f.accounts.now));
@@ -282,6 +290,13 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         }
         auto restored = take(openSqliteAccountDeletionStore(destination.value()->staging() / "metadata.sqlite3", { bootstrapBudget, {} }));
         auto read = take(restored->beginDeletionRead());
+        auto& reader = dynamic_cast<TransferPolicyReader&>(*read);
+        auto onlineCopy = take(reader.instanceRates());
+        auto userCopy = take(reader.userRates(admin));
+        auto limitCopy = take(reader.uploadLimit(admin));
+        BOOST_CHECK(onlineCopy.revision == online.revision && onlineCopy.value.upload == limited && !onlineCopy.value.download);
+        BOOST_CHECK(userCopy.revision == user.revision && userCopy.value.upload == TransferRate{} && userCopy.value.download == limited);
+        BOOST_CHECK(limitCopy.revision == limit.revision && limitCopy.value == limit.value);
         auto saved = take(read->deletions().findTask(t.status.userId));
         BOOST_REQUIRE(saved);
         BOOST_CHECK(saved->revision == t.revision);

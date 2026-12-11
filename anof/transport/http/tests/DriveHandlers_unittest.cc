@@ -18,7 +18,7 @@ void visit(DriveFixture& f, int operation, std::size_t index, F action) {
         visitJob<UpdateNodeCommand, NodeDetails>(f, index, action);
         break;
     case 1:
-        visitJob<CopyFileCommand, NodeDetails>(f, index, action);
+        visitJob<CopyNodeCommand, NodeDetails>(f, index, action);
         break;
     case 2:
         visitJob<TrashNodeCommand, TrashView>(f, index, action);
@@ -43,7 +43,7 @@ void visit(DriveFixture& f, int operation, std::size_t index, F action) {
 void success(DriveFixture& f, int operation, std::size_t index = 0) {
     visit(f, operation, index, [&](auto job) {
         using C = decltype(job->command);
-        if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyFileCommand> || std::is_same_v<C, RestoreOriginalPathCommand>)
+        if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyNodeCommand> || std::is_same_v<C, RestoreOriginalPathCommand>)
             job->result.emplace(driveNodeView());
         else if constexpr (std::is_same_v<C, TrashNodeCommand>)
             job->result.emplace(driveTrashView());
@@ -95,6 +95,37 @@ BOOST_AUTO_TEST_CASE(allEightOverloadsSuccessHeadersAndBodies) {
     BOOST_CHECK((f.job<BrowseTrashCommand, BrowseTrashPage>(7)->command.root == driveNode));
     BOOST_CHECK((std::get<TrashCondition>(f.job<RestoreOriginalPathCommand, NodeDetails>(3)->command.expected).id == driveTrash));
 }
+BOOST_AUTO_TEST_CASE(copyFileReturnsNewMetadataAndTreeErrorsPreserveOutcome) {
+    DriveFixture f;
+    Client client(f.server.listenAddress());
+    submit(f, client, 1);
+    auto file = driveNodeView();
+    file.content = FileContentMetadata{ ByteCount::from(3).value(), {} };
+    auto job = f.job<CopyNodeCommand, NodeDetails>(0);
+    job->result.emplace(file);
+    f.dispatcher.queue.release(job);
+    f.until([&] {client.read(); return client.eof; });
+    status(client.bytes, 201);
+    BOOST_CHECK(Json::parse(body(client.bytes))["kind"] == "file");
+    BOOST_CHECK(client.bytes.find("location: " + nodePath) != std::string::npos);
+    BOOST_CHECK(client.bytes.find("etag: " + nodeTag) != std::string::npos);
+    for (auto [error, http, code] : { std::tuple{ ErrorCode::DirectoryCycle, 409, "DIRECTORY_CYCLE" },
+                                      { ErrorCode::TreeLimitExceeded, 409, "TREE_LIMIT_EXCEEDED" },
+                                      { ErrorCode::DepthLimitExceeded, 409, "DEPTH_LIMIT_EXCEEDED" },
+                                      { ErrorCode::QueryLimitExceeded, 503, "QUERY_LIMIT_EXCEEDED" },
+                                      { ErrorCode::CommitOutcomeUnknown, 500, "COMMIT_OUTCOME_UNKNOWN" } }) {
+        Client next(f.server.listenAddress());
+        auto index = f.dispatcher.queue.jobs.size();
+        submit(f, next, 1, index);
+        auto copy = f.job<CopyNodeCommand, NodeDetails>(index);
+        copy->result.emplace(error);
+        f.dispatcher.queue.release(copy);
+        f.until([&] {next.read();return next.eof; });
+        status(next.bytes, http);
+        BOOST_CHECK(Json::parse(body(next.bytes))["error"]["code"] == code);
+        BOOST_CHECK(next.bytes.find("location:") == std::string::npos);
+    }
+}
 BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
     for (int operation = 0; operation < 5; ++operation)
         for (auto error : { ErrorCode::Unauthenticated, ErrorCode::NotFound, ErrorCode::Forbidden, ErrorCode::PreconditionFailed }) {
@@ -103,7 +134,7 @@ BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
             submit(f, c, operation, 0, true);
             visit(f, operation, 0, [&](auto job) {
                 using C = decltype(job->command);
-                if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyFileCommand> || std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, PurgeTrashCommand>) {
+                if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyNodeCommand> || std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, PurgeTrashCommand>) {
                     BOOST_CHECK(std::holds_alternative<NodeCondition>(job->command.condition) == (operation >= 3));
                     std::visit([](auto value) {BOOST_CHECK_EQUAL(value.id.toString(),driveNode.toString());BOOST_CHECK_EQUAL(value.revision.value(),3); }, job->command.condition);
                 }

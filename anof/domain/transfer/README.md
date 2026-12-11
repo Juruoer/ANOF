@@ -7,6 +7,7 @@
 - [TransferValues.h](TransferValues.h)：`FileLength` 上限 1 TiB；`UploadOffset`、`UploadGeneration` 受检整数；规范十进制与小写 SHA-256 文本；范围、整数转换、磁盘安全余量计算。安全余量比例向上取整，避免低估或乘法溢出。
 - [Upload.h](Upload.h)：上传记录、原始创建参数、可变发布目标、状态、固定候选 Blob、已确认偏移、清理责任和稳定失败原因。原始参数用于创建去重，不能被后续改名覆盖。
 - [TransferPolicy.h](TransferPolicy.h)：记录完整性、状态迁移边界、条件替换、记录数上限与保留期。每次有效替换递增 generation；终态不复活，取消标志不清除，已确认偏移不回退。`COMMITTING → CANCELLED` 供发布恢复使用，不代表允许直接取消正在发布的文件。
+- [TransferPolicySettings.h](TransferPolicySettings.h)：解析实例上限、账户上传并发及双向速率。速率覆盖分别保留继承和显式不限速两种取值。
 - [Storage.h](Storage.h)：预算、已保存内容占用 P、上传预留 R 与独立 revision。发布 R→P，清理只扣 R；预算不变不推进 revision，零字节计量不变也不推进。超预算状态仍可清理；新预留拒绝。
 
 ## 何时释放空间

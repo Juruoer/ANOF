@@ -23,6 +23,7 @@ private:
     void cancel() {
         if (cancelled_) return;
         cancelled_ = true; retireTask();
+        if (allowance_) { allowance_->cancel(); allowance_.reset(); }
         if (stream_) { stream_->cancel(); stream_.reset(); }
         buffer_.reset();
         writer_->setWritableCallback({});
@@ -33,6 +34,7 @@ private:
         if (!active()) return;
         responded_ = true;
         retireTask();
+        if (allowance_) { allowance_->cancel(); allowance_.reset(); }
         if (stream_) { stream_->cancel(); stream_.reset(); }
         buffer_.reset();
         response_ = std::move(value);
@@ -90,7 +92,10 @@ private:
                 auto state = weak.lock();
                 if (!state || !state->begin(completed.taskId)) {
                     if (auto* result = std::get_if<Result<PatchPreparation>>(&completed.outcome); result && *result) {
-                        if (auto* patch = std::get_if<PreparedPatch>(&result->value()); patch && patch->stream) patch->stream->cancel();
+                        if (auto* patch = std::get_if<PreparedPatch>(&result->value()); patch) {
+                            if (patch->allowance) patch->allowance->cancel();
+                            if (patch->stream) patch->stream->cancel();
+                        }
                     }
                     return;
                 }
@@ -102,11 +107,13 @@ private:
                         auto response = patchConflictResponse(*conflict, state->context_.requestId); response.headers.setCloseConnection(true); state->send(std::move(response)); return;
                     }
                     auto patch = std::get<PreparedPatch>(std::move(*result).value());
-                    if (!patch.stream || patch.offset != state->command_.offset || patch.stream->generation() != patch.generation) {
+                    if (!patch.stream || !patch.allowance || patch.offset != state->command_.offset || patch.stream->generation() != patch.generation) {
+                        if (patch.allowance) patch.allowance->cancel();
                         if (patch.stream) patch.stream->cancel();
                         state->abort(); return;
                     }
                     state->stream_ = std::move(patch.stream);
+                    state->allowance_ = std::move(patch.allowance);
                     state->buffer_ = std::make_unique<TransferBlock>();
                     state->writer_->resumeBody();
                 } catch (...) { state->abort(); }
@@ -114,11 +121,19 @@ private:
         } catch (...) { abort(); }
     }
     std::size_t body(std::string_view bytes) {
-        if (!active() || !stream_ || !buffer_ || task_ || inputComplete_) return 0;
+        if (!active() || waitingCredit_ || !stream_ || !buffer_ || task_ || inputComplete_) return 0;
         const auto remaining = static_cast<std::size_t>(command_.length.value()) - consumed_;
-        const auto size = std::min({bytes.size(), kTransferBlockBytes, remaining});
-        if (!size) { if (!bytes.empty()) fail(ProtocolError::InvalidArgument); return 0; }
+        const auto wanted = std::min({bytes.size(), kTransferBlockBytes, remaining});
+        if (!wanted) { if (!bytes.empty()) fail(ProtocolError::InvalidArgument); return 0; }
         try {
+            const auto size = allowance_->acquire(wanted, [weak = weak_from_this()] {
+                if (auto state = weak.lock(); state && state->active() && state->waitingCredit_) {
+                    state->waitingCredit_ = false;
+                    state->writer_->resumeBody();
+                }
+            });
+            if (!size) { waitingCredit_ = true; return 0; }
+            if (size > wanted) { abort(); return 0; }
             buffer_->size = size; std::memcpy(buffer_->bytes.data(), bytes.data(), size);
             auto* original = buffer_.get();
             auto submission = stream_->feed(buffer_, [weak = weak_from_this(), original](TaskCompletion<OwnedTransferBlock> completed) {
@@ -134,7 +149,9 @@ private:
                     else state->writer_->resumeBody();
                 } catch (...) { state->abort(); }
             });
-            if (std::holds_alternative<AcceptedTask>(submission)) {
+            const bool admitted = std::holds_alternative<AcceptedTask>(submission);
+            allowance_->settle(admitted ? size : 0);
+            if (admitted) {
                 if (buffer_) { abort(); return 0; }
                 consumed_ += size;
                 if (!accepted(std::move(submission))) return 0;
@@ -177,6 +194,8 @@ private:
     std::shared_ptr<HttpResponseWriter> writer_;
     EventLoop* loop_;
     std::unique_ptr<PatchStream> stream_;
+    std::unique_ptr<TransferByteAllowance> allowance_;
+    bool waitingCredit_ = false;
     OwnedTransferBlock buffer_;
     std::unique_ptr<TaskHandle> task_;
     JsonResponse response_;

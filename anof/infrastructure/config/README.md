@@ -22,9 +22,14 @@ public_origin = ""
 trusted_proxies = []
 audit_retention_days = 90
 audit_batch_size = 200
+max_concurrent_transfers = 5
+default_concurrent_uploads = 2
+max_concurrent_downloads_per_user = 2
+default_upload_rate_kib_s = 0
+default_download_rate_kib_s = 0
 ```
 
-解析器只接纳这十三个顶层键。默认值来自公共 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终模式与资源校验由 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc) 完成，适配器不维护另一套默认值。
+解析器只接纳这十八个顶层键。默认值来自公共 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终模式与资源校验由 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc) 完成，适配器不维护另一套默认值。
 
 | 字段 | 接纳条件 |
 |---|---|
@@ -34,9 +39,13 @@ audit_batch_size = 200
 | `public_origin` | 开发模式为空；HTTPS 代理模式要求规范 HTTPS origin |
 | `trusted_proxies` | 开发模式为空；HTTPS 代理模式要求一至两个不重复的精确回环地址 |
 | `metadata_queue`、`http_in_flight` | 分别为整数 1～256、1～128 |
+| `max_concurrent_transfers`、`default_concurrent_uploads`、`max_concurrent_downloads_per_user` | 分别为实例传输总量、账户上传默认和账户下载上限，各允许整数 1～16 |
+| `default_upload_rate_kib_s`、`default_download_rate_kib_s` | 每账户分方向的启动速率默认值，单位 KiB/s，范围 0～1048576，0 表示不限速 |
 | `shutdown_grace_seconds` | 有限整数或浮点数，0～30 秒 |
 | `disk_safety_min_bytes`、`disk_safety_percent` | 分别为整数 0～INT64_MAX、0～100 |
 | `audit_retention_days`、`audit_batch_size` | 分别为整数 7～3650 天、1～1000 条 |
+
+默认全实例可同时传输 5 条上传 PATCH 或内容下载流，账户默认上传并发数和下载上限各为 2。账户上传并发覆盖与 TOML 默认值都受实例总上限约束。每个方向的速率独立取值，依次查账户覆盖、实例在线默认和 TOML 默认。两个方向的 TOML 默认均为 0（不限速）。在线覆盖保存在 SQLite；创建上传时另行检查活动记录数，每账户 32 条、全实例 64 条。[策略解析](../../domain/transfer/TransferPolicySettings.h) · [仓储契约](../persistence/sqlite/CONTRACTS.md#传输策略与目录复制)
 
 HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
@@ -60,9 +69,9 @@ toml++ 负责语法、UTF-8、重复定义与整数溢出检查。适配器按�
 
 ## 初始化和恢复写入
 
-内部 [ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出全部十三键，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布；重新打开 pending 时必须有完整十三键配置，不能以默认值补齐半成品。
+内部 [ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出全部十八键，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布；重新打开 pending 时必须有完整十八键配置，不能以默认值补齐半成品。
 
-恢复使用 [loadExplicitInstanceConfiguration](TomlInstanceConfiguration.h) 读取调用者提供的独立文件。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则；仍限制 64 KiB，并要求完整十三键。恢复不会从备份静默继承监听地址、origin 或代理。文件创建和同步由 system/存储适配器负责，config 本身不持有数据库或执行发布。
+恢复使用 [loadExplicitInstanceConfiguration](TomlInstanceConfiguration.h) 读取调用者提供的独立文件。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则；仍限制 64 KiB，并要求完整十八键。恢复不会从备份静默继承监听地址、origin 或代理。文件创建和同步由 system/存储适配器负责，config 本身不持有数据库或执行发布。
 
 ## 修改时检查什么
 

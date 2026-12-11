@@ -1,4 +1,5 @@
 #include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/DirectoryCopyRepository.h>
 #define BOOST_TEST_MODULE SqliteDrive
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -97,6 +98,45 @@ void trash(Fixture& f, unsigned node, unsigned tid) {
     BOOST_REQUIRE(tx->commit());
 }
 }  // namespace
+BOOST_AUTO_TEST_CASE(directory_copy_commits_one_typed_drive_event) {
+    auto s = seed();
+    directory(s, 2, 1, "source");
+    directory(s, 3, 2, "child");
+    const auto space = id<SpaceId>(1);
+    const auto actor = id<UserId>(2);
+    const auto request = id<RequestId>(17);
+    const auto source = id<NodeId>(2);
+    const auto result = id<NodeId>(4);
+    const auto observedAt = time(50);
+    const PublicContributionQuota contribution{ space, actor };
+    s.transfer.metadata.quotas.push_back({ contribution, { { bytes(10000), count(100000) }, {}, {} } });
+    Fixture f(s);
+    {
+        auto tx = f.write();
+        auto tree = tx->tree().activeSubtree(source, {});
+        BOOST_REQUIRE(tree);
+        DirectoryCopyPlan plan{ tree.value(), { source, {} }, space, { id<NodeId>(1), {} }, "copy", actor, observedAt,
+                                { { source, result }, { id<NodeId>(3), id<NodeId>(5) } } };
+        const QuotaDelta delta{ {}, count(2) };
+        BOOST_REQUIRE(tx->quotas().chargeUsed(SpaceQuota{ space }, delta));
+        BOOST_REQUIRE(tx->quotas().chargeUsed(contribution, delta));
+        BOOST_REQUIRE(tx->nodeAccounting().chargeUsed(delta.nodes));
+        BOOST_REQUIRE(dynamic_cast<DirectoryCopyRepository&>(*tx).copyDirectory(plan, request));
+        BOOST_REQUIRE(tx->commit());
+    }
+    auto events = f.backend.readDriveAudit();
+    BOOST_REQUIRE(events);
+    BOOST_REQUIRE_EQUAL(events.value().size(), 1U);
+    const auto& event = events.value().front();
+    BOOST_REQUIRE(std::holds_alternative<UserId>(event.actor));
+    BOOST_CHECK(std::get<UserId>(event.actor) == actor);
+    BOOST_CHECK(event.requestId == request);
+    BOOST_CHECK(event.observedAt == observedAt);
+    const auto* copied = std::get_if<DirectoryCopied>(&event.action);
+    BOOST_REQUIRE(copied);
+    BOOST_CHECK(copied->source == source);
+    BOOST_CHECK(copied->result == result);
+}
 BOOST_AUTO_TEST_CASE(new_blob_with_unreferenced_time_fails_transaction_and_reopen) {
     Fixture f(seed());
     const BlobRecord record{ { id<BlobId>(1), FileLength::from(7).value(), Sha256::parse(std::string(64, 'a')).value() },

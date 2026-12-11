@@ -20,7 +20,7 @@ struct UpdateNodeCommand {
     std::optional<NodeId> parent;
     std::optional<std::string> name;
 };
-struct CopyFileCommand {
+struct CopyNodeCommand {
     NodeId id;
     DriveCondition condition;
     SpaceId space;
@@ -42,5 +42,5 @@ struct TrashView {
 };
 // 条件绑定必须在用例鉴权后校验；此函数不替代授权，也不直接供HTTP提前判定资源版本。
 Result<void> validateDriveCommand(const UpdateNodeCommand&);
-Result<void> validateDriveCommand(const CopyFileCommand&);
+Result<void> validateDriveCommand(const CopyNodeCommand&);
 }  // namespace anof

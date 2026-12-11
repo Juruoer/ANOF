@@ -4,7 +4,10 @@
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 
+#include <anof/application/ports/DirectoryCopyRepository.h>
+
 #include <algorithm>
+#include <map>
 
 namespace anof {
 namespace {
@@ -98,7 +101,7 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const Updat
     if (!valid) return valid.error();
     return std::move(moved).value();
 }
-Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyFileCommand& c) {
+Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyNodeCommand& c) {
     auto opened = store_.beginDriveWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
@@ -108,15 +111,58 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyF
     if (!source) return source.error();
     auto valid = validateDriveCommand(c);
     if (!valid) return valid.error();
-    valid = condition(c.condition, source.value());
-    if (!valid) return valid.error();
-    if (!std::holds_alternative<FileContentMetadata>(source.value().content)) return ErrorCode::NotAFile;
     auto space = accessible(tx.spaces(), actor.value(), c.space);
     if (!space) return space.error();
     auto path = tx.nodes().findActiveDirectoryPath(c.space, c.parent);
     if (!path) return path.error();
     valid = validateDirectoryParent(space.value(), c.parent, path.value());
     if (!valid) return valid.error();
+    valid = condition(c.condition, source.value());
+    if (!valid) return valid.error();
+    if (std::holds_alternative<DirectoryContent>(source.value().content)) {
+        if (!source.value().metadata.parentId) return ErrorCode::Forbidden;
+        auto* copies = dynamic_cast<DirectoryCopyRepository*>(&tx);
+        if (!copies) return ErrorCode::InternalError;
+        auto tree = tx.tree().activeSubtree(c.id, {});
+        if (!tree) return tree.error();
+        auto summary = summarizeTree(tree.value());
+        if (!summary) return summary.error();
+        for (const auto& ancestor : path.value())
+            if (ancestor.id == c.id) return ErrorCode::DirectoryCycle;
+        if (path.value().size() + summary.value().height > kMaxDirectoryDepth)
+            return ErrorCode::DepthLimitExceeded;
+        std::multimap<NodeId, NodeId> children;
+        for (const auto& member : tree.value().members) {
+            const auto& meta = member.node.metadata;
+            if (meta.id != c.id) children.emplace(*meta.parentId, meta.id);
+        }
+        std::vector<NodeId> order{c.id};
+        std::vector<CopyNodeMapping> mapping;
+        for (std::size_t n = 0; n < order.size(); ++n) {
+            const auto current = order[n];
+            auto fresh = nodes_.next();
+            if (!fresh) return fresh.error();
+            mapping.push_back({current, fresh.value()});
+            auto range = children.equal_range(current);
+            for (auto it = range.first; it != range.second; ++it) order.push_back(it->second);
+        }
+        auto scopes = directoryQuotaScopes(actor.value(), space.value());
+        if (!scopes) return scopes.error();
+        for (const auto& scope : scopes.value()) {
+            valid = tx.quotas().chargeUsed(scope, summary.value().total);
+            if (!valid) return valid.error();
+        }
+        valid = tx.nodeAccounting().chargeUsed(summary.value().total.nodes);
+        if (!valid) return valid.error();
+        DirectoryCopyPlan plan{std::move(tree).value(), std::get<NodeCondition>(c.condition), c.space,
+                               {c.parent, path.value().back().revision}, c.name, actor.value().userId,
+                               clock_.now(), std::move(mapping)};
+        auto copied = copies->copyDirectory(plan, ctx.requestId);
+        if (!copied) return copied.error();
+        valid = finish(tx, ctx, actor.value(), clock_);
+        if (!valid) return valid.error();
+        return copied;
+    }
     auto content = tx.blobs().findByNode(c.id);
     if (!content) return content.error();
     if (!content.value()) return ErrorCode::IntegrityError;

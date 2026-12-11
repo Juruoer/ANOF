@@ -13,6 +13,7 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 | 阅读目的 | 入口 |
 |---|---|
 | 连接设置、读快照、提交失败和仓储条件更新 | [事务与仓储契约](CONTRACTS.md) |
+| 账户传输策略的版本与审计、整树复制的计费与提交 | [传输策略与目录复制](CONTRACTS.md#传输策略与目录复制) · [SQLite 共享契约工厂及故障测试](tests/SqliteTestTransferPolicyBackend.cc) |
 | 检查副本、修复证据、备份及审计保留 | [离线维护](MAINTENANCE.md) |
 | 创建数据库、引导和普通启动 | [实例启动契约](../../InstanceStartupContract.md) |
 | 当前表、索引、触发器及结构校验 | [current.sql](schema/current.sql)、[SqliteSchema](SqliteSchema.cc) |
@@ -24,6 +25,6 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 
 维护和传输测试保留提交未知、取消、故障 VFS 与文件证据等边界；根侧用例测试不能替代这些故障检查。构建和执行入口统一见 [BUILDING](../../../../BUILDING.md#测试)，不在这里维护通过数量或重复构建配置。
 
-展示查询、上传历史隐藏和删除时路径通过 [Browse 适配](BROWSE.md) 接入。该入口复用 Store 的单活动事务纪律，使用当前 schema 8，并要求删除时路径证据随事务写入。
+展示查询、上传历史隐藏和删除时路径通过 [Browse 适配](BROWSE.md) 接入。该入口复用 Store 的单活动事务纪律，使用当前 schema 9，并要求删除时路径证据随事务写入。
 
 生产元数据 worker 使用 `openSqliteDeletionListingStore` 打开或重开连接。该 Store 同时支持管理员任务分页、单项注销及后台清理。分页使用受理时间和原用户 ID，后台扫描按用户 ID 查找未完成任务。两者的读取条件见[账户注销持久化](ACCOUNT-DELETION.md)。

@@ -530,3 +530,76 @@ BOOST_AUTO_TEST_CASE(uploadMutationPresentationFailurePreservesUnknownOutcome) {
     }
     BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), 6);
 }
+
+BOOST_AUTO_TEST_CASE(ratePausedPatchDoesNotBlockAnotherBodyAndSettlesPartialFeeds) {
+    UploadFixture f;
+    Client slow(f.server.listenAddress()), other(f.server.listenAddress());
+    slow.send(patchRequest("abcde"));
+    f.until([&] { return f.dispatcher.jobs.size() == 1; });
+    auto credit = std::make_shared<CreditGate>();
+    credit->available = 0;
+    auto slowGate = f.prepare(0, credit);
+    f.until([&] { return bool(credit->wake); });
+    auto second = patchRequest("xyz");
+    auto otherId = uploadId.toString();
+    otherId.back() = '9';
+    second.replace(second.find(uploadId.toString()), otherId.size(), otherId);
+    other.send(second);
+    f.until([&] { return f.dispatcher.jobs.size() == 2; });
+    auto fastGate = f.prepare(1);
+    f.until([&] { return bool(fastGate->feedCallback); });
+    fastGate->deliverFeed();
+    f.until([&] { return bool(fastGate->finishCallback); });
+    fastGate->deliverFinish(UploadOffset::from(3).value());
+    f.until([&] {other.read();return other.eof; });
+    status(other.bytes, 204);
+    BOOST_CHECK_EQUAL(slowGate->bytes, 0u);
+    credit->resume(2);
+    for (auto expected : { "ab", "cd", "e" }) {
+        f.until([&] { return bool(slowGate->feedCallback); });
+        BOOST_CHECK_EQUAL(std::string(reinterpret_cast<const char*>(slowGate->buffer->bytes.data()), slowGate->buffer->size), expected);
+        slowGate->deliverFeed();
+    }
+    f.until([&] { return bool(slowGate->finishCallback); });
+    slowGate->deliverFinish(UploadOffset::from(5).value());
+    f.until([&] {slow.read();return slow.eof; });
+    status(slow.bytes, 204);
+    BOOST_CHECK(slow.bytes.find("upload-offset: 5") != std::string::npos);
+    BOOST_CHECK_EQUAL(credit->charged, 5u);
+    BOOST_CHECK(credit->cancelled);
+}
+BOOST_AUTO_TEST_CASE(patchAdmissionErrorsKeepOffsetAndAllowLaterRequests) {
+    UploadFixture f;
+    for (auto [error, http, code] : { std::tuple{ ErrorCode::UploadConcurrencyLimitReached, 429, "UPLOAD_CONCURRENCY_LIMIT_REACHED" },
+                                      { ErrorCode::Retryable, 503, "TEMPORARILY_UNAVAILABLE" },
+                                      { ErrorCode::UploadBusy, 409, "UPLOAD_BUSY" } }) {
+        auto wire = complete<PreparePatchCommand, PatchPreparation>(f, patchRequest("abc"), error);
+        status(wire, http);
+        BOOST_CHECK(Json::parse(body(wire))["error"]["code"] == code);
+        BOOST_CHECK(wire.find("upload-offset:") == std::string::npos);
+        auto head = complete<GetUploadCommand, UploadView>(f, uploadRequest("HEAD", uploadPath), uploadView());
+        status(head, 200);
+        BOOST_CHECK(head.find("upload-offset: 0") != std::string::npos);
+    }
+}
+BOOST_AUTO_TEST_CASE(patchCancelWhileWaitingForCreditAndFeedRejectionRefund) {
+    for (bool reject : { false, true }) {
+        UploadFixture f;
+        Client client(f.server.listenAddress());
+        client.send(patchRequest("abc"));
+        f.until([&] { return f.dispatcher.jobs.size() == 1; });
+        auto credit = std::make_shared<CreditGate>();
+        credit->available = 0;
+        auto gate = f.prepare(0, credit);
+        f.until([&] { return bool(credit->wake); });
+        if (reject) {
+            gate->feedRejection = SubmitError::QueueFull;
+            credit->resume(2);
+        } else
+            f.server.stop(0, [&] { f.stopped = true; });
+        f.until([&] {client.read();return client.eof && gate->cancelled; });
+        if (reject) status(client.bytes, 503);
+        BOOST_CHECK(credit->cancelled && !credit->wake);
+        BOOST_CHECK_EQUAL(credit->charged, 0u);
+    }
+}

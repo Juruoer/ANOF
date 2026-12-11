@@ -33,7 +33,7 @@ std::optional<muduox::net::HttpRequestDecision> driveDecision(const muduox::net:
     if (node || copy) {
         auto target = NodeId::parse(*routeId);
         if (!target) return reject(ProtocolError::InvalidArgument, id);
-        if (copy) return HttpRequestDecision::streaming(makeIdentityStream<CopyFileCommand, NodeDetails>(dispatcher, context, RequestBody::Json, [target = target.value(), condition](auto body) { return parseCopyFile(body, target, condition); }, copiedNodeResponse, ready, [](ErrorCode code) { return code == ErrorCode::IntegrityError ? ProtocolError::IntegrityError : protocolError(code); }));
+        if (copy) return HttpRequestDecision::streaming(makeIdentityStream<CopyNodeCommand, NodeDetails>(dispatcher, context, RequestBody::Json, [target = target.value(), condition](auto body) { return parseCopyNode(body, target, condition); }, copiedNodeResponse, ready, [](ErrorCode code) { return code == ErrorCode::IntegrityError ? ProtocolError::IntegrityError : protocolError(code); }));
         if (request.method() == HttpRequest::kDelete) return read<TrashNodeCommand, TrashView>(TrashNodeCommand{ target.value(), condition }, context, dispatcher, trashedNodeResponse, ready);
         return HttpRequestDecision::streaming(makeIdentityStream<UpdateNodeCommand, NodeDetails>(dispatcher, context, RequestBody::Json, [target = target.value(), condition](auto body) { return parseUpdateNode(body, target, condition); }, nodeResponse, ready));
     }

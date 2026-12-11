@@ -78,3 +78,13 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 | Bearer 文件操作 | 同批移动遇到重名后继续、父子依次移入回收站、恢复内容、清除子树后的节点与 Blob 计量。[文件 HTTP 集成测试](../../../tests/integration/HttpDrive_unittest.cc) |
 | 提交未知与执行预算 | 用受控提交结果、授权变化和时钟推进检查执行器何时停止，以及哪些项已经生效。[身份执行器测试](../../../tests/integration/IdentityExecutor_unittest.cc)、[文件执行器测试](../../../tests/integration/DriveExecutor_unittest.cc) |
 | 批量注销回执丢失 | 独立服务进程中丢弃响应正文，按原 ID 查询，重启后核对同一受理时间和唯一完成记录。[部署测试](../../../tests/deployment/account_deletion.py) |
+
+## 传输策略、流额度与节点复制
+
+[浏览器安全测试](tests/BrowserSecurity_unittest.cc) 通过实际策略路由检查两种凭据、CSRF、强条件、继承与显式零、重复字段、数值边界和未知提交。双连接用例让 Cookie 和 Bearer 的准备结果共享一份可控字节余额，检查取消与迟到 feed 不影响另一条连接。
+
+[上传测试](tests/UploadHandlers_unittest.cc) 检查 429／503／409、失败后 HEAD 查偏移、部分 feed、零额度唤醒以及拒绝时退款。[下载测试](tests/DownloadHandlers_unittest.cc) 在 Range 和真实 writer 短写中比对实际接纳与结算字节，检查取消时注销待唤醒回调。[节点测试](tests/DriveHandlers_unittest.cc) 检查文件与目录复制的 201、Location、ETag，以及树预算、深度、环和未知提交的错误体。
+
+要验证真实账户与流的关系，可从 [TLS 代理用例](../../../tests/deployment/transfer_policy.py) 进入。它让同账户的两个凭据竞争 PATCH 名额、共享 Range 下载速率，并在低速 PATCH 断开后由另一会话 HEAD 查偏移再续传。它还核对两个管理员写请求使用同一 ETag 时只有一个成功。用例由 [TLS 代理测试入口](../../../tests/deployment/tls_proxy.py) 调用。
+
+上传记录的 32／64 边界与 PATCH 名额分别在[上传执行器测试](../../../tests/integration/UploadExecutor_unittest.cc)检查。要验证目录复制中途失败后目标目录和审计记录的状态，见[持久化契约测试](../../../tests/persistence_contract/TransferPolicyContract_unittest.cc)。

@@ -80,48 +80,89 @@ BOOST_AUTO_TEST_CASE(capacity_uniqueness_and_bounded_seek) {
     Fixture f;
     {
         auto tx = f.write();
-        for (unsigned i = 1; i <= 8; ++i) BOOST_REQUIRE(tx->uploads().insert(upload(i)));
+        for (unsigned i = 1; i <= 32; ++i) BOOST_REQUIRE(tx->uploads().insert(upload(i)));
         BOOST_REQUIRE(tx->commit());
     }
     {
         auto tx = f.write();
-        errorIs(tx->uploads().insert(upload(9)), ErrorCode::UploadLimitReached);
+        errorIs(tx->uploads().insert(upload(33)), ErrorCode::UploadLimitReached);
         BOOST_CHECK(!tx->commit());
     }
     {
         auto tx = f.write();
-        errorIs(tx->uploads().insert(upload()), ErrorCode::Conflict);
+        auto duplicate = upload(33);
+        duplicate.clientUploadId = upload().clientUploadId;
+        errorIs(tx->uploads().insert(duplicate), ErrorCode::Conflict);
+        BOOST_CHECK(!tx->commit());
     }
     auto snapshot = f.read();
     auto counts = take(snapshot->uploads().counts(id<UserId>()));
-    BOOST_CHECK_EQUAL(counts.activeUser, 8);
+    BOOST_CHECK_EQUAL(counts.activeUser, 32);
     std::optional<UploadPosition> after;
+    BOOST_CHECK(!take(snapshot->uploads().find(id<UploadId>(33))));
     unsigned count = 0;
     do {
         auto page = take(snapshot->uploads().list(id<UserId>(), PageSize::from(3).value(), after));
+        BOOST_REQUIRE(!page.items.empty());
         for (const auto& u : page.items) {
             BOOST_CHECK(u.id == id<UploadId>(++count));
         }
         after = page.next;
-    } while (after && count <= 8);
-    BOOST_CHECK_EQUAL(count, 8);
+    } while (after && count <= 32);
+    BOOST_CHECK_EQUAL(count, 32);
     BOOST_CHECK(!after);
-    BOOST_CHECK_EQUAL(take(snapshot->uploads().unwrittenCommitment()).value(), 128);
+    BOOST_CHECK_EQUAL(take(snapshot->uploads().unwrittenCommitment()).value(), 32 * 16);
 }
-BOOST_AUTO_TEST_CASE(global_and_retained_limits_do_not_evict_history) {
-    for (unsigned mode = 0; mode < 3; ++mode) {
+BOOST_AUTO_TEST_CASE(global_active_limit_and_registration_after_terminal_transition) {
+    auto s = seed();
+    for (unsigned user : { 2U, 3U }) s.metadata.users.push_back({ { id<UserId>(user), UserRole::Member, {} }, true });
+    Fixture f(s);
+    {
+        auto tx = f.write();
+        for (unsigned i = 1; i <= 63; ++i) BOOST_REQUIRE(tx->uploads().insert(upload(i, i <= 32 ? 1 : 2)));
+        BOOST_REQUIRE(tx->uploads().insert(upload(64, 3)));
+        BOOST_REQUIRE(tx->commit());
+    }
+    {
+        auto tx = f.write();
+        const auto counts = take(tx->uploads().counts(id<UserId>(3)));
+        BOOST_CHECK_EQUAL(counts.activeGlobal, 64);
+        BOOST_CHECK_EQUAL(counts.activeUser, 1);
+        errorIs(tx->uploads().insert(upload(65, 3)), ErrorCode::UploadLimitReached);
+        BOOST_CHECK(!tx->commit());
+    }
+    {
+        auto tx = f.write();
+        BOOST_CHECK(!take(tx->uploads().find(id<UploadId>(65))));
+        auto original = upload(1);
+        auto cancelled = advance(original, UploadState::Cancelled);
+        cancelled.terminalAt = now;
+        cancelled.cleanupPending = true;
+        replace(*tx, original, cancelled);
+        BOOST_REQUIRE(tx->uploads().insert(upload(65, 1)));
+        BOOST_REQUIRE(tx->commit());
+    }
+    auto read = f.read();
+    const auto counts = take(read->uploads().counts(id<UserId>(1)));
+    BOOST_CHECK_EQUAL(counts.activeUser, 32);
+    BOOST_CHECK_EQUAL(counts.activeGlobal, 64);
+    BOOST_CHECK_EQUAL(counts.retainedGlobal, 65);
+    const auto history = take(read->uploads().find(id<UploadId>(1)));
+    BOOST_REQUIRE(history);
+    BOOST_CHECK(history->state == UploadState::Cancelled);
+    const auto registered = take(read->uploads().find(id<UploadId>(65)));
+    BOOST_REQUIRE(registered);
+    BOOST_CHECK(registered->state == UploadState::Creating);
+}
+BOOST_AUTO_TEST_CASE(retained_limits_do_not_evict_history) {
+    for (const unsigned count : { 512U, 4096U }) {
         auto s = seed();
-        unsigned users = mode == 0 ? 9 : mode == 1 ? 1
-                                                   : 9;
+        const unsigned users = count == 512 ? 1 : 9;
         for (unsigned n = 2; n <= users; ++n) s.metadata.users.push_back({ { id<UserId>(n), UserRole::Member, {} }, true });
-        const unsigned count = mode == 0 ? 64 : mode == 1 ? 512
-                                                          : 4096;
         for (unsigned i = 1; i <= count; ++i) {
-            auto u = upload(i, mode == 1 ? 1 : (i - 1) / (mode == 0 ? 8 : 512) + 1);
-            if (mode) {
-                u.state = UploadState::Cancelled;
-                u.terminalAt = now;
-            }
+            auto u = upload(i, (i - 1) / 512 + 1);
+            u.state = UploadState::Cancelled;
+            u.terminalAt = now;
             s.uploads.push_back(u);
         }
         Fixture f(s);

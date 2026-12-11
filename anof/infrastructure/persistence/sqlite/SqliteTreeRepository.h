@@ -1,10 +1,11 @@
 #pragma once
-#include <anof/application/ports/TreeRepository.h>
+#include <anof/application/ports/DirectoryCopyRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTransactionContext.h>
 namespace anof::infrastructure::sqlite {
 class SqliteTreeRepository final : public TreeRepository {
 public:
     explicit SqliteTreeRepository(SqliteTransactionContext& c) : context_(c) {}
+    Result<NodeDetails> copyDirectory(const DirectoryCopyPlan&, RequestId);
     Result<TreeSnapshot> activeSubtree(NodeId, QueryBudget) override;
     Result<TreeSnapshot> trashSubtree(TrashId, QueryBudget) override;
     Result<NodeDetails> move(const TreeMutationPlan&) override;

@@ -20,6 +20,8 @@ import termios
 import time
 import uuid
 
+import transfer_policy
+
 PASSWORD = "isolated-TLS-fixture-password"
 
 
@@ -129,7 +131,8 @@ def run(args):
         origin = f"https://localhost:{port}"
         config = root / ".anof/config.toml"
         text = config.read_text()
-        for name, value in {"port": "0", "development_http": "false", "web_enabled": "true",
+        for name, value in {"port": "0", "max_concurrent_transfers": "10",
+                            "max_concurrent_downloads_per_user": "10", "development_http": "false", "web_enabled": "true",
                             "public_origin": json.dumps(origin), "trusted_proxies": '["127.0.0.1"]'}.items():
             text, count = re.subn(rf"^{name}\s*=.*$", f"{name} = {value}", text, flags=re.MULTILINE)
             require(count == 1, "fixture configuration key missing")
@@ -267,7 +270,7 @@ def run(args):
                 call("GET", "/api/v1/users/me", 200, headers=spoof)
                 _, spaces = call("GET", "/api/v1/spaces", 200, headers=read)
                 space = next(s for s in spaces["items"] if s["kind"] == "private")
-                payload = b"TLS cookie content"
+                payload = bytes(range(256)) * 128
                 _, upload = call("POST", "/api/v1/uploads", 201,
                                  {"client_upload_id": str(uuid.uuid4()), "space_id": space["id"],
                                   "parent_id": space["root_node_id"], "name": "content.txt",
@@ -290,6 +293,15 @@ def run(args):
                 call("HEAD", content_path, 200, headers=read)
                 _, partial = call("GET", content_path, 206, headers=dict(read, Range="bytes=0-2"))
                 require(partial == payload[:3], "range bytes differ")
+                _, invite = call("POST", "/api/v1/admin/invites", 201, {}, auth)
+                member = {"login": "member", "password": PASSWORD, "credential_mode": "bearer"}
+                call("POST", "/api/v1/auth/register", 201, {**member, "display_name": "Member", "invite_token": invite["token"]})
+                _, session = call("POST", "/api/v1/auth/sessions", 201, member)
+                other = {"Authorization": "Bearer " + session["access_token"]}
+                _, member_spaces = call("GET", "/api/v1/spaces", 200, headers=other)
+                other_space = next(s for s in member_spaces["items"] if s["kind"] == "private")
+                transfer_policy.exercise(call, lambda: http.client.HTTPSConnection("localhost", port, context=context, timeout=8),
+                                         root, space, read, write, auth, other, other_space, content_path, payload)
                 fields, _ = call("DELETE", "/api/v1/auth/session", 204, headers=write)
                 require("Max-Age=0" in fields["set-cookie"], "logout did not clear")
                 call("GET", "/api/v1/users/me", 401, headers=read)

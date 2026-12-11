@@ -44,7 +44,7 @@ template<class C, class T> TaskSubmission DriveExecutor::enqueue(RequestContext 
     } catch (const std::bad_alloc&) { return SubmitError::InternalError; }
 }
 TaskSubmission DriveExecutor::submit(RequestContext c, UpdateNodeCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
-TaskSubmission DriveExecutor::submit(RequestContext c, CopyFileCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
+TaskSubmission DriveExecutor::submit(RequestContext c, CopyNodeCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission DriveExecutor::submit(RequestContext c, TrashNodeCommand cmd, Completion<TrashView> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission DriveExecutor::submit(RequestContext c, PurgeTrashCommand cmd, Completion<void> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 } // namespace anof::runtime

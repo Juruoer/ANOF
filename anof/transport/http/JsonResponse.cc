@@ -49,6 +49,7 @@ ErrorDescription describe(ProtocolError error) {
     case ProtocolError::UploadCommitInProgress: return {409, "Conflict", "UPLOAD_COMMIT_IN_PROGRESS", "Conflict"};
     case ProtocolError::StorageBudgetExceeded: return {409, "Conflict", "STORAGE_BUDGET_EXCEEDED", "Conflict"};
     case ProtocolError::UploadTerminated: return {410, "Gone", "UPLOAD_TERMINATED", "Gone"};
+    case ProtocolError::UploadConcurrencyLimitReached: return {429, "Too Many Requests", "UPLOAD_CONCURRENCY_LIMIT_REACHED", "Concurrent upload limit reached"};
     case ProtocolError::UploadLimitReached: return {429, "Too Many Requests", "UPLOAD_LIMIT_REACHED", "Too Many Requests"};
     case ProtocolError::CrossSpaceMove: return {409, "Conflict", "CROSS_SPACE_MOVE", "Conflict"};
     case ProtocolError::DirectoryCycle: return {409, "Conflict", "DIRECTORY_CYCLE", "Conflict"};
@@ -97,6 +98,7 @@ ProtocolError protocolError(ErrorCode code) {
     case ErrorCode::UploadCommitInProgress: return ProtocolError::UploadCommitInProgress;
     case ErrorCode::StorageBudgetExceeded: return ProtocolError::StorageBudgetExceeded;
     case ErrorCode::UploadTerminated: return ProtocolError::UploadTerminated;
+    case ErrorCode::UploadConcurrencyLimitReached: return ProtocolError::UploadConcurrencyLimitReached;
     case ErrorCode::UploadLimitReached: return ProtocolError::UploadLimitReached;
     case ErrorCode::CrossSpaceMove: return ProtocolError::CrossSpaceMove;
     case ErrorCode::DirectoryCycle: return ProtocolError::DirectoryCycle;

@@ -12,7 +12,7 @@ FlatJson::~FlatJson() {
 }
 std::optional<ProtocolError> FlatJson::parse(std::string_view body, std::size_t limit) {
     if (body.size() > limit) return ProtocolError::RequestTooLarge;
-    if (!nlohmann::json::sax_parse(body.begin(), body.end(), this) || !ended_) return ProtocolError::InvalidArgument;
+    if (body.find('\0') != std::string_view::npos || !nlohmann::json::sax_parse(body.begin(), body.end(), this) || !ended_) return ProtocolError::InvalidArgument;
     for (const auto& field : fields_) {
         if (field.required && !field.seen) return ProtocolError::InvalidArgument;
     }
@@ -51,8 +51,14 @@ bool FlatJson::boolean(bool value) {
     current_ = nullptr;
     return true;
 }
+bool FlatJson::null() {
+    if (!current_ || current_->type != FieldType::NullableInteger) return false;
+    current_->isNull = true;
+    current_ = nullptr;
+    return true;
+}
 bool FlatJson::number_integer(number_integer_t value) {
-    if (!current_ || current_->type != FieldType::Integer || value < 0) return false;
+    if (!current_ || (current_->type != FieldType::Integer && current_->type != FieldType::NullableInteger) || value < 0) return false;
     current_->integer = value;
     current_ = nullptr;
     return true;

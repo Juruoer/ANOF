@@ -234,7 +234,7 @@ BOOST_AUTO_TEST_CASE(upload_http_forced_stop_truncates_unconfirmed_tail_and_resu
     status(f.exchange(patchHead(upload, token, 0, 3) + "abc"), 204);
 }
 
-BOOST_AUTO_TEST_CASE(upload_http_per_user_stream_limit_is_503) {
+BOOST_AUTO_TEST_CASE(upload_http_per_user_stream_limit_is_429) {
     Fixture f;
     f.start();
     auto token = f.login();
@@ -248,8 +248,8 @@ BOOST_AUTO_TEST_CASE(upload_http_per_user_stream_limit_is_503) {
     two.send(patchHead(b, token, 0, 3) + "b");
     prefixWritten(f, b);
     auto denied = f.exchange(patchHead(c, token, 0, 1) + "c");
-    status(denied, 503);
-    BOOST_CHECK_EQUAL(payload(denied)["error"]["code"].get<std::string>(), "TEMPORARILY_UNAVAILABLE");
+    status(denied, 429);
+    BOOST_CHECK_EQUAL(payload(denied)["error"]["code"].get<std::string>(), "UPLOAD_CONCURRENCY_LIMIT_REACHED");
     f.stop();
 }
 

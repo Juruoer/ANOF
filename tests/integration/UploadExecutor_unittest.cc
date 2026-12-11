@@ -17,6 +17,7 @@
 
 #include <boost/test/unit_test.hpp>
 #include <cerrno>
+#include <future>
 #include <csignal>
 #include <fstream>
 using namespace anof;
@@ -28,10 +29,12 @@ struct Fixture {
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop };
     DiskExecutor disk{ loop };
-    UploadExecutor uploads{ loop, metadata, disk, DiskSafetyPolicy{ ByteCount{}, SafetyPercent{} } };
+    UploadExecutor uploads;
     std::optional<RequestContext> context;
     std::optional<Space> space;
-    Fixture(std::function<void(Fixture&)> seed = {}, bool expectRecovery = true, test::CommitFault* fault = nullptr) {
+    Fixture(std::function<void(Fixture&)> seed = {}, bool expectRecovery = true, test::CommitFault* fault = nullptr,
+            TransferPolicySettings settings = {})
+        : uploads(loop, metadata, disk, DiskSafetyPolicy{ByteCount{}, SafetyPercent{}}, settings) {
         char pattern[] = "/tmp/anof-upload-runtime-XXXXXX";
         auto* path = mkdtemp(pattern);
         BOOST_REQUIRE(path);
@@ -636,6 +639,36 @@ BOOST_AUTO_TEST_CASE(mutation_presentation_failure_is_unknown_and_replay_recover
 
 namespace {
 enum class Candidate { Moved, Corrupt, RemovedBeforeConfirmation };
+UserProfile enterNewMember(Fixture& seed, MetadataWorkerResources& r, const char* name, const char* password,
+                           AuthenticationSource source) {
+    IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites);
+    auto invite = ids.execute(*seed.context, CreateInviteCommand{InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value()});
+    BOOST_REQUIRE(invite);
+    RegisterCommand registration{LoginName::parse(name).value(), DisplayName::parse("Member").value(),
+        PasswordInput::parse(password).value(), InviteTokenText::parse(invite.value().token.view()).value(), source};
+    auto crypto = makeInstancePasswordResources();
+    BOOST_REQUIRE(crypto);
+    auto hash = crypto.value().hasher->hash(registration.password);
+    BOOST_REQUIRE(hash);
+    auto member = ids.registerUser(request(), registration, std::move(hash).value());
+    BOOST_REQUIRE(member);
+    LoginCommand login{registration.login, PasswordInput::parse(password).value(), CredentialMode::Bearer, source};
+    auto snapshot = ids.prepareLogin(login.login);
+    BOOST_REQUIRE(snapshot);
+    auto session = ids.completeLogin(request(), login, snapshot.value(), true);
+    BOOST_REQUIRE(session);
+    auto codec = infrastructure::crypto::makeSodiumSessionTokenCodec();
+    BOOST_REQUIRE(codec);
+    auto digest = codec.value()->digestBearer(session.value().accessToken.view());
+    BOOST_REQUIRE(digest);
+    seed.context = RequestContext{{digest.value(), CredentialMode::Bearer}, request()};
+    auto read = r.metadata->beginRead();
+    BOOST_REQUIRE(read);
+    auto space = read.value()->spaces().findPrivate(member.value().id);
+    BOOST_REQUIRE(space && space.value());
+    seed.space = space.value();
+    return member.value();
+}
 void recoverDeletingMember(Candidate candidate) {
     const bool corruptCandidate = candidate == Candidate::Corrupt;
     std::optional<UserId> target;
@@ -644,35 +677,9 @@ void recoverDeletingMember(Candidate candidate) {
         auto resources = makeInstanceMetadataResources(seed.root / ".anof/metadata.sqlite3");
         BOOST_REQUIRE(resources);
         auto& r = resources.value();
-        IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites);
-        auto invite = ids.execute(*seed.context, CreateInviteCommand{InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value()});
-        BOOST_REQUIRE(invite);
         auto source = AuthenticationSource::ipv4({127, 0, 0, 4});
-        RegisterCommand registration{LoginName::parse("retiring_user").value(), DisplayName::parse("Member").value(),
-            PasswordInput::parse("retiring-password").value(), InviteTokenText::parse(invite.value().token.view()).value(), source};
-        auto crypto = makeInstancePasswordResources();
-        BOOST_REQUIRE(crypto);
-        auto hash = crypto.value().hasher->hash(registration.password);
-        BOOST_REQUIRE(hash);
-        auto member = ids.registerUser(request(), registration, std::move(hash).value());
-        BOOST_REQUIRE(member);
-        target = member.value().id;
-        LoginCommand login{registration.login, PasswordInput::parse("retiring-password").value(), CredentialMode::Bearer, source};
-        auto snapshot = ids.prepareLogin(login.login);
-        BOOST_REQUIRE(snapshot);
-        auto session = ids.completeLogin(request(), login, snapshot.value(), true);
-        BOOST_REQUIRE(session);
-        auto codec = infrastructure::crypto::makeSodiumSessionTokenCodec();
-        BOOST_REQUIRE(codec);
-        auto digest = codec.value()->digestBearer(session.value().accessToken.view());
-        BOOST_REQUIRE(digest);
-        seed.context = RequestContext{{digest.value(), CredentialMode::Bearer}, request()};
-        auto read = r.metadata->beginRead();
-        BOOST_REQUIRE(read);
-        auto space = read.value()->spaces().findPrivate(*target);
-        BOOST_REQUIRE(space && space.value());
-        seed.space = space.value();
-        read.value().reset();
+        auto member = enterNewMember(seed, r, "retiring_user", "retiring-password", source);
+        target = member.id;
         pending = seedUpload(seed, UploadState::Committing, !corruptCandidate);
         if (corruptCandidate) {
             auto fs = infrastructure::storage::openLocalTransferFileStore(seed.root);
@@ -690,7 +697,7 @@ void recoverDeletingMember(Candidate candidate) {
         }
 
         AccountService accounts(*r.metadata, *r.clock);
-        RequestAccountDeletion cmd{DeleteOwnAccount{}, UserCondition{*target, member.value().revision},
+        RequestAccountDeletion cmd{DeleteOwnAccount{}, UserCondition{*target, member.revision},
             PasswordInput::parse("retiring-password").value(), source};
         auto prepared = accounts.prepareDeletion(*seed.context, cmd);
         BOOST_REQUIRE(prepared);
@@ -769,4 +776,124 @@ BOOST_AUTO_TEST_CASE(deletion_preserves_corrupt_candidate_and_reports_blocked_tr
 
 BOOST_AUTO_TEST_CASE(deletion_resumes_blocked_transfer_after_unlink_before_accounting_confirmation) {
     recoverDeletingMember(Candidate::RemovedBeforeConfirmation);
+}
+
+BOOST_AUTO_TEST_CASE(policy_updates_and_held_patch_slots) {
+    Fixture f;
+    auto view = f.run<UploadConcurrencyView>(GetUploadConcurrency{});
+    BOOST_REQUIRE(view);
+    auto user = view.value().tag.user;
+    auto set = [&](TransferCount count) {
+        return f.run<UploadConcurrencyView>(SetUploadConcurrency{user, view.value().tag, count});
+    };
+    auto before = view.value().tag;
+    view = set(TransferCount::from(3).value());
+    BOOST_REQUIRE(view);
+    auto stale = f.run<UploadConcurrencyView>(SetUploadConcurrency{user, before, {}});
+    BOOST_REQUIRE(!stale);
+    BOOST_CHECK(stale.error().code == ErrorCode::PreconditionFailed);
+    auto defaults = f.run<RateDefaultsView>(GetRateDefaults{});
+    auto rates = f.run<UserRatesView>(GetUserRates{});
+    BOOST_REQUIRE(defaults && rates);
+    auto create = [&](char digit) {
+        auto cmd = f.command();
+        auto key = cmd.clientUploadId.toString();
+        key.back() = digit;
+        cmd.clientUploadId = OperationId::parse(key).value();
+        cmd.parameters.target.name += digit;
+        return f.run<UploadCreated>(cmd).value().upload.id;
+    };
+    auto open = [&](UploadId id) {
+        return f.run<PatchPreparation>(PreparePatchCommand{id, {}, ByteCount::from(3).value()});
+    };
+    auto a = create('1'), b = create('2'), c = create('3'), d = create('4');
+    auto first = open(a), second = open(b), third = open(c);
+    BOOST_REQUIRE(first && second && third);
+    auto busy = open(a), full = open(d);
+    BOOST_REQUIRE(!busy && !full);
+    BOOST_CHECK(busy.error().code == ErrorCode::UploadBusy);
+    BOOST_CHECK(full.error().code == ErrorCode::UploadConcurrencyLimitReached);
+    auto& allowance = *std::get<PreparedPatch>(first.value()).allowance;
+    BOOST_REQUIRE_EQUAL(allowance.acquire(65536, {}), 65536U);
+    allowance.settle(65536);
+    defaults = f.run<RateDefaultsView>(SetRateDefaults{defaults.value().tag, {TransferRate::from(1).value(), {}}});
+    BOOST_REQUIRE(defaults);
+    auto grant = allowance.acquire(65536, [] {});
+    BOOST_CHECK_LE(grant, 1024U);
+    if (grant) allowance.settle(grant);
+    auto invalid = f.run<UserRatesView>(SetUserRates{user, rates.value().tag, {}});
+    BOOST_REQUIRE(!invalid);
+    BOOST_CHECK(invalid.error().code == ErrorCode::PreconditionFailed);
+    rates = f.run<UserRatesView>(GetUserRates{user});
+    BOOST_REQUIRE(rates);
+    BOOST_REQUIRE(f.run<UserRatesView>(SetUserRates{user, rates.value().tag, {TransferRate{}, {}}}));
+    auto& other = *std::get<PreparedPatch>(second.value()).allowance;
+    BOOST_REQUIRE_EQUAL(other.acquire(65536, {}), 65536U);
+    other.settle(65536);
+
+    view = set(TransferCount::from(1).value());
+    BOOST_REQUIRE(view);
+    // 持住文件线程，使已取消的三条 PATCH 都停在真实关闭前。
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto job = f.disk.submit([gate](auto&) -> Result<void> { gate.wait(); return {}; }, [](auto) {});
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
+    std::get<PreparedPatch>(first.value()).stream->cancel();
+    std::get<PreparedPatch>(second.value()).stream->cancel();
+    std::get<PreparedPatch>(third.value()).stream->cancel();
+    auto retiring = open(d);
+    release.set_value();
+    BOOST_REQUIRE(!retiring);
+    BOOST_CHECK(retiring.error().code == ErrorCode::UploadConcurrencyLimitReached);
+}
+
+BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent) {
+    Fixture f;
+    const auto admin = f.context;
+    auto registerMember = [&](const char* name) {
+        auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+        BOOST_REQUIRE(resources);
+        f.context = admin;
+        enterNewMember(f, resources.value(), name, "fixture-password-only", AuthenticationSource::ipv4({127, 0, 0, 4}));
+    };
+    auto create = [&](unsigned i) {
+        auto command = f.command();
+        auto key = command.clientUploadId.toString();
+        constexpr char digits[] = "0123456789abcdef";
+        key[key.size() - 2] = digits[i / 16];
+        key.back() = digits[i % 16];
+        command.clientUploadId = OperationId::parse(key).value();
+        command.parameters.target.name += std::to_string(i);
+        return f.run<UploadCreated>(command);
+    };
+    std::vector<UploadId> uploads;
+    for (unsigned i = 0; i < 32; ++i) {
+        auto created = create(i);
+        BOOST_REQUIRE(created);
+        uploads.push_back(created.value().upload.id);
+    }
+    auto denied = create(32);
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::UploadLimitReached);
+    {
+        auto open = [&](UploadId id) {
+            return f.run<PatchPreparation>(PreparePatchCommand{id, {}, ByteCount::from(3).value()});
+        };
+        auto first = open(uploads[0]), second = open(uploads[1]);
+        BOOST_REQUIRE(first && second);
+        auto third = open(uploads[2]);
+        BOOST_REQUIRE(!third);
+        BOOST_CHECK(third.error().code == ErrorCode::UploadConcurrencyLimitReached);
+    }
+
+    registerMember("second_user");
+    for (unsigned i = 0; i < 31; ++i) BOOST_REQUIRE(create(i));
+    registerMember("third_user");
+    auto last = create(0);
+    BOOST_REQUIRE(last);
+    denied = create(1);
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::UploadLimitReached);
+    BOOST_REQUIRE(f.run<void>(CancelUploadCommand{last.value().upload.id}));
+    BOOST_REQUIRE(create(1));
 }

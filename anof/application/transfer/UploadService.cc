@@ -1,6 +1,7 @@
 #include <anof/application/browse/BrowseService.h>
 #include <anof/application/ports/DriveMetadataStore.h>
 #include <anof/application/transfer/UploadService.h>
+#include <anof/application/transfer/PolicyService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 
 #include <cstdio>
@@ -308,7 +309,11 @@ Result<UploadPatch> UploadService::preparePatch(const RequestContext& ctx, const
     if (command.length.value() < 1 || command.length.value() > kMaxPatchBytes) return ErrorCode::InvalidArgument;
     auto end = checkedUploadEnd(u.value().original.length, command.offset, command.length);
     if (!end) return end.error();
-    return UploadPatch{ u.value(), end.value() };
+    auto* policies = dynamic_cast<TransferPolicyReader*>(&r);
+    if (!policies) return ErrorCode::InternalError;
+    auto policy = readAdmission(*policies, actor.value().userId, settings_);
+    if (!policy) return policy.error();
+    return UploadPatch{ u.value(), end.value(), policy.value() };
 }
 Result<Upload> UploadService::commitPatch(const RequestContext& ctx, const UploadPatch& patch) {
     auto begun = store_.beginTransferWrite();

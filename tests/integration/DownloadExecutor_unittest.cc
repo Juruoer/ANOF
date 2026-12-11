@@ -63,7 +63,7 @@ BOOST_AUTO_TEST_CASE(read_range_consumption_and_pin_lifetime) {
     BOOST_CHECK(executor(f).blobPinned(blob));
     BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).blobPinned(blob); }));
 }
-BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_patch_shares_download_limits) {
+BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_download_limit_leaves_upload_capacity) {
     Fixture f;
     f.start();
     auto token = f.login();
@@ -80,7 +80,7 @@ BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_patch_shares_download_limit
     auto rejected = a.value().stream->pull(UploadOffset::from(3).value(), 1, zero, [](auto) {});
     BOOST_CHECK(std::holds_alternative<SubmitError>(rejected));
     BOOST_CHECK(zero);
-    // 创建仍可用，但PATCH必须与两条下载共享同一用户名额。
+    // 两条下载占满账户下载名额，上传仍有独立的方向名额。
     auto pending = f.call("POST", "/api/v1/uploads", 201,
                           { { "client_upload_id", "10000000-0000-4000-8000-000000000002" }, { "space_id", upload["space_id"] }, { "parent_id", upload["parent_id"] }, { "name", "second" }, { "length", "1" } }, token);
     std::optional<Result<PatchPreparation>> patch;
@@ -88,8 +88,8 @@ BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_patch_shares_download_limit
                                                             [&](TaskCompletion<PatchPreparation> c) { patch = std::move(std::get<Result<PatchPreparation>>(c.outcome)); });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submission));
     BOOST_REQUIRE(drive(f.loop, [&] { return patch.has_value(); }));
-    BOOST_REQUIRE(!*patch);
-    BOOST_CHECK(patch->error().code == ErrorCode::Retryable);
+    BOOST_REQUIRE(*patch);
+    BOOST_CHECK(std::holds_alternative<PreparedPatch>(patch->value()));
 }
 BOOST_AUTO_TEST_CASE(cancel_queued_read_retires_pin_and_keeps_completion) {
     Fixture f;
@@ -193,4 +193,30 @@ BOOST_AUTO_TEST_CASE(stop_waits_for_accepted_pull_and_releases_pin_before_unlock
     auto locks = system::makeLinuxInstanceLockProvider();
     BOOST_REQUIRE(locks);
     BOOST_REQUIRE(locks.value()->acquire(f.root));
+}
+
+BOOST_AUTO_TEST_CASE(sixteen_streams_hold_slots_until_stop_drains_file_closes) {
+    TransferPolicySettings settings;
+    settings.instanceMax = TransferCount::from(16).value();
+    settings.downloadsPerUser = settings.instanceMax;
+    Fixture f(1048576, false, "127.0.0.1", 256, settings);
+    f.start();
+    auto token = f.login();
+    auto id = node(publish(f, token));
+    std::vector<OpenedDownload> active;
+    for (int i = 0; i < 16; ++i) {
+        auto result = open(f, token, id);
+        BOOST_REQUIRE(result);
+        active.push_back(std::move(result).value());
+    }
+    auto denied = open(f, token, id);
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::Retryable);
+    auto head = open(f, token, id, true);
+    BOOST_REQUIRE(head);
+    BOOST_CHECK(!head.value().stream && !head.value().allowance);
+    unsigned cancellations = 0;
+    for (auto& r : active) r.stream->setCancellationCallback([&] { ++cancellations; });
+    f.stop();
+    BOOST_CHECK_EQUAL(cancellations, 16U);
 }

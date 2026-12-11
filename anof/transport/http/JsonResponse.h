@@ -51,6 +51,7 @@ enum class ProtocolError {
     StorageBudgetExceeded,
     UploadTerminated,
     UploadLimitReached,
+    UploadConcurrencyLimitReached,
     NotAFile,
     CrossSpaceMove,
     DirectoryCycle,

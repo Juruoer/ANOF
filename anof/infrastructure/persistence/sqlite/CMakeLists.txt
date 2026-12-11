@@ -41,6 +41,7 @@ target_compile_options(anof_sqlite_identity PRIVATE -Wall -Wextra -Wconversion -
 add_library(anof_infrastructure STATIC
         SqliteAccountDeletionRepository.cc
         SqliteBrowseRepositories.cc
+        SqliteTransferPolicy.cc
         SqliteListingReader.cc
         SqliteMaintenanceRead.cc
         SqliteMetadataSnapshot.cc

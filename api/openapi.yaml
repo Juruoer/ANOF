@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: ANOF HTTP API
-  version: 0.2.2
+  version: 0.2.3
   description: 个人与家庭云盘 HTTP 接口。浏览器通过同源 HTTPS 入口访问服务。
 servers:
 - url: /
@@ -11,6 +11,402 @@ security:
 - BearerSession: []
 - CookieSession: []
 paths:
+  /api/v1/users/me/upload-concurrency:
+    get:
+      operationId: getMyUploadConcurrency
+      summary: 读取本人上传并发策略
+      description: 不接受查询参数。同一账户的所有会话共享有效上传名额。
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/UploadConcurrencyTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadConcurrencyPolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/admin/users/{user_id}/upload-concurrency:
+    get:
+      operationId: getUserUploadConcurrency
+      summary: 读取指定账户上传并发策略
+      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效上传名额。
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M4Id'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/UploadConcurrencyTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadConcurrencyPolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+    put:
+      operationId: setUserUploadConcurrency
+      summary: 设置指定账户上传并发策略
+      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效上传名额。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadConcurrencyUpdate'
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M4Id'
+      - name: If-Match
+        in: header
+        required: true
+        description: 最近 GET 返回的单个强标签。
+        schema:
+          $ref: '#/components/schemas/TransferPolicyCondition'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/UploadConcurrencyTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadConcurrencyPolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '412':
+          $ref: '#/components/responses/M2AccountPreconditionFailed'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '428':
+          $ref: '#/components/responses/M2AccountPreconditionRequired'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+  /api/v1/users/me/transfer-rates:
+    get:
+      operationId: getMyTransferRates
+      summary: 读取本人传输速率
+      description: 不接受查询参数。两个方向分别继承，0 表示不限速，单位 KiB/s。
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/UserRatesTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserRatePolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/admin/transfer-rate-defaults:
+    get:
+      operationId: getTransferRateDefaults
+      summary: 读取实例传输速率默认值
+      description: 不接受查询参数。两个方向分别继承，0 表示不限速，单位 KiB/s。
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/RateDefaultsTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DefaultRatePolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+    put:
+      operationId: setTransferRateDefaults
+      summary: 设置实例传输速率默认值
+      description: 不接受查询参数。两个方向分别继承，0 表示不限速，单位 KiB/s。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RateOverrides'
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        description: 最近 GET 返回的单个强标签。
+        schema:
+          $ref: '#/components/schemas/TransferPolicyCondition'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/RateDefaultsTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DefaultRatePolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '412':
+          $ref: '#/components/responses/M2AccountPreconditionFailed'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '428':
+          $ref: '#/components/responses/M2AccountPreconditionRequired'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+  /api/v1/admin/users/{user_id}/transfer-rates:
+    get:
+      operationId: getUserTransferRates
+      summary: 读取指定账户传输速率
+      description: 不接受查询参数。管理员可访问已禁用账户。两个方向分别继承，0 表示不限速，单位 KiB/s。
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M4Id'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/UserRatesTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserRatePolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+    put:
+      operationId: setUserTransferRates
+      summary: 设置指定账户传输速率
+      description: 不接受查询参数。管理员可访问已禁用账户。两个方向分别继承，0 表示不限速，单位 KiB/s。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RateOverrides'
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M4Id'
+      - name: If-Match
+        in: header
+        required: true
+        description: 最近 GET 返回的单个强标签。
+        schema:
+          $ref: '#/components/schemas/TransferPolicyCondition'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/UserRatesTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserRatePolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '412':
+          $ref: '#/components/responses/M2AccountPreconditionFailed'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '428':
+          $ref: '#/components/responses/M2AccountPreconditionRequired'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
   /api/v1/admin/user-deletions:
     get:
       operationId: listUserDeletions
@@ -3473,7 +3869,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M3Error'
         '429':
-          description: UPLOAD_LIMIT_REACHED
+          description: 新建上传时，活动记录已达每账户 32 条或全实例 64 条，或保留记录已达上限。同一账户的 PATCH 并发设置不改变登记上限。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -3898,7 +4294,7 @@ paths:
     patch:
       operationId: patchUpload
       summary: 写入并持久确认一段原始字节
-      description: OPEN且offset匹配才接收；无chunked/multipart/trailer，仅identity编码。一个会话至多一个写/清理资格；其他请求409 UPLOAD_BUSY。超过剩余长度409。断连不推断回滚，HEAD查询确认值；未知提交先重读，禁止盲截断。204无正文/Content-Type。
+      description: OPEN且offset匹配才接收；无chunked/multipart/trailer，仅identity编码。同一上传 ID 的写入和清理互斥；竞争该 ID 返回 409 UPLOAD_BUSY。账户上传并发已满返回 429，实例传输名额已满返回 503；拒绝不推进偏移。超过剩余长度409。断连不推断回滚，HEAD查询确认值；未知提交先重读，禁止盲截断。204无正文/Content-Type。
       responses:
         '204':
           description: 完整输入、所有磁盘写入、fdatasync及最终授权/offset事务提交成功。
@@ -4019,6 +4415,25 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/M3Error'
+        '429':
+          description: UPLOAD_CONCURRENCY_LIMIT_REACHED
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M3RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M3NoStore'
+          x-anof-error-codes:
+          - UPLOAD_CONCURRENCY_LIMIT_REACHED
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/M3Error'
+                - properties:
+                    error:
+                      properties:
+                        code:
+                          const: UPLOAD_CONCURRENCY_LIMIT_REACHED
         '500':
           description: INTERNAL_ERROR/COMMIT_OUTCOME_UNKNOWN
           headers:
@@ -6511,9 +6926,9 @@ paths:
           description: 底层HTTP可返回空或非JSON错误；写入结果不能据此推断未提交。
   /api/v1/nodes/{node_id}/copy:
     post:
-      operationId: copyFile
-      summary: 复制单文件
-      description: 客户端不能自动重试写入。
+      operationId: copyNode
+      summary: 复制文件或递归复制目录
+      description: 一次事务复制可读活动树至可写目的目录；最多 1000 个节点，结果深度至多 128。未知提交时查询目标，禁止自动重放。
       parameters:
       - name: node_id
         in: path
@@ -6529,7 +6944,7 @@ paths:
       - $ref: '#/components/parameters/M5BrowserRequest'
       responses:
         '201':
-          description: 复制单文件成功。
+          description: 返回新根节点。
           headers:
             X-Request-ID:
               schema:
@@ -6674,7 +7089,7 @@ paths:
           x-anof-error-codes:
           - RATE_LIMITED
         '500':
-          description: INTERNAL_ERROR/COMMIT_OUTCOME_UNKNOWN
+          description: INTERNAL_ERROR/INTEGRITY_ERROR/COMMIT_OUTCOME_UNKNOWN
           headers:
             X-Request-ID:
               schema:
@@ -6694,9 +7109,11 @@ paths:
                         code:
                           enum:
                           - INTERNAL_ERROR
+                          - INTEGRITY_ERROR
                           - COMMIT_OUTCOME_UNKNOWN
           x-anof-error-codes:
           - INTERNAL_ERROR
+          - INTEGRITY_ERROR
           - COMMIT_OUTCOME_UNKNOWN
         '503':
           description: TEMPORARILY_UNAVAILABLE/QUERY_LIMIT_EXCEEDED
@@ -6839,7 +7256,7 @@ paths:
           x-anof-error-codes:
           - PRECONDITION_REQUIRED
         '409':
-          description: NAME_CONFLICT/PARENT_NOT_DIRECTORY/DEPTH_LIMIT_EXCEEDED/NOT_A_FILE/NODE_LIMIT_REACHED
+          description: NAME_CONFLICT/PARENT_NOT_DIRECTORY/DEPTH_LIMIT_EXCEEDED/DIRECTORY_CYCLE/TREE_LIMIT_EXCEEDED/NODE_LIMIT_REACHED
           headers:
             X-Request-ID:
               schema:
@@ -6861,13 +7278,15 @@ paths:
                           - NAME_CONFLICT
                           - PARENT_NOT_DIRECTORY
                           - DEPTH_LIMIT_EXCEEDED
-                          - NOT_A_FILE
+                          - DIRECTORY_CYCLE
+                          - TREE_LIMIT_EXCEEDED
                           - NODE_LIMIT_REACHED
           x-anof-error-codes:
           - NAME_CONFLICT
           - PARENT_NOT_DIRECTORY
           - DEPTH_LIMIT_EXCEEDED
-          - NOT_A_FILE
+          - DIRECTORY_CYCLE
+          - TREE_LIMIT_EXCEEDED
           - NODE_LIMIT_REACHED
       requestBody:
         required: true
@@ -7004,6 +7423,120 @@ components:
       schema:
         type: string
   schemas:
+    UploadConcurrencyTag:
+      type: string
+      description: 实例、用户、策略 revision、启动默认、实例上限。
+      pattern: ^"uc\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}\.(?:[1-9]|1[0-6])\.(?:[1-9]|1[0-6])"$
+    RateDefaultsTag:
+      type: string
+      description: 实例、默认策略 revision、TOML 上传和下载速率。
+      pattern: ^"rd\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}\.(?:0|[1-9][0-9]{0,6})\.(?:0|[1-9][0-9]{0,6})"$
+    UserRatesTag:
+      type: string
+      description: 实例、用户、用户和默认策略 revision、TOML 上传和下载速率。
+      pattern: ^"ur\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}\.[1-9][0-9]{0,18}\.(?:0|[1-9][0-9]{0,6})\.(?:0|[1-9][0-9]{0,6})"$
+    TransferPolicyCondition:
+      oneOf:
+      - $ref: '#/components/schemas/UploadConcurrencyTag'
+      - $ref: '#/components/schemas/RateDefaultsTag'
+      - $ref: '#/components/schemas/UserRatesTag'
+    TransferCount:
+      type: integer
+      minimum: 1
+      maximum: 16
+    TransferCountOverride:
+      anyOf:
+      - $ref: '#/components/schemas/TransferCount'
+      - type: 'null'
+    TransferRate:
+      type: integer
+      minimum: 0
+      maximum: 1048576
+    TransferRateOverride:
+      anyOf:
+      - $ref: '#/components/schemas/TransferRate'
+      - type: 'null'
+    EffectiveRates:
+      type: object
+      additionalProperties: false
+      required:
+      - upload_kib_s
+      - download_kib_s
+      properties:
+        upload_kib_s:
+          $ref: '#/components/schemas/TransferRate'
+        download_kib_s:
+          $ref: '#/components/schemas/TransferRate'
+    RateOverrides:
+      type: object
+      additionalProperties: false
+      required:
+      - upload_kib_s
+      - download_kib_s
+      properties:
+        upload_kib_s:
+          $ref: '#/components/schemas/TransferRateOverride'
+        download_kib_s:
+          $ref: '#/components/schemas/TransferRateOverride'
+    UploadConcurrencyUpdate:
+      type: object
+      additionalProperties: false
+      required:
+      - override
+      properties:
+        override:
+          $ref: '#/components/schemas/TransferCountOverride'
+    UploadConcurrencyPolicy:
+      type: object
+      additionalProperties: false
+      required:
+      - user_id
+      - default
+      - override
+      - instance_max
+      - effective
+      properties:
+        user_id:
+          $ref: '#/components/schemas/M4Id'
+        default:
+          $ref: '#/components/schemas/TransferCount'
+        override:
+          $ref: '#/components/schemas/TransferCountOverride'
+        instance_max:
+          $ref: '#/components/schemas/TransferCount'
+        effective:
+          $ref: '#/components/schemas/TransferCount'
+    DefaultRatePolicy:
+      type: object
+      additionalProperties: false
+      required:
+      - configured
+      - override
+      - effective
+      properties:
+        configured:
+          $ref: '#/components/schemas/EffectiveRates'
+        override:
+          $ref: '#/components/schemas/RateOverrides'
+        effective:
+          $ref: '#/components/schemas/EffectiveRates'
+    UserRatePolicy:
+      type: object
+      additionalProperties: false
+      required:
+      - user_id
+      - default
+      - override
+      - effective
+      properties:
+        user_id:
+          $ref: '#/components/schemas/M4Id'
+        default:
+          $ref: '#/components/schemas/EffectiveRates'
+        override:
+          $ref: '#/components/schemas/RateOverrides'
+        effective:
+          $ref: '#/components/schemas/EffectiveRates'
     DeletionListItem:
       type: object
       additionalProperties: false
@@ -8909,6 +9442,7 @@ components:
               - UNSUPPORTED_MEDIA_TYPE
               - PRECONDITION_REQUIRED
               - UPLOAD_LIMIT_REACHED
+              - UPLOAD_CONCURRENCY_LIMIT_REACHED
               - INTERNAL_ERROR
               - COMMIT_OUTCOME_UNKNOWN
               - TEMPORARILY_UNAVAILABLE
@@ -9133,6 +9667,7 @@ components:
               - REQUEST_TOO_LARGE
               - UNSUPPORTED_MEDIA_TYPE
               - RATE_LIMITED
+              - INTEGRITY_ERROR
               - INTERNAL_ERROR
               - COMMIT_OUTCOME_UNKNOWN
               - TEMPORARILY_UNAVAILABLE

@@ -1,4 +1,4 @@
--- 当前 schema 8；用于新实例建库，无开发版本升级链。
+-- 当前 schema 9；用于新实例建库，无开发版本升级链。
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -709,14 +709,14 @@ CREATE TABLE drive_audit_events
     observed_at INTEGER NOT NULL CHECK (typeof(observed_at) = 'integer'),
     actor_id    TEXT REFERENCES users (id),
     maintenance INTEGER NOT NULL CHECK (maintenance IN (0, 1)),
-    kind        INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 7),
+    kind        INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 8),
     first_id    TEXT    NOT NULL CHECK (anof_uuid(first_id)),
     second_id   TEXT CHECK (second_id IS NULL OR anof_uuid(second_id)),
     third_id    TEXT CHECK (third_id IS NULL OR anof_uuid(third_id)),
     CHECK ((maintenance = 1 AND actor_id IS NULL AND kind IN (5, 6, 7)) OR (maintenance = 0 AND actor_id IS NOT NULL)),
     CHECK ((kind IN (0, 6, 7) AND second_id IS NULL AND third_id IS NULL) OR
            (kind = 1 AND second_id IS NOT NULL AND third_id IS NOT NULL) OR
-           (kind IN (2, 3, 4, 5) AND second_id IS NOT NULL AND third_id IS NULL))
+           (kind IN (2, 3, 4, 5, 8) AND second_id IS NOT NULL AND third_id IS NULL))
 );
 
 -- 维护记录不向历史审计施加强引用；隔离责任会阻止执行记录清理。
@@ -791,3 +791,35 @@ CREATE INDEX audit_expiry ON audit_events (occurred_at, sequence);
 CREATE INDEX transfer_audit_expiry ON transfer_audit_events (occurred_at, sequence);
 CREATE INDEX drive_audit_expiry ON drive_audit_events (observed_at, sequence);
 CREATE INDEX maintenance_audit_expiry ON maintenance_audit_events (occurred_at, sequence);
+
+-- kind 0: user upload concurrency, 1: instance rates, 2: user rates.
+CREATE TABLE transfer_policy (
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2),
+    user_id TEXT REFERENCES users(id),
+    up INTEGER, down INTEGER,
+    revision INTEGER NOT NULL CHECK(revision >= 2),
+    CHECK((user_id IS NULL) = (kind = 1)),
+    CHECK(up IS NULL OR up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
+    CHECK(down IS NULL OR (kind<>0 AND down BETWEEN 0 AND 1048576)),
+    UNIQUE(kind,user_id)
+) STRICT;
+CREATE UNIQUE INDEX transfer_policy_default ON transfer_policy(kind) WHERE user_id IS NULL;
+CREATE TRIGGER retire_transfer_policy AFTER UPDATE OF lifecycle ON users WHEN NEW.lifecycle<>0
+BEGIN DELETE FROM transfer_policy WHERE user_id=NEW.id; END;
+
+CREATE TABLE transfer_policy_audit_events (
+    sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),
+    occurred_at INTEGER NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2), user_id TEXT REFERENCES users(id),
+    old_up INTEGER, old_down INTEGER, new_up INTEGER, new_down INTEGER,
+    old_revision INTEGER NOT NULL CHECK(old_revision>=1),
+    new_revision INTEGER NOT NULL CHECK(new_revision=old_revision+1),
+    CHECK((user_id IS NULL) = (kind=1)),
+    CHECK(old_up IS NOT new_up OR old_down IS NOT new_down),
+    CHECK(old_revision<>1 OR (old_up IS NULL AND old_down IS NULL)),
+    CHECK(old_up IS NULL OR old_up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
+    CHECK(new_up IS NULL OR new_up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
+    CHECK(old_down IS NULL OR (kind<>0 AND old_down BETWEEN 0 AND 1048576)),
+    CHECK(new_down IS NULL OR (kind<>0 AND new_down BETWEEN 0 AND 1048576))
+) STRICT;
+CREATE INDEX transfer_policy_audit_expiry ON transfer_policy_audit_events(occurred_at,sequence);

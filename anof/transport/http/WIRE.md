@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出健康检查、单项操作和原有集合查询，另有八条[批量操作与注销任务分页](#批量操作与注销任务分页)路由。花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出健康检查、单项操作和原有集合查询，另见[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -38,7 +38,7 @@ OPTIONS。
 | `GET /api/v1/nodes/{node_id}`                                       | 活动可见节点元数据，头部/正文 ETag 一致                                 |
 | `GET /api/v1/nodes/{node_id}/children`                              | 目录直接子项分页及绑定游标                                              |
 | `PATCH /api/v1/nodes/{node_id}`                                     | 改名/移动或组合更新，200 NodeMetadata＋ETag                             |
-| `POST /api/v1/nodes/{node_id}/copy`                                 | 单文件复制，201 NodeMetadata＋ETag＋node Location                       |
+| `POST /api/v1/nodes/{node_id}/copy`                                 | 文件或目录复制，201 NodeMetadata＋ETag＋node Location                       |
 | `DELETE /api/v1/nodes/{node_id}`                                    | 移入回收站，200 TrashEntry＋ETag＋trash Location                        |
 | `GET /api/v1/search`                                                | 按空间和字面名称查询一页活动节点                                        |
 | `GET /api/v1/trash`                                                 | 按空间、可选原根 ID 查询一页回收站条目                                  |
@@ -163,11 +163,13 @@ revision，交应用先鉴权及检查可见性，再判断条件。原路径恢
 | 操作           | JSON 约束                         |
 |----------------|-----------------------------------|
 | 改名／移动     | 至少提供 parent_id、name 之一     |
-| 单文件复制     | 必需 space_id、parent_id、name    |
+| 文件或目录复制     | 必需 space_id、parent_id、name    |
 | 恢复回收站条目 | 只允许 `{}`，拒绝 parent_id、name |
 
 这些对象拒绝未知／重复键、null 和额外嵌套。移动入回收站与永久删除不接受正文。无实际变动的修改使用应用返回的原 revision，HTTP
 不自行递增版本。
+
+复制目录时提交一次源根条件，由应用在同一事务内复制活动树（含空目录）。源根也计入 1000 个节点的上限，复制后整棵树的深度最多为 128。成功返回 201、新根的 Location 和 ETag。超限、目录环和重名返回相应错误；提交未知或丢失响应后，按新 ID 或目标父目录核对，避免自动重放。
 
 回收站查询与移入回收站响应都输出删除时的 `original_path_segments`，最后一段等于原名称。HistoricalTrashView 和 TrashView
 提供同一事务保存的路径证据，共用字段序列化；恢复使用这一历史路径，HTTP 不推测祖先。
@@ -316,3 +318,25 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 批量请求和回执各限 64 KiB。有逐项结果时返回 200，每项含原目标 `id` 和 `outcome`。成功项为 `SUCCEEDED`，另三种状态用 `code` 说明原因：`REJECTED` 表示已确认该项没有写入，`UNKNOWN` 表示提交结果未知，`NOT_EXECUTED` 表示该项未开始。单项目标冲突可以与后续成功同时出现。提交未知项的 `code` 固定为 `COMMIT_OUTCOME_UNKNOWN`，剩余项以相同的码标记为 `NOT_EXECUTED`。其他未执行项用 `AUTHORIZATION_CHANGED`、`BUDGET_EXCEEDED` 或 `SERVICE_UNAVAILABLE` 表明停止原因。
 
 回执丢失后，管理员可用原用户 ID 单查永久注销任务；禁用查目标用户的当前状态，移动查节点当前父目录。回收站条目可能因恢复、清除或到期而消失，单凭缺席无法判定是哪次写入生效。请求 ID 用于关联诊断和审计，不提供幂等保证，应先核对目标再决定下一次操作。各路由的核对方式见 [OpenAPI](../../../api/openapi.yaml)。
+
+## 传输策略
+
+以下路径以 `/api/v1` 为前缀，均拒绝查询参数。GET 和 PUT 成功时都返回 200、当前表示和强 ETag。
+
+| 方法 | 路径 | 表示 |
+| --- | --- | --- |
+| GET | `/users/me/upload-concurrency` | 本人的 `user_id`、`default`、`override`、`instance_max`、`effective` |
+| GET、PUT | `/admin/users/{user_id}/upload-concurrency` | 管理员读取或更新同一账户策略 |
+| GET、PUT | `/admin/transfer-rate-defaults` | `configured`、`override`、`effective` 三对上传／下载速率 |
+| GET、PUT | `/admin/users/{user_id}/transfer-rates` | `user_id`、`default`、`override`、`effective` |
+| GET | `/users/me/transfer-rates` | 本人同一速率表示 |
+
+实例数据流默认合计 5 条，账户默认允许同时上传 2 条、下载 2 条。三个启动配置均可设为 1～16。实例下载与上传共享总量，账户上传按自己的有效上限接纳。下调并发只影响新接纳，正在进行的流仍可完成。
+
+并发 PUT 仅接收 `{"override":3}` 形式的对象。允许 1～16 或 null，null 恢复继承，有效值受实例总量约束。速率 PUT 同时提交两个方向，如 `{"upload_kib_s":0,"download_kib_s":null}`。每个方向接受 0～1048576 的整数 KiB/s，0 明确解除限速，null 继承上一层。用户覆盖优先于在线默认，再回退到启动配置。只修改一个方向时，另一字段传最近 GET 中的覆盖值。
+
+三个 PUT 均要求管理员身份及 If-Match；Cookie 写入还需同源与 CSRF 检查。将 GET 的 ETag 原样提交。缺少条件返回 428，格式、字段或范围错误返回 400，合法条件在授权后比较，陈旧条件返回 412。成功的 GET 和 PUT 都返回 200、完整表示和强 ETag。相同覆盖值可返回原版本。
+
+并发条件（`uc`）绑定账户及启动时的并发配置。实例速率条件（`rd`）包含默认策略版本和配置速率，账户速率条件（`ur`）还包含账户与账户策略版本。因此即使账户覆盖没有变化，实例默认速率的更新也可能使手中的账户 ETag 过时。收到 412 后重新 GET，按最新覆盖值重新决定要写入的两个方向。收到 500 `COMMIT_OUTCOME_UNKNOWN` 时先重读并核对写入结果。
+
+不同上传 ID 的 PATCH 共享账户上传名额，同一上传正在写入返回 409 `UPLOAD_BUSY`，账户满返回 429 `UPLOAD_CONCURRENCY_LIMIT_REACHED`，实例满或工作队列满返回 503 `TEMPORARILY_UNAVAILABLE`。创建记录时另查活动上传数（每账户 32，全实例 64），达到登记上限返回 429 `UPLOAD_LIMIT_REACHED`。断连或提交未知后先 HEAD 核对持久 Upload-Offset，再决定续传位置。下载并发满沿用 503。

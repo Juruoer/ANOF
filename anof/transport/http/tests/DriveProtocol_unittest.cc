@@ -39,7 +39,7 @@ BOOST_AUTO_TEST_CASE(strictWriteJsonAndOptionalRestoreTarget) {
     auto restored = parseRestoreOriginalPath("{}", driveTrash, TrashCondition{ driveTrash, Revision::from(3).value() });
     BOOST_REQUIRE(std::holds_alternative<RestoreOriginalPathCommand>(restored));
     BOOST_CHECK(std::get<TrashCondition>(std::get<RestoreOriginalPathCommand>(restored).expected).id == driveTrash);
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseCopyFile("{}", driveNode, condition())));
+    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseCopyNode("{}", driveNode, condition())));
     BOOST_CHECK(std::holds_alternative<ProtocolError>(parseRestoreOriginalPath("{\"name\":\"new\"}", driveTrash, TrashCondition{ driveTrash, Revision::from(3).value() })));
 }
 BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {

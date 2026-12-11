@@ -81,6 +81,6 @@ struct UploadMatch {
     UploadGeneration generation;
     UploadOffset offset;
 };
-inline constexpr std::size_t kActiveUploadsPerUser = 8, kActiveUploadsGlobal = 64;
+inline constexpr std::size_t kActiveUploadsPerUser = 32, kActiveUploadsGlobal = 64;
 inline constexpr std::size_t kRetainedUploadsPerUser = 512, kRetainedUploadsGlobal = 4096;
 }  // namespace anof

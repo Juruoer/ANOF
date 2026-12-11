@@ -50,13 +50,13 @@ Parsed<UpdateNodeCommand> parseUpdateNode(std::string_view body, NodeId id, Driv
     }
     return command;
 }
-Parsed<CopyFileCommand> parseCopyFile(std::string_view body, NodeId id, DriveCondition condition) {
+Parsed<CopyNodeCommand> parseCopyNode(std::string_view body, NodeId id, DriveCondition condition) {
     internal::FlatJson json{ { "space_id" }, { "parent_id" }, { "name" } };
     if (auto error = json.parse(body)) return *error;
     auto space = SpaceId::parse(json[0].text);
     auto parent = NodeId::parse(json[1].text);
     if (!space || !parent) return ProtocolError::InvalidArgument;
     if (!validateDirectoryName(json[2].text)) return ProtocolError::InvalidName;
-    return CopyFileCommand{ id, std::move(condition), space.value(), parent.value(), json[2].text };
+    return CopyNodeCommand{ id, std::move(condition), space.value(), parent.value(), json[2].text };
 }
 }  // namespace anof::http

@@ -144,8 +144,8 @@ public:
         BOOST_ERROR("Unexpected drive submission: UpdateNodeCommand");
         return SubmitError::InternalError;
     }
-    TaskSubmission submit(RequestContext, CopyFileCommand, Completion<NodeDetails>) override {
-        BOOST_ERROR("Unexpected drive submission: CopyFileCommand");
+    TaskSubmission submit(RequestContext, CopyNodeCommand, Completion<NodeDetails>) override {
+        BOOST_ERROR("Unexpected drive submission: CopyNodeCommand");
         return SubmitError::InternalError;
     }
     TaskSubmission submit(RequestContext, TrashNodeCommand, Completion<TrashView>) override {
@@ -164,6 +164,53 @@ BoundListingCursor<F, Id> listingCursor(UserId user, ListingScope scope, Listing
     return { { browseInstance, user, scope, space, parent, root, search, asOf }, order, PageSize::from(100).value(), { std::move(key), id } };
 }
 // 仅测试使用：保留原始payload映射，模拟签名失效、密钥轮换和运行错误；不提供生产密码学。
+struct CreditGate {
+    std::size_t available = kTransferBlockBytes;
+    std::size_t charged = 0;
+    std::shared_ptr<std::size_t> sharedBytes;
+    bool cancelled = false;
+    std::function<void()> wake;
+    void resume(std::size_t credit) {
+        available = credit;
+        auto callback = std::move(wake);
+        if (callback) callback();
+    }
+};
+class GateAllowance final : public TransferByteAllowance {
+public:
+    explicit GateAllowance(std::shared_ptr<CreditGate> gate) : gate_(std::move(gate)) {}
+    std::size_t acquire(std::size_t wanted, std::function<void()> wake) override {
+        BOOST_REQUIRE(!gate_->wake && !grant_ && !gate_->cancelled);
+        grant_ = std::min(wanted, gate_->available);
+        if (gate_->sharedBytes) grant_ = std::min(grant_, *gate_->sharedBytes);
+        if (!grant_) gate_->wake = std::move(wake);
+        return grant_;
+    }
+    void settle(std::size_t accepted) override {
+        BOOST_REQUIRE(accepted <= grant_);
+        if (gate_->sharedBytes) *gate_->sharedBytes -= accepted;
+        gate_->charged += accepted;
+        grant_ = 0;
+    }
+    void cancel() override { gate_->cancelled = true; gate_->wake = {}; grant_ = 0; }
+private:
+    std::shared_ptr<CreditGate> gate_;
+    std::size_t grant_ = 0;
+};
+struct PolicyFixture final : TransferPolicyDispatcher {
+    std::function<TaskSubmission(RequestContext, GetUploadConcurrency, Completion<UploadConcurrencyView>)> getUploadConcurrency;
+    TaskSubmission submit(RequestContext ctx, GetUploadConcurrency cmd, Completion<UploadConcurrencyView> done) override { return getUploadConcurrency(ctx, std::move(cmd), std::move(done)); }
+    std::function<TaskSubmission(RequestContext, SetUploadConcurrency, Completion<UploadConcurrencyView>)> setUploadConcurrency;
+    TaskSubmission submit(RequestContext ctx, SetUploadConcurrency cmd, Completion<UploadConcurrencyView> done) override { return setUploadConcurrency(ctx, std::move(cmd), std::move(done)); }
+    std::function<TaskSubmission(RequestContext, GetRateDefaults, Completion<RateDefaultsView>)> getRateDefaults;
+    TaskSubmission submit(RequestContext ctx, GetRateDefaults cmd, Completion<RateDefaultsView> done) override { return getRateDefaults(ctx, std::move(cmd), std::move(done)); }
+    std::function<TaskSubmission(RequestContext, SetRateDefaults, Completion<RateDefaultsView>)> setRateDefaults;
+    TaskSubmission submit(RequestContext ctx, SetRateDefaults cmd, Completion<RateDefaultsView> done) override { return setRateDefaults(ctx, std::move(cmd), std::move(done)); }
+    std::function<TaskSubmission(RequestContext, GetUserRates, Completion<UserRatesView>)> getUserRates;
+    TaskSubmission submit(RequestContext ctx, GetUserRates cmd, Completion<UserRatesView> done) override { return getUserRates(ctx, std::move(cmd), std::move(done)); }
+    std::function<TaskSubmission(RequestContext, SetUserRates, Completion<UserRatesView>)> setUserRates;
+    TaskSubmission submit(RequestContext ctx, SetUserRates cmd, Completion<UserRatesView> done) override { return setUserRates(ctx, std::move(cmd), std::move(done)); }
+};
 class CursorFixture final : public CursorAuthenticator {
 public:
     mutable std::map<std::string, CursorTag> tags;

@@ -207,7 +207,7 @@ BOOST_AUTO_TEST_CASE(shared_and_trashed_completed_results_pass_recovery_without_
     Fixture f;
     auto u = publishFile(f);
     auto n = f.node(*u.resultNodeId);
-    auto copy = take(f.service().execute(*f.admin, CopyFileCommand{ n.metadata.id, NodeCondition{ n.metadata.id, n.metadata.revision }, f.personal->id, f.personal->rootNodeId, "copy" }));
+    auto copy = take(f.service().execute(*f.admin, CopyNodeCommand{ n.metadata.id, NodeCondition{ n.metadata.id, n.metadata.revision }, f.personal->id, f.personal->rootNodeId, "copy" }));
     auto entry = trash(f, n.metadata.id);
     BOOST_REQUIRE(auditTransferMetadata(f.store(), f.resources.clock->now()));
     BOOST_REQUIRE(f.service().execute(*f.admin, PurgeTrashCommand{ entry.id, TrashCondition{ entry.id, entry.revision } }));

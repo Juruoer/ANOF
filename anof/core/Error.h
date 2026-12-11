@@ -29,6 +29,7 @@ enum class ErrorCode {
     StorageBudgetExceeded,
     UploadTerminated,
     UploadLimitReached,
+    UploadConcurrencyLimitReached,
     NotAFile,
     Conflict,
     Retryable,
