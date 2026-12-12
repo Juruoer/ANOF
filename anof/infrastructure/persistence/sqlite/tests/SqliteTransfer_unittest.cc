@@ -4,6 +4,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteTestTransferBackend.h>
+#include <anof/application/ports/UploadCapacityRepository.h>
 #include <sqlite3.h>
 
 #include <boost/test/unit_test.hpp>
@@ -21,7 +22,9 @@ QuotaDelta amount(std::int64_t b, std::int64_t n) { return { bytes(b), NodeCount
 UtcTime now{ std::chrono::microseconds{ 1000000 } };
 Upload upload(unsigned n = 1, unsigned user = 1) {
     UploadTarget target{ id<NodeId>(), "file" };
-    return { id<UploadId>(n), id<UserId>(user), id<OperationId>(n), { id<SpaceId>(), target, FileLength::from(16).value(), {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, now, now, uploadExpiry(now, now).value(), {}, {} };
+    Upload u{ id<UploadId>(n), id<UserId>(user), id<OperationId>(n), { id<SpaceId>(), target, FileLength::from(16).value(), {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, now, now, uploadExpiry(now, now).value(), {}, {} };
+    u.deadline = makeUploadDeadline(now, {}).value();
+    return u;
 }
 anof::testing::TransferSeed seed() {
     QuotaScope scope = SpaceQuota{ id<SpaceId>() };
@@ -76,23 +79,30 @@ BOOST_AUTO_TEST_CASE(base_and_transfer_share_transaction_and_snapshot_lifetimes)
     BOOST_REQUIRE(take(snapshot->uploads().find(id<UploadId>())));
     errorIs(tx->uploads().counts(id<UserId>()), ErrorCode::InvalidArgument);
 }
+namespace {
+Result<void> registerUpload(TransferTransaction& tx, const Upload& u) {
+    const UploadCapacityLimits limits{UserActiveLimit::from(32).value(), InstanceActiveLimit::from(64).value(),
+                                     UploadRecordLimit::from(512).value(), UploadRecordLimit::from(4096).value()};
+    return dynamic_cast<UploadCapacityRepository&>(tx.uploads()).insertWithLimits(u, limits);
+}
+}
 BOOST_AUTO_TEST_CASE(capacity_uniqueness_and_bounded_seek) {
     Fixture f;
     {
         auto tx = f.write();
-        for (unsigned i = 1; i <= 32; ++i) BOOST_REQUIRE(tx->uploads().insert(upload(i)));
+        for (unsigned i = 1; i <= 32; ++i) BOOST_REQUIRE(registerUpload(*tx, upload(i)));
         BOOST_REQUIRE(tx->commit());
     }
     {
         auto tx = f.write();
-        errorIs(tx->uploads().insert(upload(33)), ErrorCode::UploadLimitReached);
+        errorIs(registerUpload(*tx, upload(33)), ErrorCode::UserActiveUploadLimit);
         BOOST_CHECK(!tx->commit());
     }
     {
         auto tx = f.write();
         auto duplicate = upload(33);
         duplicate.clientUploadId = upload().clientUploadId;
-        errorIs(tx->uploads().insert(duplicate), ErrorCode::Conflict);
+        errorIs(registerUpload(*tx, duplicate), ErrorCode::Conflict);
         BOOST_CHECK(!tx->commit());
     }
     auto snapshot = f.read();
@@ -119,8 +129,8 @@ BOOST_AUTO_TEST_CASE(global_active_limit_and_registration_after_terminal_transit
     Fixture f(s);
     {
         auto tx = f.write();
-        for (unsigned i = 1; i <= 63; ++i) BOOST_REQUIRE(tx->uploads().insert(upload(i, i <= 32 ? 1 : 2)));
-        BOOST_REQUIRE(tx->uploads().insert(upload(64, 3)));
+        for (unsigned i = 1; i <= 63; ++i) BOOST_REQUIRE(registerUpload(*tx, upload(i, i <= 32 ? 1 : 2)));
+        BOOST_REQUIRE(registerUpload(*tx, upload(64, 3)));
         BOOST_REQUIRE(tx->commit());
     }
     {
@@ -128,7 +138,7 @@ BOOST_AUTO_TEST_CASE(global_active_limit_and_registration_after_terminal_transit
         const auto counts = take(tx->uploads().counts(id<UserId>(3)));
         BOOST_CHECK_EQUAL(counts.activeGlobal, 64);
         BOOST_CHECK_EQUAL(counts.activeUser, 1);
-        errorIs(tx->uploads().insert(upload(65, 3)), ErrorCode::UploadLimitReached);
+        errorIs(registerUpload(*tx, upload(65, 3)), ErrorCode::InstanceActiveUploadLimit);
         BOOST_CHECK(!tx->commit());
     }
     {
@@ -137,9 +147,10 @@ BOOST_AUTO_TEST_CASE(global_active_limit_and_registration_after_terminal_transit
         auto original = upload(1);
         auto cancelled = advance(original, UploadState::Cancelled);
         cancelled.terminalAt = now;
+        cancelled.forgetAfter = earliestForgetTime(now, UploadLifetimePolicy{}.retention).value();
         cancelled.cleanupPending = true;
         replace(*tx, original, cancelled);
-        BOOST_REQUIRE(tx->uploads().insert(upload(65, 1)));
+        BOOST_REQUIRE(registerUpload(*tx, upload(65, 1)));
         BOOST_REQUIRE(tx->commit());
     }
     auto read = f.read();
@@ -163,16 +174,154 @@ BOOST_AUTO_TEST_CASE(retained_limits_do_not_evict_history) {
             auto u = upload(i, (i - 1) / 512 + 1);
             u.state = UploadState::Cancelled;
             u.terminalAt = now;
+            u.forgetAfter = earliestForgetTime(now, UploadLifetimePolicy{}.retention).value();
             s.uploads.push_back(u);
         }
         Fixture f(s);
         auto tx = f.write();
-        errorIs(tx->uploads().insert(upload(count + 1, users)), ErrorCode::UploadLimitReached);
+        errorIs(registerUpload(*tx, upload(count + 1, users)), count == 512 ? ErrorCode::UserUploadRecordLimit : ErrorCode::InstanceUploadRecordLimit);
         BOOST_CHECK(!tx->commit());
         auto read = f.read();
         BOOST_CHECK_EQUAL(take(read->uploads().counts(id<UserId>())).retainedGlobal, count);
     }
 }
+BOOST_AUTO_TEST_CASE(scans_prune_and_capacity_survive_rollback_and_reopen) {
+    auto s = seed();
+    s.metadata.users.push_back({ { id<UserId>(2), UserRole::Member, {} }, true });
+    const auto retention = UploadDays::from(13).value();
+    const auto forget = earliestForgetTime(now, retention).value();
+    for (unsigned i = 1; i <= 6; ++i) {
+        auto u = upload(i, i == 1 ? 2 : 1);
+        u.state = i < 3 ? UploadState::Expired : i < 5 ? UploadState::Failed : UploadState::Cancelled;
+        u.terminalAt = now;
+        u.forgetAfter = forget;
+        u.cleanupPending = i >= 5;
+        s.uploads.push_back(u);
+    }
+    Fixture f(s);
+    BOOST_REQUIRE(f.raw()->execute("INSERT INTO upload_history_visibility VALUES('" + id<UploadId>(2).toString() + "',1000000)"));
+    {
+        auto tx = f.write();
+        auto& repo = dynamic_cast<UploadCapacityRepository&>(tx->uploads());
+        BOOST_CHECK_EQUAL(take(repo.userCounts(id<UserId>())).records, 5U);
+        UploadCapacityLimits reduced;
+        reduced.recordsUser = UploadRecordLimit::from(1).value();
+        BOOST_REQUIRE(tx->storage().reserve(bytes(16)));
+        errorIs(repo.insertWithLimits(upload(7), reduced), ErrorCode::UserUploadRecordLimit);
+        BOOST_CHECK(!tx->commit());
+    }
+    {
+        auto tx = f.write();
+        BOOST_CHECK_EQUAL(take(tx->storage().get()).reserved.value(), 0);
+        auto& repo = dynamic_cast<UploadCapacityRepository&>(tx->uploads());
+        BOOST_CHECK_EQUAL(take(repo.pruneExpiredHistory(forget, PageSize{}, id<UserId>())), 1U);
+        // 放弃事务模拟在有界清理提交前退出。
+    }
+    f.store = take(f.backend.connect());
+    std::optional<UploadPosition> cursor;
+    {
+        auto tx = f.write();
+        auto& repo = dynamic_cast<UploadCapacityRepository&>(tx->uploads());
+        BOOST_REQUIRE(take(tx->uploads().find(id<UploadId>(2))));
+        BOOST_CHECK_EQUAL(take(repo.pruneExpiredHistory(forget - std::chrono::microseconds(1), PageSize{}, {})), 0U);
+        BOOST_CHECK_EQUAL(take(repo.pruneExpiredHistory(forget, PageSize{}, id<UserId>())), 1U);
+        BOOST_CHECK(!take(tx->uploads().find(id<UploadId>(2))));
+        BOOST_REQUIRE(take(tx->uploads().find(id<UploadId>(1))));
+        auto page = take(tx->uploads().scan(UploadScan::CleanupPending, now, PageSize{}, {}));
+        BOOST_REQUIRE(page.next);
+        cursor = page.next;
+        auto clean = advance(page.items.front(), page.items.front().state);
+        clean.cleanupPending = false;
+        replace(*tx, page.items.front(), clean);
+        BOOST_REQUIRE(tx->commit());
+    }
+    f.store = take(f.backend.connect());
+    auto tx = f.write();
+    auto tail = take(tx->uploads().scan(UploadScan::CleanupPending, now, PageSize{}, cursor));
+    BOOST_REQUIRE_EQUAL(tail.items.size(), 1U);
+    BOOST_CHECK(tail.items.front().id == id<UploadId>(6));
+    auto& repo = dynamic_cast<UploadCapacityRepository&>(tx->uploads());
+    BOOST_CHECK_EQUAL(take(repo.pruneExpiredHistory(forget, PageSize::from(10).value(), {})), 4U);
+    BOOST_CHECK_EQUAL(take(repo.userCounts(id<UserId>())).records, 1U);
+    BOOST_REQUIRE(tx->commit());
+}
+
+BOOST_AUTO_TEST_CASE(registration_deadline_survives_reopen_and_caps_progress_expiry) {
+    Fixture f;
+    auto u = upload();
+    UploadLifetimePolicy policy{take(UploadDays::from(2)), take(UploadDays::from(5)), take(UploadDays::from(1))};
+    u.deadline = take(makeUploadDeadline(now, policy));
+    u.expiresAt = take(uploadExpiry(now, now, *u.deadline));
+    auto tx = f.write();
+    BOOST_REQUIRE(dynamic_cast<UploadCapacityRepository&>(tx->uploads()).insertWithLimits(u, {}));
+    auto open = advance(u, UploadState::Open);
+    replace(*tx, u, open);
+    BOOST_REQUIRE(tx->commit());
+    tx.reset();
+    f.store = take(f.backend.connect());
+    tx = f.write();
+    auto stored = take(tx->uploads().find(u.id));
+    BOOST_REQUIRE(stored && stored->deadline);
+    BOOST_CHECK(stored->deadline->idle == policy.idle && stored->deadline->absolute == now + std::chrono::hours(120));
+    auto progress = advance(*stored, UploadState::Open);
+    progress.lastProgressAt = now + std::chrono::hours(96);
+    progress.expiresAt = take(uploadExpiry(now, progress.lastProgressAt, *stored->deadline));
+    progress.durableOffset = take(UploadOffset::from(1));
+    BOOST_CHECK(progress.expiresAt == stored->deadline->absolute);
+    replace(*tx, *stored, progress);
+    BOOST_REQUIRE(tx->commit());
+    tx = f.write();
+    auto changed = advance(progress, UploadState::Open);
+    changed.deadline->idle = take(UploadDays::from(1));
+    errorIs(tx->uploads().replace(u.id, {progress.state,progress.generation,progress.durableOffset}, changed), ErrorCode::IntegrityError);
+    BOOST_CHECK(!tx->commit());
+}
+BOOST_AUTO_TEST_CASE(indexes_support_queue_cursors_and_expiring_history) {
+    Fixture f;
+    auto db = f.raw();
+    const std::pair<const char*, const char*> scans[] = {
+        {"state<5 AND (created_at,id)>(?1,?2) ORDER BY created_at,id", "uploads_active_seek"},
+        {"cleanup_pending=1 AND (created_at,id)>(?1,?2) ORDER BY created_at,id", "uploads_cleanup_seek"},
+        {"state>=5 AND cleanup_pending=0 AND forget_after<=?1 ORDER BY forget_after,id", "uploads_prune"},
+        {"state>=5 AND cleanup_pending=0 AND forget_after<=?1 AND user_id=?2 ORDER BY forget_after,id", "uploads_user_prune"}
+    };
+    for (const auto& [predicate, index] : scans) {
+        auto q = take(SqliteStatement::prepare(*db, std::string("EXPLAIN QUERY PLAN SELECT id FROM uploads WHERE ") + predicate + " LIMIT 10"));
+        std::string plan;
+        while (take(q->step())) plan += take(q->text(3));
+        BOOST_TEST_CONTEXT(plan) {
+            BOOST_CHECK(plan.find(index) != std::string::npos);
+            BOOST_CHECK(plan.find("TEMP B-TREE") == std::string::npos);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(active_cursor_survives_state_change_and_bulk_cancellation) {
+    Fixture f;
+    auto tx = f.write();
+    auto& repo = dynamic_cast<UploadCapacityRepository&>(tx->uploads());
+    for (unsigned i = 1; i <= 128; ++i) {
+        auto u = upload(i);
+        BOOST_REQUIRE(repo.insertWithLimits(u, {}));
+    }
+    auto first = take(tx->uploads().scan(UploadScan::Active, now, PageSize{}, {}));
+    BOOST_REQUIRE(first.next);
+    auto cancelled = advance(first.items.front(), UploadState::Cancelled);
+    cancelled.terminalAt = now;
+    cancelled.forgetAfter = earliestForgetTime(now, UploadDays{}).value();
+    cancelled.cleanupPending = true;
+    replace(*tx, first.items.front(), cancelled);
+    BOOST_REQUIRE(repo.markUserCancellation(id<UserId>()));
+    BOOST_REQUIRE(repo.markUserCancellation(id<UserId>()));
+    auto tail = take(tx->uploads().scan(UploadScan::Active, now, PageSize::from(200).value(), first.next));
+    BOOST_REQUIRE_EQUAL(tail.items.size(), 127U);
+    for (unsigned i = 0; i < tail.items.size(); ++i) {
+        BOOST_CHECK(tail.items[i].id == id<UploadId>(i + 2));
+        BOOST_CHECK(tail.items[i].cancelRequested && tail.items[i].generation.value() == 2);
+    }
+    BOOST_REQUIRE(tx->commit());
+}
+
 BOOST_AUTO_TEST_CASE(generation_cancellation_and_retention_boundaries) {
     auto s = seed();
     auto committing = upload();
@@ -202,6 +351,7 @@ BOOST_AUTO_TEST_CASE(generation_cancellation_and_retention_boundaries) {
     committing.generation = UploadGeneration::from(2).value();
     auto cancelled = advance(committing, UploadState::Cancelled);
     cancelled.terminalAt = now;
+    cancelled.forgetAfter = earliestForgetTime(now, UploadLifetimePolicy{}.retention).value();
     cancelled.cleanupPending = true;
     {
         auto tx = f.write();

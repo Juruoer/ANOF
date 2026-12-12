@@ -333,7 +333,7 @@ BOOST_AUTO_TEST_CASE(disconnectedPeerAndLateTasksRetireWithoutAnotherExchange) {
 }
 BOOST_AUTO_TEST_CASE(controlErrorsHeadSuppressionAndStorageBindingPassThrough) {
     UploadFixture f;
-    for (auto code : { ErrorCode::Unauthenticated, ErrorCode::Forbidden, ErrorCode::NotFound, ErrorCode::PreconditionFailed, ErrorCode::UploadTerminated, ErrorCode::UploadLimitReached, ErrorCode::StorageFull, ErrorCode::CommitOutcomeUnknown }) {
+    for (auto code : { ErrorCode::Unauthenticated, ErrorCode::Forbidden, ErrorCode::NotFound, ErrorCode::PreconditionFailed, ErrorCode::UploadTerminated, ErrorCode::UserActiveUploadLimit, ErrorCode::StorageFull, ErrorCode::CommitOutcomeUnknown }) {
         const auto getWire = complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), code);
         const auto expected = errorResponse(protocolError(code), Identity{}.forExchange(1, 1));
         status(getWire, static_cast<int>(expected.headers.statusCode()));
@@ -602,4 +602,34 @@ BOOST_AUTO_TEST_CASE(patchCancelWhileWaitingForCreditAndFeedRejectionRefund) {
         BOOST_CHECK(credit->cancelled && !credit->wake);
         BOOST_CHECK_EQUAL(credit->charged, 0u);
     }
+}
+
+BOOST_AUTO_TEST_CASE(registrationReportsOnlyTheLimitingLayer) {
+    UploadFixture f;
+    for (auto [error, reason] : { std::pair{ ErrorCode::UserActiveUploadLimit, "USER_ACTIVE" },
+                                 { ErrorCode::InstanceActiveUploadLimit, "INSTANCE_ACTIVE" },
+                                 { ErrorCode::UserUploadRecordLimit, "USER_RECORDS" },
+                                 { ErrorCode::InstanceUploadRecordLimit, "INSTANCE_RECORDS" } }) {
+        auto wire = complete<CreateUploadCommand, UploadCreated>(
+            f, uploadRequest("POST", "/api/v1/uploads", createUploadJson(), "Content-Type: application/json\r\n"), error);
+        status(wire, 429);
+        const auto detail = Json::parse(body(wire))["error"];
+        BOOST_CHECK(detail["code"] == "UPLOAD_LIMIT_REACHED");
+        BOOST_CHECK(detail["details"] == (Json{ { "reason", reason } }));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(patchDeadlineCancelsPendingAllowance) {
+    UploadFixture f({ 128, 15, 30, 0.3, 1 });
+    Client client(f.server.listenAddress());
+    client.send(patchRequest("abc"));
+    f.until([&] { return f.dispatcher.jobs.size() == 1; });
+    auto credit = std::make_shared<CreditGate>();
+    credit->available = 0;
+    auto gate = f.prepare(0, credit);
+    f.until([&] { return bool(credit->wake); });
+    f.until([&] { client.read(); return client.eof && gate->cancelled; });
+    BOOST_CHECK(credit->cancelled && !credit->wake);
+    BOOST_CHECK_EQUAL(credit->charged, 0u);
+    BOOST_CHECK(client.bytes.find("upload-offset:") == std::string::npos);
 }

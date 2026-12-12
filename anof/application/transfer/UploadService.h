@@ -19,8 +19,8 @@ struct UploadPatch {
 class UploadService {
 public:
     UploadService(TransferMetadataStore& store, Clock& clock, TransferIdGenerator& ids, NodeIdGenerator& nodes,
-                  TransferPolicySettings settings = {})
-        : store_(store), clock_(clock), ids_(ids), nodes_(nodes), settings_(settings) {}
+                  TransferPolicySettings settings = {}, UploadSettings uploads = {})
+        : store_(store), clock_(clock), ids_(ids), nodes_(nodes), settings_(settings), uploads_(uploads) {}
     Result<std::optional<Upload>> findReplay(const RequestContext&, const CreateUploadCommand&);
     Result<UploadCreation> create(const RequestContext&, const CreateUploadCommand&, ByteCount free, ByteCount margin);
     Result<UploadView> get(const RequestContext&, UploadId);
@@ -49,5 +49,7 @@ private:
     TransferIdGenerator& ids_;
     NodeIdGenerator& nodes_;
     TransferPolicySettings settings_;
+    UploadSettings uploads_;
+    Result<UploadCreation> registerUpload(const RequestContext&, const CreateUploadCommand&, ByteCount, ByteCount, bool);
 };
 }  // namespace anof

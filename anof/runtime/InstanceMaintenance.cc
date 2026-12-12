@@ -12,6 +12,7 @@
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/system/SystemClock.h>
 #include <anof/runtime/InstanceIdentity.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteOfflineUserLimit.h>
 #include <anof/runtime/InstanceMaintenance.h>
 #include <anof/runtime/InstancePasswordPolicy.h>
 #include <anof/runtime/OfflineRecovery.h>
@@ -66,6 +67,19 @@ MaintenanceResult<InstanceConfiguration> InstanceMaintenance::configuration(cons
     try {
         auto lease = maintenance::take(impl_->access->acquireExisting(c, root));
         return require(c, impl_->config->load(*lease));
+    } catch (MaintenanceFailure e) {
+        return e;
+    }
+}
+MaintenanceResult<UserLimitChange> InstanceMaintenance::userLimit(const MaintenanceContext& c,
+                                                                   const std::filesystem::path& root,
+                                                                   std::optional<UserLimit> requested) {
+    try {
+        maintenance::check(c);
+        auto lease = maintenance::take(impl_->access->acquireExisting(c, root));
+        auto limits = require(c, infrastructure::sqlite::makeSqliteOfflineUserLimit({ instancePasswordPolicy().verification, {} }));
+        if (requested) return limits->set(c, *lease, *requested);
+        return UserLimitChange{ maintenance::take(limits->read(c, *lease)), false };
     } catch (MaintenanceFailure e) {
         return e;
     }

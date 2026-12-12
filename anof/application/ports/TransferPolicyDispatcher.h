@@ -1,11 +1,19 @@
 #pragma once
 
 #include <anof/application/RequestContext.h>
+#include <anof/domain/transfer/UploadSettings.h>
 #include <anof/application/ports/TaskDispatcher.h>
 #include <anof/application/ports/TransferPolicyRepository.h>
 
 namespace anof {
 struct UploadConcurrencyTag {
+    InstanceId instance;
+    UserId user;
+    Revision revision;
+    TransferCount configured;
+    TransferCount instanceMax;
+};
+struct DownloadConcurrencyTag {
     InstanceId instance;
     UserId user;
     Revision revision;
@@ -22,11 +30,22 @@ struct UserRatesTag {
     UserId user;
     Revision revision;
 };
-using TransferPolicyCondition = std::variant<UploadConcurrencyTag, RateDefaultsTag, UserRatesTag>;
+using TransferPolicyCondition = std::variant<UploadConcurrencyTag, RateDefaultsTag, UserRatesTag, DownloadConcurrencyTag>;
 struct UploadConcurrencyView {
     UploadConcurrencyTag tag;
     std::optional<TransferCount> overrideValue;
     TransferCount effective;
+};
+struct DownloadConcurrencyView {
+    DownloadConcurrencyTag tag;
+    std::optional<TransferCount> overrideValue;
+    TransferCount effective;
+};
+struct UploadCapacityView {
+    std::uint64_t activeCount;
+    std::uint64_t recordCount;
+    UploadCapacityLimits limits;
+    UploadLifetimePolicy time;
 };
 struct RateDefaultsView {
     RateDefaultsTag tag;
@@ -44,6 +63,13 @@ struct UserRatesView {
 struct GetUploadConcurrency { std::optional<UserId> target; };
 struct GetUserRates { std::optional<UserId> target; };
 struct GetRateDefaults {};
+struct GetMyUploadCapacity {};
+struct GetDownloadConcurrency { std::optional<UserId> target; };
+struct SetDownloadConcurrency {
+    UserId target;
+    TransferPolicyCondition expected;
+    std::optional<TransferCount> value;
+};
 struct SetUploadConcurrency {
     UserId target;
     TransferPolicyCondition expected;
@@ -57,6 +83,13 @@ struct SetUserRates {
     UserId target;
     TransferPolicyCondition expected;
     TransferRateOverrides value;
+};
+class TransferCapacityDispatcher {
+public:
+    virtual ~TransferCapacityDispatcher() = default;
+    virtual TaskSubmission submit(RequestContext, GetMyUploadCapacity, Completion<UploadCapacityView>) = 0;
+    virtual TaskSubmission submit(RequestContext, GetDownloadConcurrency, Completion<DownloadConcurrencyView>) = 0;
+    virtual TaskSubmission submit(RequestContext, SetDownloadConcurrency, Completion<DownloadConcurrencyView>) = 0;
 };
 class TransferPolicyDispatcher {
 public:

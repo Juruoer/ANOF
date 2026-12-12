@@ -1,3 +1,4 @@
+#include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
 #define BOOST_TEST_MODULE SqliteDrive
@@ -430,6 +431,8 @@ BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_once_and_survives_reo
     UploadTarget target{ id<NodeId>(1), "result" };
     auto digest = s.blobRecords[0].content.sha256;
     Upload u{ id<UploadId>(1), id<UserId>(1), id<OperationId>(1), { id<SpaceId>(1), target, FileLength::from(7).value(), digest }, target, UploadOffset::from(7).value(), UploadState::Completed, {}, digest, id<BlobId>(1), StagingLocation::Object, id<NodeId>(2), time(100), time(100), uploadExpiry(time(100), time(100)).value(), time(100), {} };
+    u.deadline = makeUploadDeadline(u.createdAt, {}).value();
+    u.forgetAfter = earliestForgetTime(*u.terminalAt, UploadLifetimePolicy{}.retention).value();
     s.transfer.uploads.push_back(u);
     Fixture f(s);
     trash(f, 2, 1);
@@ -455,6 +458,11 @@ BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_once_and_survives_reo
         BOOST_CHECK(history.value()->resultDeletedAt == time(100));
         BOOST_CHECK(history.value()->resultNodeId == id<NodeId>(2));
         BOOST_CHECK_EQUAL(history.value()->generation.value(), 2);
+        BOOST_REQUIRE(history.value()->forgetAfter);
+        auto& capacity = dynamic_cast<UploadCapacityRepository&>(tx->uploads());
+        auto removed = capacity.pruneExpiredHistory(*history.value()->forgetAfter, PageSize{}, u.userId);
+        BOOST_REQUIRE(removed);
+        BOOST_CHECK_EQUAL(removed.value(), 1U);
         BOOST_CHECK(!tx->blobs().hasUploadReference(id<BlobId>(1)).value());
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(2)).value());
         BOOST_REQUIRE(tx->commit());

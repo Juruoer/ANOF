@@ -28,7 +28,6 @@ enum class ErrorCode {
     UploadCommitInProgress,
     StorageBudgetExceeded,
     UploadTerminated,
-    UploadLimitReached,
     UploadConcurrencyLimitReached,
     NotAFile,
     Conflict,
@@ -42,7 +41,12 @@ enum class ErrorCode {
     TreeLimitExceeded,
     NodeLimitReached,
     RestoreTargetUnavailable,
-    QueryLimitExceeded
+    QueryLimitExceeded,
+    UserActiveUploadLimit,
+    InstanceActiveUploadLimit,
+    UserUploadRecordLimit,
+    InstanceUploadRecordLimit,
+    DownloadConcurrencyLimitReached
 };
 
 // 端口只传播稳定分类；后端诊断由适配层记录，不能泄漏到业务响应。

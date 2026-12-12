@@ -30,6 +30,7 @@ BOOST_AUTO_TEST_CASE(findings_and_known_refusals_use_distinct_exit_codes) {
     BOOST_CHECK_EQUAL(maintenanceExitCode(failed(MaintenanceError::IntegrityError, MaintenanceOutcome::NotStarted)), 4);
     BOOST_CHECK_EQUAL(maintenanceExitCode(failed(MaintenanceError::CheckIncomplete, MaintenanceOutcome::NotStarted)), 4);
     BOOST_CHECK_EQUAL(maintenanceExitCode(failed(MaintenanceError::StalePlan, MaintenanceOutcome::NotStarted)), 3);
+    BOOST_CHECK_EQUAL(maintenanceExitCode(failed(MaintenanceError::UserLimitBelowOccupancy, MaintenanceOutcome::NotStarted)), 3);
     BOOST_CHECK_EQUAL(maintenanceExitCode(failed(MaintenanceError::Busy, MaintenanceOutcome::NotStarted)), 3);
 }
 

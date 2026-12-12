@@ -1,4 +1,5 @@
--- 当前 schema 9；用于新实例建库，无开发版本升级链。
+-- 当前 schema 10；用于新实例建库，无开发版本升级链。
+PRAGMA user_version=10;
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -615,7 +616,7 @@ CREATE TABLE uploads
     result_node_id     TEXT CHECK (result_node_id IS NULL OR anof_uuid(result_node_id)),
     created_at         INTEGER NOT NULL CHECK (typeof(created_at) = 'integer'),
     last_progress_at   INTEGER NOT NULL CHECK (typeof(last_progress_at) = 'integer' AND last_progress_at >= created_at),
-    expires_at         INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at >= last_progress_at),
+    expires_at         INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer'),
     terminal_at        INTEGER CHECK (terminal_at IS NULL OR
                                       (typeof(terminal_at) = 'integer' AND terminal_at >= last_progress_at)),
     last_error         INTEGER CHECK (last_error IS NULL OR
@@ -625,6 +626,13 @@ CREATE TABLE uploads
     result_deleted_at  INTEGER CHECK (result_deleted_at IS NULL OR
                                       (typeof(result_deleted_at) = 'integer' AND state = 5 AND
                                        result_deleted_at >= terminal_at)),
+    idle_days INTEGER NOT NULL CHECK(typeof(idle_days)='integer' AND idle_days BETWEEN 1 AND 3650),
+    absolute_deadline INTEGER NOT NULL CHECK(typeof(absolute_deadline)='integer' AND absolute_deadline>created_at AND
+        (absolute_deadline-created_at)%86400000000=0 AND absolute_deadline-created_at BETWEEN idle_days*86400000000 AND 315360000000000),
+    forget_after INTEGER CHECK(forget_after IS NULL OR (typeof(forget_after)='integer' AND forget_after>terminal_at AND
+        (forget_after-terminal_at)%86400000000=0 AND forget_after-terminal_at<=315360000000000)),
+    CHECK((state>=5)=(forget_after IS NOT NULL)),
+    CHECK(last_progress_at<=9223372036854775807-idle_days*86400000000 AND expires_at=min(absolute_deadline,last_progress_at+idle_days*86400000000)),
     UNIQUE (user_id, client_upload_id),
     CHECK ((state >= 5) = (terminal_at IS NOT NULL)),
     CHECK ((state = 5) = (result_node_id IS NOT NULL)),
@@ -638,6 +646,11 @@ CREATE TABLE uploads
 );
 CREATE INDEX uploads_result ON uploads (result_node_id, state);
 CREATE INDEX uploads_user_seek ON uploads (user_id, created_at, id);
+CREATE INDEX uploads_active_seek ON uploads(created_at,id) WHERE state<5;
+CREATE INDEX uploads_user_active ON uploads(user_id) WHERE state<5;
+CREATE INDEX uploads_cleanup_seek ON uploads(created_at,id) WHERE cleanup_pending=1;
+CREATE INDEX uploads_prune ON uploads(forget_after,id) WHERE state>=5 AND cleanup_pending=0;
+CREATE INDEX uploads_user_prune ON uploads(user_id,forget_after,id) WHERE state>=5 AND cleanup_pending=0;
 CREATE INDEX uploads_seek ON uploads (created_at, id);
 CREATE INDEX uploads_candidate ON uploads (pending_blob_id, state);
 CREATE TRIGGER upload_original_immutable
@@ -645,6 +658,7 @@ CREATE TRIGGER upload_original_immutable
     ON uploads
     WHEN NEW.id!=OLD.id OR NEW.user_id!=OLD.user_id OR NEW.client_upload_id!=OLD.client_upload_id OR
  NEW.space_id!=OLD.space_id OR NEW.original_parent_id!=OLD.original_parent_id OR NEW.original_name!=OLD.original_name OR
+ NEW.idle_days!=OLD.idle_days OR NEW.absolute_deadline!=OLD.absolute_deadline OR (OLD.forget_after IS NOT NULL AND NEW.forget_after IS NOT OLD.forget_after) OR
  NEW.length!=OLD.length OR NEW.expected_sha256 IS NOT OLD.expected_sha256 OR NEW.created_at!=OLD.created_at OR
  (OLD.state=5 AND (NEW.state<>5 OR NEW.result_node_id IS NOT OLD.result_node_id OR NEW.pending_blob_id IS NOT OLD.pending_blob_id OR NEW.actual_sha256 IS NOT OLD.actual_sha256 OR NEW.terminal_at IS NOT OLD.terminal_at)) OR
  (OLD.result_deleted_at IS NOT NULL AND NEW.result_deleted_at IS NOT OLD.result_deleted_at) OR
@@ -794,13 +808,13 @@ CREATE INDEX maintenance_audit_expiry ON maintenance_audit_events (occurred_at, 
 
 -- kind 0: user upload concurrency, 1: instance rates, 2: user rates.
 CREATE TABLE transfer_policy (
-    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 3),
     user_id TEXT REFERENCES users(id),
     up INTEGER, down INTEGER,
     revision INTEGER NOT NULL CHECK(revision >= 2),
     CHECK((user_id IS NULL) = (kind = 1)),
-    CHECK(up IS NULL OR up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
-    CHECK(down IS NULL OR (kind<>0 AND down BETWEEN 0 AND 1048576)),
+    CHECK(up IS NULL OR kind<>3 AND up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
+    CHECK(down IS NULL OR (kind<>0 AND down BETWEEN (kind=3) AND CASE kind WHEN 3 THEN 16 ELSE 1048576 END)),
     UNIQUE(kind,user_id)
 ) STRICT;
 CREATE UNIQUE INDEX transfer_policy_default ON transfer_policy(kind) WHERE user_id IS NULL;
@@ -810,16 +824,26 @@ BEGIN DELETE FROM transfer_policy WHERE user_id=NEW.id; END;
 CREATE TABLE transfer_policy_audit_events (
     sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),
     occurred_at INTEGER NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
-    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 2), user_id TEXT REFERENCES users(id),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 3), user_id TEXT REFERENCES users(id),
     old_up INTEGER, old_down INTEGER, new_up INTEGER, new_down INTEGER,
     old_revision INTEGER NOT NULL CHECK(old_revision>=1),
     new_revision INTEGER NOT NULL CHECK(new_revision=old_revision+1),
     CHECK((user_id IS NULL) = (kind=1)),
     CHECK(old_up IS NOT new_up OR old_down IS NOT new_down),
     CHECK(old_revision<>1 OR (old_up IS NULL AND old_down IS NULL)),
-    CHECK(old_up IS NULL OR old_up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
-    CHECK(new_up IS NULL OR new_up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
-    CHECK(old_down IS NULL OR (kind<>0 AND old_down BETWEEN 0 AND 1048576)),
-    CHECK(new_down IS NULL OR (kind<>0 AND new_down BETWEEN 0 AND 1048576))
+    CHECK(old_up IS NULL OR kind<>3 AND old_up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
+    CHECK(new_up IS NULL OR kind<>3 AND new_up BETWEEN (kind=0) AND CASE kind WHEN 0 THEN 16 ELSE 1048576 END),
+    CHECK(old_down IS NULL OR (kind<>0 AND old_down BETWEEN (kind=3) AND CASE kind WHEN 3 THEN 16 ELSE 1048576 END)),
+    CHECK(new_down IS NULL OR (kind<>0 AND new_down BETWEEN (kind=3) AND CASE kind WHEN 3 THEN 16 ELSE 1048576 END))
 ) STRICT;
 CREATE INDEX transfer_policy_audit_expiry ON transfer_policy_audit_events(occurred_at,sequence);
+
+CREATE TABLE user_limit_audit_events (
+    sequence INTEGER PRIMARY KEY,
+    operation_id TEXT NOT NULL CHECK(anof_uuid(operation_id)),
+    actor TEXT NOT NULL CHECK(actor='local_operator'),
+    old_limit INTEGER NOT NULL CHECK(old_limit BETWEEN 1 AND 10000),
+    new_limit INTEGER NOT NULL CHECK(new_limit BETWEEN 1 AND 10000 AND new_limit<>old_limit),
+    occurred_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX user_limit_audit_expiry ON user_limit_audit_events(occurred_at,sequence);

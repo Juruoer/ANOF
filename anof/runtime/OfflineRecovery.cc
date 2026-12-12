@@ -5,6 +5,7 @@
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/OfflineRecovery.h>
+#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/application/ports/AccountDeletionStore.h>
 namespace anof::runtime {
 namespace {
@@ -46,7 +47,9 @@ class Recovery final : public MaintenanceRecovery {
             if (!store) throw failure(c, MaintenanceError::InternalError);
             auto fs = file(c, infrastructure::storage::openLocalTransferFileStore(lease.root()));
             auto inspect = value(c, infrastructure::storage::makeLocalMaintenanceFileStore());
-            UploadService service(*store, *r.clock, *r.transferIds, *r.nodeIds);
+            auto loader = value(c, infrastructure::config::makeTomlInstanceConfigurationLoader());
+            auto config = value(c, loader->load(lease));
+            UploadService service(*store, *r.clock, *r.transferIds, *r.nodeIds, config.transferPolicy, config.uploads);
             auto u = value(c, service.read(p.id));
             {
                 auto* deletion = dynamic_cast<AccountDeletionStore*>(store);

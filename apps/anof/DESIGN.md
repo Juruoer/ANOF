@@ -21,6 +21,10 @@ CLI11 负责参数解析。服务命令通过 process_support、instance_runtime
 管理终端和秘密输入，随后调用同步离线初始化装配。密码策略与服务端验证共用接纳上限，具体参数和密码任务调度见 [runtime 实现说明](../../anof/runtime/DESIGN.md)
 。
 
+## 账户数量上限
+
+[OfflineCommands](OfflineCommands.cc) 将 `users limit show` 和 `users limit set` 交给 [InstanceMaintenance::userLimit](../../anof/runtime/InstanceMaintenance.cc)。不传新值时只读取上限和当前占用。修改时，适配器持有实例锁，在写事务中重新统计在册人数。两次命令之间可能有新成员注册，不能用上次查询的人数代替写入时的检查。
+
 ## 离线报告与计划编码
 
 JSON FSCK 输出为 header/finding/summary；文本模式输出摘要与报告位置，未指定报告时在外部工作目录生成随机报告名。报告和计划文件为

@@ -3,6 +3,8 @@
 #include <anof/core/Id.h>
 #include <anof/domain/transfer/TransferValues.h>
 
+#include <anof/domain/transfer/UploadSettings.h>
+
 #include <optional>
 
 namespace anof {
@@ -68,6 +70,8 @@ struct Upload {
     bool cancelRequested = false;
     bool cleanupPending = false;
     std::optional<UtcTime> resultDeletedAt = {};
+    std::optional<UploadDeadline> deadline{};
+    std::optional<UtcTime> forgetAfter{};
 };
 struct UploadPosition {
     UtcTime createdAt;
@@ -81,6 +85,4 @@ struct UploadMatch {
     UploadGeneration generation;
     UploadOffset offset;
 };
-inline constexpr std::size_t kActiveUploadsPerUser = 32, kActiveUploadsGlobal = 64;
-inline constexpr std::size_t kRetainedUploadsPerUser = 512, kRetainedUploadsGlobal = 4096;
 }  // namespace anof

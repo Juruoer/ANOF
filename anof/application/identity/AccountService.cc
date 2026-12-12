@@ -1,3 +1,4 @@
+#include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/ports/DeletionListingStore.h>
 
@@ -79,7 +80,9 @@ Result<PasswordChangePreparation> passwordPreparation(UserReader& users, const P
 Result<AccountDeletionStatus> acceptDeletion(AccountDeletionTransaction& tx, const RequestContext& context,
                                             const Principal& actor, const UserProfile& target, UtcTime now) {
     // 同一提交冻结在途 generation。在线与离线恢复均使用这个持久意图决定是否允许发布。
-    auto cancelled = tx.uploads().requestUserCancellation(target.id);
+    auto* rows = dynamic_cast<UploadCapacityRepository*>(&tx.uploads());
+    if (!rows) return ErrorCode::InternalError;
+    auto cancelled = rows->markUserCancellation(target.id);
     if (!cancelled) return cancelled.error();
     auto task = tx.deletions().accept({ target.id, target.revision, actor.userId, context.requestId, now });
     if (!task) return task.error();
@@ -133,7 +136,9 @@ Result<AdminUserView> AccountService::execute(const RequestContext& context, Set
             // 禁用和上传取消意图共享同一个事务；缺少能力时拒绝整个写入。
             auto* transfer = dynamic_cast<TransferTransaction*>(tx.get());
             if (!transfer) return ErrorCode::InternalError;
-            auto cancelled = transfer->uploads().requestUserCancellation(command.id);
+            auto* rows = dynamic_cast<UploadCapacityRepository*>(&transfer->uploads());
+            if (!rows) return ErrorCode::InternalError;
+            auto cancelled = rows->markUserCancellation(command.id);
             if (!cancelled) return cancelled.error();
             auto revoked = tx->sessions().revokeAll(command.id, clock_.now());
             if (!revoked) return revoked.error();

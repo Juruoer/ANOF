@@ -85,6 +85,14 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 
 [上传测试](tests/UploadHandlers_unittest.cc) 检查 429／503／409、失败后 HEAD 查偏移、部分 feed、零额度唤醒以及拒绝时退款。[下载测试](tests/DownloadHandlers_unittest.cc) 在 Range 和真实 writer 短写中比对实际接纳与结算字节，检查取消时注销待唤醒回调。[节点测试](tests/DriveHandlers_unittest.cc) 检查文件与目录复制的 201、Location、ETag，以及树预算、深度、环和未知提交的错误体。
 
-要验证真实账户与流的关系，可从 [TLS 代理用例](../../../tests/deployment/transfer_policy.py) 进入。它让同账户的两个凭据竞争 PATCH 名额、共享 Range 下载速率，并在低速 PATCH 断开后由另一会话 HEAD 查偏移再续传。它还核对两个管理员写请求使用同一 ETag 时只有一个成功。用例由 [TLS 代理测试入口](../../../tests/deployment/tls_proxy.py) 调用。
+新增容量与并发行为可按以下入口复验。
 
-上传记录的 32／64 边界与 PATCH 名额分别在[上传执行器测试](../../../tests/integration/UploadExecutor_unittest.cc)检查。要验证目录复制中途失败后目标目录和审计记录的状态，见[持久化契约测试](../../../tests/persistence_contract/TransferPolicyContract_unittest.cc)。
+| 要核对的行为 | 测试入口 |
+| --- | --- |
+| 本人计数的字符串表示、三项期限、四项阈值，下载并发的本人和管理员授权、跨方向标签及重置 | [浏览器安全测试](tests/BrowserSecurity_unittest.cc) 中的 `capacitySnapshotAndDirectionalConcurrency` |
+| 零额度时的绝对期限、停机撤销唤醒，登记拒绝原因及 Range 的账户与实例拒绝 | [上传处理器](tests/UploadHandlers_unittest.cc)、[下载处理器](tests/DownloadHandlers_unittest.cc) |
+| 双层预算的轮转、短写退款和在线调整，上传与下载同时持有各自方向的名额 | [速率桶](../../runtime/tests/TransferRateBucket_unittest.cc)、[上传执行器](../../../tests/integration/UploadExecutor_unittest.cc)、[下载执行器](../../../tests/integration/DownloadExecutor_unittest.cc) |
+| 真实进程中的四类登记上限、隐藏历史、同键重试、重启降额与既有期限、两账户共享实例带宽 | `anof_upload_window_process_test` 调用[上传窗口测试](../../../tests/deployment/upload_window.py)。大批量小文件和重启续传需单独运行，见[部署测试说明](../../../tests/deployment/README.md#上传容量和带宽) |
+| 同账户两个凭据竞争 PATCH 名额、共享 Range 速率，5 条上传与 5 条下载并行，下载满额时区分 429、503 并允许 HEAD | [TLS 代理入口](../../../tests/deployment/tls_proxy.py) 调用[传输策略用例](../../../tests/deployment/transfer_policy.py)，还验证同一 ETag 的并发写入及跨会话续传 |
+
+目录复制中途失败后，目标目录和审计记录的状态由[持久化契约测试](../../../tests/persistence_contract/TransferPolicyContract_unittest.cc)核对。

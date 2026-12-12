@@ -9,7 +9,9 @@ infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。
 | 要接入或修改的行为 | 阅读入口 |
 |---|---|
 | 连接、快照、目录和账户仓储 | [SQLite](persistence/sqlite/README.md)；详细规则见[事务与仓储](persistence/sqlite/CONTRACTS.md) |
-| 上传登记上限、账户传输策略和跨空间目录复制 | [SQLite 传输策略与目录复制](persistence/sqlite/CONTRACTS.md#传输策略与目录复制)及[启动配置](config/README.md#文件内容和模式) |
+| 上传登记、期限与历史清理 | [上传与物理计量](persistence/sqlite/CONTRACTS.md#上传与物理计量) |
+| 停机查询或调整最大用户数 | [离线调整用户数上限](persistence/sqlite/MAINTENANCE.md#离线调整用户数上限) |
+| 账户传输策略和跨空间目录复制 | [SQLite 传输策略与目录复制](persistence/sqlite/CONTRACTS.md#传输策略与目录复制)及[启动配置](config/README.md#文件内容和模式) |
 | 七种批量操作的逐目标提交与失败处理 | [批量写入的事务边界](persistence/sqlite/CONTRACTS.md#批量写入的事务边界) |
 | 账户注销受理、管理员任务分页、分批清理和任务恢复 | [账户注销持久化](persistence/sqlite/ACCOUNT-DELETION.md) |
 | 实例创建、锁、路径权限和启动检查 | [实例启动契约](InstanceStartupContract.md)；系统工厂见 [system](system/README.md) |

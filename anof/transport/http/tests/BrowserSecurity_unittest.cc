@@ -95,7 +95,7 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         auto accept = [this](auto ctx, auto cmd, auto completion) {
             return dispatcher.accept(ctx, std::move(cmd), std::move(completion));
         };
@@ -1100,4 +1100,109 @@ BOOST_AUTO_TEST_CASE(cookieAndBearerPatchSpendTheBudgetReturnedByTheDispatcher) 
     BOOST_CHECK(firstCredit->cancelled && secondCredit->cancelled);
     BOOST_CHECK_EQUAL(first->finishes, 0u);
     BOOST_CHECK_EQUAL(*balance, 0u);
+}
+
+BOOST_AUTO_TEST_CASE(capacitySnapshotAndDirectionalConcurrency) {
+    Fixture f;
+    using Snapshot = Fake::TypedJob<GetMyUploadCapacity, UploadCapacityView>;
+    using Read = Fake::TypedJob<GetDownloadConcurrency, DownloadConcurrencyView>;
+    using Write = Fake::TypedJob<SetDownloadConcurrency, DownloadConcurrencyView>;
+    const std::string capacity = "/api/v1/users/me/upload-capacity";
+    const std::string self = "/api/v1/users/me/download-concurrency";
+    const auto admin = "/api/v1/admin/users/" + uid.toString() + "/download-concurrency";
+    auto& dispatch = f.policy.capacity;
+    dispatch.getMyUploadCapacity = [&](auto ctx, auto cmd, auto done) {
+        return f.dispatcher.accept(ctx, cmd, std::move(done));
+    };
+    const UploadCapacityView snapshot{ 7, 9007199254740993ULL, {}, {} };
+    for (const auto& headers : { auth, cookie }) {
+        auto wire = f.success<Snapshot>(request("GET", capacity, headers), snapshot);
+        status(wire, "200 OK");
+        BOOST_CHECK(body(wire) == (Json{
+            { "active_count", "7" }, { "record_count", "9007199254740993" },
+            { "max_active_uploads_per_user", 128 }, { "max_active_uploads_total", 0 },
+            { "max_upload_records_per_user", 0 }, { "max_upload_records_total", 0 },
+            { "upload_idle_timeout_days", 7 }, { "upload_max_lifetime_days", 30 },
+            { "upload_history_retention_days", 7 } }));
+    }
+    const UploadCapacityView configured{
+        0, 42,
+        { UserActiveLimit::from(12).value(), InstanceActiveLimit::from(24).value(),
+          UploadRecordLimit::from(60).value(), UploadRecordLimit::from(100).value() },
+        { UploadDays::from(3).value(), UploadDays::from(20).value(), UploadDays::from(9).value() }
+    };
+    auto snapshotWire = f.success<Snapshot>(request("GET", capacity), configured);
+    BOOST_CHECK(snapshotWire.find("cache-control: no-store") != std::string::npos);
+    BOOST_CHECK(snapshotWire.find("x-request-id: ") != std::string::npos);
+    BOOST_CHECK(body(snapshotWire) == (Json{
+        { "active_count", "0" }, { "record_count", "42" },
+        { "max_active_uploads_per_user", 12 }, { "max_active_uploads_total", 24 },
+        { "max_upload_records_per_user", 60 }, { "max_upload_records_total", 100 },
+        { "upload_idle_timeout_days", 3 }, { "upload_max_lifetime_days", 20 },
+        { "upload_history_retention_days", 9 } }));
+    std::optional<UserId> target;
+    dispatch.getDownloadConcurrency = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.target == target);
+        return f.dispatcher.accept(ctx, cmd, std::move(done));
+    };
+    const auto two = TransferCount::from(2).value();
+    const auto five = TransferCount::from(5).value();
+    DownloadConcurrencyView view{ { instanceId, uid, Revision::from(1).value(), two, five }, {}, two };
+    auto tag = [](std::string revision) {
+        return "\"dc." + instanceId.toString() + "." + uid.toString() + "." + revision + ".2.5\"";
+    };
+    auto check = [&](const auto& wire, const auto& revision) {
+        status(wire, "200 OK");
+        BOOST_CHECK(wire.find("etag: " + tag(revision) + "\r\n") != std::string::npos);
+        BOOST_CHECK(body(wire)["instance_max"] == 5);
+        BOOST_CHECK(body(wire)["effective"] == view.effective.value());
+        cleared(wire, false);
+    };
+    check(f.success<Read>(request("GET", self, cookie), view), "1");
+    target = uid;
+    check(f.success<Read>(request("GET", admin), view), "1");
+    status(f.success<Read>(request("GET", admin), ErrorCode::Forbidden), "403 Forbidden");
+    auto put = [&](const std::string& condition, const std::string& data) {
+        return request("PUT", admin, cookie + same + "If-Match: " + condition + "\r\n", data);
+    };
+    const std::string set = R"({"override":8})";
+    const std::string reset = R"({"override":null})";
+    const auto before = f.dispatcher.submissions;
+    for (const auto& path : { self, admin, capacity }) {
+        status(f.exchange(request("GET", path + "?unused=1")), "400 Bad Request");
+        status(f.exchange(request("GET", path, "")), "401 Unauthorized");
+    }
+    for (const auto& bad : std::vector<std::string>{ "*", "W/" + tag("1"), tag("1") + ", " + tag("2"),
+                                                     tag("01"), tag("0"), tag("9223372036854775808") })
+        status(f.exchange(put(bad, set)), "400 Bad Request");
+    for (auto bad : { "{}", R"({"override":17})", R"({"override":0})", R"({"override":null,"override":1})", R"({"override":3,"x":1})" })
+        status(f.exchange(put(tag("1"), bad)), "400 Bad Request");
+    status(f.exchange(request("PUT", admin, auth, set)), "428 Precondition Required");
+    status(f.exchange(request("PUT", admin, cookie + "Origin: https://drive.example\r\n", set)), "403 Forbidden");
+    BOOST_CHECK_EQUAL(before, f.dispatcher.submissions);
+    bool uploadTag = false;
+    dispatch.setDownloadConcurrency = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.target == uid && cmd.value == view.overrideValue);
+        BOOST_CHECK(std::holds_alternative<UploadConcurrencyTag>(cmd.expected) == uploadTag);
+        if (!uploadTag) BOOST_CHECK(std::holds_alternative<DownloadConcurrencyTag>(cmd.expected));
+        return f.dispatcher.accept(ctx, cmd, std::move(done));
+    };
+    view.overrideValue = TransferCount::from(8).value();
+    view.effective = five;
+    view.tag.revision = Revision::from(2).value();
+    status(f.success<Write>(put(tag("1"), set), ErrorCode::Forbidden), "403 Forbidden");
+    auto result = f.success<Write>(put(tag("1"), set), view);
+    check(result, "2");
+    BOOST_CHECK(body(result)["override"] == 8);
+    status(f.success<Write>(put(tag("1"), set), ErrorCode::PreconditionFailed), "412 Precondition Failed");
+    uploadTag = true;
+    status(f.success<Write>(put("\"uc" + tag("1").substr(3), set), ErrorCode::PreconditionFailed), "412 Precondition Failed");
+    uploadTag = false;
+    view.overrideValue.reset();
+    view.effective = two;
+    view.tag.revision = Revision::from(3).value();
+    check(f.success<Write>(request("PUT", admin, auth + "If-Match: " + tag("2") + "\r\n", reset), view), "3");
+    check(f.success<Read>(request("GET", admin), view), "3");
+    auto unknown = f.success<Write>(put(tag("3"), reset), ErrorCode::CommitOutcomeUnknown);
+    BOOST_CHECK(body(unknown)["error"]["code"] == "COMMIT_OUTCOME_UNKNOWN");
 }

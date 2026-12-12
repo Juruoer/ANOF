@@ -6,7 +6,7 @@
 
 ## 实例布局
 
-以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **9**：
+以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **10**：
 
 ```text
 <instance>/
@@ -22,9 +22,9 @@
     quarantine/<QuarantineId>
 ```
 
-初始化、启动和离线检查使用同一组[实例格式常量](../domain/instance/InstanceFormat.h)。schema 9 的结构校验包括传输策略表、策略审计表、注销时清除账户策略的触发器，以及支持目录复制事件的 Drive 审计表。注销任务分页和状态筛选所需的两个索引也参与校验。即使版本号正确，缺少这些对象或定义不符仍会导致校验失败。[当前表和触发器](persistence/sqlite/schema/current.sql) · [注销任务索引](persistence/sqlite/schema/deletion.sql)
+初始化、启动和离线检查使用同一组[实例格式常量](../domain/instance/InstanceFormat.h)。schema 10 的结构校验包括上传期限字段和清理索引、支持上传与下载并发覆盖的传输策略表、策略及用户数上限审计表、注销时清除账户策略的触发器，以及支持目录复制事件的 Drive 审计表。注销任务分页和状态筛选所需的两个索引也参与校验。即使版本号正确，缺少这些对象或定义不符仍会导致校验失败。[当前表和触发器](persistence/sqlite/schema/current.sql) · [注销任务索引](persistence/sqlite/schema/deletion.sql)
 
-备份清单分别记录 `backup_format=1`、`schema=9` 和 `format=9`。恢复时先核对清单的三个版本，再验证数据库副本的结构与实例身份。[清单解析](storage/local/internal/BackupEncoding.cc) · [副本验证](persistence/sqlite/MAINTENANCE.md)
+备份清单分别记录 `backup_format=1`、`schema=10` 和 `format=10`。恢复时先核对清单的三个版本，再验证数据库副本的结构与实例身份。[清单解析](storage/local/internal/BackupEncoding.cc) · [副本验证](persistence/sqlite/MAINTENANCE.md)
 
 业务打开和普通启动不创建缺失数据库、不升级或静默重置数据。格式不支持时拒绝打开，不能删除标记或手工改版本号来绕过检查。
 
@@ -66,22 +66,22 @@
 3. 引导提交并验证完成后，关闭 SQLite 连接并同步数据库及目录。数据库成功不代替文件同步。
 4. `publishFormat` 复验配置与内容目录，发布 `instance.json`；最后 `clearPending` 核对身份并删除 pending、同步目录。
 
-schema 创建和业务引导是两个事务。引导失败保留文件和 pending，不自动重做。`verifyComplete` 用于核验同一初始化操作已经提交的精确初始状态，不重新哈希密码、不补记录、不重复计费；精确初始状态要求传输策略和策略审计两表均为空，此时从配置取得传输默认值。通过后仍需发布格式和清除 pending。不能用普通业务 Store 代替这个收尾验证。
+schema 创建和业务引导是两个事务。引导失败保留文件和 pending，不自动重做。`verifyComplete` 用于核验同一初始化操作已经提交的精确初始状态，不重新哈希密码、不补记录、不重复计费；精确初始状态要求传输策略、策略审计和用户数上限审计三张表均为空，此时从配置取得传输默认值。通过后仍需发布格式和清除 pending。不能用普通业务 Store 代替这个收尾验证。
 
 ### 文件表示
 
-初始化写出 0600、单链接文件。配置最多 65536 字节，完整十八键的格式与校验见[配置说明](config/README.md#文件内容和模式)，这里不重复维护字段表。
+初始化写出 0600、单链接文件。配置最多 65536 字节，完整 30 键配置的格式与校验见[配置说明](config/README.md#文件内容和模式)，这里不重复维护字段表。
 
 `initialization.pending` 最多 4096 字节，精确包含五个字段。下例仅说明格式，不应手工写入运行中的实例：
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":9,"target_format":9}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":10,"target_format":10}
 ```
 
 `instance.json` 同样最多 4096 字节，只有两个字段：
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":9}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":10}
 ```
 
 解析要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复/未知字段、嵌套字段值、错误类型、越界数字和尾随 JSON；允许前后 JSON 空白。初始化解析区分 `UnsupportedFormat` 与格式损坏；普通启动把不支持或不一致的格式归为 `IntegrityError`。标记只标识实例与格式，不证明数据库已经引导或内容文件完整。

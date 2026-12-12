@@ -16,7 +16,7 @@ Upload sample() {
     const auto id = "11111111-1111-4111-8111-111111111111";
     UploadTarget target{ NodeId::parse(id).value(), "file" };
     const UtcTime now(std::chrono::microseconds(100));
-    return { UploadId::parse(id).value(), UserId::parse(id).value(), OperationId::parse(id).value(), { SpaceId::parse(id).value(), target, FileLength::from(5).value(), std::nullopt }, target, {}, UploadState::Creating, {}, std::nullopt, std::nullopt, StagingLocation::Temporary, std::nullopt, now, now, uploadExpiry(now, now).value(), std::nullopt, std::nullopt };
+    return { UploadId::parse(id).value(), UserId::parse(id).value(), OperationId::parse(id).value(), { SpaceId::parse(id).value(), target, FileLength::from(5).value(), std::nullopt }, target, {}, UploadState::Creating, {}, std::nullopt, std::nullopt, StagingLocation::Temporary, std::nullopt, now, now, uploadExpiry(now, now).value(), {}, {}, false, false, {}, makeUploadDeadline(now, {}).value(), {} };
 }
 }  // namespace
 BOOST_AUTO_TEST_CASE(checked_numeric_boundaries_without_large_files) {
@@ -127,6 +127,7 @@ BOOST_AUTO_TEST_CASE(upload_invariants_transitions_and_retention) {
     auto cancelled = open;
     cancelled.state = UploadState::Cancelled;
     cancelled.terminalAt = u.createdAt;
+    cancelled.forgetAfter = earliestForgetTime(u.createdAt, UploadDays::from(7).value()).value();
     cancelled.lastError = TransferFailure::UploadCancelled;
     cancelled.cleanupPending = true;
     cancelled.cancelRequested = true;
@@ -155,15 +156,48 @@ BOOST_AUTO_TEST_CASE(expiry_is_capped_and_checked) {
     BOOST_CHECK(!uploadExpiry(zero, zero - std::chrono::microseconds(1)));
 }
 
-BOOST_AUTO_TEST_CASE(record_limits_are_checked_without_flooding) {
-    BOOST_CHECK(requireUploadCapacity({ 31, 63, 511, 4095 }));
-    for (const auto counts : { UploadCounts{ 32, 63, 511, 4095 }, UploadCounts{ 7, 64, 511, 4095 },
-                               UploadCounts{ 7, 63, 512, 4095 }, UploadCounts{ 7, 63, 511, 4096 } }) {
-        auto result = requireUploadCapacity(counts);
-        BOOST_REQUIRE(!result);
-        BOOST_CHECK(result.error().code == ErrorCode::UploadLimitReached);
-    }
-    auto inconsistent = requireUploadCapacity({ 7, 6, 511, 4095 });
-    BOOST_REQUIRE(!inconsistent);
-    BOOST_CHECK(inconsistent.error().code == ErrorCode::IntegrityError);
+BOOST_AUTO_TEST_CASE(capacity_limits_report_first_enabled_threshold) {
+    UploadCapacityLimits limits;
+    BOOST_CHECK(requireUploadCapacity({127, 5000, 9000, 100000}, limits));
+    limits.activeUser = UserActiveLimit::from(2).value();
+    limits.activeInstance = InstanceActiveLimit::from(5).value();
+    limits.recordsUser = UploadRecordLimit::from(8).value();
+    limits.recordsInstance = UploadRecordLimit::from(10).value();
+    BOOST_CHECK(requireUploadCapacity({2,5,8,10}, limits).error().code == ErrorCode::UserActiveUploadLimit);
+    BOOST_CHECK(requireUploadCapacity({1,5,8,10}, limits).error().code == ErrorCode::InstanceActiveUploadLimit);
+    BOOST_CHECK(requireUploadCapacity({1,4,8,10}, limits).error().code == ErrorCode::UserUploadRecordLimit);
+    BOOST_CHECK(requireUploadCapacity({1,4,7,10}, limits).error().code == ErrorCode::InstanceUploadRecordLimit);
+    BOOST_CHECK(requireUploadCapacity({1,4,7,9}, limits));
+    BOOST_CHECK(requireUploadCapacity({3,2,8,10}, limits).error().code == ErrorCode::IntegrityError);
+}
+
+BOOST_AUTO_TEST_CASE(saved_deadlines_bound_progress_and_terminal_retention) {
+    auto u = sample();
+    const auto day = std::chrono::hours(24);
+    UploadLifetimePolicy policy;
+    u.deadline = makeUploadDeadline(u.createdAt, policy).value();
+    BOOST_REQUIRE(validateUploadDeadlines(u));
+    BOOST_CHECK(uploadExpiry(u.createdAt, u.createdAt + 6*day, *u.deadline).value() == u.createdAt + 13*day);
+    BOOST_CHECK(uploadExpiry(u.createdAt, u.createdAt + 29*day, *u.deadline).value() == u.createdAt + 30*day);
+    auto terminal = u;
+    terminal.generation = u.generation.add(1).value();
+    terminal.state = UploadState::Cancelled;
+    terminal.terminalAt = u.createdAt + day;
+    terminal.cleanupPending = true;
+    BOOST_CHECK(!validateUploadReplacement(u, terminal));
+    terminal.forgetAfter = earliestForgetTime(*terminal.terminalAt, UploadDays::from(3).value()).value();
+    BOOST_REQUIRE(validateUploadReplacement(u, terminal));
+    BOOST_CHECK(!mayForgetUpload(terminal, *terminal.forgetAfter));
+    auto clean = terminal;
+    clean.cleanupPending = false;
+    clean.generation = terminal.generation.add(1).value();
+    BOOST_REQUIRE(validateUploadReplacement(terminal, clean));
+    BOOST_CHECK(!mayForgetUpload(clean, *clean.forgetAfter - std::chrono::microseconds(1)));
+    BOOST_CHECK(mayForgetUpload(clean, *clean.forgetAfter));
+    *clean.forgetAfter += day;
+    BOOST_CHECK(!validateUploadReplacement(terminal, clean));
+    BOOST_CHECK(!makeUploadDeadline(UtcTime::max(), policy));
+    BOOST_CHECK(!earliestForgetTime(UtcTime::max(), policy.retention));
+    policy.lifetime = UploadDays::from(1).value();
+    BOOST_CHECK(!makeUploadDeadline(u.createdAt, policy));
 }

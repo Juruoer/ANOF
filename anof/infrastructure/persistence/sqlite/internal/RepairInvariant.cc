@@ -69,7 +69,7 @@ Result<Sha256> repairInvariant(SqliteTransactionContext& ctx, const MaintenanceP
                 value = "CASE WHEN " + parent + " THEN " + (key == "updated_at" ? std::string("NULL") : "revision-(SELECT count(*) FROM uploads u WHERE u.id IN " + resume + " AND u.state=5 AND u.parent_id=nodes.id)") + " ELSE " + value + " END";
             }
             if (table == "uploads") {
-                const std::set<std::string> fixed = { "id", "user_id", "client_upload_id", "space_id", "original_parent_id", "original_name", "length", "expected_sha256", "parent_id", "name", "created_at" };
+                const std::set<std::string> fixed = { "id", "user_id", "client_upload_id", "space_id", "original_parent_id", "original_name", "length", "expected_sha256", "parent_id", "name", "created_at", "idle_days", "absolute_deadline" };
                 if (!fixed.count(key)) value = "CASE WHEN id IN " + resume + " THEN NULL ELSE " + value + " END";
             }
             expr.push_back("quote(" + value + ")");
@@ -95,12 +95,10 @@ Result<Sha256> repairInvariant(SqliteTransactionContext& ctx, const MaintenanceP
         }
         auto rows = detail::query(ctx, sql);
         if (!rows) return rows.error();
-        std::size_t count = 0;
         for (;;) {
             auto r = rows.value()->step();
             if (!r) return r.error();
             if (!r.value()) break;
-            if (++count > 1000000) return ErrorCode::IntegrityError;
             append("row");
             for (std::size_t i = 0; i < expr.size(); ++i) {
                 auto text = rows.value()->boundedTextView(static_cast<int>(i), 262144);

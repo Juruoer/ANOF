@@ -67,12 +67,40 @@ struct Fixture {
     }
 };
 }  // namespace
+BOOST_AUTO_TEST_CASE(offline_user_limit_is_locked_checked_and_persistent) {
+    Fixture f;
+    auto initial = f.run({ "users", "limit", "show" });
+    BOOST_CHECK_EQUAL(initial.size(), 2U);
+    BOOST_CHECK_EQUAL(initial.at("max_users"), 10);
+    BOOST_CHECK_EQUAL(initial.at("occupied_users"), 1);
+    for (auto invalid : { "0", "01", "-1", "+2", "10001", "1.0" }) {
+        Process p(f.cmd({ "users", "limit", "set", "--max-users", invalid }));
+        p.finish(2);
+    }
+    for (bool changed : { true, false }) {
+        auto value = f.run({ "users", "limit", "set", "--max-users", "1" });
+        BOOST_CHECK_EQUAL(value.size(), 3U);
+        BOOST_CHECK_EQUAL(value.at("changed").get<bool>(), changed);
+        BOOST_CHECK_EQUAL(value.at("max_users"), 1);
+    }
+    BOOST_CHECK_EQUAL(f.run({ "users", "limit", "show" }).at("max_users"), 1);
+    auto lock = infrastructure::system::makeLinuxInstanceLockProvider();
+    BOOST_REQUIRE(lock);
+    auto lease = lock.value()->acquire(f.root);
+    BOOST_REQUIRE(lease);
+    BOOST_CHECK_EQUAL(f.run({ "users", "limit", "show" }, 3).at("code"), "BUSY");
+    BOOST_CHECK_EQUAL(f.run({ "users", "limit", "set", "--max-users", "2" }, 3).at("code"), "BUSY");
+}
 BOOST_AUTO_TEST_CASE(config_uses_existing_safe_configuration_and_lock) {
     Fixture f;
     auto config = f.run({ "config", "show" });
     BOOST_CHECK_EQUAL(config.at("source"), "instance-file");
     BOOST_CHECK(config.at("development_http").get<bool>());
     BOOST_CHECK_EQUAL(config.at("audit_retention_days"), 90);
+    BOOST_CHECK_EQUAL(config.at("max_active_uploads_per_user"), 128);
+    BOOST_CHECK_EQUAL(config.at("max_upload_records_total"), 0);
+    BOOST_CHECK_EQUAL(config.at("max_concurrent_downloads_total"), 5);
+    BOOST_CHECK_EQUAL(config.at("max_concurrent_uploads_total"), 5);
     auto valid = f.run({ "config", "validate" });
     BOOST_CHECK(valid.at("valid").get<bool>());
     BOOST_CHECK(!valid.at("ready").get<bool>());
@@ -417,4 +445,18 @@ BOOST_AUTO_TEST_CASE(readonly_report_blocked_by_pipe_can_be_interrupted_without_
     inspect.finish(130);
     auto error = Json::parse(inspect.err);
     BOOST_CHECK_EQUAL(error.at("code"), "CANCELLED");
+}
+
+BOOST_AUTO_TEST_CASE(offline_user_limit_rejects_less_than_registration_occupancy) {
+    testing::drive::Fixture source;
+    source.member("member");
+    source.resources = {};
+    Process set({ "--json", "users", "limit", "set", "--root", source.root.string(), "--max-users", "1" });
+    set.finish(3);
+    auto failure = Json::parse(set.err);
+    BOOST_CHECK_EQUAL(failure.at("code"), "USER_LIMIT_BELOW_OCCUPANCY");
+    BOOST_CHECK(failure.contains("operation_id"));
+    Process show({ "users", "limit", "show", "--root", source.root.string() });
+    show.finish(0);
+    BOOST_CHECK_EQUAL(show.out, "max_users = 10\noccupied_users = 2\n");
 }

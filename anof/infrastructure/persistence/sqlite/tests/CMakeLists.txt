@@ -55,6 +55,7 @@ set(sqlite_headers
         SqliteInstanceFiles.h
         SqliteBootstrapInternal.h
         SqliteInstanceMaintenance.h
+        SqliteOfflineUserLimit.h
         SqliteAuditRepository.h
         SqliteAuthorizationReader.h
         SqliteConnection.h
@@ -217,3 +218,8 @@ anof_add_unit_test(anof_sqlite_transfer_policy_contract_unittest SqliteTestTrans
 set_tests_properties(anof_sqlite_transfer_policy_contract_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sqlite;drive;transfer;persistence_contract")
 target_link_libraries(anof_sqlite_transfer_policy_contract_unittest PRIVATE anof_infrastructure anof_transfer_policy_contract_cases SQLite::SQLite3)
 target_compile_options(anof_sqlite_transfer_policy_contract_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sqlite_upload_capacity_contract_unittest SqliteTestTransferBackend.cc)
+target_sources(anof_sqlite_upload_capacity_contract_unittest PRIVATE SqliteTestMetadataBackend.cc SqliteTestTransferPolicyBackend.cc)
+target_link_libraries(anof_sqlite_upload_capacity_contract_unittest PRIVATE anof_infrastructure anof_upload_capacity_contract_cases SQLite::SQLite3)
+set_tests_properties(anof_sqlite_upload_capacity_contract_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sqlite;transfer;persistence_contract")

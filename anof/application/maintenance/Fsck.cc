@@ -1,4 +1,5 @@
 #include <anof/application/maintenance/Initialization.h>
+#include <anof/domain/transfer/TransferPolicy.h>
 #include <anof/application/maintenance/internal/FsckSupport.h>
 
 #include <algorithm>
@@ -115,7 +116,12 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                     if(request.mode==InspectionMode::Full&&file)add(VerifyRestoredBlob{b.content.id,b.revision,file->evidence,*file->sha256});
                 } });
             pages<UploadId>(c, [&](auto after) { return reader->uploads(c, PageSize::from(200).value(), after); }, [&](const Upload& u) {
-                if(u.state==UploadState::Completed||((static_cast<int>(u.state)>=5)&&!u.cleanupPending))return;
+                if (!validateUpload(u)) {
+                    finding(FindingCode::UploadStateInconsistent, u.id);
+                    safePlan = false;
+                    return;
+                }
+                if (isTerminal(u.state) && !u.cleanupPending) return;
                 if(u.state==UploadState::Open&&!u.cancelRequested) {
                     auto f=observe(u.id,InspectionMode::Quick);
                     if(!f||f->evidence.size.value()<u.durableOffset.value()){finding(FindingCode::UploadStateInconsistent,u.id);safePlan=false;}
@@ -142,7 +148,9 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                 if (page.empty()) break;
                 if (page.size() > 200) throw failure(c, MaintenanceError::CheckIncomplete);
                 for (const auto& item : page) {
-                    if (++count > 100000) throw failure(c, MaintenanceError::CheckIncomplete);
+                    const auto* observed = std::get_if<MaintenanceFileObservation>(&item);
+                    if ((!observed || !std::holds_alternative<UploadId>(observed->key)) && ++count > 100000)
+                        throw failure(c, MaintenanceError::CheckIncomplete);
                     if (const auto* f = std::get_if<MaintenanceFinding>(&item)) {
                         emit(*f);
                         safePlan = false;

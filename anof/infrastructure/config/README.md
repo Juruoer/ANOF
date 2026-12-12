@@ -6,7 +6,7 @@
 
 ## 文件内容和模式
 
-下面是完整的本地开发 HTTP 配置示例，仅使用 Bearer 认证。它用于说明解析格式；初始化命令会写出配置，无需手工创建实例文件。部署 HTTPS 入口 时使用[部署说明](../../../deploy/README.md)中的配置流程。
+下面是完整的本地开发 HTTP 配置示例，仅使用 Bearer 认证。它用于说明解析格式；初始化命令会写出配置，无需手工创建实例文件。部署 HTTPS 入口时使用[部署说明](../../../deploy/README.md)中的配置流程。
 
 ```toml
 listen_address = "127.0.0.1"
@@ -22,14 +22,26 @@ public_origin = ""
 trusted_proxies = []
 audit_retention_days = 90
 audit_batch_size = 200
-max_concurrent_transfers = 5
+max_concurrent_uploads_total = 5
 default_concurrent_uploads = 2
-max_concurrent_downloads_per_user = 2
+default_concurrent_downloads = 2
 default_upload_rate_kib_s = 0
 default_download_rate_kib_s = 0
+max_active_uploads_per_user = 128
+max_active_uploads_total = 0
+max_upload_records_per_user = 0
+max_upload_records_total = 0
+upload_idle_timeout_days = 7
+upload_max_lifetime_days = 30
+upload_history_retention_days = 7
+upload_scan_batch_size = 64
+upload_history_prune_batch_size = 100
+max_concurrent_downloads_total = 5
+max_upload_rate_kib_s_total = 0
+max_download_rate_kib_s_total = 0
 ```
 
-解析器只接纳这十八个顶层键。默认值来自公共 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终模式与资源校验由 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc) 完成，适配器不维护另一套默认值。
+解析器只接纳这 30 个顶层键。默认值来自公共 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终模式与资源校验由 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc) 完成，适配器不维护另一套默认值。
 
 | 字段 | 接纳条件 |
 |---|---|
@@ -39,13 +51,21 @@ default_download_rate_kib_s = 0
 | `public_origin` | 开发模式为空；HTTPS 代理模式要求规范 HTTPS origin |
 | `trusted_proxies` | 开发模式为空；HTTPS 代理模式要求一至两个不重复的精确回环地址 |
 | `metadata_queue`、`http_in_flight` | 分别为整数 1～256、1～128 |
-| `max_concurrent_transfers`、`default_concurrent_uploads`、`max_concurrent_downloads_per_user` | 分别为实例传输总量、账户上传默认和账户下载上限，各允许整数 1～16 |
+| `max_concurrent_uploads_total`、`max_concurrent_downloads_total` | 全实例分别允许的上传 PATCH 数和下载正文流数，各为整数 1～16 |
+| `default_concurrent_uploads`、`default_concurrent_downloads` | 每账户分方向的并发默认值，各为整数 1～16 |
+| `max_upload_rate_kib_s_total`、`max_download_rate_kib_s_total` | 实例分方向总速率，整数 0～1048576 KiB/s，0 表示该方向无实例限速 |
+| `max_active_uploads_per_user`、`max_active_uploads_total` | 账户活动上传上限 1～100000，实例活动上传上限 0～100000，0 表示不限 |
+| `max_upload_records_per_user`、`max_upload_records_total` | 账户、实例的全部上传记录上限，各为整数 0～2147483647，0 表示不限 |
+| `upload_idle_timeout_days`、`upload_max_lifetime_days`、`upload_history_retention_days` | 空闲期、最长寿命、终态历史保留期，各为整数 1～3650 天，空闲期不得超过最长寿命 |
+| `upload_scan_batch_size`、`upload_history_prune_batch_size` | 后台巡检每页条数、历史清理每批条数，各为整数 1～200 |
 | `default_upload_rate_kib_s`、`default_download_rate_kib_s` | 每账户分方向的启动速率默认值，单位 KiB/s，范围 0～1048576，0 表示不限速 |
 | `shutdown_grace_seconds` | 有限整数或浮点数，0～30 秒 |
 | `disk_safety_min_bytes`、`disk_safety_percent` | 分别为整数 0～INT64_MAX、0～100 |
 | `audit_retention_days`、`audit_batch_size` | 分别为整数 7～3650 天、1～1000 条 |
 
-默认全实例可同时传输 5 条上传 PATCH 或内容下载流，账户默认上传并发数和下载上限各为 2。账户上传并发覆盖与 TOML 默认值都受实例总上限约束。每个方向的速率独立取值，依次查账户覆盖、实例在线默认和 TOML 默认。两个方向的 TOML 默认均为 0（不限速）。在线覆盖保存在 SQLite；创建上传时另行检查活动记录数，每账户 32 条、全实例 64 条。[策略解析](../../domain/transfer/TransferPolicySettings.h) · [仓储契约](../persistence/sqlite/CONTRACTS.md#传输策略与目录复制)
+默认每账户可登记 128 条活动上传，实例活动数和两级记录总数均不限。登记成功后，空闲期和绝对截止时间随记录保存。进入终态时按当时的保留期确定最早清理时间。修改配置不会重算已经写入的期限。[上传配置](../../domain/transfer/UploadSettings.h) · [登记与清理](../persistence/sqlite/CONTRACTS.md#上传与物理计量)
+
+上传和下载分别接纳，默认全实例可同时处理 5 条 PATCH 和 5 条下载正文流。账户每个方向默认并发 2，在线覆盖和默认值均受对应方向的实例上限约束。账户速率按账户覆盖、实例在线默认、TOML 默认依次取值。每个方向还要满足 TOML 的实例总速率，账户不限速时仍受实例限速约束。[策略解析](../../domain/transfer/TransferPolicySettings.h) · [在线策略](../persistence/sqlite/CONTRACTS.md#传输策略与目录复制)
 
 HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
@@ -69,9 +89,9 @@ toml++ 负责语法、UTF-8、重复定义与整数溢出检查。适配器按�
 
 ## 初始化和恢复写入
 
-内部 [ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出全部十八键，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布；重新打开 pending 时必须有完整十八键配置，不能以默认值补齐半成品。
+内部 [ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出全部 30 个键，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布；重新打开 pending 时必须有完整的 30 键配置，不能以默认值补齐半成品。
 
-恢复使用 [loadExplicitInstanceConfiguration](TomlInstanceConfiguration.h) 读取调用者提供的独立文件。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则；仍限制 64 KiB，并要求完整十八键。恢复不会从备份静默继承监听地址、origin 或代理。文件创建和同步由 system/存储适配器负责，config 本身不持有数据库或执行发布。
+恢复使用 [loadExplicitInstanceConfiguration](TomlInstanceConfiguration.h) 读取调用者提供的独立文件。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则；仍限制 64 KiB，并要求提供全部 30 个键。恢复不会从备份静默继承监听地址、origin 或代理。文件创建和同步由 system/存储适配器负责，config 本身不持有数据库或执行发布。
 
 ## 修改时检查什么
 

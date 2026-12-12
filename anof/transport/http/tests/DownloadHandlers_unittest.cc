@@ -1,4 +1,5 @@
 #define BOOST_TEST_MODULE DownloadHandlers
+#include <nlohmann/json.hpp>
 #include <iostream>
 
 #include "DownloadTestSupport.h"
@@ -355,5 +356,39 @@ BOOST_AUTO_TEST_CASE(rangeWaitsForCreditAndDropsWakeOnCancellation) {
         BOOST_CHECK_EQUAL(credit->charged, gate->consumedBytes);
         BOOST_CHECK_EQUAL(credit->charged, cancel ? 0u : 5u);
         if (!cancel) BOOST_CHECK_EQUAL(body(c.bytes), "cdefg");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(downloadAdmissionDistinguishesAccountAndInstance) {
+    DownloadFixture f;
+    for (auto [error, http, code] : { std::tuple{ ErrorCode::DownloadConcurrencyLimitReached, 429, "DOWNLOAD_CONCURRENCY_LIMIT_REACHED" },
+                                      { ErrorCode::Retryable, 503, "TEMPORARILY_UNAVAILABLE" } }) {
+        Client client(f.server.listenAddress());
+        submitted(f, client, contentRequest("Range: bytes=2-6\r\n"));
+        auto job = f.job(f.dispatcher.jobs.size() - 1);
+        job->result.emplace(error);
+        f.dispatcher.release(job);
+        f.until([&] { client.read(); return client.eof; });
+        status(client.bytes, http);
+        auto result = nlohmann::json::parse(body(client.bytes))["error"];
+        BOOST_CHECK(result["code"] == code);
+        BOOST_CHECK(result["details"] == nlohmann::json::object());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(downloadDeadlineAndStopCancelPendingAllowance) {
+    for (bool stop : { false, true }) {
+        DownloadFixture f({ 128, 15, 30, 300, 60, 0.3 });
+        Client client(f.server.listenAddress());
+        submitted(f, client);
+        auto credit = std::make_shared<CreditGate>();
+        credit->available = 0;
+        auto gate = f.open(descriptor(30), 0, true, credit);
+        f.until([&] { return bool(credit->wake); });
+        if (stop) f.server.stop(0, [&] { f.stopped = true; });
+        f.until([&] { client.read(); return client.eof && credit->cancelled; });
+        BOOST_CHECK(!credit->wake);
+        BOOST_CHECK_EQUAL(gate->consumedBytes, 0u);
+        BOOST_CHECK(body(client.bytes).empty());
     }
 }

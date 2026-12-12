@@ -53,6 +53,7 @@ add_library(anof_infrastructure STATIC
         internal/MaintenanceSql.cc
         SqliteInstanceMaintenance.h
         SqliteInstanceMaintenance.cc
+        SqliteOfflineUserLimit.cc
         SqliteInstanceBootstrap.h
         SqliteInstanceBootstrap.cc
         SqliteInitializedState.h

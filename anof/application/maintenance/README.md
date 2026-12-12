@@ -6,6 +6,8 @@
 
 [InitializeInstance](InitializeInstance.h) 将配置、数据库引导和格式发布组合起来，中断后通过已有 pending 记录完成发布。[PrepareInstance](PrepareInstance.h) 则用于启动既有实例：依次取得锁、读取与校验配置、执行维护检查，再把持锁结果交给 runtime。两者都不会替调用者启动 HTTP。
 
+停机调整账户上限时，[OfflineUserLimit](../ports/OfflineUserLimit.h) 借用当前实例锁。修改操作在同一事务内重新统计在册人数、检查新上限并保存实际变化与审计。相同值返回 `changed=false`。
+
 ## 先检查，再决定是否修复
 
 [FsckService](Fsck.h) 的 `inspect` 取得既有实例排他锁，将数据库、旁文件（sidecar）和配置原样复制到外部工作目录，再通过检查 reader 读取副本。源 SQLite 不打开，检查也不调用在线恢复。Quick 核对结构、引用、账本、文件归属及长度；Full 增加完整 SHA-256。检查前后重新捕获现场摘要；变化、取消或无法完成的检查不产生可执行计划。

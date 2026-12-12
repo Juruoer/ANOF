@@ -22,13 +22,13 @@ public:
 };
 class UploadRepository : public UploadReader {
 public:
-    // 原子检查两类计数上限及 user/client 唯一性；只接纳有效 CREATING generation=1。
+    // 使用默认登记策略。生产登记通过 UploadCapacityRepository 传入实例的实际阈值。
     virtual Result<void> insert(const Upload&) = 0;
     // 同一事务读取旧值，validateUploadReplacement，按 state/generation/offset 比较更新。
     // 条件不符 Conflict；不存在 NotFound。禁止无条件覆盖；调用者负责授权与相关账本操作。
     virtual Result<void> replace(UploadId, UploadMatch expected, const Upload& replacement) = 0;
     // 用户禁用的同一事务：全部非终态标记不可逆取消并递增 generation（已标记者不变）。
-    // 最多64条；任一溢出整个操作失败，由事务回滚，不留下部分成功。
+    // 仅用于需要返回 ID 的调用；批量禁用和注销使用 markUserCancellation。
     virtual Result<std::vector<UploadId>> requestUserCancellation(UserId) = 0;
     // 仅在 mayForgetUpload 且 generation 匹配时删除；不删除文件或扣账。
     virtual Result<void> eraseTerminal(UploadId, UploadGeneration expected, UtcTime now) = 0;

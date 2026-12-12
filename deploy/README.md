@@ -64,11 +64,37 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 
 ### 控制并发和带宽
 
-默认情况下，整个实例最多同时处理 5 条传输正文（`max_concurrent_transfers`），每个账户最多同时上传 2 个文件（`default_concurrent_uploads`）、下载 2 个文件（`max_concurrent_downloads_per_user`）。这三项都可设为 1～16。一个成员在多台设备登录也共用同一份名额，实例总上限始终生效。登记任务时另行检查活动上传数，每账户最多 32 条、全实例 64 条。
+默认可以同时上传 5 个文件、下载 5 个文件。即使上传名额已满，仍能下载。一个成员在几台设备上登录，同方向的名额和带宽都要一起算。
 
-`default_upload_rate_kib_s` 和 `default_download_rate_kib_s` 分别设置每个账户的上传和下载速率。默认均为 0，表示不限速；也可填写 1～1048576，单位为 KiB/s。同账户同方向的传输共享这份带宽。
+| 限制 | 上传 | 下载 | 默认值 |
+| --- | --- | --- | --- |
+| 实例并发数 | `max_concurrent_uploads_total` | `max_concurrent_downloads_total` | 各 5 |
+| 每个账户的并发数 | `default_concurrent_uploads` | `default_concurrent_downloads` | 各 2 |
+| 实例总速率 | `max_upload_rate_kib_s_total` | `max_download_rate_kib_s_total` | 各 0 |
+| 每个账户的速率 | `default_upload_rate_kib_s` | `default_download_rate_kib_s` | 各 0 |
 
-管理员可通过 [HTTP API](../api/openapi.yaml) 在线调整某个成员的上传并发数，也可以调整默认速率或单独设置成员速率。清除成员的速率覆盖后，该方向重新继承实例在线默认值；清除在线默认值后，使用启动时读取的配置。
+并发数可设为 1～16，速率为 0～1048576 KiB/s，0 表示这一层不限速。例如，想给家庭网络留出带宽，可把 `max_download_rate_kib_s_total` 设为 2048。所有成员从服务器下载文件时，合起来最多持续使用 2 MiB/s。
+
+管理员可通过 [HTTP API](../api/openapi.yaml) 在线调整成员的并发数、速率和全体成员的默认速率。清除成员设置后恢复继承，清除在线默认速率后使用启动配置。实例上限始终生效。调低并发数后，正在传输的文件可以继续，新请求要等名额空出。
+
+### 上传暂停后还能保留多久
+
+默认情况下，连续 7 天没有写入新进度的上传会到期，从登记算起最多保留 30 天。两项分别由 `upload_idle_timeout_days` 和 `upload_max_lifetime_days` 控制，前者不能大于后者。已结束的上传记录默认再保留 7 天（`upload_history_retention_days`）。这三项都可以设为 1～3650 天。前两项在登记时确定，后一项在任务结束时确定，重启改配置不会缩短已经确定的期限。
+
+暂停或中断的上传仍占活动名额和预留空间。每个账户默认最多有 128 个活动上传（`max_active_uploads_per_user`，1～100000），全实例可另设 `max_active_uploads_total`（0～100000）。如果要限制包括已结束和已隐藏任务在内的总记录数，可设 `max_upload_records_per_user` 和 `max_upload_records_total`（0～2147483647）。这三项可选上限默认都为 0，表示不限制。
+
+满额只会阻止新登记。取消任务可以腾出活动名额，隐藏历史不会腾出记录名额。到期记录要等相关文件清理完毕才会删除。后台每次分别检查最多 `upload_scan_batch_size` 条活动记录和待清理记录，默认各 64 条。每批最多删除 `upload_history_prune_batch_size` 条到期历史，默认 100 条。两项可设为 1～200。
+
+### 修改账户数量上限
+
+停止服务后，用运行 ANOF 的账户执行以下命令。示例先查看当前占用，再把上限设为 20。
+
+```bash
+sudo -u anof /usr/local/bin/anof users limit show --root /var/lib/anof/instance
+sudo -u anof /usr/local/bin/anof users limit set --root /var/lib/anof/instance --max-users 20
+```
+
+上限为 1～10000，不能小于当前占用。管理员和禁用的账户都占名额，已经受理注销的账户不再占用。此设置随数据库备份和恢复，无需修改 TOML。
 
 ## 配置 nginx
 

@@ -13,7 +13,9 @@ struct Scenario {
     UtcTime now{ std::chrono::microseconds(1000000) };
     QuotaScope scope = SpaceQuota{ id<SpaceId>() };
     UploadTarget target{ id<NodeId>(), "file" };
-    Upload upload{ id<UploadId>(), id<UserId>(), id<OperationId>(), { id<SpaceId>(), target, FileLength::from(16).value(), std::nullopt }, target, {}, UploadState::Creating, {}, std::nullopt, std::nullopt, StagingLocation::Temporary, std::nullopt, now, now, uploadExpiry(now, now).value(), std::nullopt, std::nullopt };
+    const UploadLifetimePolicy lifetime;
+    const UploadDeadline deadline = makeUploadDeadline(now, lifetime).value();
+    Upload upload{ id<UploadId>(), id<UserId>(), id<OperationId>(), { id<SpaceId>(), target, FileLength::from(16).value(), std::nullopt }, target, {}, UploadState::Creating, {}, std::nullopt, std::nullopt, StagingLocation::Temporary, std::nullopt, now, now, uploadExpiry(now, now, deadline).value(), std::nullopt, std::nullopt, false, false, {}, deadline, {} };
     TransferSeed seed{
         { { { { id<UserId>(), UserRole::Administrator, AuthEpoch{} }, true } }, {}, { { id<SpaceId>(), SpaceKind::Public, std::nullopt, id<NodeId>() } }, {}, { { { id<NodeId>(), id<SpaceId>(), std::nullopt, "", id<UserId>(), Revision{}, now, now }, std::nullopt, false } }, { { scope, { amount(32, 10), amount(0, 1), amount(0, 0) } } } },
         { bytes(32), bytes(0), bytes(0), Revision{} },
@@ -142,6 +144,7 @@ BOOST_AUTO_TEST_CASE(logical_cancel_retains_physical_commitment_until_cleanup_tr
     cancelled.state = UploadState::Cancelled;
     cancelled.generation = cancelled.generation.add(1).value();
     cancelled.terminalAt = s.now;
+    cancelled.forgetAfter = earliestForgetTime(s.now, s.lifetime.retention).value();
     cancelled.cleanupPending = true;
     cancelled.lastError = TransferFailure::UploadCancelled;
     {

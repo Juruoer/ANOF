@@ -7,8 +7,11 @@ Result<TransferAdmissionPolicy> readAdmission(TransferPolicyReader&, UserId, con
 
 class PolicyService {
 public:
-    PolicyService(TransferMetadataStore& store, Clock& clock, TransferPolicySettings settings)
-        : store_(store), clock_(clock), settings_(settings) {}
+    PolicyService(TransferMetadataStore& store, Clock& clock, TransferPolicySettings settings, UploadSettings uploads = {})
+        : store_(store), clock_(clock), settings_(settings), uploads_(uploads) {}
+    Result<UploadCapacityView> execute(const RequestContext&, GetMyUploadCapacity);
+    Result<DownloadConcurrencyView> execute(const RequestContext&, GetDownloadConcurrency);
+    Result<DownloadConcurrencyView> execute(const RequestContext&, SetDownloadConcurrency);
     Result<UploadConcurrencyView> execute(const RequestContext&, GetUploadConcurrency);
     Result<UploadConcurrencyView> execute(const RequestContext&, SetUploadConcurrency);
     Result<RateDefaultsView> execute(const RequestContext&, GetRateDefaults);
@@ -24,5 +27,6 @@ private:
     TransferMetadataStore& store_;
     Clock& clock_;
     TransferPolicySettings settings_;
+    UploadSettings uploads_;
 };
 }  // namespace anof

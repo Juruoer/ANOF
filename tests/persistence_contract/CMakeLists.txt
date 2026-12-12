@@ -35,3 +35,9 @@ add_library(anof_transfer_policy_contract_cases OBJECT TransferPolicyContract_un
 target_link_libraries(anof_transfer_policy_contract_cases PUBLIC anof_application Boost::unit_test_framework)
 target_compile_definitions(anof_transfer_policy_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_transfer_policy_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+# Linked with both transfer backend factories when the format-10 adapter is available.
+add_library(anof_upload_capacity_contract_cases OBJECT UploadCapacityContract_unittest.cc)
+target_link_libraries(anof_upload_capacity_contract_cases PUBLIC anof_application Boost::unit_test_framework)
+target_compile_definitions(anof_upload_capacity_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
+target_compile_options(anof_upload_capacity_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)

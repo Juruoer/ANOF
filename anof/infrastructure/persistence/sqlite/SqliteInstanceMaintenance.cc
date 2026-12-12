@@ -9,32 +9,38 @@
 #include <new>
 
 namespace anof::infrastructure::sqlite {
-namespace {
 namespace files = system::detail;
+InitResult<std::unique_ptr<detail::InstanceDatabase>> detail::openVerifiedInstance(const InstanceLease& lease, const SqliteMaintenanceOptions& options) {
+    constexpr auto stage = InitStage::Verify;
+    if (auto safe = files::validateInstanceLease(lease); !safe) return detail::maintenanceFailure(safe.error().code, stage);
+    const int directory = files::instanceDirectory(lease).value();
+    struct stat pending{};
+    // 任何类型的 pending 都阻止普通启动；不解释、更不删除半成品。
+    if (::fstatat(directory, "initialization.pending", &pending, AT_SYMLINK_NOFOLLOW) == 0) return InitFailure{InitError::IntegrityError, stage};
+    if (errno != ENOENT) return files::initializationErrno(errno, stage);
+    auto file = files::openPrivateFile(directory, "instance.json", false);
+    if (!file) return detail::maintenanceFailure(file.error().code, stage);
+    auto text = files::readBoundedFile(file.value().get(), 4096, ErrorCode::IntegrityError);
+    if (!text) return detail::maintenanceFailure(text.error().code, stage);
+    auto format = files::parseFormat(text.value(), InitStage::Verify);
+    if (!format) return format.error();
+    auto content = files::openContentDirectories(directory);
+    if (!content) return detail::maintenanceFailure(content.error().code, stage);
+    auto database = detail::openInstanceDatabase(lease, options.connection, false);
+    if (!database) return database.error();
+    auto checked = detail::verifyInitialized(*database.value()->connection, options.passwordHashLimits);
+    if (!checked) return detail::maintenanceFailure(checked.error().code == ErrorCode::NotFound ? ErrorCode::IntegrityError : checked.error().code, stage);
+    if (checked.value().identity.instanceId != format.value()) return InitFailure{InitError::IntegrityError, stage};
+    return std::move(database).value();
+}
+namespace {
 class SqliteInstanceMaintenance final : public InstanceMaintenance {
 public:
     explicit SqliteInstanceMaintenance(SqliteMaintenanceOptions options) : options_(options) {}
     Result<void> verify(const InstanceLease& lease) override {
         try {
-            if (auto safe = files::validateInstanceLease(lease); !safe) return safe.error();
-            const int directory = files::instanceDirectory(lease).value();
-            struct stat pending{};
-            // 任何类型的 pending 都阻止普通启动；不解释、更不删除半成品。
-            if (::fstatat(directory, "initialization.pending", &pending, AT_SYMLINK_NOFOLLOW) == 0) return ErrorCode::IntegrityError;
-            if (errno != ENOENT) return files::filesystemError(errno);
-            auto file = files::openPrivateFile(directory, "instance.json", false);
-            if (!file) return file.error();
-            auto text = files::readBoundedFile(file.value().get(), 4096, ErrorCode::IntegrityError);
-            if (!text) return text.error();
-            auto format = files::parseFormat(text.value(), InitStage::Verify);
-            if (!format) return detail::maintenanceError(format.error().code);
-            auto content = files::openContentDirectories(directory);
-            if (!content) return content.error();
-            auto database = detail::openInstanceDatabase(lease, options_.connection, false);
+            auto database = detail::openVerifiedInstance(lease, options_);
             if (!database) return detail::maintenanceError(database.error().code);
-            auto checked = detail::verifyInitialized(*database.value()->connection, options_.passwordHashLimits);
-            if (!checked) return checked.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError } : checked.error();
-            if (checked.value().identity.instanceId != format.value()) return ErrorCode::IntegrityError;
             if (auto closed = database.value()->close(lease, false, InitStage::Verify); !closed) return detail::maintenanceError(closed.error().code);
             return {};
         } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }

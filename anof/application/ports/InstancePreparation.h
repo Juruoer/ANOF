@@ -6,6 +6,8 @@
 #include <anof/domain/maintenance/MaintenanceValues.h>
 #include <anof/domain/transfer/TransferValues.h>
 
+#include <anof/domain/transfer/UploadSettings.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -29,6 +31,7 @@ struct InstanceConfiguration {
     AuditRetentionDays auditRetentionDays = AuditRetentionDays::from(90).value();
     AuditBatchSize auditBatchSize = AuditBatchSize::from(200).value();
     TransferPolicySettings transferPolicy{};
+    UploadSettings uploads{};
 };
 
 // 成功取得后独占整个实例，析构释放；不得删除锁文件或以 PID 文件代替内核锁。

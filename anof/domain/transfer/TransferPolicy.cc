@@ -3,15 +3,64 @@
 #include <algorithm>
 
 namespace anof {
-Result<void> requireUploadCapacity(const UploadCounts& counts) {
+Result<void> requireUploadCapacity(const UploadCounts& counts, const UploadCapacityLimits& limits) {
     if (counts.activeUser > counts.activeGlobal || counts.retainedUser > counts.retainedGlobal ||
         counts.activeUser > counts.retainedUser || counts.activeGlobal > counts.retainedGlobal)
         return ErrorCode::IntegrityError;
-    if (counts.activeUser >= kActiveUploadsPerUser || counts.activeGlobal >= kActiveUploadsGlobal ||
-        counts.retainedUser >= kRetainedUploadsPerUser || counts.retainedGlobal >= kRetainedUploadsGlobal)
-        return ErrorCode::UploadLimitReached;
+    const auto full = [](std::size_t count, auto limit) {
+        return limit.value() != 0 && count >= static_cast<std::size_t>(limit.value());
+    };
+    if (full(counts.activeUser, limits.activeUser)) return ErrorCode::UserActiveUploadLimit;
+    if (full(counts.activeGlobal, limits.activeInstance)) return ErrorCode::InstanceActiveUploadLimit;
+    if (full(counts.retainedUser, limits.recordsUser)) return ErrorCode::UserUploadRecordLimit;
+    if (full(counts.retainedGlobal, limits.recordsInstance)) return ErrorCode::InstanceUploadRecordLimit;
     return {};
 }
+
+namespace {
+Result<UtcTime> addDays(UtcTime start, UploadDays days) {
+    const auto duration = std::chrono::hours(24 * days.value());
+    if (start > UtcTime::max() - duration) return ErrorCode::IntegrityError;
+    return start + duration;
+}
+}  // namespace
+
+Result<UploadDeadline> makeUploadDeadline(UtcTime created, const UploadLifetimePolicy& policy) {
+    if (policy.idle.value() > policy.lifetime.value()) return ErrorCode::InvalidArgument;
+    auto absolute = addDays(created, policy.lifetime);
+    if (!absolute) return absolute.error();
+    return UploadDeadline{policy.idle, absolute.value()};
+}
+
+Result<UtcTime> uploadExpiry(UtcTime created, UtcTime progress, const UploadDeadline& deadline) {
+    auto first = addDays(created, deadline.idle);
+    if (!first || first.value() > deadline.absolute || progress < created) return ErrorCode::IntegrityError;
+    auto idle = addDays(progress, deadline.idle);
+    if (!idle) return idle.error();
+    return std::min(idle.value(), deadline.absolute);
+}
+
+Result<UtcTime> earliestForgetTime(UtcTime terminal, UploadDays retention) {
+    return addDays(terminal, retention);
+}
+
+Result<void> validateUploadDeadlines(const Upload& u) {
+    if (!u.deadline || isTerminal(u.state) != u.terminalAt.has_value() ||
+        u.terminalAt.has_value() != u.forgetAfter.has_value()) return ErrorCode::IntegrityError;
+    // Unsigned difference avoids signed overflow for corrupt timestamps spanning both clock extremes.
+    const auto validDays = [](UtcTime begin, UtcTime end) {
+        constexpr std::uint64_t day = 86400000000ULL;
+        const auto delta = static_cast<std::uint64_t>(end.time_since_epoch().count()) -
+                           static_cast<std::uint64_t>(begin.time_since_epoch().count());
+        return end > begin && delta % day == 0 && delta / day <= 3650;
+    };
+    if (!validDays(u.createdAt, u.deadline->absolute) ||
+        (u.terminalAt && !validDays(*u.terminalAt, *u.forgetAfter))) return ErrorCode::IntegrityError;
+    auto expiry = uploadExpiry(u.createdAt, u.lastProgressAt, *u.deadline);
+    if (!expiry || expiry.value() != u.expiresAt) return ErrorCode::IntegrityError;
+    return {};
+}
+
 bool isTerminal(UploadState s) noexcept {
     return s == UploadState::Completed || s == UploadState::Cancelled || s == UploadState::Expired || s == UploadState::Failed;
 }
@@ -30,11 +79,9 @@ bool mayTransition(UploadState from, UploadState to) noexcept {
     }
 }
 Result<UtcTime> uploadExpiry(UtcTime created, UtcTime progress) {
-    constexpr std::int64_t day = 86400LL * 1000000;
-    const auto c = created.time_since_epoch().count(), p = progress.time_since_epoch().count();
-    const auto max = std::numeric_limits<std::int64_t>::max();
-    if (p < c || c > max - 30 * day || p > max - 7 * day) return ErrorCode::IntegrityError;
-    return UtcTime(std::chrono::microseconds(std::min(c + 30 * day, p + 7 * day)));
+    auto deadline = makeUploadDeadline(created, {});
+    if (!deadline) return deadline.error();
+    return uploadExpiry(created, progress, deadline.value());
 }
 Result<void> validateUpload(const Upload& u) {
     if (u.resultDeletedAt && (u.state != UploadState::Completed || !u.terminalAt ||
@@ -47,8 +94,7 @@ Result<void> validateUpload(const Upload& u) {
     }
     if (u.location != StagingLocation::Temporary && u.location != StagingLocation::Object)
         return ErrorCode::IntegrityError;
-    auto expiry = uploadExpiry(u.createdAt, u.lastProgressAt);
-    if (!expiry || expiry.value() != u.expiresAt || !validateDirectoryName(u.original.target.name) ||
+    if (!validateUploadDeadlines(u) || !validateDirectoryName(u.original.target.name) ||
         !validateDirectoryName(u.target.name) || u.durableOffset.value() > u.original.length.value() ||
         isTerminal(u.state) != u.terminalAt.has_value() ||
         (u.terminalAt && *u.terminalAt < u.lastProgressAt)) return ErrorCode::IntegrityError;
@@ -71,6 +117,10 @@ Result<void> validateUploadReplacement(const Upload& before, const Upload& after
     if ((before.resultDeletedAt && before.resultDeletedAt != after.resultDeletedAt) ||
         (!before.resultDeletedAt && after.resultDeletedAt && before.state != UploadState::Completed))
         return ErrorCode::IntegrityError;
+    if (before.deadline.has_value() != after.deadline.has_value() ||
+        (before.deadline && (before.deadline->absolute != after.deadline->absolute ||
+                             before.deadline->idle != after.deadline->idle)) ||
+        (before.forgetAfter && before.forgetAfter != after.forgetAfter)) return ErrorCode::IntegrityError;
     auto next = before.generation.add(1);
     if (!next || next.value() != after.generation || before.id != after.id || before.userId != after.userId ||
         before.clientUploadId != after.clientUploadId || !(before.original == after.original) ||
@@ -95,10 +145,6 @@ Result<void> validateUploadReplacement(const Upload& before, const Upload& after
     return {};
 }
 bool mayForgetUpload(const Upload& u, UtcTime now) noexcept {
-    constexpr std::int64_t retention = 7LL * 86400 * 1000000;
-    if (!isTerminal(u.state) || u.cleanupPending || !u.terminalAt) return false;
-    auto t = u.terminalAt->time_since_epoch().count();
-    return t <= std::numeric_limits<std::int64_t>::max() - retention &&
-        now.time_since_epoch().count() >= t + retention;
+    return isTerminal(u.state) && !u.cleanupPending && u.terminalAt && u.forgetAfter && now >= *u.forgetAfter;
 }
 }  // namespace anof

@@ -1,4 +1,5 @@
 #define BOOST_TEST_MODULE FsckIntegration
+#include <anof/application/maintenance/internal/FsckSupport.h>
 #include <anof/application/drive/MaintenanceService.h>
 #include <anof/application/maintenance/Fsck.h>
 #include <anof/infrastructure/crypto/SodiumMaintenanceDigest.h>
@@ -338,4 +339,24 @@ BOOST_AUTO_TEST_CASE(unsafe_inventory_never_produces_executable_plan) {
     auto r = s.inspect(true);
     BOOST_CHECK(r.report.status() != MaintenanceReportStatus::Healthy);
     BOOST_CHECK(!r.plan);
+}
+
+BOOST_AUTO_TEST_CASE(upload_pages_are_bounded_per_page_and_require_forward_progress) {
+    std::atomic<bool> cancelled{ false };
+    MaintenanceContext call{ OperationId::parse("12345678-1234-4234-8234-123456789abc").value(), cancelled };
+    using Batch = Page<int, UploadId>;
+    unsigned pages = 0, visited = 0;
+    maintenance::pages<UploadId>(call, [&](auto) -> MaintenanceResult<Batch> {
+        if (++pages == 501) return Batch{ { 1 }, {} };
+        auto key = "00000000-0000-4000-8000-000000000" + std::to_string(100 + pages);
+        return Batch{ std::vector<int>(200), UploadId::parse(key).value() };
+    }, [&](int) { ++visited; });
+    BOOST_CHECK_EQUAL(visited, 100001U);
+    auto id = UploadId::parse(call.operationId.toString()).value();
+    BOOST_CHECK_THROW(maintenance::pages<UploadId>(call, [&](auto) -> MaintenanceResult<Batch> {
+        return Batch{ { 1 }, id };
+    }, [](int) {}), MaintenanceFailure);
+    BOOST_CHECK_THROW(maintenance::pages<UploadId>(call, [](auto) -> MaintenanceResult<Batch> {
+        return Batch{ std::vector<int>(201), {} };
+    }, [](int) {}), MaintenanceFailure);
 }

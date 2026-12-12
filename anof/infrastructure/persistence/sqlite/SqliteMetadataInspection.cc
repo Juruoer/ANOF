@@ -18,6 +18,7 @@ namespace {
 using namespace maintenance;
 class Reader final : public MetadataInspectionReader {
     OperationId operation_;
+    std::optional<QueryBudget> repairDigestBudget_;
     bool invalidated_ = false;
     system::detail::OwnedFd held_;
     std::unique_ptr<SqliteConnection> db_;
@@ -81,9 +82,9 @@ class Reader final : public MetadataInspectionReader {
     };
 
 public:
-    Reader(const MaintenanceContext& call, system::detail::OwnedFd held, std::unique_ptr<SqliteConnection> db, std::optional<InstanceId> format) : operation_(call.operationId), held_(std::move(held)), db_(std::move(db)), formatIdentity_(format) {}
+    Reader(const MaintenanceContext& call, system::detail::OwnedFd held, std::unique_ptr<SqliteConnection> db, std::optional<InstanceId> format, std::optional<QueryBudget> budget) : operation_(call.operationId), repairDigestBudget_(budget), held_(std::move(held)), db_(std::move(db)), formatIdentity_(format) {}
     MaintenanceResult<void> initialize(const MaintenanceContext& call) {
-        CallProgress progress(db_.get(), call);
+        CallProgress progress(db_.get(), call, std::nullopt);
         inspect(call, progress);
         if (db_) sqlite3_progress_handler(db_->handle(), 0, nullptr, nullptr);
         ctx_.reset();
@@ -151,7 +152,13 @@ public:
             report_.complete = false;
             return;
         }
-        for (const char* table : { "blobs", "uploads", "maintenance_runs", "maintenance_actions" }) {
+        std::optional<UploadId> after;
+        do {
+            auto page = uploadPage(call, progress, PageSize::from(200).value(), after);
+            if (!page) return;
+            after = page.value().next;
+        } while (after);
+        for (const char* table : { "blobs", "maintenance_runs", "maintenance_actions" }) {
             auto rows = detail::query(*ctx_, std::string("SELECT id") + (std::string(table) == "maintenance_actions" ? ",run_id" : "") + " FROM " + table + " ORDER BY id");
             if (!rows) {
                 finding(FindingCode::DatabaseCorrupt);
@@ -181,13 +188,6 @@ public:
                             SqliteBlobRepository repo(*ctx_);
                             auto b = repo.record(id.value());
                             valid = b && bool(b.value());
-                        }
-                    } else if (std::string(table) == "uploads") {
-                        auto id = UploadId::parse(text.value());
-                        if (id) {
-                            SqliteUploadRepository repo(*ctx_);
-                            auto u = repo.find(id.value());
-                            valid = u && bool(u.value());
                         }
                     } else if (std::string(table) == "maintenance_runs") {
                         auto id = MaintenanceRunId::parse(text.value());
@@ -297,13 +297,27 @@ public:
         CallProgress progress(db_.get(), call);
 
         if (!read.ready) return bad(call, progress);
-        auto q = detail::query(*ctx_, "SELECT id FROM uploads WHERE (?1 IS NULL OR id>?1) ORDER BY id LIMIT ?2", { after ? detail::Parameter(after->toString()) : detail::Parameter(nullptr), size.value() + 1 });
+        return uploadPage(call, progress, size, after);
+    }
+
+private:
+    MaintenanceResult<Page<Upload, UploadId>> uploadPage(const MaintenanceContext& call, const CallProgress& progress,
+                                                         PageSize size, std::optional<UploadId> after) {
+        const auto limit = size.value() + 1;
+        auto q = after ? detail::query(*ctx_, "SELECT id FROM uploads WHERE id>?1 ORDER BY id LIMIT ?2", {after->toString(), limit})
+                       : detail::query(*ctx_, "SELECT id FROM uploads ORDER BY id LIMIT ?1", {limit});
         if (!q) return bad(call, progress);
         Page<Upload, UploadId> page;
         SqliteUploadRepository repo(*ctx_);
         for (;;) {
             auto r = q.value()->step();
             if (!r) return bad(call, progress);
+            if (call.cancelled.load()) {
+                invalidated_ = true;
+                report_.complete = false;
+                return MaintenanceFailure{MaintenanceError::Cancelled, MaintenanceStage::Inspect, operation_, MaintenanceOutcome::NotStarted,
+                                          MaintenanceReportStatus::Incomplete, {}, {}};
+            }
             if (!r.value()) return page;
             if (page.items.size() == static_cast<std::size_t>(size.value())) {
                 page.next = page.items.back().id;
@@ -319,6 +333,7 @@ public:
             page.items.push_back(*u.value());
         }
     }
+public:
     MaintenanceResult<Page<MaintenanceRun, MaintenanceRunId>> runs(const MaintenanceContext& call, PageSize size, std::optional<MaintenanceRunId> after) override {
         auto valid = validateMaintenanceCall(call, operation_, MaintenanceStage::Inspect);
         if (!valid) return valid.error();
@@ -406,10 +421,11 @@ public:
         if (!valid) return valid.error();
         if (invalidated_) return failure(call, ErrorCode::IntegrityError, MaintenanceStage::Inspect);
         ReadCall read(*this);
-        CallProgress progress(db_.get(), call);
+        CallProgress progress(db_.get(), call, repairDigestBudget_);
         if (!read.ready) return bad(call, progress);
         auto result = maintenance::repairInvariant(*ctx_, plan);
-        if (!result) return bad(call, progress);
+        if (!result || progress.interrupted()) return bad(call, progress);
+        if (auto finished = validateMaintenanceCall(call, operation_, MaintenanceStage::Inspect); !finished) return finished.error();
         return result.value();
     }
     MaintenanceResult<MaintenanceReport> summary(const MaintenanceContext& call) override {
@@ -421,6 +437,9 @@ public:
     }
 };
 class Inspection final : public MetadataInspection {
+    std::optional<QueryBudget> repairDigestBudget_;
+public:
+    explicit Inspection(std::optional<QueryBudget> budget) : repairDigestBudget_(budget) {}
     MaintenanceResult<std::unique_ptr<MetadataInspectionReader>> open(const MaintenanceContext& c, const InspectionCapture& copy) override {
         auto valid = validateMaintenanceCall(c, c.operationId, MaintenanceStage::Inspect);
         if (!valid) return valid.error();
@@ -436,12 +455,16 @@ class Inspection final : public MetadataInspection {
             auto parsed = system::detail::parseFormat(text.value(), InitStage::Verify);
             if (parsed) format = parsed.value();
         }
-        auto reader = std::make_unique<Reader>(c, std::move(file).value(), db ? std::move(db).value() : nullptr, format);
+        auto reader = std::make_unique<Reader>(c, std::move(file).value(), db ? std::move(db).value() : nullptr, format, repairDigestBudget_);
         auto initialized = reader->initialize(c);
         if (!initialized) return initialized.error();
         return std::unique_ptr<MetadataInspectionReader>(std::move(reader));
     }
 };
 }  // namespace
-Result<std::unique_ptr<MetadataInspection>> makeSqliteMetadataInspection() { return std::unique_ptr<MetadataInspection>(new Inspection); }
+Result<std::unique_ptr<MetadataInspection>> makeSqliteMetadataInspection(std::optional<QueryBudget> repairDigestBudget) {
+    if (repairDigestBudget && (repairDigestBudget->instructions == 0 || repairDigestBudget->elapsed.count() <= 0))
+        return ErrorCode::InvalidArgument;
+    return std::unique_ptr<MetadataInspection>(new Inspection(repairDigestBudget));
+}
 }  // namespace anof::infrastructure::sqlite

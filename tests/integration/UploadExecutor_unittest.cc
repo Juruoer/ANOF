@@ -14,6 +14,7 @@
 #include <tests/integration/TransferFaultStore.h>
 #include <tests/support/EventLoopWait.h>
 #include <unistd.h>
+#include <utility>
 
 #include <boost/test/unit_test.hpp>
 #include <cerrno>
@@ -33,8 +34,8 @@ struct Fixture {
     std::optional<RequestContext> context;
     std::optional<Space> space;
     Fixture(std::function<void(Fixture&)> seed = {}, bool expectRecovery = true, test::CommitFault* fault = nullptr,
-            TransferPolicySettings settings = {})
-        : uploads(loop, metadata, disk, DiskSafetyPolicy{ByteCount{}, SafetyPercent{}}, settings) {
+            TransferPolicySettings settings = {}, UploadSettings options = {})
+        : uploads(loop, metadata, disk, DiskSafetyPolicy{ByteCount{}, SafetyPercent{}}, settings, options) {
         char pattern[] = "/tmp/anof-upload-runtime-XXXXXX";
         auto* path = mkdtemp(pattern);
         BOOST_REQUIRE(path);
@@ -673,6 +674,9 @@ void recoverDeletingMember(Candidate candidate) {
     const bool corruptCandidate = candidate == Candidate::Corrupt;
     std::optional<UserId> target;
     std::optional<Upload> pending;
+    UploadSettings options;
+    options.scanBatch = PageSize::from(1).value();
+    std::vector<UploadId> extra;
     Fixture f([&](Fixture& seed) {
         auto resources = makeInstanceMetadataResources(seed.root / ".anof/metadata.sqlite3");
         BOOST_REQUIRE(resources);
@@ -696,6 +700,18 @@ void recoverDeletingMember(Candidate candidate) {
             BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.publish(pending->id, *pending->pendingBlobId)));
         }
 
+        if (candidate == Candidate::Moved) {
+            UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+            for (char digit : std::string("12")) {
+                auto cmd = seed.command();
+                auto key = cmd.clientUploadId.toString();
+                key.back() = digit;
+                cmd.clientUploadId = OperationId::parse(key).value();
+                auto created = service.create(*seed.context, cmd, ByteCount::from(1048576).value(), {});
+                BOOST_REQUIRE(created);
+                extra.push_back(created.value().upload.id);
+            }
+        }
         AccountService accounts(*r.metadata, *r.clock);
         RequestAccountDeletion cmd{DeleteOwnAccount{}, UserCondition{*target, member.revision},
             PasswordInput::parse("retiring-password").value(), source};
@@ -729,7 +745,7 @@ void recoverDeletingMember(Candidate candidate) {
             auto blocked = std::get_if<BlockedDeletion>(&persisted.value()->status.progress);
             BOOST_REQUIRE(blocked && blocked->reason == DeletionBlockReason::StorageUnavailable);
         }
-    });
+    }, true, nullptr, {}, options);
     auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(r);
     auto& store = dynamic_cast<AccountDeletionStore&>(*r.value().metadata);
@@ -749,6 +765,12 @@ void recoverDeletingMember(Candidate candidate) {
     }, 10));
     auto read = store.beginDeletionRead();
     BOOST_REQUIRE(read);
+    for (auto id : extra) {
+        auto row = read.value()->uploads().find(id);
+        BOOST_REQUIRE(row && row.value());
+        BOOST_CHECK(row.value()->state == UploadState::Cancelled);
+        BOOST_CHECK(!row.value()->cleanupPending);
+    }
     auto upload = read.value()->uploads().find(pending->id);
     BOOST_REQUIRE(upload && upload.value());
     BOOST_CHECK(!upload.value()->resultNodeId);
@@ -848,7 +870,11 @@ BOOST_AUTO_TEST_CASE(policy_updates_and_held_patch_slots) {
 }
 
 BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent) {
-    Fixture f;
+    UploadSettings options;
+    options.capacity.activeUser = UserActiveLimit::from(32).value();
+    options.capacity.activeInstance = InstanceActiveLimit::from(64).value();
+    options.scanBatch = PageSize::from(2).value();
+    Fixture f({}, true, nullptr, {}, options);
     const auto admin = f.context;
     auto registerMember = [&](const char* name) {
         auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
@@ -874,7 +900,7 @@ BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent)
     }
     auto denied = create(32);
     BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::UploadLimitReached);
+    BOOST_CHECK(denied.error().code == ErrorCode::UserActiveUploadLimit);
     {
         auto open = [&](UploadId id) {
             return f.run<PatchPreparation>(PreparePatchCommand{id, {}, ByteCount::from(3).value()});
@@ -893,7 +919,357 @@ BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent)
     BOOST_REQUIRE(last);
     denied = create(1);
     BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::UploadLimitReached);
+    BOOST_CHECK(denied.error().code == ErrorCode::InstanceActiveUploadLimit);
     BOOST_REQUIRE(f.run<void>(CancelUploadCommand{last.value().upload.id}));
     BOOST_REQUIRE(create(1));
+}
+
+BOOST_AUTO_TEST_CASE(download_policy_is_independent_conditional_and_reconciled_after_unknown_commit) {
+    test::CommitFault fault;
+    Fixture f({}, true, &fault);
+    auto upload = f.run<UploadConcurrencyView>(GetUploadConcurrency{});
+    auto initial = f.run<DownloadConcurrencyView>(GetDownloadConcurrency{});
+    BOOST_REQUIRE(upload && initial);
+    auto id = initial.value().tag.user;
+    auto put = [&](TransferPolicyCondition tag, std::optional<TransferCount> value) {
+        return f.run<DownloadConcurrencyView>(SetDownloadConcurrency{ id, tag, value });
+    };
+    auto wrong = put(upload.value().tag, {});
+    BOOST_REQUIRE(!wrong);
+    BOOST_CHECK(wrong.error().code == ErrorCode::PreconditionFailed);
+    auto changed = put(initial.value().tag, TransferCount::from(8).value());
+    BOOST_REQUIRE(changed);
+    BOOST_CHECK_EQUAL(changed.value().effective.value(), 5);
+    BOOST_CHECK_EQUAL(changed.value().tag.revision.value(), 2);
+    auto stale = put(initial.value().tag, changed.value().overrideValue);
+    BOOST_REQUIRE(!stale);
+    BOOST_CHECK(stale.error().code == ErrorCode::PreconditionFailed);
+    fault.armed = true;
+    auto uncertain = put(changed.value().tag, {});
+    BOOST_REQUIRE(!uncertain);
+    BOOST_CHECK(uncertain.error().code == ErrorCode::CommitOutcomeUnknown);
+    auto current = f.run<DownloadConcurrencyView>(GetDownloadConcurrency{ id });
+    BOOST_REQUIRE(current);
+    BOOST_CHECK_EQUAL(current.value().tag.revision.value(), 3);
+    BOOST_CHECK_EQUAL(current.value().effective.value(), 2);
+    BOOST_CHECK(!current.value().overrideValue);
+    BOOST_CHECK_EQUAL(fault.calls.load(), 1U);
+    auto unchanged = f.run<UploadConcurrencyView>(GetUploadConcurrency{});
+    BOOST_REQUIRE(unchanged);
+    BOOST_CHECK(unchanged.value().tag.revision == upload.value().tag.revision);
+}
+
+BOOST_AUTO_TEST_CASE(full_history_prunes_once_before_registration_and_preserves_existing_deadlines) {
+    Fixture f;
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    struct FixedClock final : Clock {
+        UtcTime time;
+        UtcTime now() const override { return time; }
+    } clock;
+    clock.time = r.clock->now();
+    test::CommitFault fault;
+    auto connection = r.reopenTransfer();
+    BOOST_REQUIRE(connection);
+    test::TransferFaultStore store(std::move(connection).value(), fault);
+    UploadSettings options;
+    options.time.idle = UploadDays::from(2).value();
+    options.time.retention = UploadDays::from(1).value();
+    options.capacity.recordsUser = UploadRecordLimit::from(2).value();
+    options.pruneBatch = PageSize::from(1).value();
+    UploadService original(store, clock, *r.transferIds, *r.nodeIds, {}, options);
+    auto create = [&](UploadService& service, char key) {
+        auto cmd = f.command();
+        auto text = cmd.clientUploadId.toString();
+        text.back() = key;
+        cmd.clientUploadId = OperationId::parse(text).value();
+        return service.create(*f.context, cmd, ByteCount::from(1048576).value(), {});
+    };
+    auto first = create(original, '1'), second = create(original, '2');
+    BOOST_REQUIRE(first && second);
+    auto replay = create(original, '1');
+    BOOST_REQUIRE(replay && !replay.value().inserted);
+    options.time.idle = UploadDays::from(1).value();
+    options.capacity.recordsUser = UploadRecordLimit::from(1).value();
+    UploadService reduced(store, clock, *r.transferIds, *r.nodeIds, {}, options);
+    for (auto* row : { &first.value().upload, &second.value().upload }) {
+        auto terminal = reduced.cancel(*f.context, row->id);
+        BOOST_REQUIRE(terminal && terminal.value().forgetAfter);
+        BOOST_CHECK(terminal.value().expiresAt == clock.time + std::chrono::hours(48));
+        BOOST_CHECK(*terminal.value().forgetAfter == clock.time + std::chrono::hours(24));
+        BOOST_REQUIRE(reduced.confirmCleanup(row->id, terminal.value().generation));
+    }
+    auto blocked = create(reduced, '3');
+    BOOST_REQUIRE(!blocked);
+    BOOST_CHECK(blocked.error().code == ErrorCode::UserUploadRecordLimit);
+    clock.time += std::chrono::hours(24);
+    blocked = create(reduced, '3');
+    BOOST_REQUIRE(!blocked);
+    BOOST_CHECK(blocked.error().code == ErrorCode::UserUploadRecordLimit);
+    auto snapshot = f.run<UploadCapacityView>(GetMyUploadCapacity{});
+    BOOST_REQUIRE(snapshot);
+    BOOST_CHECK_EQUAL(snapshot.value().activeCount, 0U);
+    BOOST_CHECK_EQUAL(snapshot.value().recordCount, 1U);
+    fault.armed = true;
+    auto unknown = create(reduced, '3');
+    BOOST_REQUIRE(!unknown);
+    BOOST_CHECK(unknown.error().code == ErrorCode::CommitOutcomeUnknown);
+    BOOST_CHECK_EQUAL(fault.calls.load(), 1U);
+    snapshot = f.run<UploadCapacityView>(GetMyUploadCapacity{});
+    BOOST_REQUIRE(snapshot);
+    BOOST_CHECK_EQUAL(snapshot.value().recordCount, 0U);
+    auto fresh = r.reopenTransfer();
+    BOOST_REQUIRE(fresh);
+    UploadService reconciled(*fresh.value(), clock, *r.transferIds, *r.nodeIds, {}, options);
+    auto admitted = create(reconciled, '3');
+    BOOST_REQUIRE(admitted && admitted.value().inserted);
+    BOOST_CHECK(admitted.value().upload.expiresAt == clock.time + std::chrono::hours(24));
+}
+
+BOOST_AUTO_TEST_CASE(one_row_sweeps_pass_healthy_first_page_and_wrap_after_disable) {
+    UploadSettings options;
+    options.scanBatch = PageSize::from(1).value();
+    options.capacity.activeUser = UserActiveLimit::from(5).value();
+    Fixture f({}, true, nullptr, {}, options);
+    const auto admin = f.context;
+    auto first = f.run<UploadCreated>(f.command());
+    BOOST_REQUIRE(first);
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    auto member = enterNewMember(f, r, "sweep_user", "fixture-password-only", AuthenticationSource::ipv4({127,0,0,5}));
+    for (char i : std::string("123")) {
+        auto cmd = f.command();
+        auto key = cmd.clientUploadId.toString();
+        key.back() = i;
+        cmd.clientUploadId = OperationId::parse(key).value();
+        BOOST_REQUIRE(f.run<UploadCreated>(cmd));
+    }
+    auto snap = f.run<UploadCapacityView>(GetMyUploadCapacity{});
+    BOOST_REQUIRE(snap);
+    BOOST_CHECK_EQUAL(snap.value().recordCount, 3U);
+    BOOST_CHECK_EQUAL(snap.value().limits.activeUser.value(), 5);
+    auto forbidden = f.run<DownloadConcurrencyView>(GetDownloadConcurrency{ member.id });
+    BOOST_REQUIRE(!forbidden);
+    BOOST_CHECK(forbidden.error().code == ErrorCode::Forbidden);
+    auto sweep = [&] {
+        f.uploads.notifyUserDisabled(member.id);
+        BOOST_REQUIRE(test::waitFor(f.loop, [&] {
+            return !f.metadata.snapshot().outstanding && !f.disk.snapshot().outstanding;
+        }));
+    };
+    sweep();
+    f.context = admin;
+    AccountService accounts(*r.metadata, *r.clock);
+    BOOST_REQUIRE(accounts.execute(*admin, SetUserEnabledCommand{member.id, UserCondition{member.id, member.revision}, false}));
+    for (int i = 0; i < 6; ++i) sweep();
+    auto storage = f.run<StorageView>(GetStorageCommand{});
+    BOOST_REQUIRE(storage);
+    BOOST_CHECK_EQUAL(storage.value().accounting.reserved.value(), 3);
+    auto remaining = f.run<UploadView>(GetUploadCommand{first.value().upload.id});
+    BOOST_REQUIRE(remaining);
+    BOOST_CHECK(remaining.value().state == UploadState::Open);
+}
+
+BOOST_AUTO_TEST_CASE(recovery_with_lower_limits_preserves_existing_uploads_across_pages) {
+    UploadSettings reduced;
+    reduced.capacity.activeUser = UserActiveLimit::from(1).value();
+    reduced.capacity.recordsInstance = UploadRecordLimit::from(1).value();
+    reduced.scanBatch = PageSize::from(1).value();
+    reduced.time.idle = UploadDays::from(1).value();
+    std::vector<Upload> seeded;
+    Fixture f([&](Fixture& seed) {
+        auto resources = makeInstanceMetadataResources(seed.root / ".anof/metadata.sqlite3");
+        BOOST_REQUIRE(resources);
+        auto& r = resources.value();
+        UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+        for (char i : std::string("123")) {
+            auto cmd = seed.command();
+            auto key = cmd.clientUploadId.toString();
+            key.back() = i;
+            cmd.clientUploadId = OperationId::parse(key).value();
+            auto result = service.create(*seed.context, cmd, ByteCount::from(1048576).value(), {});
+            BOOST_REQUIRE(result);
+            seeded.push_back(result.value().upload);
+        }
+    }, true, nullptr, {}, reduced);
+    auto snapshot = f.run<UploadCapacityView>(GetMyUploadCapacity{});
+    BOOST_REQUIRE(snapshot);
+    BOOST_CHECK_EQUAL(snapshot.value().activeCount, 3U);
+    BOOST_CHECK_EQUAL(snapshot.value().limits.activeUser.value(), 1);
+    auto blocked = f.run<UploadCreated>(f.command());
+    BOOST_REQUIRE(!blocked);
+    BOOST_CHECK(blocked.error().code == ErrorCode::UserActiveUploadLimit);
+    for (const auto& row : seeded) {
+        auto replay = f.command();
+        replay.clientUploadId = row.clientUploadId;
+        auto current = f.run<UploadCreated>(replay);
+        BOOST_REQUIRE(current);
+        BOOST_CHECK(current.value().upload.id == row.id);
+        BOOST_CHECK(current.value().upload.state == UploadState::Open);
+        BOOST_CHECK(current.value().upload.expiresAt == row.expiresAt);
+        BOOST_REQUIRE(f.run<void>(CancelUploadCommand{ row.id }));
+    }
+    blocked = f.run<UploadCreated>(f.command());
+    BOOST_REQUIRE(!blocked);
+    BOOST_CHECK(blocked.error().code == ErrorCode::InstanceUploadRecordLimit);
+}
+
+BOOST_AUTO_TEST_CASE(cleanup_window_retries_full_disk_queue_and_revisits_remaining_rows) {
+    UploadSettings options;
+    options.scanBatch = PageSize::from(2).value();
+    Fixture f({}, true, nullptr, {}, options);
+    std::vector<UploadId> ids;
+    for (char digit : std::string("123456789a")) {
+        auto cmd = f.command();
+        auto key = cmd.clientUploadId.toString();
+        key.back() = digit;
+        cmd.clientUploadId = OperationId::parse(key).value();
+        auto created = f.run<UploadCreated>(cmd);
+        BOOST_REQUIRE(created);
+        ids.push_back(created.value().upload.id);
+    }
+    auto view = f.run<UploadConcurrencyView>(GetUploadConcurrency{});
+    BOOST_REQUIRE(view);
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto job = f.disk.submit([gate](auto&) -> Result<void> { gate.wait(); return {}; }, [](auto) {});
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
+    BOOST_REQUIRE(test::waitFor(f.loop, [&] { return f.disk.snapshot().running == 1; }));
+    for (unsigned i = 0; i < 8; ++i) {
+        auto queued = f.disk.submit([](auto&) -> Result<void> { return {}; }, [](auto) {}, true);
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(queued));
+    }
+    for (auto id : ids) BOOST_REQUIRE(f.run<void>(CancelUploadCommand{ id }));
+    auto capacity = f.run<UploadCapacityView>(GetMyUploadCapacity{});
+    BOOST_REQUIRE(capacity);
+    BOOST_CHECK_EQUAL(capacity.value().activeCount, 0U);
+    BOOST_CHECK_EQUAL(capacity.value().recordCount, ids.size());
+    release.set_value();
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+    auto reserved = [&] {
+        auto storage = service.storage(*f.context);
+        return storage ? storage.value().accounting.reserved.value() : -1;
+    };
+    BOOST_REQUIRE(test::waitFor(f.loop, [&] { return reserved() == 6; }));
+    f.uploads.notifyUserDisabled(view.value().tag.user, false);
+    BOOST_REQUIRE(test::waitFor(f.loop, [&] { return reserved() == 0; }));
+}
+
+BOOST_AUTO_TEST_CASE(frozen_upload_does_not_block_later_cleanup_pages) {
+    UploadSettings settings;
+    settings.scanBatch = PageSize::from(1).value();
+    Fixture f({}, true, nullptr, {}, settings);
+    auto first = f.run<UploadCreated>(f.command());
+    BOOST_REQUIRE(first);
+    const auto id = first.value().upload.id;
+    auto open = [&] { return f.run<PatchPreparation>(PreparePatchCommand{ id, {}, ByteCount::from(3).value() }); };
+    auto patch = open();
+    BOOST_REQUIRE(patch);
+    bool armed = false;
+    auto inject = f.metadata.submitOperation([](auto& r) -> Result<void> {
+        r.reopenTransfer = [reopen = r.reopenTransfer, fail = true]() mutable -> Result<std::unique_ptr<TransferMetadataStore>> {
+            if (std::exchange(fail, false)) return ErrorCode::Retryable;
+            return reopen();
+        };
+        return {};
+    }, [&](auto) { armed = true; });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(inject));
+    BOOST_REQUIRE(test::waitFor(f.loop, [&] { return armed; }));
+    std::get<PreparedPatch>(patch.value()).stream->cancel();
+    auto idle = [&] { return !f.metadata.snapshot().outstanding && !f.disk.snapshot().outstanding; };
+    BOOST_REQUIRE(test::waitFor(f.loop, idle));
+    auto frozen = open();
+    BOOST_REQUIRE(!frozen);
+    BOOST_CHECK(frozen.error().code == ErrorCode::Retryable);
+    BOOST_REQUIRE(f.run<void>(CancelUploadCommand{ id }));
+
+    auto cmd = f.command();
+    cmd.clientUploadId = OperationId::parse("23456789-1234-4234-8234-123456789abd").value();
+    auto later = f.run<UploadCreated>(cmd);
+    BOOST_REQUIRE(later);
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+    auto pending = service.cancel(*f.context, later.value().upload.id);
+    BOOST_REQUIRE(pending);
+    for (int i = 0; i < 3; ++i) {
+        f.uploads.notifyUserDisabled(pending.value().userId, false);
+        BOOST_REQUIRE(test::waitFor(f.loop, idle));
+    }
+    auto held = service.read(id), cleaned = service.read(later.value().upload.id);
+    BOOST_REQUIRE(held && cleaned);
+    BOOST_CHECK(held.value().cleanupPending);
+    BOOST_CHECK(!cleaned.value().cleanupPending);
+    BOOST_CHECK(std::filesystem::exists(f.root / ".anof/uploads" / (id.toString() + ".part")));
+}
+
+BOOST_AUTO_TEST_CASE(paused_pages_do_not_starve_expiry_or_verification) {
+    UploadSettings options;
+    options.scanBatch = PageSize::from(1).value();
+    Fixture f({}, true, nullptr, {}, options);
+    auto idle = [&] { return !f.metadata.snapshot().outstanding && !f.disk.snapshot().outstanding; };
+    BOOST_REQUIRE(test::waitFor(f.loop, idle));
+    auto create = [&](char suffix, std::int64_t size) {
+        auto cmd = f.command(size);
+        auto key = cmd.clientUploadId.toString();
+        key.back() = suffix;
+        cmd.clientUploadId = OperationId::parse(key).value();
+        auto row = f.run<UploadCreated>(cmd);
+        BOOST_REQUIRE(row);
+        return row.value().upload.id;
+    };
+    auto first = create('1', 3);
+    auto second = create('2', 3);
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    options.time.idle = UploadDays::from(1).value();
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds,
+                          {}, options);
+    auto third = service.create(*f.context, f.command(), ByteCount::from(1048576).value(), {});
+    BOOST_REQUIRE(third);
+    const auto& expiring = third.value().upload;
+    {
+        auto store = infrastructure::storage::openLocalTransferFileStore(f.root);
+        auto& files = *std::get<std::unique_ptr<TransferFileStore>>(store);
+        auto handle = files.create(expiring.id);
+        BOOST_REQUIRE(std::holds_alternative<OwnedTransferFile>(handle));
+        BOOST_REQUIRE(service.opened(expiring.id, expiring.generation));
+    }
+    auto last = create('4', 0);
+    BOOST_REQUIRE(service.acceptComplete(*f.context, { last, {} }));
+    struct Later final : Clock {
+        UtcTime time;
+        UtcTime now() const override { return time; }
+    };
+    bool changed = false;
+    auto advance = f.metadata.submitOperation([](auto& worker) -> Result<void> {
+        auto clock = std::make_unique<Later>();
+        clock->time = worker.clock->now() + std::chrono::hours(48);
+        worker.clock = std::move(clock);
+        return {};
+    }, [&](auto) { changed = true; });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(advance));
+    BOOST_REQUIRE(test::waitFor(f.loop, [&] { return changed; }));
+    for (int i = 0; i < 6; ++i) {
+        f.uploads.notifyUserDisabled(expiring.userId, false);
+        BOOST_REQUIRE(test::waitFor(f.loop, idle));
+    }
+    for (auto id : { first, second }) {
+        auto row = service.read(id);
+        BOOST_REQUIRE(row && row.value().state == UploadState::Open);
+    }
+    auto expired = service.read(expiring.id);
+    BOOST_REQUIRE(expired && expired.value().state == UploadState::Expired && !expired.value().cleanupPending);
+    auto published = service.read(last);
+    BOOST_REQUIRE(published && published.value().state == UploadState::Completed);
+    auto storage = f.run<StorageView>(GetStorageCommand{});
+    BOOST_REQUIRE(storage);
+    BOOST_CHECK_EQUAL(storage.value().accounting.reserved.value(), 6);
 }

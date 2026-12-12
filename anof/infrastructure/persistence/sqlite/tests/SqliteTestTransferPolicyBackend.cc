@@ -1,3 +1,6 @@
+#include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteOfflineUserLimit.h>
+#include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
@@ -77,6 +80,9 @@ public:
             if (kind == 0) {
                 out.push_back({who, UploadConcurrencyChanged{take(readId<UserId>(*q, 4)), {optionalQuantity<TransferCount>(*q, 5), oldRev},
                                                             {optionalQuantity<TransferCount>(*q, 7), newRev}}});
+            } else if (kind == 3) {
+                out.push_back({who, DownloadConcurrencyChanged{take(readId<UserId>(*q, 4)), {optionalQuantity<TransferCount>(*q, 6), oldRev},
+                                                                  {optionalQuantity<TransferCount>(*q, 8), newRev}}});
             } else {
                 RateSetting before{{optionalQuantity<TransferRate>(*q, 5), optionalQuantity<TransferRate>(*q, 6)}, oldRev};
                 RateSetting after{{optionalQuantity<TransferRate>(*q, 7), optionalQuantity<TransferRate>(*q, 8)}, newRev};
@@ -390,3 +396,63 @@ BOOST_AUTO_TEST_CASE(copy_rejects_space_root_and_its_own_subtree_as_destination)
     BOOST_CHECK_EQUAL(b.copyAuditCount(), 0U);
 }
 }  // namespace anof::testing
+
+namespace anof::testing {
+BOOST_AUTO_TEST_CASE(local_user_limit_tracks_registration_and_rolls_back_with_audit) {
+    Backend b;
+    auto db = take(openSqliteDatabase(b.fixture.database()));
+    std::atomic<bool> cancelled{false};
+    MaintenanceContext call{bootstrapId<OperationId>(12), cancelled};
+    auto run = [&](std::optional<UserLimit> limit) {
+        return infrastructure::sqlite::detail::userLimitTransaction(*db, bootstrapBudget, call, limit);
+    };
+    auto initial = run({});
+    BOOST_REQUIRE(initial);
+    BOOST_CHECK_EQUAL(initial.value().current.occupied.value(), 2);
+    auto low = run(take(UserLimit::from(1)));
+    BOOST_REQUIRE(!low);
+    BOOST_CHECK(low.error().code == MaintenanceError::UserLimitBelowOccupancy);
+    const auto two = take(UserLimit::from(2));
+    auto changed = run(two);
+    BOOST_REQUIRE(changed && changed.value().changed);
+    auto same = run(two);
+    BOOST_REQUIRE(same && !same.value().changed);
+    BOOST_REQUIRE(db->execute("CREATE TEMP TRIGGER reject_limit BEFORE INSERT ON user_limit_audit_events BEGIN SELECT RAISE(ABORT,'test'); END"));
+    BOOST_CHECK(!run(take(UserLimit::from(99))));
+    db = take(openSqliteDatabase(b.fixture.database()));
+    auto reopened = run({});
+    BOOST_REQUIRE(reopened);
+    BOOST_CHECK(reopened.value().current.limit == two);
+    auto audit = take(SqliteStatement::prepare(*db, "SELECT actor,operation_id,old_limit,new_limit FROM user_limit_audit_events"));
+    BOOST_REQUIRE(take(audit->step()));
+    BOOST_CHECK_EQUAL(take(audit->text(0)), "local_operator");
+    BOOST_CHECK(take(readId<OperationId>(*audit, 1)) == call.operationId);
+    BOOST_CHECK_EQUAL(take(audit->integer(2)), initial.value().current.limit.value());
+    BOOST_CHECK_EQUAL(take(audit->integer(3)), 2);
+    BOOST_CHECK(!take(audit->step()));
+    cancelled = true;
+    BOOST_CHECK(!run(two));
+}
+}
+
+namespace anof::testing {
+BOOST_AUTO_TEST_CASE(offline_limit_requires_matching_instance_and_owned_lease) {
+    Backend b;
+    const std::atomic<bool> cancelled{false};
+    MaintenanceContext call{bootstrapId<OperationId>(13), cancelled};
+    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
+    auto lease = access->acquireExisting(call, b.fixture.root);
+    BOOST_REQUIRE(lease);
+    auto writer = take(makeSqliteOfflineUserLimit({bootstrapBudget, {}}));
+    auto result = writer->set(call, *lease.value(), take(UserLimit::from(21)));
+    if (InitializationIdentity::schemaVersion == kSqliteSchemaVersion && InitializationIdentity::formatVersion == kSqliteSchemaVersion) {
+        BOOST_REQUIRE(result && result.value().changed);
+        auto current = writer->read(call, *lease.value());
+        BOOST_REQUIRE(current);
+        BOOST_CHECK_EQUAL(current.value().limit.value(), 21);
+    } else {
+        BOOST_REQUIRE(!result);
+        BOOST_CHECK(result.error().code == MaintenanceError::UnsupportedFormat);
+    }
+}
+}

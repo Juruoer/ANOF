@@ -8,9 +8,9 @@
 
 namespace anof::runtime {
 // owner-loop 上传协调器；磁盘与 metadata 分阶段执行，持久化 generation 约束迟到结果。
-class UploadExecutor final : public TransferDispatcher, public TransferPolicyDispatcher {
+class UploadExecutor final : public TransferDispatcher, public TransferPolicyDispatcher, public TransferCapacityDispatcher {
 public:
-    UploadExecutor(muduox::net::EventLoop&, MetadataExecutor&, DiskExecutor&, DiskSafetyPolicy, TransferPolicySettings = {});
+    UploadExecutor(muduox::net::EventLoop&, MetadataExecutor&, DiskExecutor&, DiskSafetyPolicy, TransferPolicySettings = {}, UploadSettings = {});
     ~UploadExecutor() override;
     void recover(std::function<void(Result<void>)>);
     // 用户禁用提交后触发扫描；持久取消标志是权威依据。
@@ -34,6 +34,10 @@ public:
     TaskSubmission submit(RequestContext, SetRateDefaults, Completion<RateDefaultsView>) override;
     TaskSubmission submit(RequestContext, GetUserRates, Completion<UserRatesView>) override;
     TaskSubmission submit(RequestContext, SetUserRates, Completion<UserRatesView>) override;
+
+    TaskSubmission submit(RequestContext, GetMyUploadCapacity, Completion<UploadCapacityView>) override;
+    TaskSubmission submit(RequestContext, GetDownloadConcurrency, Completion<DownloadConcurrencyView>) override;
+    TaskSubmission submit(RequestContext, SetDownloadConcurrency, Completion<DownloadConcurrencyView>) override;
 
 private:
     struct Impl;

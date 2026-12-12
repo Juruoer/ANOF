@@ -1,3 +1,5 @@
+#include <anof/application/ports/UploadCapacityRepository.h>
+#include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/browse/BrowseService.h>
 #include <anof/application/ports/DriveMetadataStore.h>
 #include <anof/application/transfer/UploadService.h>
@@ -88,9 +90,17 @@ Result<void> availableName(NodeReader& nodes, SpaceId space, const UploadTarget&
 QuotaDelta reservation(const Upload& u) {
     return { ByteCount::from(u.original.length.value()).value(), NodeCount::from(1).value() };
 }
+Result<void> finishAt(Upload& u, UtcTime now, UploadDays retention) {
+    auto until = earliestForgetTime(now, retention);
+    if (!until) return until.error();
+    u.terminalAt = now;
+    u.forgetAfter = until.value();
+    return {};
+}
 Result<void> progress(Upload& u, UtcTime now) {
     now = nondecreasingEventTime(now, u.createdAt, u.lastProgressAt);
-    auto expiry = uploadExpiry(u.createdAt, now);
+    if (!u.deadline) return ErrorCode::IntegrityError;
+    auto expiry = uploadExpiry(u.createdAt, now, *u.deadline);
     if (!expiry) {
         traceFailure("progress.expiry", expiry.error(), u, u, now);
         return expiry.error();
@@ -164,6 +174,10 @@ Result<std::optional<Upload>> UploadService::findReplay(const RequestContext& ct
 }
 Result<UploadCreation> UploadService::create(const RequestContext& ctx, const CreateUploadCommand& command,
                                              ByteCount free, ByteCount margin) {
+    return registerUpload(ctx, command, free, margin, true);
+}
+Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, const CreateUploadCommand& command,
+                                                     ByteCount free, ByteCount margin, bool allowPrune) {
     auto begun = store_.beginTransferWrite();
     if (!begun) return begun.error();
     auto& tx = *begun.value();
@@ -184,7 +198,9 @@ Result<UploadCreation> UploadService::create(const RequestContext& ctx, const Cr
     auto valid = target(tx, actor.value(), command.parameters.spaceId, command.parameters.target);
     if (!valid) return valid.error();
     auto now = clock_.now();
-    auto expiry = uploadExpiry(now, now);
+    auto deadline = makeUploadDeadline(now, uploads_.time);
+    if (!deadline) return deadline.error();
+    auto expiry = uploadExpiry(now, now, deadline.value());
     if (!expiry) return expiry.error();
     Upload u{ id.value(),
               actor.value().userId,
@@ -202,9 +218,28 @@ Result<UploadCreation> UploadService::create(const RequestContext& ctx, const Cr
               now,
               expiry.value(),
               {},
+              {},
+              false,
+              false,
+              {},
+              deadline.value(),
               {} };
     auto unwritten = tx.uploads().unwrittenCommitment();
     if (!unwritten) return unwritten.error();
+    auto* rows = dynamic_cast<UploadCapacityRepository*>(&tx.uploads());
+    if (!rows) return ErrorCode::InternalError;
+    auto inserted = rows->insertWithLimits(u, uploads_.capacity);
+    if (!inserted) {
+        const auto reason = inserted.error().code;
+        if (!allowPrune || (reason != ErrorCode::UserUploadRecordLimit && reason != ErrorCode::InstanceUploadRecordLimit))
+            return inserted.error();
+        begun.value().reset();
+        std::optional<UserId> owner;
+        if (reason == ErrorCode::UserUploadRecordLimit) owner = u.userId;
+        auto pruned = forgetTerminalUploads(store_, clock_.now(), uploads_.pruneBatch, owner);
+        if (!pruned) return pruned.error();
+        return registerUpload(ctx, command, free, margin, false);
+    }
     auto capacity = requireDiskCapacity(free, unwritten.value(), u.original.length, margin);
     if (!capacity) return capacity.error();
     auto charge = scopes(tx.spaces(), u);
@@ -217,8 +252,7 @@ Result<UploadCreation> UploadService::create(const RequestContext& ctx, const Cr
     if (!counted) return counted.error();
     auto reserved = tx.storage().reserve(reservation(u).bytes);
     if (!reserved) return reserved.error();
-    auto inserted = tx.uploads().insert(u);
-    if (!inserted) return inserted.error();
+
     auto event = audit(tx, u, TransferEventKind::Create, ctx.requestId, now);
     if (!event) return event.error();
     auto final = authenticate(tx.authorization(), ctx, clock_);
@@ -254,7 +288,8 @@ Result<Upload> UploadService::refresh(const RequestContext& ctx, UploadId id) {
         return u;
     u.state = u.cancelRequested ? UploadState::Cancelled : UploadState::Expired;
     u.lastError = u.cancelRequested ? TransferFailure::UserDisabled : TransferFailure::UploadExpired;
-    u.terminalAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
+    if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
+        return ended.error();
     u.cleanupPending = true;
     auto charge = scopes(tx.spaces(), u);
     if (!charge) return charge.error();
@@ -399,7 +434,8 @@ Result<Upload> UploadService::recordVerification(UploadId id, UploadGeneration g
     if (u.original.expectedSha256 && *u.original.expectedSha256 != digest) {
         u.state = UploadState::Failed;
         u.lastError = TransferFailure::ChecksumMismatch;
-        u.terminalAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
+        if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
+            return ended.error();
         u.cleanupPending = true;
         auto charge = scopes(tx.spaces(), u);
         if (!charge) return charge.error();
@@ -499,7 +535,8 @@ Result<Upload> UploadService::commitPublish(UploadId id, UploadGeneration genera
     u.state = UploadState::Completed;
     u.location = StagingLocation::Object;
     u.resultNodeId = node.value();
-    u.terminalAt = publishedAt;
+    if (auto ended = finishAt(u, publishedAt, uploads_.time.retention); !ended)
+        return ended.error();
     u.lastError.reset();
     auto event = audit(tx, u, TransferEventKind::Publish, request, clock_.now());
     if (!event) return event.error();
@@ -546,7 +583,8 @@ Result<Upload> UploadService::cancel(const RequestContext& ctx, UploadId id) {
     auto u = old.value();
     u.state = UploadState::Cancelled;
     u.cleanupPending = true;
-    u.terminalAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
+    if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
+        return ended.error();
     u.lastError = TransferFailure::UploadCancelled;
     auto charge = scopes(tx.spaces(), u);
     if (!charge) return charge.error();
@@ -574,7 +612,8 @@ Result<Upload> UploadService::terminate(UploadId id, UploadGeneration generation
     auto u = old.value();
     u.state = state;
     u.cleanupPending = true;
-    u.terminalAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
+    if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
+        return ended.error();
     u.lastError = failure;
     auto charge = scopes(tx.spaces(), u);
     if (!charge) return charge.error();

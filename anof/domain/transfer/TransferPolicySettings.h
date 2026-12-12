@@ -24,18 +24,25 @@ struct TransferPolicySettings {
     TransferCount defaultUploads = TransferCount::from(2).value();
     TransferCount downloadsPerUser = TransferCount::from(2).value();
     TransferRates defaultRates{};
+    TransferCount instanceDownloads = TransferCount::from(5).value();
+    TransferRates totalRates{};
 };
 struct TransferAdmissionPolicy {
     TransferCount uploads = TransferCount::from(2).value();
     TransferRates rates;
     TransferRateOverrides userRates{};
+    TransferCount downloads = TransferCount::from(2).value();
 };
 inline TransferAdmissionPolicy resolveAdmission(const TransferPolicySettings& settings,
                                                 std::optional<TransferCount> uploads,
                                                 const TransferRateOverrides& online,
-                                                const TransferRateOverrides& user) {
+                                                const TransferRateOverrides& user,
+                                                std::optional<TransferCount> downloads = {}) {
     const auto requested = uploads.value_or(settings.defaultUploads);
     const auto limit = requested.value() < settings.instanceMax.value() ? requested : settings.instanceMax;
-    return {limit, resolveRates(resolveRates(settings.defaultRates, online), user), user};
+    const auto requestedDownloads = downloads.value_or(settings.downloadsPerUser);
+    const auto downloadLimit = requestedDownloads.value() < settings.instanceDownloads.value()
+                                   ? requestedDownloads : settings.instanceDownloads;
+    return {limit, resolveRates(resolveRates(settings.defaultRates, online), user), user, downloadLimit};
 }
 }  // namespace anof

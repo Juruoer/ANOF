@@ -1,3 +1,4 @@
+#include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/transfer/PolicyService.h>
 
 namespace anof {
@@ -8,6 +9,15 @@ Result<UploadConcurrencyView> concurrency(TransferPolicyReader& r, InstanceId in
     if (!v) return v.error();
     return UploadConcurrencyView{{instance, user, v.value().revision, cfg.defaultUploads, cfg.instanceMax},
         v.value().value, resolveAdmission(cfg, v.value().value, {}, {}).uploads};
+}
+Result<DownloadConcurrencyView> downloadConcurrency(TransferPolicyReader& r, InstanceId instance, UserId user,
+                                          const TransferPolicySettings& cfg) {
+    auto* repo = dynamic_cast<DownloadConcurrencyReader*>(&r);
+    if (!repo) return ErrorCode::InternalError;
+    auto v = repo->downloadLimit(user);
+    if (!v) return v.error();
+    return DownloadConcurrencyView{{instance, user, v.value().revision, cfg.downloadsPerUser, cfg.instanceDownloads},
+        v.value().value, resolveAdmission(cfg, {}, {}, {}, v.value().value).downloads};
 }
 Result<RateDefaultsView> defaults(TransferPolicyReader& r, InstanceId instance, const TransferPolicySettings& cfg) {
     auto v = r.instanceRates();
@@ -36,7 +46,11 @@ Result<TransferAdmissionPolicy> readAdmission(TransferPolicyReader& r, UserId us
     if (!d) return d.error();
     auto u = r.userRates(user);
     if (!u) return u.error();
-    return resolveAdmission(cfg, limit.value().value, d.value().value, u.value().value);
+    auto* repo = dynamic_cast<DownloadConcurrencyReader*>(&r);
+    if (!repo) return ErrorCode::InternalError;
+    auto download = repo->downloadLimit(user);
+    if (!download) return download.error();
+    return resolveAdmission(cfg, limit.value().value, d.value().value, u.value().value, download.value().value);
 }
 
 template<class View, class F>
@@ -82,6 +96,11 @@ Result<UploadConcurrencyView> PolicyService::execute(const RequestContext& ctx, 
         return concurrency(r, id, c.target.value_or(self), settings_);
     });
 }
+Result<DownloadConcurrencyView> PolicyService::execute(const RequestContext& ctx, GetDownloadConcurrency c) {
+    return read<DownloadConcurrencyView>(ctx, c.target.has_value(), [&](auto& r, auto id, auto self) {
+        return downloadConcurrency(r, id, c.target.value_or(self), settings_);
+    });
+}
 Result<UserRatesView> PolicyService::execute(const RequestContext& ctx, GetUserRates c) {
     return read<UserRatesView>(ctx, c.target.has_value(), [&](auto& r, auto id, auto self) {
         return rates(r, id, c.target.value_or(self), settings_);
@@ -101,6 +120,21 @@ Result<UploadConcurrencyView> PolicyService::execute(const RequestContext& ctx, 
         auto changed = r.setUploadLimit(c.target, t->revision, c.value, actor);
         if (!changed) return changed.error();
         return concurrency(r, id, c.target, settings_);
+    });
+}
+Result<DownloadConcurrencyView> PolicyService::execute(const RequestContext& ctx, SetDownloadConcurrency c) {
+    return write<DownloadConcurrencyView>(ctx, [&](auto& r, auto id, auto actor) -> Result<DownloadConcurrencyView> {
+        auto v = downloadConcurrency(r, id, c.target, settings_);
+        if (!v) return v.error();
+        auto t = std::get_if<DownloadConcurrencyTag>(&c.expected);
+        if (!t || t->instance != id || t->user != c.target || t->revision != v.value().tag.revision ||
+            t->configured != settings_.downloadsPerUser || t->instanceMax != settings_.instanceDownloads)
+            return ErrorCode::PreconditionFailed;
+        auto* repo = dynamic_cast<DownloadConcurrencyRepository*>(&r);
+        if (!repo) return ErrorCode::InternalError;
+        auto changed = repo->setDownloadLimit(c.target, t->revision, c.value, actor);
+        if (!changed) return changed.error();
+        return downloadConcurrency(r, id, c.target, settings_);
     });
 }
 Result<RateDefaultsView> PolicyService::execute(const RequestContext& ctx, SetRateDefaults c) {
@@ -125,5 +159,17 @@ Result<UserRatesView> PolicyService::execute(const RequestContext& ctx, SetUserR
         if (!changed) return changed.error();
         return rates(r, id, c.target, settings_);
     });
+}
+Result<UploadCapacityView> PolicyService::execute(const RequestContext& ctx, GetMyUploadCapacity) {
+    auto opened = store_.beginTransferRead();
+    if (!opened) return opened.error();
+    auto& tx = *opened.value();
+    auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
+    if (!actor) return actor.error();
+    auto* rows = dynamic_cast<UploadCapacityReader*>(&tx.uploads());
+    if (!rows) return ErrorCode::InternalError;
+    auto counts = rows->userCounts(actor.value().userId);
+    if (!counts) return counts.error();
+    return UploadCapacityView{ counts.value().active, counts.value().records, uploads_.capacity, uploads_.time };
 }
 }  // namespace anof

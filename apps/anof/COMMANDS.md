@@ -61,6 +61,8 @@ READY。`stage=dependencies` 表示运行库检查失败，可按[构建说明](
 | 命令                              | 参数与结果                                                                                                                                        |
 |-----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
 | `config show` / `config validate` | `--root DIR`；沿用安全配置读取器，show 显示全部生效配置和 `source=instance-file`，validate 不打开业务数据库恢复，也不证明 ready                   |
+| `users limit show` | `--root DIR`，输出上限 `max_users` 和在册人数 `occupied_users`，包括管理员与禁用账户 |
+| `users limit set` | `--root DIR --max-users N`，范围 1～10000，不得低于在册人数。结果另含 `changed`，同值不重复写审计 |
 | `admin reset-password`            | `--root DIR`；仅终端两次输入，更新唯一管理员密码、epoch、撤销全部 Session 并同事务记录本地维护审计；无密码参数或环境变量入口                      |
 | `fsck`                            | `--root DIR [--full] [--work-dir DIR] [--report FILE]`；默认 Quick，不写源数据库                                                                  |
 | `fsck --repair`                   | 上述检查参数加 `--plan-out FILE`；只生成有界可审查计划，不执行修复                                                                                |

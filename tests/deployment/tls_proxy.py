@@ -51,7 +51,7 @@ def require(ok, label):
         raise RuntimeError(label)  # 不打印响应、密码或Cookie。
 
 
-def initialize(executable, root):
+def initialize(executable, root, nodes=100):
     master, slave = pty.openpty()
 
     def terminal():
@@ -63,7 +63,7 @@ def initialize(executable, root):
             "--content-budget-bytes", "1048576", "--disk-safety-min-bytes", "0",
             "--disk-safety-percent", "0"]
     for name in ("private", "public", "contribution"):
-        args += [f"--{name}-bytes", "1048576", f"--{name}-nodes", "100"]
+        args += [f"--{name}-bytes", "1048576", f"--{name}-nodes", str(nodes)]
     proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, preexec_fn=terminal)
     os.close(slave)
     captured = b""
@@ -131,8 +131,8 @@ def run(args):
         origin = f"https://localhost:{port}"
         config = root / ".anof/config.toml"
         text = config.read_text()
-        for name, value in {"port": "0", "max_concurrent_transfers": "10",
-                            "max_concurrent_downloads_per_user": "10", "development_http": "false", "web_enabled": "true",
+        for name, value in {"port": "0",
+                            "development_http": "false", "web_enabled": "true",
                             "public_origin": json.dumps(origin), "trusted_proxies": '["127.0.0.1"]'}.items():
             text, count = re.subn(rf"^{name}\s*=.*$", f"{name} = {value}", text, flags=re.MULTILINE)
             require(count == 1, "fixture configuration key missing")

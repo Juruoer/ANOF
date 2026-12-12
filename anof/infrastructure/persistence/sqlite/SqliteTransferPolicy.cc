@@ -4,7 +4,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-enum Kind { UploadCount, Defaults, Rates };
+enum Kind { UploadCount, Defaults, Rates, DownloadCount };
 using Number = std::optional<std::int64_t>;
 struct Row {
     Number up;
@@ -70,10 +70,10 @@ Result<Row> change(SqliteTransactionContext& c, Kind kind, std::optional<UserId>
     if (!audit) return audit.error();
     return Row{up, down, next.value()};
 }
-Result<UploadLimitSetting> asCount(Result<Row> row) {
+Result<UploadLimitSetting> asCount(Result<Row> row, bool download = false) {
     if (!row) return row.error();
-    auto value = quantity<TransferCount>(row.value().up);
-    if (!value || row.value().down) return ErrorCode::IntegrityError;
+    auto value = quantity<TransferCount>(download ? row.value().down : row.value().up);
+    if (!value || (download ? row.value().up : row.value().down)) return ErrorCode::IntegrityError;
     return UploadLimitSetting{value.value(), row.value().revision};
 }
 Result<RateSetting> asRates(Result<Row> row) {
@@ -85,6 +85,12 @@ Result<RateSetting> asRates(Result<Row> row) {
 }
 }  // namespace
 Result<UploadLimitSetting> SqliteTransferPolicy::uploadLimit(UserId id) { return asCount(read(context_, UploadCount, id)); }
+Result<ConcurrencyLimitSetting> SqliteTransferPolicy::downloadLimit(UserId id) {
+    return asCount(read(context_, DownloadCount, id), true);
+}
+Result<ConcurrencyLimitSetting> SqliteTransferPolicy::setDownloadLimit(UserId id, Revision rev, std::optional<TransferCount> value, PolicyChangeActor actor) {
+    return asCount(change(context_, DownloadCount, id, rev, {}, number(value), actor), true);
+}
 Result<RateSetting> SqliteTransferPolicy::instanceRates() { return asRates(read(context_, Defaults, {})); }
 Result<RateSetting> SqliteTransferPolicy::userRates(UserId id) { return asRates(read(context_, Rates, id)); }
 Result<UploadLimitSetting> SqliteTransferPolicy::setUploadLimit(UserId id, Revision rev, std::optional<TransferCount> value, PolicyChangeActor actor) {

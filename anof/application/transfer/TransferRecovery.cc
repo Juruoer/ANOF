@@ -1,3 +1,4 @@
+#include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/application/ports/AccountDeletionStore.h>
@@ -251,16 +252,14 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
     if (ledger.value().used != usedNodes || ledger.value().reserved != reservedNodes) return ErrorCode::IntegrityError;
     return {};
 }
-Result<void> forgetTerminalUploads(TransferMetadataStore& store, UtcTime now) {
+Result<void> forgetTerminalUploads(TransferMetadataStore& store, UtcTime now, PageSize limit, std::optional<UserId> user) {
     auto opened = store.beginTransferWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
-    auto page = tx.uploads().scan(UploadScan::RetentionElapsed, now, PageSize::from(100).value(), {});
-    if (!page) return page.error();
-    for (const auto& u : page.value().items) {
-        auto erased = tx.uploads().eraseTerminal(u.id, u.generation, now);
-        if (!erased) return erased;
-    }
+    auto* rows = dynamic_cast<UploadCapacityRepository*>(&tx.uploads());
+    if (!rows) return ErrorCode::InternalError;
+    auto pruned = rows->pruneExpiredHistory(now, limit, user);
+    if (!pruned) return pruned.error();
     return tx.commit();
 }
 }  // namespace anof

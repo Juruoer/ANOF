@@ -25,7 +25,7 @@ Browse 适配器把应用的类型化排序和历史操作映射为 SQLite 查�
 
 ## 隐藏证据与历史路径
 
-upload_history_visibility 只保存 upload ID 和首次隐藏时间。缺省行表示可见。隐藏复核所有权、终态及时间不早于 terminalAt；READY 即使带错误也不能隐藏。它不改变 generation、terminalAt、创建键、保留数量、额度、内容或 cleanupPending。正常清理上传时从属行级联删除；既有七天与清理完成条件仍由上传仓储执行。
+upload_history_visibility 只保存 upload ID 和首次隐藏时间。缺省行表示可见。隐藏复核所有权、终态及时间不早于 terminalAt；READY 即使带错误也不能隐藏。它不改变 generation、terminalAt、创建键、保留数量、额度、内容或 cleanupPending。正常清理上传时从属行级联删除；上传仓储只清理已到 `forget_after` 且无待清理责任的终态记录。
 
 trash_paths 保存按 trash ID 关联的 JSON 分段数组。路径必须非空、最多 128 段，每段满足共享名称规则，末段必须匹配 originalName。插入后不可更新，删除条目时级联删除。提交前校验每个条目都有路径；读取缺失或损坏路径返回 IntegrityError，不会根据当前父目录补造历史。
 
@@ -33,14 +33,14 @@ activeChild() 返回活动直接子节点，包括文件，供应用识别恢复
 
 ## 格式与维护边界
 
-[createSqliteSchema](SqliteSchema.h) 是统一的当前 schema 9 建库入口，不发布 format 标记。完整 DDL 由 [基础结构](schema/current.sql)、[Browse 数据定义](schema/browse.sql) 和 [账户注销数据定义](schema/deletion.sql) 共同生成；没有 schema 5 分支或增量升级。`verifySqliteSchema` 统一检查定义、约束及从属证据；事务提交通过 `verifySqliteBrowseEvidence` 检查历史路径和隐藏证据。
+[createSqliteSchema](SqliteSchema.h) 是统一的当前 schema 10 建库入口，不发布 format 标记。完整 DDL 由 [基础结构](schema/current.sql)、[Browse 数据定义](schema/browse.sql) 和 [账户注销数据定义](schema/deletion.sql) 共同生成；没有 schema 5 分支或增量升级。`verifySqliteSchema` 统一检查定义、约束及从属证据；事务提交通过 `verifySqliteBrowseEvidence` 检查历史路径和隐藏证据。
 
-SQLite 适配器要求 schema 与 instance format 均为 9，初始化共享常量必须与此一致。旧实例、未来版本、损坏定义及缺失证据明确拒绝，不自动重建。应用移入回收站时必须在同一事务保存历史路径，否则提交失败。Browse 工厂和普通 Store 工厂使用相同当前格式门禁。
+SQLite 适配器要求 schema 与 instance format 均为 10，初始化共享常量必须与此一致。旧实例、未来版本、损坏定义及缺失证据明确拒绝，不自动重建。应用移入回收站时必须在同一事务保存历史路径，否则提交失败。Browse 工厂和普通 Store 工厂使用相同当前格式门禁。
 
 元数据快照按整个数据库复制，两个从属集合和隐藏审计随之保存。检查报告和备份清单校验使用共享初始化常量；备份容器版本仍为 1。历史路径缺失、隐藏记录孤立或状态／时间损坏只报完整性错误，不自动修复。原始上传目标和最后确认目标仍由既有上传记录分别保存。
 
 ## 局部验证
 
-[SqliteBrowse_unittest](tests/SqliteBrowse_unittest.cc) 使用独立临时 schema 9 数据库，验证六类列表双向分页、重复键与空值、固定邀请时间、权限和预算、隐藏幂等与清理、WAL 提交故障、快照、路径不可变及恢复后的级联删除。数据库副本测试验证 SQLite 复制后的证据，不等价于完整备份／恢复验收。
+[SqliteBrowse_unittest](tests/SqliteBrowse_unittest.cc) 使用独立临时 schema 10 数据库，验证六类列表双向分页、重复键与空值、固定邀请时间、权限和预算、隐藏幂等与清理、WAL 提交故障、快照、路径不可变及恢复后的级联删除。数据库副本测试验证 SQLite 复制后的证据，不等价于完整备份／恢复验收。
 
 既有 Drive、Transfer、身份、额度、fault-VFS、初始化和离线维护测试继续保留。模块测试不能替代根侧的完整路径恢复用例、HTTP 响应预算或实例格式切换验收。

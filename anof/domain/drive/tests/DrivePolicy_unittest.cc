@@ -132,7 +132,8 @@ BOOST_AUTO_TEST_CASE(logical_and_physical_release_are_distinct) {
 }
 BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_irreversible) {
     UploadTarget target{ id<NodeId>(), "f" };
-    Upload u{ id<UploadId>(), id<UserId>(), id<OperationId>(), { id<SpaceId>(), target, FileLength::from(0).value(), {} }, target, {}, UploadState::Completed, {}, Sha256::parse(std::string(64, 'a')).value(), id<BlobId>(), StagingLocation::Object, id<NodeId>(2), time(1), time(1), uploadExpiry(time(1), time(1)).value(), time(2), {} };
+    Upload u{ id<UploadId>(), id<UserId>(), id<OperationId>(), { id<SpaceId>(), target, FileLength::from(0).value(), {} }, target, {}, UploadState::Completed, {}, Sha256::parse(std::string(64, 'a')).value(), id<BlobId>(), StagingLocation::Object, id<NodeId>(2), time(1), time(1), uploadExpiry(time(1), time(1)).value(), time(2), {}, false, false, {}, makeUploadDeadline(time(1), {}).value(),
+              earliestForgetTime(time(2), UploadDays::from(7).value()).value() };
     BOOST_REQUIRE(validateUpload(u));
     auto after = u;
     after.generation = u.generation.add(1).value();

@@ -75,6 +75,7 @@ BOOST_AUTO_TEST_CASE(reused_login_has_fresh_transfer_policy_and_keeps_old_audit_
     PolicyChangeActor actor{account.administrator,bootstrapId<RequestId>(1),account.now};
     auto tx = take(store->beginDeletionWrite());
     auto& policies = dynamic_cast<TransferPolicyRepository&>(*tx);
+    take(dynamic_cast<DownloadConcurrencyRepository&>(*tx).setDownloadLimit(oldId, {}, take(TransferCount::from(5)), actor));
     take(policies.setUploadLimit(oldId, {}, take(TransferCount::from(16)), actor));
     take(policies.setUserRates(oldId, {}, {TransferRate{},{}}, actor));
     auto& repo = tx->deletions();
@@ -89,6 +90,8 @@ BOOST_AUTO_TEST_CASE(reused_login_has_fresh_transfer_policy_and_keeps_old_audit_
     auto& reader = dynamic_cast<TransferPolicyReader&>(*read);
     auto limit = take(reader.uploadLimit(replacement.id));
     auto rates = take(reader.userRates(replacement.id));
+    auto downloads = take(dynamic_cast<DownloadConcurrencyReader&>(*read).downloadLimit(replacement.id));
+    BOOST_CHECK(!downloads.value && downloads.revision == Revision{});
     BOOST_CHECK(!limit.value && limit.revision == Revision{});
     BOOST_CHECK(!rates.value.upload && !rates.value.download && rates.revision == Revision{});
     read.reset();
@@ -98,7 +101,7 @@ BOOST_AUTO_TEST_CASE(reused_login_has_fresh_transfer_policy_and_keeps_old_audit_
     BOOST_REQUIRE(query->bindText(1,oldId.toString()));
     BOOST_REQUIRE(take(query->step()));
     BOOST_CHECK_EQUAL(take(query->integer(0)),0);
-    BOOST_CHECK_EQUAL(take(query->integer(1)),2);
+    BOOST_CHECK_EQUAL(take(query->integer(1)),3);
 }
 
 BOOST_AUTO_TEST_CASE(listing_seeks_both_cursor_ranges_without_sorting) {

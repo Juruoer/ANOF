@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 
 #include <boost/test/unit_test.hpp>
+#include <cstdio>
 #include <fstream>
 using namespace anof;
 using namespace anof::infrastructure;
@@ -552,8 +553,8 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
                                   trash + "',json_array('trashed'));"
                                           "INSERT INTO sessions VALUES(zeroblob(32),'" +
                                   owner + "',0,999999999,0,123,'cookie');"
-                                          "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending) VALUES('" +
-                                  id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" + parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,999999999,0,0);COMMIT"));
+                                          "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline) VALUES('" +
+                                  id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" + parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,604800000123,0,0,7,2592000000123);COMMIT"));
     }
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "shared-backup");
     BOOST_REQUIRE(destination);
@@ -908,15 +909,20 @@ struct SqlProbe {
     sqlite3* db = nullptr;
     std::atomic<bool>* flag = nullptr;
     std::string match;
+    std::string matchedSql;
     bool triggered = false;
     static int opened(sqlite3* db, char**, const sqlite3_api_routines*) {
         const char* filename = sqlite3_db_filename(db, "main");
-        if (filename && std::string(filename).find("metadata.sqlite3") != std::string::npos) current->db = db;
+        if (filename && std::string(filename).find("metadata.sqlite3") != std::string::npos) {
+            current->db = db;
+            if (current->flag) return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace, current);
+        }
         return SQLITE_OK;
     }
     static int trace(unsigned, void* p, void*, void* sql) {
         auto& self = *static_cast<SqlProbe*>(p);
         if (self.flag && std::string(static_cast<const char*>(sql)).find(self.match) != std::string::npos) {
+            self.matchedSql = static_cast<const char*>(sql);
             self.flag->store(true);
             self.triggered = true;
             self.flag = nullptr;
@@ -935,7 +941,7 @@ struct SqlProbe {
         flag = &cancelled;
         match = sql;
         triggered = false;
-        BOOST_REQUIRE_EQUAL(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace, this), SQLITE_OK);
+        if (db) BOOST_REQUIRE_EQUAL(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace, this), SQLITE_OK);
     }
     void clearTrace() {
         sqlite3_trace_v2(db, 0, nullptr, nullptr);
@@ -1230,6 +1236,116 @@ BOOST_AUTO_TEST_CASE(reader_interrupted_scan_requires_reopen_without_healthy_sum
     auto second = reader.value()->objects(f.call, PageSize::from(1).value(), page.value().next);
     BOOST_REQUIRE(second && second.value().items.size() == 1);
     BOOST_CHECK_EQUAL(second.value().items[0].record.content.id.toString(), "12000000-0000-0000-0000-000000000002");
+}
+
+namespace {
+void seedUploadHistory(Fixture& f, unsigned count) {
+    auto db = f.db();
+    auto q = SqliteStatement::prepare(*db,
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) "
+        "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,"
+        "state,generation,staging_location,created_at,last_progress_at,expires_at,terminal_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after) "
+        "SELECT printf('12000000-0000-4000-8000-%012d',i),?2,printf('13000000-0000-4000-8000-%012d',i),?3,?4,'file',0,?4,'file',0,"
+        "6,2,0,123,123,604800000123,123,0,0,7,2592000000123,604800000123 FROM n");
+    BOOST_REQUIRE(q);
+    const auto seed = bootstrapSeed();
+    BOOST_REQUIRE(q.value()->bindInt64(1, count));
+    BOOST_REQUIRE(q.value()->bindText(2, seed.adminUserId.toString()));
+    BOOST_REQUIRE(q.value()->bindText(3, seed.privateSpaceId.toString()));
+    BOOST_REQUIRE(q.value()->bindText(4, seed.privateRootId.toString()));
+    BOOST_REQUIRE(q.value()->step());
+}
+}
+
+BOOST_AUTO_TEST_CASE(upload_inspection_seeks_continuations_and_cancels_inside_a_page) {
+    Fixture f;
+    seedUploadHistory(f, 205);
+    auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
+    BOOST_REQUIRE(capture);
+    auto inspection = makeSqliteMetadataInspection();
+    SqlProbe probe;
+    probe.arm(f.cancelled, "SELECT id FROM uploads WHERE id>");
+    auto interruptedOpen = inspection.value()->open(f.call, *capture.value());
+    BOOST_REQUIRE(probe.triggered && !interruptedOpen);
+    BOOST_CHECK(interruptedOpen.error().code == MaintenanceError::Cancelled);
+    f.cancelled = false;
+    auto reader = inspection.value()->open(f.call, *capture.value());
+    BOOST_REQUIRE(reader);
+    const auto size = PageSize::from(7).value();
+    std::optional<UploadId> cursor;
+    unsigned seen = 0;
+    do {
+        auto page = reader.value()->uploads(f.call, size, cursor);
+        BOOST_REQUIRE(page);
+        BOOST_REQUIRE(!page.value().items.empty());
+        for (const auto& upload : page.value().items) {
+            char expected[37];
+            std::snprintf(expected, sizeof(expected), "12000000-0000-4000-8000-%012u", ++seen);
+            BOOST_CHECK_EQUAL(upload.id.toString(), expected);
+        }
+        cursor = page.value().next;
+        if (cursor) BOOST_REQUIRE(*cursor == page.value().items.back().id);
+    } while (cursor && seen <= 205);
+    BOOST_CHECK_EQUAL(seen, 205U);
+    BOOST_CHECK(!cursor);
+
+    auto first = reader.value()->uploads(f.call, size, {});
+    BOOST_REQUIRE(first && first.value().next);
+    probe.arm(f.cancelled, "SELECT id FROM uploads WHERE id>");
+    auto stopped = reader.value()->uploads(f.call, size, first.value().next);
+    BOOST_REQUIRE(!stopped && probe.triggered);
+    BOOST_CHECK(stopped.error().code == MaintenanceError::Cancelled);
+    probe.clearTrace();
+    probe.proveProgressRemoved();
+    f.cancelled = false;
+    BOOST_CHECK(!reader.value()->summary(f.call));
+
+    auto db = f.db();
+    auto plan = SqliteStatement::prepare(*db, "EXPLAIN QUERY PLAN " + probe.matchedSql);
+    BOOST_REQUIRE(plan);
+    BOOST_REQUIRE(plan.value()->step().value());
+    const auto detail = plan.value()->text(3).value();
+    BOOST_TEST_CONTEXT(detail) {
+        BOOST_CHECK(detail.find("SEARCH uploads") != std::string::npos);
+        BOOST_CHECK(detail.find("id>?") != std::string::npos);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(repair_digest_exhaustion_is_incomplete_and_full_digest_covers_tail) {
+    Fixture f;
+    seedUploadHistory(f, 205);
+    const MaintenancePlan plan{id<MaintenancePlanId>(10), bootstrapSeed().identity.instanceId,
+        InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, kMaintenancePlanFormat,
+        {digest(),digest()}, InspectionMode::Full, {}, {}};
+    auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
+    BOOST_REQUIRE(capture);
+    QueryBudget budget;
+    budget.instructions = 1000;
+    auto limited = makeSqliteMetadataInspection(budget);
+    auto shortRead = limited.value()->open(f.call, *capture.value());
+    BOOST_REQUIRE(shortRead);
+    auto incomplete = shortRead.value()->repairInvariant(f.call, plan);
+    BOOST_REQUIRE(!incomplete);
+    BOOST_CHECK(incomplete.error().code == MaintenanceError::CheckIncomplete);
+    BOOST_CHECK(incomplete.error().reportStatus == MaintenanceReportStatus::Incomplete);
+    auto inspection = makeSqliteMetadataInspection();
+    auto full = inspection.value()->open(f.call, *capture.value());
+    BOOST_REQUIRE(full);
+    auto before = full.value()->repairInvariant(f.call, plan);
+    BOOST_REQUIRE(before);
+    auto again = full.value()->repairInvariant(f.call, plan);
+    BOOST_REQUIRE(again && again.value() == before.value());
+    full.value().reset();
+    auto db = f.db();
+    BOOST_REQUIRE(db->execute("DELETE FROM uploads WHERE id=(SELECT max(id) FROM uploads)"));
+    db.reset();
+    auto changed = f.access->captureInspection(f.call, *f.lease, f.work);
+    BOOST_REQUIRE(changed);
+    auto after = inspection.value()->open(f.call, *changed.value());
+    BOOST_REQUIRE(after);
+    auto hash = after.value()->repairInvariant(f.call, plan);
+    BOOST_REQUIRE(hash);
+    BOOST_CHECK(!(hash.value() == before.value()));
 }
 
 BOOST_AUTO_TEST_CASE(late_cancel_does_not_hide_unknown_commit_or_published_directory) {

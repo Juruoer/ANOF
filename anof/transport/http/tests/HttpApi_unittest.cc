@@ -47,7 +47,7 @@ public:
                   HttpStreamCallbacks callbacks;
                   callbacks.body = [](auto part) { return part.size(); };
                   callbacks.cancel = [this] { ++cancelled; };
-                  return callbacks; }, identityDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, cursors, developmentConfiguration(), { [this](auto record) { committed.push_back(std::move(record)); }, [this](auto record) { finished.push_back(std::move(record)); } }, { limit, 15, 30 }), server(&loop, InetAddress(0, true), "anof-http-test") {
+                  return callbacks; }, identityDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { [this](auto record) { committed.push_back(std::move(record)); }, [this](auto record) { finished.push_back(std::move(record)); } }, { limit, 15, 30 }), server(&loop, InetAddress(0, true), "anof-http-test") {
         api.configure(server);
         server.start();
     }
@@ -177,9 +177,9 @@ BOOST_AUTO_TEST_CASE(protocolErrorsAreObservedWithoutJsonEnvelope) {
 BOOST_AUTO_TEST_CASE(configurationIsValidatedAndInstalledOnce) {
     Fixture fixture;
     BOOST_CHECK_THROW(fixture.api.configure(fixture.server), std::logic_error);
-    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, {}, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.cursors, developmentConfiguration()), std::invalid_argument);
-    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, [] { return true; }, {}, fixture.identityDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.cursors, developmentConfiguration()), std::invalid_argument);
-    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, [] { return true; }, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.cursors, developmentConfiguration(), {}, { 129, 15, 30 }), std::invalid_argument);
+    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, {}, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity, fixture.cursors, developmentConfiguration()), std::invalid_argument);
+    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, [] { return true; }, {}, fixture.identityDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity, fixture.cursors, developmentConfiguration()), std::invalid_argument);
+    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, [] { return true; }, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity, fixture.cursors, developmentConfiguration(), {}, { 129, 15, 30 }), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(keepAliveIdsArePerExchange) {

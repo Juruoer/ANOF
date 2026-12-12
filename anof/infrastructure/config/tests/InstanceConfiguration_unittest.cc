@@ -346,10 +346,58 @@ BOOST_AUTO_TEST_CASE(transfer_policy_configuration_roundtrip_and_ranges) {
         BOOST_REQUIRE(restored);
         BOOST_CHECK(config::detail::sameConfiguration(value,restored.value()));
     }
-    for (auto key : {"max_concurrent_transfers","default_concurrent_uploads","max_concurrent_downloads_per_user"})
+    for (auto key : {"max_concurrent_uploads_total","max_concurrent_downloads_total","default_concurrent_uploads","default_concurrent_downloads"})
         for (auto invalid : {"0","17","1.0","true"})
             BOOST_CHECK(!config::detail::parseConfiguration(enabled + key + "=" + invalid));
-    for (auto key : {"default_upload_rate_kib_s","default_download_rate_kib_s"})
+    for (auto key : {"default_upload_rate_kib_s","default_download_rate_kib_s","max_upload_rate_kib_s_total","max_download_rate_kib_s_total"})
         for (auto invalid : {"-1","1048577","1.0","false"})
             BOOST_CHECK(!config::detail::parseConfiguration(enabled + key + "=" + invalid));
+}
+
+BOOST_AUTO_TEST_CASE(format_ten_upload_settings_round_trip) {
+    auto initial = config::detail::parseConfiguration(enabled);
+    BOOST_REQUIRE(initial);
+    auto& v = initial.value();
+    BOOST_CHECK_EQUAL(v.uploads.capacity.activeUser.value(), 128);
+    BOOST_CHECK_EQUAL(v.uploads.capacity.activeInstance.value(), 0);
+    BOOST_CHECK_EQUAL(v.uploads.capacity.recordsUser.value(), 0);
+    BOOST_CHECK_EQUAL(v.uploads.capacity.recordsInstance.value(), 0);
+    BOOST_CHECK_EQUAL(v.uploads.time.idle.value(), 7);
+    BOOST_CHECK_EQUAL(v.uploads.time.lifetime.value(), 30);
+    BOOST_CHECK_EQUAL(v.uploads.time.retention.value(), 7);
+    BOOST_CHECK_EQUAL(v.uploads.scanBatch.value(), 64);
+    BOOST_CHECK_EQUAL(v.uploads.pruneBatch.value(), 100);
+    for (const auto* invalid : {"max_concurrent_transfers=5", "max_concurrent_downloads_per_user=2",
+                                "max_active_uploads_per_user=0", "max_active_uploads_total=100001",
+                                "max_upload_records_total=2147483648", "max_upload_records_per_user=-1",
+                                "upload_idle_timeout_days=31", "upload_max_lifetime_days=0",
+                                "upload_history_retention_days=3651", "upload_scan_batch_size=201",
+                                "upload_history_prune_batch_size=0"})
+        BOOST_CHECK(!config::detail::parseConfiguration(enabled + invalid));
+    auto input = enabled + "max_active_uploads_per_user=100000\nmax_active_uploads_total=0\n"
+        "max_upload_records_per_user=2147483647\nmax_upload_records_total=0\n"
+        "upload_idle_timeout_days=3\nupload_max_lifetime_days=3650\nupload_history_retention_days=1\n"
+        "upload_scan_batch_size=1\nupload_history_prune_batch_size=200\n"
+        "default_concurrent_uploads=2\ndefault_concurrent_downloads=3\n"
+        "max_concurrent_uploads_total=4\nmax_concurrent_downloads_total=5\n"
+        "max_upload_rate_kib_s_total=27\nmax_download_rate_kib_s_total=29\n";
+    auto parsed = config::detail::parseConfiguration(input);
+    BOOST_REQUIRE(parsed);
+    auto encoded = config::detail::serializeConfiguration(parsed.value());
+    BOOST_REQUIRE(encoded);
+    auto decoded = config::detail::parseConfiguration(encoded.value(), true);
+    BOOST_REQUIRE(decoded);
+    BOOST_CHECK(config::detail::sameConfiguration(parsed.value(), decoded.value()));
+    BOOST_CHECK_EQUAL(decoded.value().transferPolicy.totalRates.upload.value(), 27);
+    BOOST_CHECK_EQUAL(decoded.value().transferPolicy.totalRates.download.value(), 29);
+    Fixture fixture;
+    fixture.write(encoded.value());
+    auto loaded = fixture.loader->load(*fixture.lease);
+    BOOST_REQUIRE(loaded);
+    BOOST_CHECK(config::detail::sameConfiguration(parsed.value(), loaded.value()));
+    auto restored = config::loadExplicitInstanceConfiguration(fixture.path());
+    BOOST_REQUIRE(restored);
+    BOOST_CHECK(config::detail::sameConfiguration(parsed.value(), restored.value()));
+    fixture.write(input);
+    BOOST_CHECK(!config::loadExplicitInstanceConfiguration(fixture.path()));
 }

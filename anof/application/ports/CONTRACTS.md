@@ -27,7 +27,11 @@
 
 ## 传输策略与目录复制
 
-[TransferPolicyRepository](TransferPolicyRepository.h) 保存在线默认值和账户覆盖。更新策略时在同一事务核对版本、写入覆盖及审计。每条正文流通过 [TransferByteAllowance](TransferByteAllowance.h) 在所属的事件循环领取额度。返回零时等待一次唤醒；取得额度后按实际接收的字节结算，取消时归还未用额度。
+[TransferPolicyDispatcher.h](TransferPolicyDispatcher.h) 定义两个入口。`TransferPolicyDispatcher` 处理上传并发和双向速率，`TransferCapacityDispatcher` 处理下载并发与本人上传容量查询。容量查询在同一快照中读取本人的活动数和总记录数，不占用名额。
+
+[TransferPolicyRepository](TransferPolicyRepository.h) 保存在线默认速率和账户覆盖。上传、下载并发各自维护版本。更新时在同一事务核对目标和版本、写入变化及审计。同值写入也要检查版本，通过后不递增版本。
+
+每条正文流通过 [TransferByteAllowance](TransferByteAllowance.h) 在所属的事件循环领取额度。返回零时等待一次唤醒；取得额度后按实际接收的字节结算，取消时归还未用额度。
 
 [DirectoryCopyRepository](DirectoryCopyRepository.h) 借用当前目录写事务。应用负责额度、全局节点账本和提交前的身份复核。仓储核对完整的有界子树及新旧 ID 映射，创建节点和内容引用，更新一次目标父目录版本并记录一次目录复制审计。任一步失败都不能提交部分子树。
 
@@ -53,7 +57,7 @@
 
 `create` 只接纳新 .anof，持久化 pending；配置、格式发布和 pending 清理各自报告结果。发布不覆盖已有标记；匹配的已发布标记允许验证 no-op。`createCurrent` 只接受不存在的数据库；`verifyComplete` 只核实当前版本已提交的引导与身份，不补数据或重设密码。维护连接在返回前关闭。
 
-[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 9、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
+[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 10、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
 
 ## 端口检查与账户条件
 
@@ -65,7 +69,7 @@
 
 [TransferMetadataStore.h](TransferMetadataStore.h) 定义传输能力接口。`TransferMetadataStore` 继承 `MetadataStore`， `TransferTransaction` / `TransferReadSnapshot` 继承已有事务/快照，增加 uploads、blobs、storage 与传输审计。写事务的 `nodes()`、`quotas()` 分别返回支持文件插入、配额预留的派生仓储。这是同一连接与同一事务的能力视图，不能把两个事务拼在一起。基础和传输 begin 方法共享“最多一个活动事务/快照”的限制。接口没有默认空实现；SQLite 已实现传输能力和生产初始化接入，提供类型化 TransferMetadataStore 打开入口。
 
-[UploadRepository.h](UploadRepository.h) 使用自有记录和有界 seek 页。创建在同一写事务检查活动记录（每账户 32 条、全实例 64 条）、保留记录及唯一键；replace 比较 state/generation/offset，并验证不可变字段、单调 generation 和状态不变量。业务授权、独占写资格与配额联动由应用负责；仓储不得自行提交。账户禁用用同一事务的 `requestUserCancellation` 标记全部活动上传；重复标记不再递增 generation。终态删除必须满足保留期且无清理责任。
+[UploadRepository.h](UploadRepository.h) 使用自有记录和有界 seek 页。[UploadCapacityRepository](UploadCapacityRepository.h) 在同一写事务按账户和实例检查活动数、记录数及唯一键，按最早可删除时间和 ID 分批清理到期历史；replace 比较 state/generation/offset，并验证不可变字段、单调 generation 和状态不变量。业务授权、独占写资格与配额联动由应用负责；仓储不得自行提交。账户禁用用同一事务的 `markUserCancellation` 标记全部活动上传；重复标记不再递增 generation。终态删除必须满足保留期且无清理责任。
 
 [StorageRepository.h](StorageRepository.h) 与 [BlobRepository.h](BlobRepository.h) 分离预算和不可变内容；后者没有任意删除接口。逻辑预留的三个操作由 `ReservationQuotaRepository` 提供，实际计量变化递增 quota revision，溢出不能部分提交。物理释放与上传清理标记必须同事务，避免重复扣账。[TransferAuditRepository.h](TransferAuditRepository.h) 只接受封闭事件分类及类型化身份，不记录秘密或文件路径。
 
@@ -73,7 +77,7 @@
 
 [TransferDispatcher.h](TransferDispatcher.h) 定义创建、查询、完成、取消、PATCH、下载和预算命令，DTO 位于 [TransferCommands.h](../transfer/TransferCommands.h)。PATCH 偏移冲突有独立类型，只在授权后返回当前 offset。feed/pull 接纳后转移唯一缓冲并恰一次延后回调，拒绝时缓冲仍归调用者；finish 成功代表数据同步及元数据确认完成。流取消/析构不等于磁盘或事务结束，协调器必须保留资格直至工作退休。下载流返回前须取得 Blob 读取资格并完成文件检查。`UploadDispatcher` 单独提供上传与 storage 能力，`TransferDispatcher` 继承它并增加下载操作；不要求上传实现提供下载占位方法。[UploadExecutor](../../runtime/UploadExecutor.h) 已实现完整传输端口和监听前恢复。OpenDownloadCommand.metadataOnly 用于 HEAD，完成文件检查及关闭后返回空 stream；GET 返回可 pull 的流。下载块须通过 consumed 报告 writer 实际接纳字节，再读取下一块；setCancellationCallback 用于传播禁用/无进展/停止取消。本地文件适配提供基础操作及 syncPublication。
 
-[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 9，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
+[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 10，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
 
 `anof_contract_headers_check` 独立编译上述公开头文件。共享真实后端用例见 [TestTransferBackend.h](../../../tests/persistence_contract/TestTransferBackend.h) 与 [TransferContract_unittest.cc](../../../tests/persistence_contract/TransferContract_unittest.cc)：创建回滚、同事务提交、旧 generation 拒绝及清理计量原子性。`anof_transfer_contract_cases` 只编译案例；真实 SQLite 工厂把这些案例接到实际数据库；完整初始化和恢复由独立集成测试验证。
 

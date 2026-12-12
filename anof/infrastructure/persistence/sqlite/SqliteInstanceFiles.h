@@ -1,5 +1,6 @@
 #pragma once
 #include <anof/application/ports/InstanceInitialization.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteConnection.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
 namespace anof::infrastructure::sqlite::detail {
@@ -12,5 +13,6 @@ struct InstanceDatabase {
     std::unique_ptr<SqliteConnection> connection;
     InitResult<void> close(const InstanceLease&, bool synchronize, InitStage);
 };
+InitResult<std::unique_ptr<InstanceDatabase>> openVerifiedInstance(const InstanceLease&, const SqliteMaintenanceOptions&);
 InitResult<std::unique_ptr<InstanceDatabase>> openInstanceDatabase(const InstanceLease&, SqliteOptions, bool create);
 }  // namespace anof::infrastructure::sqlite::detail

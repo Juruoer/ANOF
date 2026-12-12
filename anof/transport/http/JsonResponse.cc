@@ -9,7 +9,7 @@
 
 namespace anof::http {
 namespace {
-struct ErrorDescription { int status; const char* reason; const char* code; const char* message; };
+struct ErrorDescription { int status; const char* reason; const char* code; const char* message; const char* limitReason = nullptr; };
 ErrorDescription describe(ProtocolError error) {
     switch (error) {
     case ProtocolError::CookieModeDisabled: return {403, "Forbidden", "COOKIE_MODE_DISABLED", "Cookie mode disabled"};
@@ -50,7 +50,11 @@ ErrorDescription describe(ProtocolError error) {
     case ProtocolError::StorageBudgetExceeded: return {409, "Conflict", "STORAGE_BUDGET_EXCEEDED", "Conflict"};
     case ProtocolError::UploadTerminated: return {410, "Gone", "UPLOAD_TERMINATED", "Gone"};
     case ProtocolError::UploadConcurrencyLimitReached: return {429, "Too Many Requests", "UPLOAD_CONCURRENCY_LIMIT_REACHED", "Concurrent upload limit reached"};
-    case ProtocolError::UploadLimitReached: return {429, "Too Many Requests", "UPLOAD_LIMIT_REACHED", "Too Many Requests"};
+    case ProtocolError::UserActiveUploadLimit: return {429, "Too Many Requests", "UPLOAD_LIMIT_REACHED", "Upload limit reached", "USER_ACTIVE"};
+    case ProtocolError::InstanceActiveUploadLimit: return {429, "Too Many Requests", "UPLOAD_LIMIT_REACHED", "Upload limit reached", "INSTANCE_ACTIVE"};
+    case ProtocolError::UserUploadRecordLimit: return {429, "Too Many Requests", "UPLOAD_LIMIT_REACHED", "Upload limit reached", "USER_RECORDS"};
+    case ProtocolError::InstanceUploadRecordLimit: return {429, "Too Many Requests", "UPLOAD_LIMIT_REACHED", "Upload limit reached", "INSTANCE_RECORDS"};
+    case ProtocolError::DownloadConcurrencyLimitReached: return {429, "Too Many Requests", "DOWNLOAD_CONCURRENCY_LIMIT_REACHED", "Concurrent download limit reached"};
     case ProtocolError::CrossSpaceMove: return {409, "Conflict", "CROSS_SPACE_MOVE", "Conflict"};
     case ProtocolError::DirectoryCycle: return {409, "Conflict", "DIRECTORY_CYCLE", "Conflict"};
     case ProtocolError::TreeLimitExceeded: return {409, "Conflict", "TREE_LIMIT_EXCEEDED", "Conflict"};
@@ -99,7 +103,11 @@ ProtocolError protocolError(ErrorCode code) {
     case ErrorCode::StorageBudgetExceeded: return ProtocolError::StorageBudgetExceeded;
     case ErrorCode::UploadTerminated: return ProtocolError::UploadTerminated;
     case ErrorCode::UploadConcurrencyLimitReached: return ProtocolError::UploadConcurrencyLimitReached;
-    case ErrorCode::UploadLimitReached: return ProtocolError::UploadLimitReached;
+    case ErrorCode::UserActiveUploadLimit: return ProtocolError::UserActiveUploadLimit;
+    case ErrorCode::InstanceActiveUploadLimit: return ProtocolError::InstanceActiveUploadLimit;
+    case ErrorCode::UserUploadRecordLimit: return ProtocolError::UserUploadRecordLimit;
+    case ErrorCode::InstanceUploadRecordLimit: return ProtocolError::InstanceUploadRecordLimit;
+    case ErrorCode::DownloadConcurrencyLimitReached: return ProtocolError::DownloadConcurrencyLimitReached;
     case ErrorCode::CrossSpaceMove: return ProtocolError::CrossSpaceMove;
     case ErrorCode::DirectoryCycle: return ProtocolError::DirectoryCycle;
     case ErrorCode::TreeLimitExceeded: return ProtocolError::TreeLimitExceeded;
@@ -152,9 +160,11 @@ muduox::net::HttpResponse JsonResponse::buffered(bool close) const {
 
 JsonResponse errorResponse(ProtocolError error, RequestId requestId) {
     const auto description = describe(error);
+    auto details = nlohmann::json::object();
+    if (description.limitReason) details["reason"] = description.limitReason;
     auto result = jsonResponse(description.status, description.reason, requestId,
         {{"error", {{"code", description.code}, {"message", description.message},
-                     {"request_id", requestId.toString()}, {"details", nlohmann::json::object()}}}});
+                     {"request_id", requestId.toString()}, {"details", std::move(details)}}}});
     if (error == ProtocolError::Unauthenticated) result.headers.addHeader("WWW-Authenticate", "Bearer realm=\"anof\"");
     return result;
 }

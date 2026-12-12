@@ -155,7 +155,7 @@ BOOST_AUTO_TEST_CASE(storageSampleAndOperationErrors) {
     auto conflict = patchConflictResponse({ UploadOffset::from(42).value() }, rid);
     BOOST_CHECK_EQUAL(Json::parse(conflict.body)["error"]["details"]["offset"], "42");
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::UploadTerminated), rid).headers.statusCode()), 410);
-    BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::UploadLimitReached), rid).headers.statusCode()), 429);
+    BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::UserActiveUploadLimit), rid).headers.statusCode()), 429);
 }
 BOOST_AUTO_TEST_CASE(uploadPageBoundariesAndCursorBindings) {
     const auto user = UserId::parse("40000000-0000-4000-8000-000000000001").value();

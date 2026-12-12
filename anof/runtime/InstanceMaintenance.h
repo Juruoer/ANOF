@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/OfflineUserLimit.h>
 #include <anof/application/maintenance/Backup.h>
 #include <anof/domain/identity/Secrets.h>
 namespace anof::runtime {
@@ -10,6 +11,8 @@ public:
     FsckService& fsck();
     BackupService& backups();
     MaintenanceResult<InstanceConfiguration> configuration(const MaintenanceContext&, const std::filesystem::path&);
+    MaintenanceResult<UserLimitChange> userLimit(const MaintenanceContext&, const std::filesystem::path&,
+                                                  std::optional<UserLimit> requested);
     MaintenanceResult<void> resetAdministrator(const MaintenanceContext&, const std::filesystem::path&, const PasswordInput&);
 
 private:

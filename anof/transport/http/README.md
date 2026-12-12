@@ -10,6 +10,7 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 | --- | --- |
 | 将 HTTP 接到服务中 | 下方装配示例、[HttpApi.h](HttpApi.h)、[runtime](../../runtime/README.md) |
 | 查找请求字段、路由、条件和响应 | [HTTP 协议](WIRE.md) |
+| 排查上传登记失败、并发拒绝或传输等待 | [上传登记容量](WIRE.md#上传登记容量)、[传输策略](WIRE.md#传输策略)、[字节额度](STREAMS.md#正文如何等待账户速率额度) |
 | 调整凭据或代理接入 | [凭据与同源保护](SECURITY.md) |
 | 修改异步回调、上传或下载 | [请求与流的生命周期](STREAMS.md) |
 | 选择回归测试 | [测试导航](TESTING.md) |
@@ -25,7 +26,7 @@ CreateDirectoryHandler handler(directoryDispatcher, ready, taskObserver);
 HttpApi api(codec, requestIdentity, ready, handler.stream(),
             identityDispatcher, accountDeletionDispatcher, transferDispatcher, driveDispatcher,
             browseDispatcher, managementBatchDispatcher, driveBatchDispatcher,
-            transferPolicyDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
+            transferPolicyDispatcher, transferCapacityDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
 
@@ -39,7 +40,7 @@ api.configure(server);
 
 [HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest`、`BrowseProtocol` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
 
-[TransferPolicyHandler](internal/TransferPolicyHandler.cc) 将本人或管理员的策略读写提交给 `TransferPolicyDispatcher`。生产实例通过 `InstanceServer::transferPolicyDispatcher()` 传入同一个 [UploadExecutor](../../runtime/UploadExecutor.h)，它同时实现策略调度端口和传输调度端口。PATCH 和内容 GET 从已授权的打开结果取得字节额度，按 feed 或 writer 实际接纳的字节数结算。策略字段、重置和并发拒绝见[传输策略](WIRE.md#传输策略)。
+[TransferPolicyHandler](internal/TransferPolicyHandler.cc) 通过 `TransferPolicyDispatcher` 处理上传并发和速率策略，通过 `TransferCapacityDispatcher` 查询本人上传容量、读写下载并发。[InstanceServer](../../runtime/InstanceServer.cc) 通过 `transferPolicyDispatcher()` 和 `transferCapacityDispatcher()` 将这两个端口接到同一个 [UploadExecutor](../../runtime/UploadExecutor.h)。它也负责正文传输。PATCH 和内容 GET 从已授权的打开结果取得字节额度，按 feed 或 writer 实际接纳的字节数结算。策略字段、重置和并发拒绝见[传输策略](WIRE.md#传输策略)。
 
 账户永久注销由 [AccountDeletionHandler](internal/AccountDeletionHandler.cc) 将本人或管理员的请求提交给 [AccountDeletionDispatcher](../../application/ports/AccountDeletionDispatcher.h)。受理后，管理员可按原用户 ID 查询后台清理进度。三个入口的调用顺序及响应字段见[永久注销账户](WIRE.md#永久注销账户)。
 

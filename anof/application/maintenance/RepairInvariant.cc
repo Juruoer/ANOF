@@ -32,10 +32,12 @@ MaintenanceFingerprint continuation(const MaintenanceContext& c, MetadataInspect
             check(c);
             auto page = take(scan->next(c, PageSize::from(200).value()));
             if (page.empty()) break;
+            if (page.size() > 200) throw failure(c, MaintenanceError::CheckIncomplete);
             for (const auto& item : page) {
-                if (++count > 100000) throw failure(c, MaintenanceError::CheckIncomplete);
                 auto* file = std::get_if<MaintenanceFileObservation>(&item);
                 if (!file) throw failure(c, MaintenanceError::UnsafePath);
+                if (!std::holds_alternative<UploadId>(file->key) && ++count > 100000)
+                    throw failure(c, MaintenanceError::CheckIncomplete);
                 auto key = maintenanceStorageKey(file->key);
                 if (allowed.count(file->key) || key <= after) continue;
                 selected.emplace(key, *file);

@@ -93,7 +93,41 @@ std::string input(const MaintenanceContext& c, const std::filesystem::path& path
     }
     return text;
 }
-J configurationData(const InstanceConfiguration& v) { return { { "source", "instance-file" }, { "listen_address", v.listenAddress }, { "port", v.port }, { "development_http", v.developmentHttp }, { "metadata_queue", v.metadataQueue }, { "http_in_flight", v.httpInFlight }, { "shutdown_grace_seconds", v.shutdownGraceSeconds }, { "disk_safety_min_bytes", std::to_string(v.diskSafety.minimum.value()) }, { "disk_safety_percent", v.diskSafety.percent.value() }, { "web_enabled", v.webEnabled }, { "public_origin", v.publicOrigin }, { "trusted_proxies", v.trustedProxies }, { "audit_retention_days", v.auditRetentionDays.value() }, { "audit_batch_size", v.auditBatchSize.value() } }; }
+J configurationData(const InstanceConfiguration& v) {
+    return {
+        { "source", "instance-file" },
+        { "listen_address", v.listenAddress },
+        { "port", v.port },
+        { "development_http", v.developmentHttp },
+        { "metadata_queue", v.metadataQueue },
+        { "http_in_flight", v.httpInFlight },
+        { "shutdown_grace_seconds", v.shutdownGraceSeconds },
+        { "disk_safety_min_bytes", std::to_string(v.diskSafety.minimum.value()) },
+        { "disk_safety_percent", v.diskSafety.percent.value() },
+        { "web_enabled", v.webEnabled },
+        { "public_origin", v.publicOrigin },
+        { "trusted_proxies", v.trustedProxies },
+        { "audit_retention_days", v.auditRetentionDays.value() },
+        { "audit_batch_size", v.auditBatchSize.value() },
+        { "max_concurrent_uploads_total", v.transferPolicy.instanceMax.value() },
+        { "default_concurrent_uploads", v.transferPolicy.defaultUploads.value() },
+        { "default_concurrent_downloads", v.transferPolicy.downloadsPerUser.value() },
+        { "default_upload_rate_kib_s", v.transferPolicy.defaultRates.upload.value() },
+        { "default_download_rate_kib_s", v.transferPolicy.defaultRates.download.value() },
+        { "max_active_uploads_per_user", v.uploads.capacity.activeUser.value() },
+        { "max_active_uploads_total", v.uploads.capacity.activeInstance.value() },
+        { "max_upload_records_per_user", v.uploads.capacity.recordsUser.value() },
+        { "max_upload_records_total", v.uploads.capacity.recordsInstance.value() },
+        { "upload_idle_timeout_days", v.uploads.time.idle.value() },
+        { "upload_max_lifetime_days", v.uploads.time.lifetime.value() },
+        { "upload_history_retention_days", v.uploads.time.retention.value() },
+        { "upload_scan_batch_size", v.uploads.scanBatch.value() },
+        { "upload_history_prune_batch_size", v.uploads.pruneBatch.value() },
+        { "max_concurrent_downloads_total", v.transferPolicy.instanceDownloads.value() },
+        { "max_upload_rate_kib_s_total", v.transferPolicy.totalRates.upload.value() },
+        { "max_download_rate_kib_s_total", v.transferPolicy.totalRates.download.value() },
+    };
+}
 // finding先写私有临时流；结果返回后才有权声明实例身份/完整状态。不缓存全部finding。
 struct Report {
     struct Close {
@@ -129,10 +163,20 @@ struct Report {
 };
 }  // namespace
 struct OfflineCommands::State {
+    CLI::App *users, *limitShow, *limitSet;
+    std::string maxUsers;
+    std::optional<UserLimit> requested;
     CLI::App *config, *show, *validate, *admin, *reset, *fsck, *backup, *restore;
     std::string root, work, report, planOut, applyPlan, backupDir, output, backupInput, configInput;
     bool full = false, repair = false, confirm = false, exclude = false;
     State(CLI::App& app) {
+        users = app.add_subcommand("users", "Offline user administration");
+        users->require_subcommand(1, 1);
+        auto* limit = users->add_subcommand("limit", "Inspect or change the registration limit");
+        limit->require_subcommand(1, 1);
+        limitShow = limit->add_subcommand("show", "Show the limit and current occupancy");
+        limitSet = limit->add_subcommand("set", "Set the maximum number of users");
+        limitSet->add_option("--max-users", maxUsers, "Integer from 1 to 10000")->required();
         config = app.add_subcommand("config", "Inspect local instance configuration");
         config->require_subcommand(1, 1);
         show = config->add_subcommand("show", "Show validated effective configuration");
@@ -143,7 +187,7 @@ struct OfflineCommands::State {
         fsck = app.add_subcommand("fsck", "Offline inspection and explicitly planned repair");
         backup = app.add_subcommand("backup", "Create a verified product backup in a new directory");
         restore = app.add_subcommand("restore", "Restore a verified backup into a new instance");
-        for (auto cmd : { show, validate, reset, fsck, backup, restore }) cmd->add_option("--root", root)->required();
+        for (auto cmd : { limitShow, limitSet, show, validate, reset, fsck, backup, restore }) cmd->add_option("--root", root)->required();
         for (auto cmd : { fsck, backup, restore }) cmd->add_option("--work-dir", work);
         fsck->add_flag("--full", full)->disable_flag_override();
         fsck->add_flag("--repair", repair)->disable_flag_override();
@@ -163,16 +207,26 @@ struct OfflineCommands::State {
         try {
             runtime::InstanceMaintenance maintenance;
             auto emit = [&](J data) {
-                data["operation_id"] = c.operationId.toString();
-                data["outcome"] = "confirmed";
-                data["stage"] = "report";
-                data["report_status"] = "healthy";
+                if (!*users) {
+                    data["operation_id"] = c.operationId.toString();
+                    data["outcome"] = "confirmed";
+                    data["stage"] = "report";
+                    data["report_status"] = "healthy";
+                }
                 if (json) {
                     if (!writeBytes(STDOUT_FILENO, data.dump() + "\n")) throw failure(c, MaintenanceError::IoError);
                 } else
                     for (auto it = data.begin(); it != data.end(); ++it)
                         if (!writeBytes(STDOUT_FILENO, it.key() + " = " + it.value().dump() + "\n")) throw failure(c, MaintenanceError::IoError);
             };
+            if (*users) {
+                auto value = take(maintenance.userLimit(c, root, requested));
+                outcome = MaintenanceOutcome::Confirmed;
+                J data{ { "max_users", value.current.limit.value() }, { "occupied_users", value.current.occupied.value() } };
+                if (requested) data["changed"] = value.changed;
+                emit(std::move(data));
+                return 0;
+            }
             if (*config) {
                 auto value = take(maintenance.configuration(c, root));
                 outcome = MaintenanceOutcome::Confirmed;
@@ -235,7 +289,7 @@ struct OfflineCommands::State {
             }
             return result.report.status() == MaintenanceReportStatus::Healthy ? 0 : 4;
         } catch (MaintenanceFailure e) {
-            const bool readOnly = *config || (*fsck && applyPlan.empty());
+            const bool readOnly = *limitShow || *config || (*fsck && applyPlan.empty());
             const bool interruptedOutput = readOnly && c.cancelled.load() && e.code == MaintenanceError::IoError && e.stage == MaintenanceStage::Report;
             if (interruptedOutput) e.code = MaintenanceError::Cancelled;
             if (outcome == MaintenanceOutcome::Confirmed && e.outcome == MaintenanceOutcome::NotStarted) e.outcome = outcome;
@@ -253,7 +307,7 @@ struct OfflineCommands::State {
 };
 OfflineCommands::OfflineCommands(CLI::App& app) : state_(std::make_unique<State>(app)) {}
 OfflineCommands::~OfflineCommands() = default;
-bool OfflineCommands::selected() const { return *state_->config || *state_->admin || *state_->fsck || *state_->backup || *state_->restore; }
+bool OfflineCommands::selected() const { return *state_->users || *state_->config || *state_->admin || *state_->fsck || *state_->backup || *state_->restore; }
 int OfflineCommands::run(bool json) {
     auto& s = *state_;
     try {
@@ -262,6 +316,13 @@ int OfflineCommands::run(bool json) {
         return 2;
     }
     if (!validPath(s.root) || (!s.work.empty() && !validPath(s.work))) return 2;
+    if (*s.limitSet) {
+        auto number = parseTransferDecimal(s.maxUsers);
+        if (!number) return 2;
+        auto limit = UserLimit::from(number.value().value());
+        if (!limit) return 2;
+        s.requested = limit.value();
+    }
     if (*s.fsck) {
         if ((!s.applyPlan.empty() && (s.full || s.repair || !s.planOut.empty() || !s.confirm || s.backupDir.empty())) || (s.applyPlan.empty() && (s.confirm || !s.backupDir.empty())) || (s.repair != !s.planOut.empty())) return 2;
         for (const auto& p : { s.report, s.planOut, s.applyPlan })

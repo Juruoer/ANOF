@@ -2,7 +2,8 @@
 #include <anof/domain/transfer/Upload.h>
 
 namespace anof {
-Result<void> requireUploadCapacity(const UploadCounts&);
+Result<void> requireUploadCapacity(const UploadCounts&, const UploadCapacityLimits&);
+Result<void> validateUploadDeadlines(const Upload&);
 bool isTerminal(UploadState) noexcept;
 bool mayTransition(UploadState from, UploadState to) noexcept;
 Result<UtcTime> uploadExpiry(UtcTime created, UtcTime lastProgress);

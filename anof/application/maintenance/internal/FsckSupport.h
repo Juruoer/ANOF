@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 #include <anof/application/maintenance/Fsck.h>
 namespace anof::maintenance {
 inline MaintenanceFailure failure(const MaintenanceContext& c, MaintenanceError e, MaintenanceStage stage = MaintenanceStage::Inspect) {
@@ -48,7 +49,9 @@ void pages(const MaintenanceContext& c, Fetch fetch, Visit visit) {
         auto page = take(fetch(cursor));
         if (page.items.size() > 200 || (page.next && cursor && !less(*cursor, *page.next))) throw failure(c, MaintenanceError::CheckIncomplete);
         for (const auto& row : page.items) {
-            if (++count > 100000) throw failure(c, MaintenanceError::CheckIncomplete);
+            if constexpr (!std::is_same_v<Id, UploadId>) {
+                if (++count > 100000) throw failure(c, MaintenanceError::CheckIncomplete);
+            }
             visit(row);
         }
         cursor = page.next;

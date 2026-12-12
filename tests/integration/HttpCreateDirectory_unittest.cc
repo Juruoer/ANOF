@@ -248,7 +248,7 @@ struct Fixture {
     }
     void start(double responseSeconds = 30) {
         BOOST_REQUIRE(backend->reset(seed));
-        api = std::make_unique<HttpApi>(*codec, *identity, [this] { return runtime.ready(); }, handler.stream(), identities, identities, uploads, files, browse, identities, files, uploads, *cursors, [] { InstanceConfiguration c; c.developmentHttp = true; return c; }(), HttpObservation{ {}, [this](auto value) { record(finished, std::move(value)); } }, HttpApiOptions{ 4, 15, responseSeconds });
+        api = std::make_unique<HttpApi>(*codec, *identity, [this] { return runtime.ready(); }, handler.stream(), identities, identities, uploads, files, browse, identities, files, uploads, uploads, *cursors, [] { InstanceConfiguration c; c.developmentHttp = true; return c; }(), HttpObservation{ {}, [this](auto value) { record(finished, std::move(value)); } }, HttpApiOptions{ 4, 15, responseSeconds });
         api->configure(server);
         BOOST_REQUIRE(runtime.start([this]() -> Result<MetadataWorkerResources> {
             auto store = backend->connect();

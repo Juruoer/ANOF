@@ -24,7 +24,7 @@ SQL 事务不跨文件删除、密码计算或 worker 等待。已有本地文�
 
 ## 格式与恢复
 
-SQLite 定义为 schema 9，要求实例格式同为 9。建库定义由 current.sql、browse.sql 和 deletion.sql 共同生成；初始化、启动必须使用相同的共享格式常量，不匹配时明确拒绝。备份容器仍为 1，没有旧实例升级或自动重建。
+SQLite 定义为 schema 10，要求实例格式同为 10。建库定义由 current.sql、browse.sql 和 deletion.sql 共同生成；初始化、启动必须使用相同的共享格式常量，不匹配时明确拒绝。备份容器仍为 1，没有旧实例升级或自动重建。
 
 `users.lifecycle` 区分在册、注销中和已注销。`space_identities` 保存永久空间 ID，`spaces` 只保存有活动根和额度的空间。上传历史、目录和身份审计的空间外键引用永久 ID；节点、回收站和空间额度仍引用活动空间。历史 ID 禁止复用或删除。
 

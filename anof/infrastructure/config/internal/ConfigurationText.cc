@@ -33,7 +33,7 @@ Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool req
     try {
         if (text.size() > 65536) return ErrorCode::InvalidArgument;
         const auto table = toml::parse(text);
-        if (requireComplete && table.size() != 18) return ErrorCode::InvalidArgument;
+        if (requireComplete && table.size() != 30) return ErrorCode::InvalidArgument;
         InstanceConfiguration configuration;
         for (const auto& [key, node] : table) {
             const auto name = key.str();
@@ -73,16 +73,40 @@ Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool req
                 auto parsed = AuditBatchSize::from(*value);
                 if (!parsed) return parsed.error();
                 configuration.auditBatchSize = parsed.value();
-            } else if (name == "max_concurrent_transfers") {
+            } else if (name == "max_concurrent_uploads_total") {
                 if (!quantity(node, configuration.transferPolicy.instanceMax)) return ErrorCode::InvalidArgument;
             } else if (name == "default_concurrent_uploads") {
                 if (!quantity(node, configuration.transferPolicy.defaultUploads)) return ErrorCode::InvalidArgument;
-            } else if (name == "max_concurrent_downloads_per_user") {
+            } else if (name == "default_concurrent_downloads") {
                 if (!quantity(node, configuration.transferPolicy.downloadsPerUser)) return ErrorCode::InvalidArgument;
             } else if (name == "default_upload_rate_kib_s") {
                 if (!quantity(node, configuration.transferPolicy.defaultRates.upload)) return ErrorCode::InvalidArgument;
             } else if (name == "default_download_rate_kib_s") {
                 if (!quantity(node, configuration.transferPolicy.defaultRates.download)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_active_uploads_per_user") {
+                if (!quantity(node, configuration.uploads.capacity.activeUser)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_active_uploads_total") {
+                if (!quantity(node, configuration.uploads.capacity.activeInstance)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_upload_records_per_user") {
+                if (!quantity(node, configuration.uploads.capacity.recordsUser)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_upload_records_total") {
+                if (!quantity(node, configuration.uploads.capacity.recordsInstance)) return ErrorCode::InvalidArgument;
+            } else if (name == "upload_idle_timeout_days") {
+                if (!quantity(node, configuration.uploads.time.idle)) return ErrorCode::InvalidArgument;
+            } else if (name == "upload_max_lifetime_days") {
+                if (!quantity(node, configuration.uploads.time.lifetime)) return ErrorCode::InvalidArgument;
+            } else if (name == "upload_history_retention_days") {
+                if (!quantity(node, configuration.uploads.time.retention)) return ErrorCode::InvalidArgument;
+            } else if (name == "upload_scan_batch_size") {
+                if (!quantity(node, configuration.uploads.scanBatch)) return ErrorCode::InvalidArgument;
+            } else if (name == "upload_history_prune_batch_size") {
+                if (!quantity(node, configuration.uploads.pruneBatch)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_concurrent_downloads_total") {
+                if (!quantity(node, configuration.transferPolicy.instanceDownloads)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_upload_rate_kib_s_total") {
+                if (!quantity(node, configuration.transferPolicy.totalRates.upload)) return ErrorCode::InvalidArgument;
+            } else if (name == "max_download_rate_kib_s_total") {
+                if (!quantity(node, configuration.transferPolicy.totalRates.download)) return ErrorCode::InvalidArgument;
             } else if (name == "port") {
                 if (!integer(node, configuration.port)) return ErrorCode::InvalidArgument;
             } else if (name == "metadata_queue") {
@@ -142,11 +166,23 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
         text << "shutdown_grace_seconds = " << std::setprecision(std::numeric_limits<double>::max_digits10) << configuration.shutdownGraceSeconds << '\n';
         text << "disk_safety_min_bytes = " << configuration.diskSafety.minimum.value() << '\n';
         text << "disk_safety_percent = " << configuration.diskSafety.percent.value() << '\n';
-        text << "max_concurrent_transfers = " << configuration.transferPolicy.instanceMax.value() << '\n';
+        text << "max_concurrent_uploads_total = " << configuration.transferPolicy.instanceMax.value() << '\n';
         text << "default_concurrent_uploads = " << configuration.transferPolicy.defaultUploads.value() << '\n';
-        text << "max_concurrent_downloads_per_user = " << configuration.transferPolicy.downloadsPerUser.value() << '\n';
+        text << "default_concurrent_downloads = " << configuration.transferPolicy.downloadsPerUser.value() << '\n';
         text << "default_upload_rate_kib_s = " << configuration.transferPolicy.defaultRates.upload.value() << '\n';
         text << "default_download_rate_kib_s = " << configuration.transferPolicy.defaultRates.download.value() << '\n';
+        text << "max_active_uploads_per_user = " << configuration.uploads.capacity.activeUser.value() << '\n';
+        text << "max_active_uploads_total = " << configuration.uploads.capacity.activeInstance.value() << '\n';
+        text << "max_upload_records_per_user = " << configuration.uploads.capacity.recordsUser.value() << '\n';
+        text << "max_upload_records_total = " << configuration.uploads.capacity.recordsInstance.value() << '\n';
+        text << "upload_idle_timeout_days = " << configuration.uploads.time.idle.value() << '\n';
+        text << "upload_max_lifetime_days = " << configuration.uploads.time.lifetime.value() << '\n';
+        text << "upload_history_retention_days = " << configuration.uploads.time.retention.value() << '\n';
+        text << "upload_scan_batch_size = " << configuration.uploads.scanBatch.value() << '\n';
+        text << "upload_history_prune_batch_size = " << configuration.uploads.pruneBatch.value() << '\n';
+        text << "max_concurrent_downloads_total = " << configuration.transferPolicy.instanceDownloads.value() << '\n';
+        text << "max_upload_rate_kib_s_total = " << configuration.transferPolicy.totalRates.upload.value() << '\n';
+        text << "max_download_rate_kib_s_total = " << configuration.transferPolicy.totalRates.download.value() << '\n';
         return text.str();
     } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
@@ -156,6 +192,18 @@ bool sameConfiguration(const InstanceConfiguration& a, const InstanceConfigurati
            a.diskSafety.minimum == b.diskSafety.minimum && a.diskSafety.percent == b.diskSafety.percent &&
            a.webEnabled == b.webEnabled && a.publicOrigin == b.publicOrigin && a.trustedProxies == b.trustedProxies &&
            a.auditRetentionDays == b.auditRetentionDays && a.auditBatchSize == b.auditBatchSize &&
+           a.uploads.capacity.activeUser == b.uploads.capacity.activeUser &&
+           a.uploads.capacity.activeInstance == b.uploads.capacity.activeInstance &&
+           a.uploads.capacity.recordsUser == b.uploads.capacity.recordsUser &&
+           a.uploads.capacity.recordsInstance == b.uploads.capacity.recordsInstance &&
+           a.uploads.time.idle == b.uploads.time.idle &&
+           a.uploads.time.lifetime == b.uploads.time.lifetime &&
+           a.uploads.time.retention == b.uploads.time.retention &&
+           a.uploads.scanBatch == b.uploads.scanBatch &&
+           a.uploads.pruneBatch == b.uploads.pruneBatch &&
+           a.transferPolicy.instanceDownloads == b.transferPolicy.instanceDownloads &&
+           a.transferPolicy.totalRates.upload == b.transferPolicy.totalRates.upload &&
+           a.transferPolicy.totalRates.download == b.transferPolicy.totalRates.download &&
            a.transferPolicy.instanceMax == b.transferPolicy.instanceMax &&
            a.transferPolicy.defaultUploads == b.transferPolicy.defaultUploads &&
            a.transferPolicy.downloadsPerUser == b.transferPolicy.downloadsPerUser &&

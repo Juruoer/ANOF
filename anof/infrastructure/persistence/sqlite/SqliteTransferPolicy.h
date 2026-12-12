@@ -3,10 +3,12 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteTransactionContext.h>
 
 namespace anof::infrastructure::sqlite {
-class SqliteTransferPolicy final : public TransferPolicyRepository {
+class SqliteTransferPolicy final : public TransferPolicyRepository, public DownloadConcurrencyRepository {
 public:
     explicit SqliteTransferPolicy(SqliteTransactionContext& context) : context_(context) {}
     Result<UploadLimitSetting> uploadLimit(UserId) override;
+    Result<ConcurrencyLimitSetting> downloadLimit(UserId) override;
+    Result<ConcurrencyLimitSetting> setDownloadLimit(UserId, Revision, std::optional<TransferCount>, PolicyChangeActor) override;
     Result<RateSetting> instanceRates() override;
     Result<RateSetting> userRates(UserId) override;
     Result<UploadLimitSetting> setUploadLimit(UserId, Revision, std::optional<TransferCount>, PolicyChangeActor) override;

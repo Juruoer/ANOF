@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
 #define BOOST_TEST_MODULE SqliteAccountDeletion
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataSnapshot.h>
@@ -255,6 +256,7 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         const auto limited = take(TransferRate::from(45));
         auto online = take(policies.setInstanceRates({}, {limited, {}}, actor));
         auto user = take(policies.setUserRates(admin, {}, {TransferRate{}, limited}, actor));
+        auto download = take(dynamic_cast<DownloadConcurrencyRepository&>(*tx).setDownloadLimit(admin, {}, take(TransferCount::from(4)), actor));
         auto limit = take(policies.setUploadLimit(admin, {}, take(TransferCount::from(10)), actor));
         auto t = take(tx->deletions().accept(request(f)));
         if (phase > 0) t = take(tx->deletions().finishTransfers({ t.status.userId, t.revision }, f.accounts.now));
@@ -270,6 +272,8 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         BOOST_REQUIRE(destination);
         {
             auto source = take(openSqliteDatabase(f.database()));
+            auto adjusted = anof::infrastructure::sqlite::detail::userLimitTransaction(*source, bootstrapBudget, call, take(UserLimit::from(20)));
+            BOOST_REQUIRE(adjusted && adjusted.value().changed);
             auto copy = take(SqliteConnection::open(destination.value()->staging() / "metadata.sqlite3", {}, SqliteOpenMode::Create));
             auto* backup = sqlite3_backup_init(copy->handle(), "main", source->handle(), "main");
             BOOST_REQUIRE(backup);
@@ -288,12 +292,22 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
             auto copy = take(SqliteConnection::open(destination.value()->staging() / "metadata.sqlite3", {}, SqliteOpenMode::MaintenanceCopy));
             sql(*copy, "PRAGMA journal_mode=WAL");
         }
+        {
+            auto copy = take(openSqliteDatabase(destination.value()->staging() / "metadata.sqlite3"));
+            auto savedLimit = anof::infrastructure::sqlite::detail::userLimitTransaction(*copy, bootstrapBudget, call, {});
+            BOOST_REQUIRE(savedLimit);
+            BOOST_CHECK_EQUAL(savedLimit.value().current.limit.value(), 20);
+            BOOST_CHECK_EQUAL(scalar(*copy, "SELECT count(*) FROM user_limit_audit_events WHERE old_limit=10 AND new_limit=20"), 1);
+            BOOST_CHECK_EQUAL(scalar(*copy, "SELECT count(*) FROM transfer_policy_audit_events WHERE kind=3"), 1);
+        }
         auto restored = take(openSqliteAccountDeletionStore(destination.value()->staging() / "metadata.sqlite3", { bootstrapBudget, {} }));
         auto read = take(restored->beginDeletionRead());
         auto& reader = dynamic_cast<TransferPolicyReader&>(*read);
         auto onlineCopy = take(reader.instanceRates());
         auto userCopy = take(reader.userRates(admin));
         auto limitCopy = take(reader.uploadLimit(admin));
+        auto restoredLimit = take(dynamic_cast<DownloadConcurrencyReader&>(*read).downloadLimit(admin));
+        BOOST_CHECK(restoredLimit.revision == download.revision && restoredLimit.value == download.value);
         BOOST_CHECK(onlineCopy.revision == online.revision && onlineCopy.value.upload == limited && !onlineCopy.value.download);
         BOOST_CHECK(userCopy.revision == user.revision && userCopy.value.upload == TransferRate{} && userCopy.value.download == limited);
         BOOST_CHECK(limitCopy.revision == limit.revision && limitCopy.value == limit.value);
@@ -322,6 +336,7 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
         const auto space = i == 1 ? f.accounts.privateSpace : bootstrapId<SpaceId>(3);
         UploadTarget target{ i == 1 ? bootstrapId<NodeId>(10) : bootstrapId<NodeId>(5), "pending" };
         Upload upload{ UploadId::parse(id(i)).value(), f.accounts.member.id, OperationId::parse(id(i)).value(), { space, target, {}, {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, f.accounts.now, f.accounts.now, uploadExpiry(f.accounts.now, f.accounts.now).value(), {}, {} };
+        upload.deadline = makeUploadDeadline(upload.createdAt, {}).value();
         BOOST_REQUIRE(tx->uploads().insert(upload));
         BOOST_REQUIRE(tx->quotas().reserve(SpaceQuota{ space }, { {}, NodeCount::from(1).value() }));
         if (i == 2) BOOST_REQUIRE(tx->quotas().reserve(PublicContributionQuota{ space, f.accounts.member.id }, { {}, NodeCount::from(1).value() }));
@@ -344,7 +359,7 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
     tx.reset();
     auto db = take(openSqliteDatabase(f.database()));
     // 模拟根侧传输清理的同事务确认；这里只测试持久责任门槛，不模拟文件已经删除。
-    sql(*db, "BEGIN;UPDATE uploads SET state=7,terminal_at=200,cleanup_pending=1,generation=generation+1;UPDATE space_quotas SET reserved_nodes=0;UPDATE public_contribution_quotas SET reserved_nodes=0;UPDATE node_accounting SET reserved_nodes=0;COMMIT");
+    sql(*db, "BEGIN;UPDATE uploads SET state=7,terminal_at=200,forget_after=200+7*86400000000,cleanup_pending=1,generation=generation+1;UPDATE space_quotas SET reserved_nodes=0;UPDATE public_contribution_quotas SET reserved_nodes=0;UPDATE node_accounting SET reserved_nodes=0;COMMIT");
     tx = take(store->beginDeletionWrite());
     busy = tx->deletions().finishTransfers({ t.status.userId, t.revision }, f.accounts.now);
     BOOST_REQUIRE(!busy);

@@ -213,7 +213,9 @@ BOOST_AUTO_TEST_CASE(value_decoding_rejects_corrupt_persistent_values) {
 
 BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
     const std::pair<const char*, ErrorCode> changes[] = {
-        { "UPDATE schema_info SET version=10", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=11", ErrorCode::IntegrityError },
+        { "PRAGMA user_version=9", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=9", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=8", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=7", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=5", ErrorCode::IntegrityError },

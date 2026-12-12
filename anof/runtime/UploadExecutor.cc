@@ -101,10 +101,10 @@ Result<void> selectRegularRecovery(TransferReadSnapshot& read, std::vector<Uploa
     rows = std::move(regular);
     return {};
 }
-Result<UploadService> service(MetadataWorkerResources& r, TransferPolicySettings cfg = {}) {
+Result<UploadService> service(MetadataWorkerResources& r, TransferPolicySettings cfg = {}, UploadSettings uploads = {}) {
     auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
     if (!store || !r.transferIds) return ErrorCode::InternalError;
-    return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds, cfg);
+    return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds, cfg, uploads);
 }
 }  // namespace
 struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
@@ -113,10 +113,14 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     DiskExecutor& disk;
     DiskSafetyPolicy safety;
     TransferPolicySettings settings;
+    UploadSettings uploads;
+    std::shared_ptr<TransferRateBucket> uploadBudget, downloadBudget;
     BlobAccessRegistry access;
     bool stopping = false, finished = false, verification = false, recovered = false, recovering = false,
          sweeping = false;
-    std::size_t commands = 0, backgrounds = 0;
+    static constexpr std::size_t cleanupWindow = 8;
+    static constexpr std::size_t sweepWindow = 16;
+    std::size_t commands = 0, backgrounds = 0, cleaning = 0;
     std::uint64_t nextId = 1;
     std::function<void()> onStopped;
     struct Read;
@@ -132,9 +136,19 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     std::map<UploadId, std::shared_ptr<Patch>> patches;
     std::map<UploadId, bool> busy;
     std::set<UploadId> frozen;
-    std::optional<UploadPosition> cleanupAfter;
-    Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg)
-        : loop(l), metadata(m), disk(d), safety(s), settings(cfg), access(l) {}
+    struct SweepPage {
+        std::optional<UploadPosition> activeAfter, cleanupAfter;
+        std::vector<Upload> rows;
+        UtcTime now;
+        std::size_t index = 0;
+    };
+    std::optional<UploadPosition> activeAfter, cleanupAfter;
+    void drainSweep(std::shared_ptr<SweepPage>);
+    Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg, UploadSettings options)
+        : loop(l), metadata(m), disk(d), safety(s), settings(cfg), uploads(options), access(l) {
+        if (cfg.totalRates.upload.value()) uploadBudget = std::make_shared<TransferRateBucket>(l, cfg.totalRates.upload);
+        if (cfg.totalRates.download.value()) downloadBudget = std::make_shared<TransferRateBucket>(l, cfg.totalRates.download);
+    }
     void finish() {
         if (!stopping || finished || commands || backgrounds || !patches.empty() || !reads.empty()) return;
         finished = true;
@@ -170,14 +184,12 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     void use(F work, std::function<void(Result<T>)> cb) {
         auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
         meta(
-            [result, work, cfg = settings](auto& r) -> Result<void> {
-                auto s = service(r, cfg);
+            [result, work, cfg = settings, options = uploads](auto& r) -> Result<void> {
+                auto s = service(r, cfg, options);
                 if (!s) return s.error();
                 *result = work(s.value());
-                if (!*result && result->error().code == ErrorCode::CommitOutcomeUnknown) {
-                    auto fresh = r.reopenConnection();
-                    if (!fresh) return fresh;
-                }
+                if (!*result && result->error().code == ErrorCode::CommitOutcomeUnknown)
+                    r.needsFreshConnection = true;
                 return {};
             },
             [result, cb = std::move(cb)](auto done) mutable {
@@ -189,13 +201,13 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
         auto self = shared_from_this();
         return command<T>(std::move(callback), [self, ctx, cmd](auto done) {
             auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
-            self->meta([ctx, cmd, cfg = self->settings, result](auto& r) -> Result<void> {
+            self->meta([ctx, cmd, cfg = self->settings, options = self->uploads, result](auto& r) -> Result<void> {
                 auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
                 if (!store) return ErrorCode::InternalError;
-                constexpr bool writes = std::is_same_v<C, SetUploadConcurrency> ||
+                constexpr bool writes = std::is_same_v<C, SetUploadConcurrency> || std::is_same_v<C, SetDownloadConcurrency> ||
                                         std::is_same_v<C, SetRateDefaults> || std::is_same_v<C, SetUserRates>;
                 if constexpr (writes) r.needsFreshConnection = true;
-                *result = PolicyService(*store, *r.clock, cfg).execute(ctx, cmd);
+                *result = PolicyService(*store, *r.clock, cfg, options).execute(ctx, cmd);
                 if constexpr (writes)
                     r.needsFreshConnection = !*result && result->error().code == ErrorCode::CommitOutcomeUnknown;
                 return {};
@@ -265,20 +277,26 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
         finish();
     }
     void clean(Upload u) {
-        if (!u.cleanupPending || busy.count(u.id)) return;
+        // 超出窗口的清理责任仍在数据库中，由后续巡检重新接纳。
+        if (finished || !u.cleanupPending || busy.count(u.id) || frozen.count(u.id) || cleaning >= cleanupWindow) return;
         busy.emplace(u.id, true);
+        ++cleaning;
         ++backgrounds;
         auto self = shared_from_this();
         auto key = u.location == StagingLocation::Object ? TransferFileKey{ ObjectFile{ *u.pendingBlobId } }
                                                          : TransferFileKey{ TemporaryFile{ u.id } };
         io([key](auto& fs) { return status(fs.removeAndSync(key)); },
            [self, u](auto removed) {
+               auto retire = [self, id = u.id] {
+                   --self->cleaning;
+                   self->release(id);
+               };
                if (!removed) {
-                   self->release(u.id);
+                   retire();
                    return;
                }
                self->use<Upload>([u](auto& s) { return s.confirmCleanup(u.id, u.generation); },
-                                 [self, u](auto) { self->release(u.id); });
+                                 [retire](auto) { retire(); });
            },
            true);
     }
@@ -320,11 +338,12 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
     std::chrono::steady_clock::time_point progress = std::chrono::steady_clock::now();
     Patch(std::shared_ptr<Impl> o, RequestContext c, UploadPatch p)
         : owner(std::move(o)), context(std::move(c)), patch(std::move(p)), written(patch.upload.durableOffset) {}
-    void retire() {
+    void retire(const Upload* current = nullptr) {
         retired = true;
         rate->cancel();
         owner->busy.erase(patch.upload.id);
         owner->patches.erase(patch.upload.id);
+        if (current && current->cleanupPending) owner->clean(*current);
         owner->finish();
     }
     void close(bool trim, std::function<void(Result<void>)> cb = {}) {
@@ -355,9 +374,8 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
                     [self, current, cb](auto result) {
                         if (!result) self->owner->frozen.insert(self->patch.upload.id);
                         self->inFlight = false;
-                        self->retire();
+                        self->retire(*current ? &current->value() : nullptr);
                         if (cb) cb(result);
-                        if (*current && current->value().cleanupPending) self->owner->clean(current->value());
                     },
                     true);
             });
@@ -1149,12 +1167,12 @@ void UploadExecutor::Impl::recoverPage(UploadScan scan, std::optional<UploadPosi
     auto self = shared_from_this();
     auto page = std::make_shared<Result<Page<Upload, UploadPosition>>>(ErrorCode::InternalError);
     meta(
-        [page, scan, after](auto& r) -> Result<void> {
+        [page, scan, after, limit = uploads.scanBatch](auto& r) -> Result<void> {
             auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
             if (!store) return ErrorCode::InternalError;
             auto read = store->beginTransferRead();
             if (!read) return read.error();
-            *page = read.value()->uploads().scan(scan, r.clock->now(), PageSize::from(64).value(), after);
+            *page = read.value()->uploads().scan(scan, r.clock->now(), limit, after);
             if (!*page) return page->error();
             return selectRegularRecovery(*read.value(), page->value().items);
         },
@@ -1378,103 +1396,118 @@ void UploadExecutor::Impl::sweep() {
     sweeping = true;
     ++backgrounds;
     auto self = shared_from_this();
-    auto rows = std::make_shared<std::vector<Upload>>();
-    auto cursor = std::make_shared<std::optional<UploadPosition>>(cleanupAfter);
-    auto now = std::make_shared<UtcTime>();
+    auto batch = std::make_shared<SweepPage>();
+    batch->activeAfter = activeAfter;
+    batch->cleanupAfter = cleanupAfter;
     meta(
-        [rows, cursor, now](auto& r) -> Result<void> {
-            *now = r.clock->now();
+        [batch, options = uploads](auto& r) -> Result<void> {
+            batch->now = r.clock->now();
             auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
             if (!store) return ErrorCode::InternalError;
             {
                 auto read = store->beginTransferRead();
                 if (!read) return read.error();
                 for (auto scan : { UploadScan::Active, UploadScan::CleanupPending }) {
-                    auto page =
-                        read.value()->uploads().scan(scan, r.clock->now(), PageSize::from(64).value(),
-                                                     scan == UploadScan::CleanupPending ? *cursor : std::nullopt);
+                    auto& cursor = scan == UploadScan::Active ? batch->activeAfter : batch->cleanupAfter;
+                    auto page = read.value()->uploads().scan(scan, batch->now, options.scanBatch, cursor);
                     if (!page) return page.error();
-                    if (scan == UploadScan::CleanupPending) *cursor = page.value().next;
+                    cursor = page.value().next;
                     auto filtered = selectRegularRecovery(*read.value(), page.value().items);
                     if (!filtered) return filtered;
-                    for (auto& u : page.value().items) rows->push_back(std::move(u));
+                    for (auto& u : page.value().items) batch->rows.push_back(std::move(u));
                 }
             }
-            return forgetTerminalUploads(*store, r.clock->now());
+            r.needsFreshConnection = true;
+            auto result = forgetTerminalUploads(*store, batch->now, options.pruneBatch);
+            r.needsFreshConnection = !result && result.error().code == ErrorCode::CommitOutcomeUnknown;
+            return result;
         },
-        [self, rows, cursor, now](auto read) {
-            if (read) self->cleanupAfter = *cursor;
-            if (read && !self->stopping)
-                for (const auto& u : *rows) {
-                    if (u.cancelRequested) {
-                        auto patch = self->patches.find(u.id);
-                        if (patch != self->patches.end()) patch->second->cancel();
-                    }
-                    if (self->frozen.count(u.id)) continue;
-                    if (self->busy.count(u.id)) {
-                        if (u.cancelRequested || (u.state != UploadState::Committing && u.expiresAt <= *now)) {
-                            self->busy[u.id] = false;
-                            auto patch = self->patches.find(u.id);
-                            if (patch != self->patches.end()) patch->second->cancel();
-                            if (u.state != UploadState::Committing) {
-                                ++self->backgrounds;
-                                self->use<Upload>(
-                                    [u](auto& service) {
-                                        return service.terminate(
-                                            u.id, u.generation,
-                                            u.cancelRequested ? UploadState::Cancelled : UploadState::Expired,
-                                            u.cancelRequested ? TransferFailure::UserDisabled
-                                                              : TransferFailure::UploadExpired,
-                                            RequestId::parse(u.id.toString()).value());
-                                    },
-                                    [self](auto terminal) {
-                                        if (terminal) self->clean(terminal.value());
-                                        --self->backgrounds;
-                                        self->finish();
-                                    });
-                            }
-                        }
-                        continue;
-                    }
-                    if (u.cleanupPending) {
-                        self->clean(u);
-                        continue;
-                    }
-                    if (u.state == UploadState::Verifying && !u.cancelRequested && u.expiresAt > *now) {
-                        self->advance(u, RequestId::parse(u.id.toString()).value());
-                        continue;
-                    }
-                    // 过期检查及取消先以短事务确认，再清理；READY 不自动重试发布。
-                    if (!u.cancelRequested && (u.expiresAt > *now || u.state == UploadState::Committing)) continue;
-                    self->busy.emplace(u.id, true);
+        [self, batch](auto read) {
+            if (read) {
+                self->activeAfter = batch->activeAfter;
+                self->cleanupAfter = batch->cleanupAfter;
+                self->drainSweep(batch);
+            } else {
+                self->sweeping = false;
+                --self->backgrounds;
+                self->finish();
+            }
+        });
+}
+void UploadExecutor::Impl::drainSweep(std::shared_ptr<SweepPage> batch) {
+    auto self = shared_from_this();
+    // 两页共享一个投递窗口。后续扫描不能越过尚未处理的页尾。
+    while (!stopping && batch->index < batch->rows.size()) {
+        if (backgrounds >= sweepWindow || (batch->rows[batch->index].cleanupPending && cleaning >= cleanupWindow)) {
+            loop.runAfter(.01, [self, batch] { self->drainSweep(batch); });
+            return;
+        }
+        const auto& u = batch->rows[batch->index++];
+        if (frozen.count(u.id)) continue;
+        if (busy.count(u.id)) {
+            if (u.cleanupPending) continue;
+            if (u.cancelRequested || (u.state != UploadState::Committing && u.expiresAt <= batch->now)) {
+                self->busy[u.id] = false;
+                auto patch = self->patches.find(u.id);
+                if (patch != self->patches.end()) patch->second->cancel();
+                if (u.state != UploadState::Committing) {
                     ++self->backgrounds;
                     self->use<Upload>(
-                        [u](auto& service) { return service.read(u.id); },
-                        [self, u](auto row) {
-                            if (!row) {
-                                self->release(u.id);
-                                return;
-                            }
-                            auto expired = std::make_shared<bool>(false);
-                            self->meta(
-                                [row, expired](auto& r) -> Result<void> {
-                                    *expired = row.value().expiresAt <= r.clock->now();
-                                    return {};
-                                },
-                                [self, u, row, expired](auto checked) {
-                                    if (!checked || (!row.value().cancelRequested &&
-                                                     (!*expired || row.value().state == UploadState::Committing))) {
-                                        self->release(u.id);
-                                        return;
-                                    }
-                                    self->recoverOne(row.value(), [self, u](auto) { self->release(u.id); });
-                                });
+                        [u](auto& service) {
+                            return service.terminate(
+                                u.id, u.generation,
+                                u.cancelRequested ? UploadState::Cancelled : UploadState::Expired,
+                                u.cancelRequested ? TransferFailure::UserDisabled
+                                                  : TransferFailure::UploadExpired,
+                                RequestId::parse(u.id.toString()).value());
+                        },
+                        [self](auto terminal) {
+                            if (terminal) self->clean(terminal.value());
+                            --self->backgrounds;
+                            self->finish();
                         });
                 }
-            self->sweeping = false;
-            --self->backgrounds;
-            self->finish();
-        });
+            }
+            continue;
+        }
+        if (u.cleanupPending) {
+            self->clean(u);
+            continue;
+        }
+        if (u.state == UploadState::Verifying && !u.cancelRequested && u.expiresAt > batch->now) {
+            self->advance(u, RequestId::parse(u.id.toString()).value());
+            continue;
+        }
+        // 过期检查及取消先以短事务确认，再清理；READY 不自动重试发布。
+        if (!u.cancelRequested && (u.expiresAt > batch->now || u.state == UploadState::Committing)) continue;
+        self->busy.emplace(u.id, true);
+        ++self->backgrounds;
+        self->use<Upload>(
+            [u](auto& service) { return service.read(u.id); },
+            [self, u](auto row) {
+                if (!row || row.value().generation != u.generation || row.value().state != u.state) {
+                    self->release(u.id);
+                    return;
+                }
+                auto expired = std::make_shared<bool>(false);
+                self->meta(
+                    [row, expired](auto& r) -> Result<void> {
+                        *expired = row.value().expiresAt <= r.clock->now();
+                        return {};
+                    },
+                    [self, u, row, expired](auto checked) {
+                        if (!checked || (!row.value().cancelRequested &&
+                                         (!*expired || row.value().state == UploadState::Committing))) {
+                            self->release(u.id);
+                            return;
+                        }
+                        self->recoverOne(row.value(), [self, u](auto) { self->release(u.id); });
+                    });
+            });
+    }
+    sweeping = false;
+    --backgrounds;
+    finish();
 }
 struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     std::shared_ptr<Impl> owner;
@@ -1535,7 +1568,9 @@ std::shared_ptr<RateStream> UploadExecutor::Impl::streamBudget(UserId user, Tran
         for (const auto& [id, r] : reads)
             if (r->grant.user == user && r->rate && (bucket = r->rate->bucket())) break;
     }
-    if (!bucket) bucket = std::make_shared<TransferRateBucket>(loop, rate);
+    if (!bucket)
+        bucket = std::make_shared<TransferRateBucket>(loop, rate, TransferByteAllowance::Clock::now,
+                                                      upload ? uploadBudget : downloadBudget);
     return std::make_shared<RateStream>(std::move(bucket));
 }
 void UploadExecutor::Impl::updateRates(std::optional<UserId> target, TransferRates defaults, TransferRateOverrides overrides) {
@@ -1702,8 +1737,11 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     return;
                 }
                 std::size_t user = s->userReads(grant->value().user);
-                if (!command.metadataOnly && (s->patches.size() + s->readSlots >= static_cast<std::size_t>(s->settings.instanceMax.value()) ||
-                                               user >= static_cast<std::size_t>(s->settings.downloadsPerUser.value()))) {
+                if (!command.metadataOnly && user >= static_cast<std::size_t>(grant->value().policy.downloads.value())) {
+                    done(ErrorCode::DownloadConcurrencyLimitReached);
+                    return;
+                }
+                if (!command.metadataOnly && s->readSlots >= static_cast<std::size_t>(s->settings.instanceDownloads.value())) {
                     done(ErrorCode::Retryable);
                     return;
                 }
@@ -1781,12 +1819,25 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, GetRateDefaults cmd, C
 TaskSubmission UploadExecutor::submit(RequestContext ctx, SetRateDefaults cmd, Completion<RateDefaultsView> cb) {
     return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
 }
+TaskSubmission UploadExecutor::submit(RequestContext ctx, GetMyUploadCapacity cmd, Completion<UploadCapacityView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, GetDownloadConcurrency cmd, Completion<DownloadConcurrencyView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
+TaskSubmission UploadExecutor::submit(RequestContext ctx, SetDownloadConcurrency cmd, Completion<DownloadConcurrencyView> cb) {
+    return impl_->policy(std::move(ctx), std::move(cmd), std::move(cb));
+}
 void UploadExecutor::recover(std::function<void(Result<void>)> cb) {
     impl_->loop.assertInLoopThread();
     impl_->recover(std::move(cb));
 }
 void UploadExecutor::notifyUserDisabled(UserId user, bool confirmed) {
     impl_->loop.assertInLoopThread();
+    if (confirmed) {
+        for (auto& [id, patch] : impl_->patches)
+            if (patch->patch.upload.userId == user) patch->cancel();
+    }
     impl_->disableReads(user, confirmed);
     impl_->sweep();
 }
@@ -1799,8 +1850,8 @@ void UploadExecutor::Impl::stop(std::function<void()> cb) {
     for (auto& entry : active) entry.second->cancel();
     finish();
 }
-UploadExecutor::UploadExecutor(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg)
-    : impl_(std::make_shared<Impl>(l, m, d, s, cfg)) {}
+UploadExecutor::UploadExecutor(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg, UploadSettings options)
+    : impl_(std::make_shared<Impl>(l, m, d, s, cfg, options)) {}
 UploadExecutor::~UploadExecutor() {
     if (impl_->commands || impl_->backgrounds || !impl_->patches.empty() || !impl_->reads.empty()) std::terminate();
 }
@@ -2038,7 +2089,7 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, PreparePatchCommand cm
                     done(ErrorCode::UploadConcurrencyLimitReached);
                     return;
                 }
-                if (s->patches.size() + s->readSlots >= static_cast<std::size_t>(s->settings.instanceMax.value())) {
+                if (s->patches.size() >= static_cast<std::size_t>(s->settings.instanceMax.value())) {
                     done(ErrorCode::Retryable);
                     return;
                 }

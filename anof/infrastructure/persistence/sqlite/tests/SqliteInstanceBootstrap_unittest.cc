@@ -215,11 +215,11 @@ BOOST_AUTO_TEST_CASE(finish_rejects_changed_identity_configuration_and_versions_
     f.write("config.toml", "development_http = true\n");
     failure(f.verify(), InitError::InvalidInput, InitStage::Verify);
     f.write("config.toml", config);
-    for (int version : { 1, 2, 3, 4, 5, 6, 7, 8, 10 }) {
+    for (int version : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 11 }) {
         BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=" + std::to_string(version)));
         failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     }
-    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=9"));
+    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=10"));
     BOOST_REQUIRE(f.verify());
 }
 BOOST_AUTO_TEST_CASE(missing_rows_wrong_audit_and_unbilled_roots_are_not_repaired) {
@@ -351,7 +351,7 @@ BOOST_AUTO_TEST_CASE(explicit_budget_current_format_and_typed_production_store) 
             BOOST_CHECK_EQUAL(status.st_dev, base.st_dev);
         }
         f.finish();
-        BOOST_CHECK(f.read("instance.json").find("\"format_version\":9") != std::string::npos);
+        BOOST_CHECK(f.read("instance.json").find("\"format_version\":10") != std::string::npos);
         auto store = openSqliteDriveMetadataStore(f.path("metadata.sqlite3"), { bootstrapBudget, { 0 } });
         BOOST_REQUIRE(store);
         auto snapshot = store.value()->beginTransferRead();
@@ -370,7 +370,7 @@ BOOST_AUTO_TEST_CASE(old_versions_and_missing_prerequisites_never_reset_instance
     BOOST_REQUIRE(f.create());
     auto pending = f.read("initialization.pending");
     auto old = pending;
-    old.replace(old.find("\"target_schema\":9"), 17, "\"target_schema\":2");
+    old.replace(old.find("\"target_schema\":10"), std::string("\"target_schema\":10").size(), "\"target_schema\":2");
     f.write("initialization.pending", old);
     failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM users"), 1);
@@ -380,7 +380,7 @@ BOOST_AUTO_TEST_CASE(old_versions_and_missing_prerequisites_never_reset_instance
     failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     BOOST_CHECK(!openSqliteTransferMetadataStore(f.path("metadata.sqlite3"), { bootstrapBudget, {} }));
     BOOST_CHECK_EQUAL(f.scalar("SELECT version FROM schema_info"), 2);
-    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=9"));
+    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=10"));
     std::filesystem::rename(f.path("uploads"), f.path("evidence"));
     BOOST_CHECK(!f.verify());
     BOOST_CHECK(!f.lease->publishFormat());
@@ -401,6 +401,7 @@ BOOST_AUTO_TEST_CASE(maintenance_accepts_recoverable_uploads_and_over_budget_acc
     BOOST_REQUIRE(tx);
     UploadTarget target{ f.seed.privateRootId, "pending" };
     Upload u{ bootstrapId<UploadId>(8), f.seed.adminUserId, bootstrapId<OperationId>(9), { f.seed.privateSpaceId, target, FileLength::from(16).value(), {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, f.seed.createdAt, f.seed.createdAt, uploadExpiry(f.seed.createdAt, f.seed.createdAt).value(), {}, {} };
+    u.deadline = makeUploadDeadline(u.createdAt, {}).value();
     BOOST_REQUIRE(tx.value()->uploads().insert(u));
     BOOST_REQUIRE(tx.value()->nodeAccounting().reserve(NodeCount::from(1).value()));
     BOOST_REQUIRE(tx.value()->quotas().reserve(SpaceQuota{ f.seed.privateSpaceId }, { ByteCount::from(16).value(), NodeCount::from(1).value() }));

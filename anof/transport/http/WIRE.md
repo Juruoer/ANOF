@@ -45,6 +45,7 @@ OPTIONS。
 | `GET /api/v1/trash/{trash_id}`                                      | 条目详情，200 TrashEntry＋ETag                                          |
 | `POST /api/v1/trash/{trash_id}/restore`                             | 恢复，200 NodeMetadata＋ETag＋node Location                             |
 | `DELETE /api/v1/trash/{trash_id}`                                   | 永久删除确认，204；不表示物理回收完成                                   |
+| `GET /api/v1/users/me/upload-capacity`                              | 200 本人计数、配置阈值和期限，见[上传登记容量](#上传登记容量)            |
 | `POST /api/v1/uploads`                                              | 创建/重放上传，按返回 disposition 为 201/200/202                        |
 | `GET /api/v1/uploads`                                               | 上传分页或 client_upload_id 精确筛选                                    |
 | `GET /api/v1/uploads/{upload_id}`                                   | 查询自有上传及保留终态                                                  |
@@ -325,18 +326,44 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 
 | 方法 | 路径 | 表示 |
 | --- | --- | --- |
+| GET | `/users/me/download-concurrency` | 本人的下载并发，与上传并发字段相同 |
+| GET、PUT | `/admin/users/{user_id}/download-concurrency` | 管理员读取或更新目标账户的下载并发 |
 | GET | `/users/me/upload-concurrency` | 本人的 `user_id`、`default`、`override`、`instance_max`、`effective` |
 | GET、PUT | `/admin/users/{user_id}/upload-concurrency` | 管理员读取或更新同一账户策略 |
 | GET、PUT | `/admin/transfer-rate-defaults` | `configured`、`override`、`effective` 三对上传／下载速率 |
 | GET、PUT | `/admin/users/{user_id}/transfer-rates` | `user_id`、`default`、`override`、`effective` |
 | GET | `/users/me/transfer-rates` | 本人同一速率表示 |
 
-实例数据流默认合计 5 条，账户默认允许同时上传 2 条、下载 2 条。三个启动配置均可设为 1～16。实例下载与上传共享总量，账户上传按自己的有效上限接纳。下调并发只影响新接纳，正在进行的流仍可完成。
+实例默认可同时接纳 5 条上传和 5 条下载，每账户各 2 条。四项配置均为 1～16。每个方向的 `effective` 取账户覆盖值（继承时取默认值）与本方向 `instance_max` 的较小值。下调并发只影响新接纳，正在进行的流仍可完成。
 
-并发 PUT 仅接收 `{"override":3}` 形式的对象。允许 1～16 或 null，null 恢复继承，有效值受实例总量约束。速率 PUT 同时提交两个方向，如 `{"upload_kib_s":0,"download_kib_s":null}`。每个方向接受 0～1048576 的整数 KiB/s，0 明确解除限速，null 继承上一层。用户覆盖优先于在线默认，再回退到启动配置。只修改一个方向时，另一字段传最近 GET 中的覆盖值。
+并发 PUT 仅接收 `{"override":3}` 形式的对象。允许 1～16 或 null，null 恢复继承，有效值受实例总量约束。速率 PUT 同时提交两个方向，如 `{"upload_kib_s":0,"download_kib_s":null}`。每个方向接受 0～1048576 的整数 KiB/s，0 解除账户这一层的限速，实例总带宽仍按方向生效，null 继承上一层。用户覆盖优先于在线默认，再回退到启动配置。只修改一个方向时，另一字段传最近 GET 中的覆盖值。
 
-三个 PUT 均要求管理员身份及 If-Match；Cookie 写入还需同源与 CSRF 检查。将 GET 的 ETag 原样提交。缺少条件返回 428，格式、字段或范围错误返回 400，合法条件在授权后比较，陈旧条件返回 412。成功的 GET 和 PUT 都返回 200、完整表示和强 ETag。相同覆盖值可返回原版本。
+速率表示中的 `effective` 只反映账户策略。实例总速率由[启动配置](../../../deploy/config.toml)中的 `max_upload_rate_kib_s_total` 和 `max_download_rate_kib_s_total` 分别控制，修改后重启生效。这两个值不参与账户策略的 ETag。实际传输同时受两层预算约束，见[正文授额](STREAMS.md#正文如何等待账户速率额度)。
 
-并发条件（`uc`）绑定账户及启动时的并发配置。实例速率条件（`rd`）包含默认策略版本和配置速率，账户速率条件（`ur`）还包含账户与账户策略版本。因此即使账户覆盖没有变化，实例默认速率的更新也可能使手中的账户 ETag 过时。收到 412 后重新 GET，按最新覆盖值重新决定要写入的两个方向。收到 500 `COMMIT_OUTCOME_UNKNOWN` 时先重读并核对写入结果。
+四个 PUT 均要求管理员身份及 If-Match；Cookie 写入还需同源与 CSRF 检查。将 GET 的 ETag 原样提交。缺少条件返回 428，格式、字段或范围错误返回 400，合法条件在授权后比较，陈旧条件返回 412。成功的 GET 和 PUT 都返回 200、完整表示和强 ETag。相同覆盖值可返回原版本。
 
-不同上传 ID 的 PATCH 共享账户上传名额，同一上传正在写入返回 409 `UPLOAD_BUSY`，账户满返回 429 `UPLOAD_CONCURRENCY_LIMIT_REACHED`，实例满或工作队列满返回 503 `TEMPORARILY_UNAVAILABLE`。创建记录时另查活动上传数（每账户 32，全实例 64），达到登记上限返回 429 `UPLOAD_LIMIT_REACHED`。断连或提交未知后先 HEAD 核对持久 Upload-Offset，再决定续传位置。下载并发满沿用 503。
+上传（`uc`）和下载（`dc`）并发条件分别绑定实例、账户、策略版本、方向默认值及该方向的实例上限。账户默认速率条件（`rd`）包含默认策略版本和配置速率，账户速率条件（`ur`）还包含账户与账户策略版本。因此即使账户覆盖没有变化，账户默认速率的更新也可能使手中的账户 ETag 过时。收到 412 后重新 GET，按最新覆盖值重新决定要写入的两个方向。收到 500 `COMMIT_OUTCOME_UNKNOWN` 时先重读并核对写入结果。
+
+同一个上传 ID 已有 PATCH 时返回 409 `UPLOAD_BUSY`。账户上传或下载名额用尽分别返回 429 `UPLOAD_CONCURRENCY_LIMIT_REACHED` 或 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。实例对应方向已满或队列拒绝接纳返回 503 `TEMPORARILY_UNAVAILABLE`。HEAD 不占正文名额。PATCH 断连或提交未知后先 HEAD 核对持久 Upload-Offset，再决定续传位置。
+
+## 上传登记容量
+
+`GET /api/v1/users/me/upload-capacity` 只查询会话本人，拒绝查询参数和正文。200 响应中的 `active_count` 和 `record_count` 是十进制字符串，分别统计活动任务和包含终态历史在内的全部记录。四项阈值与三项期限是整数。快照不预留名额，实际登记以 POST 结果为准。
+
+| 配置字段 | 默认值 | 登记失败时的 `error.details.reason` |
+| --- | --- | --- |
+| `max_active_uploads_per_user` | 128 | `USER_ACTIVE` |
+| `max_active_uploads_total` | 0 | `INSTANCE_ACTIVE` |
+| `max_upload_records_per_user` | 0 | `USER_RECORDS` |
+| `max_upload_records_total` | 0 | `INSTANCE_RECORDS` |
+
+每账户活动上限必须为正数，其余三项设为 0 表示该层不限。新登记触及多个上限时，429 `UPLOAD_LIMIT_REACHED` 按表中顺序报告首个命中原因。客户端按 `error.details.reason` 决定何时继续登记。
+
+- 活动数满时，先推进已登记的任务。暂停或断线仍占活动名额，任务进入终态才释放名额。
+- 记录总数满时，服务会尝试清除一批符合条件的到期历史，再检查容量。取消任务或隐藏历史仍保留记录，只有实际清除才能腾出记录名额。
+
+例如，账户有一条正在上传的任务和一条已取消并隐藏的历史，快照返回 `"active_count":"1"` 和 `"record_count":"2"`。即使管理员重启时将账户记录上限降为 1，已有任务仍可续传、完成或取消。
+
+创建回执丢失时，使用相同的 `client_upload_id` 和原始参数重试。服务先核对已有记录，再决定是否需要新登记。记录仍在时，满额也可返回原任务，参数冲突返回 409 `UPLOAD_KEY_CONFLICT`。历史清除后该键可能创建新任务。
+
+`upload_idle_timeout_days` 和 `upload_max_lifetime_days` 默认分别为 7、30 天，登记时固定，按最近有效进度与最长寿命中较早的期限到期。`upload_history_retention_days` 默认 7 天，进入终态时确定最早清除时间。快照展示当前配置，已有任务以自身的 `expires_at` 为准。达到最早清除时间后，服务还需确认临时文件已清理、物理预留已释放，才可删除历史。

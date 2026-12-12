@@ -6,6 +6,8 @@
 namespace anof {
 
 Result<void> validateInstanceConfiguration(const InstanceConfiguration& configuration) {
+    if (configuration.uploads.time.idle.value() > configuration.uploads.time.lifetime.value())
+        return ErrorCode::InvalidArgument;
     if (!isTrustedLoopbackProxy(configuration.listenAddress) ||
         configuration.metadataQueue == 0 || configuration.metadataQueue > 256 ||
         configuration.httpInFlight == 0 || configuration.httpInFlight > 128 ||

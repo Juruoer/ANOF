@@ -6,7 +6,7 @@
 
 连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。
 
-[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 9 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 10 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -55,7 +55,7 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 调用方可从任一元数据读快照取得 `TransferPolicyReader`，从写事务取得 `TransferPolicyRepository`。授权、读取实例在线默认、核对用户策略 revision 和写入共享同一事务。用户策略按在册用户 ID 读取，停用期间保留，进入注销生命周期时清除。历史审计继续引用原 ID。缺记录时返回继承值和 revision 1。清除覆盖仍保留新版本，相同值只有在版本匹配时才成功，实际变更与前后值审计一起提交。[策略适配器](SqliteTransferPolicy.cc)
 
-账户上传 PATCH 并发数未设置覆盖时继承 TOML 默认值，有效并发数取该值与实例上限中的较小值。上传与下载速率各自按用户覆盖、实例在线覆盖、TOML 默认值的顺序解析。SQL NULL 表示继承，数值 0 表示显式不限速。备份副本保留在线策略与 revision，恢复时 TOML 回退值来自恢复配置。[配置说明](../../config/README.md)
+账户的上传 PATCH 和下载正文并发覆盖各有独立的策略行与 revision。未设置的方向继承 TOML 账户默认值，再取该值与实例同方向上限中的较小值。账户速率按用户覆盖、实例在线默认、TOML 默认依次解析。SQL NULL 表示继承，速率 0 解除账户这一层的限制。实例分方向总速率由启动配置提供。恢复时在线策略与 revision 随数据库保留，TOML 值取自恢复配置。[配置说明](../../config/README.md)
 
 复制目录时，在同一 Drive 写事务内用 `tree().activeSubtree` 读取源，再通过 `DirectoryCopyRepository::copyDirectory` 提交父节点在前的 ID 映射。应用检查源与目的权限，按整树向目标空间、公共贡献者及全局节点账本计费，提交前复核会话。适配器复验活动树、源及目标父版本、名称和深度，创建新节点并共享已有可用 Blob，推进目标父版本一次。源树最多 1000 个节点（含源根），复制后的深度上限为 128。递归查询最多取 1001 项以识别超限，并受候选行、VM 指令数和耗时预算限制。活动文件引用不可用或正在删除的 Blob 时返回 `IntegrityError`，整笔事务回滚。[树仓储](SqliteTreeRepository.cc)
 
@@ -63,7 +63,15 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 ## 上传与物理计量
 
-上传保留不可变原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消不可逆，包括 COMMITTING；实际变化推进 generation，重复取消不推进。创建上传时在写事务内检查活动记录数（每账户 32 条、全实例 64 条）和保留记录数（每账户 512 条、全实例 4096 条）。活动记录进入终态后释放登记名额，历史记录继续计入保留上限。PATCH 并发设置独立控制同时传输的请求数。分页按创建时间和 ID seek；到期扫描排除 COMMITTING，保留清理只删除终态、无 cleanup pending 且超过七天的记录。
+[上传仓储](SqliteUploadRepository.cc)同时实现[容量端口](../../../application/ports/UploadCapacityRepository.h)。读快照的 `userCounts` 返回本账户活动数和记录总数，查询不预留名额。活动记录包括 COMMITTING，记录总数还包括全部终态历史和已隐藏记录。
+
+新登记时，应用先按账户与客户端创建键查重，相同参数可取回原任务。写事务通过 `insertWithLimits` 依次检查账户活动数、实例活动数、账户记录总数和实例记录总数。默认仅限制每账户 128 条活动上传，值为 0 的检查直接跳过。仓储对启用的上限只探测是否已到阈值。登记失败时，同一事务中的额度和物理预留一起回滚。下调上限只影响新登记，已有任务仍可推进。
+
+上传保留原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消请求不可逆，包括 COMMITTING。停用账户时，`markUserCancellation` 在同一事务中批量标记尚未请求取消的活动记录，仅对这些记录推进 generation。进入终态释放活动名额，实际删除记录才释放总记录名额。
+
+登记时固定 `idle_days` 和 `absolute_deadline`。每次更新进度后，`expires_at` 取最后进度时间加空闲期与绝对截止时间中的较早者。到期扫描排除 COMMITTING。活动和待清理扫描分别维护创建时间与 ID 游标。进入终态时固定 `forget_after`，等于终态时间加当时的保留期。[期限计算](../../../domain/transfer/TransferPolicy.cc)
+
+`pruneExpiredHistory` 只删除已到 `forget_after` 且 `cleanup_pending=0` 的终态记录，可限定账户，按最早清理时间和 ID 分批删除。记录总数满额时，调用方先结束失败的登记事务，再用独立短事务清理合格历史，提交后重新检查登记条件。
 
 物理账本 P 表示已计费内容，R 表示预留；发布将 R 转入 P，清理释放相应预留。已超预算的实例仍可读取和清理，但不能新增超额预留。COMPLETED 上传中的 Node/Blob ID 是历史结果，不阻止内容永久删除；删除事务同时写入 `result_deleted_at` 并推进 generation。Node 到 Blob 仍是强引用。
 

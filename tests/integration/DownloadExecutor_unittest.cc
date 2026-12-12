@@ -72,7 +72,7 @@ BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_download_limit_leaves_uploa
     BOOST_REQUIRE(a && b);
     auto denied = open(f, token, node(upload));
     BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::Retryable);
+    BOOST_CHECK(denied.error().code == ErrorCode::DownloadConcurrencyLimitReached);
     auto head = open(f, token, node(upload), true);
     BOOST_REQUIRE(head);
     BOOST_CHECK(!head.value().stream);
@@ -195,14 +195,17 @@ BOOST_AUTO_TEST_CASE(stop_waits_for_accepted_pull_and_releases_pin_before_unlock
     BOOST_REQUIRE(locks.value()->acquire(f.root));
 }
 
-BOOST_AUTO_TEST_CASE(sixteen_streams_hold_slots_until_stop_drains_file_closes) {
+BOOST_AUTO_TEST_CASE(sixteen_streams_per_direction_hold_slots_until_stop_drains_file_closes) {
     TransferPolicySettings settings;
     settings.instanceMax = TransferCount::from(16).value();
-    settings.downloadsPerUser = settings.instanceMax;
+    settings.instanceDownloads = settings.downloadsPerUser = settings.defaultUploads = settings.instanceMax;
+    settings.totalRates.upload = TransferRate::from(1).value();
+    settings.totalRates.download = TransferRate::from(2).value();
     Fixture f(1048576, false, "127.0.0.1", 256, settings);
     f.start();
     auto token = f.login();
-    auto id = node(publish(f, token));
+    auto upload = publish(f, token);
+    auto id = node(upload);
     std::vector<OpenedDownload> active;
     for (int i = 0; i < 16; ++i) {
         auto result = open(f, token, id);
@@ -211,10 +214,33 @@ BOOST_AUTO_TEST_CASE(sixteen_streams_hold_slots_until_stop_drains_file_closes) {
     }
     auto denied = open(f, token, id);
     BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::Retryable);
+    BOOST_CHECK(denied.error().code == ErrorCode::DownloadConcurrencyLimitReached);
     auto head = open(f, token, id, true);
     BOOST_REQUIRE(head);
     BOOST_CHECK(!head.value().stream && !head.value().allowance);
+    std::vector<PreparedPatch> patches;
+    for (int i = 0; i < 16; ++i) {
+        auto pending = f.call("POST", "/api/v1/uploads", 201,
+            { { "client_upload_id", "10000000-0000-4000-8000-0000000000" + std::to_string(10 + i) },
+              { "space_id", upload["space_id"] }, { "parent_id", upload["parent_id"] },
+              { "name", "pending-" + std::to_string(i) }, { "length", "1" } }, token);
+        auto key = UploadId::parse(pending["id"].get<std::string>()).value();
+        std::optional<Result<PatchPreparation>> patch;
+        auto submitted = f.server->transferDispatcher().submit(context(token),
+            PreparePatchCommand{ key, {}, ByteCount::from(1).value() },
+            [&](TaskCompletion<PatchPreparation> c) { patch = std::move(std::get<Result<PatchPreparation>>(c.outcome)); });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submitted));
+        BOOST_REQUIRE(drive(f.loop, [&] { return patch.has_value(); }));
+        BOOST_REQUIRE(*patch);
+        patches.push_back(std::move(std::get<PreparedPatch>(patch->value())));
+    }
+    auto limited = [](auto& stream, std::size_t maximum) {
+        const auto bytes = stream.allowance->acquire(65536, [] {});
+        BOOST_CHECK_LE(bytes, maximum);
+        if (bytes) stream.allowance->settle(bytes);
+    };
+    limited(patches.front(), 1024);
+    limited(active.front(), 2048);
     unsigned cancellations = 0;
     for (auto& r : active) r.stream->setCancellationCallback([&] { ++cancellations; });
     f.stop();

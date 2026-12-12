@@ -47,6 +47,7 @@ public:
     ManagementBatchDispatcher& managementBatchDispatcher();
     AccountDeletionDispatcher& accountDeletionDispatcher();
     TransferDispatcher& transferDispatcher();
+    TransferCapacityDispatcher& transferCapacityDispatcher() { return uploads_; }
     TransferPolicyDispatcher& transferPolicyDispatcher() { return uploads_; }
     DriveBatchDispatcher& driveBatchDispatcher();
     DriveDispatcher& driveDispatcher();

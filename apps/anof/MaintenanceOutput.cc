@@ -25,6 +25,8 @@ const char* maintenanceErrorName(MaintenanceError v) noexcept {
         return "INVALID_ARGUMENT";
     case MaintenanceError::Busy:
         return "BUSY";
+    case MaintenanceError::UserLimitBelowOccupancy:
+        return "USER_LIMIT_BELOW_OCCUPANCY";
     case MaintenanceError::UnsupportedFormat:
         return "UNSUPPORTED_FORMAT";
     case MaintenanceError::UnsafePath:

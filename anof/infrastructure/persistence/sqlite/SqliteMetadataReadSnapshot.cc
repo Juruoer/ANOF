@@ -93,13 +93,14 @@ private:
     SqliteSettingsRepository implementation_;
 };
 
-class UploadView final : public UploadReader {
+class UploadView final : public UploadReader, public UploadCapacityReader {
     SqliteUploadRepository impl_;
 
 public:
     explicit UploadView(SqliteTransactionContext& c) : impl_(c) {}
     Result<std::optional<Upload>> find(UploadId id) override { return impl_.find(id); }
     Result<std::optional<Upload>> findByClientId(UserId u, OperationId id) override { return impl_.findByClientId(u, id); }
+    Result<UserUploadCounts> userCounts(UserId u) override { return impl_.userCounts(u); }
     Result<UploadCounts> counts(UserId u) override { return impl_.counts(u); }
     Result<Page<Upload, UploadPosition>> list(UserId u, PageSize s, std::optional<UploadPosition> p) override { return impl_.list(u, s, p); }
     Result<Page<Upload, UploadPosition>> scan(UploadScan scan, UtcTime n, PageSize s, std::optional<UploadPosition> p) override { return impl_.scan(scan, n, s, p); }
@@ -184,10 +185,11 @@ public:
     Result<Page<AccountDeletionTask, UserId>> unfinished(PageSize s, std::optional<UserId> p) override { return impl_.unfinished(s,p); }
     Result<Page<Upload, UploadId>> transferResponsibilities(UserId u, PageSize s, std::optional<UploadId> p) override { return impl_.transferResponsibilities(u,s,p); }
 };
-class Snapshot final : public DeletionListingSnapshot, public TransferPolicyReader {
+class Snapshot final : public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader {
 public:
     Snapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits)
         : context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_), listings_(context_, limits), history_(context_), paths_(context_), deletions_(context_) {}
+    Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override { return policies_.downloadLimit(id); }
     Result<UploadLimitSetting> uploadLimit(UserId id) override { return policies_.uploadLimit(id); }
     Result<RateSetting> instanceRates() override { return policies_.instanceRates(); }
     Result<RateSetting> userRates(UserId id) override { return policies_.userRates(id); }

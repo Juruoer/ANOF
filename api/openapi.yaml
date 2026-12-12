@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: ANOF HTTP API
-  version: 0.2.3
+  version: 0.2.4
   description: 个人与家庭云盘 HTTP 接口。浏览器通过同源 HTTPS 入口访问服务。
 servers:
 - url: /
@@ -32,7 +32,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UploadConcurrencyPolicy'
+                $ref: '#/components/schemas/TransferConcurrencyPolicy'
         '400':
           $ref: '#/components/responses/M2M2BadRequest'
         '401':
@@ -74,7 +74,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UploadConcurrencyPolicy'
+                $ref: '#/components/schemas/TransferConcurrencyPolicy'
         '400':
           $ref: '#/components/responses/M2M2BadRequest'
         '401':
@@ -100,7 +100,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UploadConcurrencyUpdate'
+              $ref: '#/components/schemas/TransferConcurrencyUpdate'
       parameters:
       - name: user_id
         in: path
@@ -131,7 +131,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UploadConcurrencyPolicy'
+                $ref: '#/components/schemas/TransferConcurrencyPolicy'
         '400':
           $ref: '#/components/responses/M2M2BadRequest'
         '401':
@@ -160,11 +160,191 @@ paths:
           $ref: '#/components/responses/M2AccountPreconditionRequired'
         '507':
           $ref: '#/components/responses/M2M2StorageFull'
+  /api/v1/users/me/download-concurrency:
+    get:
+      operationId: getMyDownloadConcurrency
+      summary: 读取本人下载并发策略
+      description: 不接受查询参数。同一账户的所有会话共享有效下载名额。
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/DownloadConcurrencyTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferConcurrencyPolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/admin/users/{user_id}/download-concurrency:
+    get:
+      operationId: getUserDownloadConcurrency
+      summary: 读取指定账户下载并发策略
+      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效下载名额。
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M4Id'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/DownloadConcurrencyTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferConcurrencyPolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+    put:
+      operationId: setUserDownloadConcurrency
+      summary: 设置指定账户下载并发策略
+      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效下载名额。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferConcurrencyUpdate'
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M4Id'
+      - name: If-Match
+        in: header
+        required: true
+        description: 最近 GET 返回的单个强标签。
+        schema:
+          $ref: '#/components/schemas/TransferPolicyCondition'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      responses:
+        '200':
+          description: 当前有效策略。
+          headers:
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/DownloadConcurrencyTag'
+              description: 此策略表示的强标签。
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferConcurrencyPolicy'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '412':
+          $ref: '#/components/responses/M2AccountPreconditionFailed'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '428':
+          $ref: '#/components/responses/M2AccountPreconditionRequired'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+  /api/v1/users/me/upload-capacity:
+    get:
+      operationId: getMyUploadCapacity
+      summary: 读取本人上传登记容量
+      description: 不接受查询参数。同一快照返回本人活动数、记录总数、四项配置上限与当前三项默认期限。计数为十进制字符串，限额 0 表示该层不限。
+      responses:
+        '200':
+          description: 当前登记容量。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadCapacity'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
   /api/v1/users/me/transfer-rates:
     get:
       operationId: getMyTransferRates
       summary: 读取本人传输速率
-      description: 不接受查询参数。两个方向分别继承，0 表示不限速，单位 KiB/s。
+      description: 不接受查询参数。两个方向分别继承，0 表示账户这一层不限速，单位 KiB/s。实例方向总带宽独立生效。
       responses:
         '200':
           description: 当前有效策略。
@@ -200,7 +380,7 @@ paths:
     get:
       operationId: getTransferRateDefaults
       summary: 读取实例传输速率默认值
-      description: 不接受查询参数。两个方向分别继承，0 表示不限速，单位 KiB/s。
+      description: 不接受查询参数。两个方向分别继承，0 表示账户这一层不限速，单位 KiB/s。实例方向总带宽独立生效。
       responses:
         '200':
           description: 当前有效策略。
@@ -235,7 +415,7 @@ paths:
     put:
       operationId: setTransferRateDefaults
       summary: 设置实例传输速率默认值
-      description: 不接受查询参数。两个方向分别继承，0 表示不限速，单位 KiB/s。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      description: 不接受查询参数。两个方向分别继承，0 表示账户这一层不限速，单位 KiB/s。实例方向总带宽独立生效。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
       requestBody:
         required: true
         content:
@@ -3869,7 +4049,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M3Error'
         '429':
-          description: 新建上传时，活动记录已达每账户 32 条或全实例 64 条，或保留记录已达上限。同一账户的 PATCH 并发设置不改变登记上限。
+          description: 仅新登记受限。按 USER_ACTIVE、INSTANCE_ACTIVE、USER_RECORDS、INSTANCE_RECORDS 顺序报告首个命中项，0 上限跳过。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -3880,7 +4060,18 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/M3Error'
+                allOf:
+                - $ref: '#/components/schemas/M3Error'
+                - properties:
+                    error:
+                      properties:
+                        code: {const: UPLOAD_LIMIT_REACHED}
+              example:
+                error:
+                  code: UPLOAD_LIMIT_REACHED
+                  message: UPLOAD_LIMIT_REACHED
+                  request_id: 00000000-0000-4000-8000-000000000001
+                  details: {reason: USER_ACTIVE}
         '500':
           description: INTERNAL_ERROR/COMMIT_OUTCOME_UNKNOWN
           headers:
@@ -4294,7 +4485,7 @@ paths:
     patch:
       operationId: patchUpload
       summary: 写入并持久确认一段原始字节
-      description: OPEN且offset匹配才接收；无chunked/multipart/trailer，仅identity编码。同一上传 ID 的写入和清理互斥；竞争该 ID 返回 409 UPLOAD_BUSY。账户上传并发已满返回 429，实例传输名额已满返回 503；拒绝不推进偏移。超过剩余长度409。断连不推断回滚，HEAD查询确认值；未知提交先重读，禁止盲截断。204无正文/Content-Type。
+      description: OPEN且offset匹配才接收；无chunked/multipart/trailer，仅identity编码。同一上传 ID 的写入和清理互斥；竞争该 ID 返回 409 UPLOAD_BUSY。账户上传并发已满返回 429，实例上传名额已满返回 503；拒绝不推进偏移。超过剩余长度409。断连不推断回滚，HEAD查询确认值；未知提交先重读，禁止盲截断。204无正文/Content-Type。
       responses:
         '204':
           description: 完整输入、所有磁盘写入、fdatasync及最终授权/offset事务提交成功。
@@ -4814,7 +5005,7 @@ paths:
     get:
       operationId: downloadContent
       summary: 流式读取不可变内容
-      description: 鉴权和真实文件检查先于条件求值。无Last-Modified，日期条件忽略。ETag是内容SHA-256，不能用node元数据标签续传。输出开始后失败终止连接，不追加JSON。
+      description: 鉴权和真实文件检查先于条件求值。无Last-Modified，日期条件忽略。ETag是内容SHA-256，不能用node元数据标签续传。账户下载名额满返回 429，实例下载名额满返回 503。输出开始后失败终止连接，不追加JSON。
       responses:
         '200':
           description: 完整表示；非法/多范围/空文件Range或If-Range不匹配回退完整响应。
@@ -4978,6 +5169,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/M3Error'
+        '429':
+          description: DOWNLOAD_CONCURRENCY_LIMIT_REACHED
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M3RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M3NoStore'
+          x-anof-error-codes:
+          - DOWNLOAD_CONCURRENCY_LIMIT_REACHED
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/M3Error'
+                - properties:
+                    error:
+                      properties:
+                        code:
+                          const: DOWNLOAD_CONCURRENCY_LIMIT_REACHED
+              example:
+                error:
+                  code: DOWNLOAD_CONCURRENCY_LIMIT_REACHED
+                  message: DOWNLOAD_CONCURRENCY_LIMIT_REACHED
+                  request_id: 00000000-0000-4000-8000-000000000001
+                  details: {}
         '500':
           description: INTERNAL_ERROR/COMMIT_OUTCOME_UNKNOWN
           headers:
@@ -5006,6 +5222,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/M3Error'
+              example:
+                error:
+                  code: TEMPORARILY_UNAVAILABLE
+                  message: TEMPORARILY_UNAVAILABLE
+                  request_id: 00000000-0000-4000-8000-000000000001
+                  details: {}
         default:
           description: 框架/解析器/代理可能返回非JSON或空错误，关联头也可能缺失；已开始内容响应后的错误只能断连。不能据此重发写请求。
           content:
@@ -7425,8 +7647,12 @@ components:
   schemas:
     UploadConcurrencyTag:
       type: string
-      description: 实例、用户、策略 revision、启动默认、实例上限。
+      description: 实例、用户、策略 revision、启动默认、实例上传上限。
       pattern: ^"uc\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}\.(?:[1-9]|1[0-6])\.(?:[1-9]|1[0-6])"$
+    DownloadConcurrencyTag:
+      type: string
+      description: 实例、用户、策略 revision、启动默认、实例下载上限。
+      pattern: ^"dc\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}\.(?:[1-9]|1[0-6])\.(?:[1-9]|1[0-6])"$
     RateDefaultsTag:
       type: string
       description: 实例、默认策略 revision、TOML 上传和下载速率。
@@ -7438,8 +7664,74 @@ components:
     TransferPolicyCondition:
       oneOf:
       - $ref: '#/components/schemas/UploadConcurrencyTag'
+      - $ref: '#/components/schemas/DownloadConcurrencyTag'
       - $ref: '#/components/schemas/RateDefaultsTag'
       - $ref: '#/components/schemas/UserRatesTag'
+    UploadCapacity:
+      type: object
+      additionalProperties: false
+      required:
+      - active_count
+      - record_count
+      - max_active_uploads_per_user
+      - max_active_uploads_total
+      - max_upload_records_per_user
+      - max_upload_records_total
+      - upload_idle_timeout_days
+      - upload_max_lifetime_days
+      - upload_history_retention_days
+      properties:
+        active_count:
+          $ref: '#/components/schemas/M4Decimal'
+        record_count:
+          $ref: '#/components/schemas/M4Decimal'
+        max_active_uploads_per_user:
+          type: integer
+          minimum: 1
+          maximum: 100000
+        max_active_uploads_total:
+          type: integer
+          minimum: 0
+          maximum: 100000
+        max_upload_records_per_user:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+        max_upload_records_total:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+        upload_idle_timeout_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+        upload_max_lifetime_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+        upload_history_retention_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+      examples:
+      - active_count: '2'
+        record_count: '43'
+        max_active_uploads_per_user: 128
+        max_active_uploads_total: 0
+        max_upload_records_per_user: 0
+        max_upload_records_total: 0
+        upload_idle_timeout_days: 7
+        upload_max_lifetime_days: 30
+        upload_history_retention_days: 7
+      - active_count: '2'
+        record_count: '43'
+        max_active_uploads_per_user: 128
+        max_active_uploads_total: 64
+        max_upload_records_per_user: 500
+        max_upload_records_total: 0
+        upload_idle_timeout_days: 7
+        upload_max_lifetime_days: 30
+        upload_history_retention_days: 7
     TransferCount:
       type: integer
       minimum: 1
@@ -7478,7 +7770,7 @@ components:
           $ref: '#/components/schemas/TransferRateOverride'
         download_kib_s:
           $ref: '#/components/schemas/TransferRateOverride'
-    UploadConcurrencyUpdate:
+    TransferConcurrencyUpdate:
       type: object
       additionalProperties: false
       required:
@@ -7486,7 +7778,7 @@ components:
       properties:
         override:
           $ref: '#/components/schemas/TransferCountOverride'
-    UploadConcurrencyPolicy:
+    TransferConcurrencyPolicy:
       type: object
       additionalProperties: false
       required:
@@ -7503,6 +7795,7 @@ components:
         override:
           $ref: '#/components/schemas/TransferCountOverride'
         instance_max:
+          description: 本资源方向的实例正文并发上限。
           $ref: '#/components/schemas/TransferCount'
         effective:
           $ref: '#/components/schemas/TransferCount'
@@ -9442,6 +9735,7 @@ components:
               - UNSUPPORTED_MEDIA_TYPE
               - PRECONDITION_REQUIRED
               - UPLOAD_LIMIT_REACHED
+              - DOWNLOAD_CONCURRENCY_LIMIT_REACHED
               - UPLOAD_CONCURRENCY_LIMIT_REACHED
               - INTERNAL_ERROR
               - COMMIT_OUTCOME_UNKNOWN
@@ -9453,41 +9747,37 @@ components:
             request_id:
               $ref: '#/components/schemas/M3Id'
             details:
-              oneOf:
-              - type: object
-                additionalProperties: false
-                required: []
-                properties: {}
-              - type: object
-                additionalProperties: false
-                required:
-                - offset
-                properties:
-                  offset:
-                    $ref: '#/components/schemas/M3FileLength'
+              type: object
           allOf:
           - if:
               properties:
-                code:
-                  const: UPLOAD_OFFSET_MISMATCH
+                code: {const: UPLOAD_OFFSET_MISMATCH}
             then:
               properties:
                 details:
                   type: object
                   additionalProperties: false
-                  required:
-                  - offset
+                  required: [offset]
                   properties:
                     offset:
                       $ref: '#/components/schemas/M3FileLength'
             else:
-              properties:
-                details:
-                  type: object
-                  additionalProperties: false
-                  required: []
-                  properties: {}
-      description: ANOF JSON错误；仅UPLOAD_OFFSET_MISMATCH有details.offset，其余details={}。request_id必须等于X-Request-ID；不得暴露系统错误文本。
+              if:
+                properties:
+                  code: {const: UPLOAD_LIMIT_REACHED}
+              then:
+                properties:
+                  details:
+                    type: object
+                    additionalProperties: false
+                    required: [reason]
+                    properties:
+                      reason:
+                        enum: [USER_ACTIVE, INSTANCE_ACTIVE, USER_RECORDS, INSTANCE_RECORDS]
+              else:
+                properties:
+                  details: {type: object, maxProperties: 0}
+      description: 偏移冲突返回 details.offset，登记满返回 details.reason，其余 details 为空对象。request_id 与 X-Request-ID 相同。
     M4Id:
       type: string
       pattern: ^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$

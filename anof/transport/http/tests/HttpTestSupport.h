@@ -1,4 +1,5 @@
 #pragma once
+#include <tests/support/TransferCapacityDispatcherFixture.h>
 #include <anof/application/ports/AccountDeletionDispatcher.h>
 #include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/HttpApi.h>
@@ -198,6 +199,7 @@ private:
     std::size_t grant_ = 0;
 };
 struct PolicyFixture final : TransferPolicyDispatcher {
+    anof::testing::TransferCapacityDispatcherFixture capacity;
     std::function<TaskSubmission(RequestContext, GetUploadConcurrency, Completion<UploadConcurrencyView>)> getUploadConcurrency;
     TaskSubmission submit(RequestContext ctx, GetUploadConcurrency cmd, Completion<UploadConcurrencyView> done) override { return getUploadConcurrency(ctx, std::move(cmd), std::move(done)); }
     std::function<TaskSubmission(RequestContext, SetUploadConcurrency, Completion<UploadConcurrencyView>)> setUploadConcurrency;

@@ -46,12 +46,14 @@ Parsed<TransferPolicyCondition> condition(const HttpHeaders& headers) {
     }
     auto instance = canonicalId<InstanceId>(field[1]);
     if (!instance) return ProtocolError::InvalidArgument;
-    if (field[0] == "uc" && count == 6) {
+    if ((field[0] == "uc" || field[0] == "dc") && count == 6) {
         auto user = canonicalId<UserId>(field[2]);
         auto revision = number<Revision>(field[3]);
         auto configured = number<TransferCount>(field[4]), maximum = number<TransferCount>(field[5]);
-        if (user && revision && configured && maximum)
-            return TransferPolicyCondition{ UploadConcurrencyTag{ instance.value(), user.value(), revision.value(), configured.value(), maximum.value() } };
+        if (!user || !revision || !configured || !maximum) return ProtocolError::InvalidArgument;
+        if (field[0] == "dc")
+            return TransferPolicyCondition{ DownloadConcurrencyTag{ instance.value(), user.value(), revision.value(), configured.value(), maximum.value() } };
+        return TransferPolicyCondition{ UploadConcurrencyTag{ instance.value(), user.value(), revision.value(), configured.value(), maximum.value() } };
     }
     const bool defaults = field[0] == "rd" && count == 5;
     if (!defaults && !(field[0] == "ur" && count == 7)) return ProtocolError::InvalidArgument;
@@ -91,10 +93,30 @@ JsonResponse tagged(RequestId id, const Json& json, const std::string& tag) {
     out.headers.addHeader("ETag", "\"" + tag + "\"");
     return out;
 }
-Result<JsonResponse> representation(const UploadConcurrencyView& v, RequestId id) {
+Result<JsonResponse> representation(const UploadCapacityView& v, RequestId id) {
+    return jsonResponse(200, "OK", id, {
+        { "active_count", std::to_string(v.activeCount) },
+        { "record_count", std::to_string(v.recordCount) },
+        { "max_active_uploads_per_user", v.limits.activeUser.value() },
+        { "max_active_uploads_total", v.limits.activeInstance.value() },
+        { "max_upload_records_per_user", v.limits.recordsUser.value() },
+        { "max_upload_records_total", v.limits.recordsInstance.value() },
+        { "upload_idle_timeout_days", v.time.idle.value() },
+        { "upload_max_lifetime_days", v.time.lifetime.value() },
+        { "upload_history_retention_days", v.time.retention.value() }
+    });
+}
+template <class View>
+Result<JsonResponse> concurrencyResponse(const View& v, RequestId id, std::string prefix) {
     const auto& t = v.tag;
     return tagged(id, { { "user_id", t.user.toString() }, { "default", t.configured.value() }, { "instance_max", t.instanceMax.value() }, { "override", nullable(v.overrideValue) }, { "effective", v.effective.value() } },
-                  "uc." + t.instance.toString() + "." + t.user.toString() + "." + std::to_string(t.revision.value()) + "." + std::to_string(t.configured.value()) + "." + std::to_string(t.instanceMax.value()));
+                  prefix + t.instance.toString() + "." + t.user.toString() + "." + std::to_string(t.revision.value()) + "." + std::to_string(t.configured.value()) + "." + std::to_string(t.instanceMax.value()));
+}
+Result<JsonResponse> representation(const UploadConcurrencyView& v, RequestId id) {
+    return concurrencyResponse(v, id, "uc.");
+}
+Result<JsonResponse> representation(const DownloadConcurrencyView& v, RequestId id) {
+    return concurrencyResponse(v, id, "dc.");
 }
 Result<JsonResponse> representation(const RateDefaultsView& v, RequestId id) {
     return tagged(id, { { "configured", rates(v.tag.configured) }, { "override", rates(v.overrides) }, { "effective", rates(v.effective) } }, "rd." + v.tag.instance.toString() + rateSuffix(v.tag));
@@ -104,17 +126,30 @@ Result<JsonResponse> representation(const UserRatesView& v, RequestId id) {
     return tagged(id, { { "user_id", t.user.toString() }, { "default", rates(v.defaults) }, { "override", rates(v.overrides) }, { "effective", rates(v.effective) } },
                   "ur." + t.defaults.instance.toString() + "." + t.user.toString() + "." + std::to_string(t.revision.value()) + rateSuffix(t.defaults));
 }
-template <class C, class V, class Parser>
-HttpRequestDecision stream(TransferPolicyDispatcher& dispatcher, RequestContext ctx, RequestBody kind, Parser parser, const std::function<bool()>& ready) {
+template <class C, class V, class Parser, class Dispatcher>
+HttpRequestDecision stream(Dispatcher& dispatcher, RequestContext ctx, RequestBody kind, Parser parser, const std::function<bool()>& ready) {
     return HttpRequestDecision::streaming(makeIdentityStream<C, V>(dispatcher, ctx, kind, std::move(parser), [](const V& value, RequestId id) { return representation(value, id); }, ready));
+}
+template <class Command, class View, class Dispatcher>
+HttpRequestDecision setConcurrency(Dispatcher& dispatcher, RequestContext ctx, UserId user,
+                                   TransferPolicyCondition expected, const std::function<bool()>& ready) {
+    return stream<Command, View>(dispatcher, ctx, RequestBody::Json, [expected, user](auto body) -> Parsed<Command> {
+        FlatJson json{{ "override", FieldType::NullableInteger }};
+        if (auto error = json.parse(body)) return *error;
+        auto value = setting<TransferCount>(json[0]);
+        if (!value) return ProtocolError::InvalidArgument;
+        return Command{ user, expected, value.value() };
+    }, ready);
 }
 }  // namespace
 
 std::optional<HttpRequestDecision> policyDecision(const HttpRequest& head, std::string_view pattern, std::optional<std::string_view> rawUser,
-                                                  RequestContext ctx, TransferPolicyDispatcher& dispatcher, const std::function<bool()>& ready) {
+                                                  RequestContext ctx, TransferPolicyDispatcher& dispatcher, TransferCapacityDispatcher& capacity, const std::function<bool()>& ready) {
     const bool defaults = pattern == "/api/v1/admin/transfer-rate-defaults";
     const bool concurrency = pattern == "/api/v1/users/me/upload-concurrency" || pattern == "/api/v1/admin/users/:user_id/upload-concurrency";
-    if (!defaults && !concurrency && pattern != "/api/v1/users/me/transfer-rates" && pattern != "/api/v1/admin/users/:user_id/transfer-rates") return {};
+    const bool download = pattern == "/api/v1/users/me/download-concurrency" || pattern == "/api/v1/admin/users/:user_id/download-concurrency";
+    const bool snapshot = pattern == "/api/v1/users/me/upload-capacity";
+    if (!download && !snapshot && !defaults && !concurrency && pattern != "/api/v1/users/me/transfer-rates" && pattern != "/api/v1/admin/users/:user_id/transfer-rates") return {};
     auto reject = [&](ProtocolError error) { return HttpRequestDecision::respond(errorResponse(error, ctx.requestId).buffered(true)); };
     if (auto e = validateNoQuery(head.query())) return reject(*e);
     std::optional<UserId> target;
@@ -126,6 +161,8 @@ std::optional<HttpRequestDecision> policyDecision(const HttpRequest& head, std::
     }
     if (head.method() == HttpRequest::kGet) {
         if (auto e = validateBodylessHeaders(head.headers())) return reject(*e);
+        if (snapshot) return stream<GetMyUploadCapacity, UploadCapacityView>(capacity, ctx, RequestBody::None, [](auto) { return Parsed<GetMyUploadCapacity>{ GetMyUploadCapacity{} }; }, ready);
+        if (download) return stream<GetDownloadConcurrency, DownloadConcurrencyView>(capacity, ctx, RequestBody::None, [target](auto) -> Parsed<GetDownloadConcurrency> { return GetDownloadConcurrency{ target }; }, ready);
         if (defaults) return stream<GetRateDefaults, RateDefaultsView>(dispatcher, ctx, RequestBody::None, [](auto) -> Parsed<GetRateDefaults> { return GetRateDefaults{}; }, ready);
         if (concurrency) return stream<GetUploadConcurrency, UploadConcurrencyView>(dispatcher, ctx, RequestBody::None, [target](auto) -> Parsed<GetUploadConcurrency> { return GetUploadConcurrency{ target }; }, ready);
         return stream<GetUserRates, UserRatesView>(dispatcher, ctx, RequestBody::None, [target](auto) -> Parsed<GetUserRates> { return GetUserRates{ target }; }, ready);
@@ -134,12 +171,8 @@ std::optional<HttpRequestDecision> policyDecision(const HttpRequest& head, std::
     auto tag = condition(head.headers());
     if (auto e = std::get_if<ProtocolError>(&tag)) return reject(*e);
     auto expected = std::get<TransferPolicyCondition>(tag);
-    if (concurrency) return stream<SetUploadConcurrency, UploadConcurrencyView>(dispatcher, ctx, RequestBody::Json, [expected, user = *target](auto body) -> Parsed<SetUploadConcurrency> {
-        FlatJson json{{"override",FieldType::NullableInteger}};
-        if (auto e=json.parse(body)) return *e;
-        auto v=setting<TransferCount>(json[0]);
-        if (!v) return ProtocolError::InvalidArgument;
-        return SetUploadConcurrency{user,expected,v.value()}; }, ready);
+    if (download) return setConcurrency<SetDownloadConcurrency, DownloadConcurrencyView>(capacity, ctx, *target, expected, ready);
+    if (concurrency) return setConcurrency<SetUploadConcurrency, UploadConcurrencyView>(dispatcher, ctx, *target, expected, ready);
     if (defaults) return stream<SetRateDefaults, RateDefaultsView>(dispatcher, ctx, RequestBody::Json, [expected](auto body) -> Parsed<SetRateDefaults> {
         auto v=ratesInput(body);
         if (auto e=std::get_if<ProtocolError>(&v)) return *e;

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -63,6 +64,8 @@ def run(args):
         require(sqlite.sqlite3_libversion().decode() == args.sqlite_version, 'SQLite runtime version mismatch')
         root = base / 'instance'; root.mkdir(mode=0o700)
         initialize(str(executable), root)
+        limit = [executable, '--json', 'users', 'limit']
+        command([*limit, 'set', '--root', root, '--max-users', '23'])
         if not args.nginx:
             config = root / '.anof/config.toml'
             config.write_text(re.sub(r'^port = .*$', 'port = 0', config.read_text(), flags=re.M))
@@ -70,6 +73,7 @@ def run(args):
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 port, _ = ready(server)
+                command([*limit, 'set', '--root', root, '--max-users', '24'], 3)
                 connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
                 try:
                     connection.request('GET', '/health/ready')
@@ -80,6 +84,12 @@ def run(args):
             finally:
                 stop(server)
             command([executable, '--json', 'config', 'validate', '--root', root])
+            marker = root / '.anof/instance.json'
+            original = json.loads(marker.read_bytes())
+            require(original['format_version'] == 10, 'instance format')
+            marker.write_text(json.dumps({**original, 'format_version': 9}) + '\n')
+            command([*limit, 'show', '--root', root], 3)
+            require(json.loads(marker.read_bytes())['format_version'] == 9, 'old marker changed')
             return
         config = root / '.anof/config.toml'
         tls_port = unused_port()
@@ -235,13 +245,14 @@ def run(args):
             h, b = call('PUT', policy_path, 200, {'override': 4}, {**write, 'If-Match': h['etag']})
             expected_policy = json.loads(b)
             expected_tag = h['etag']
-            saved_rates = {}
-            for path, setting in (('/api/v1/admin/transfer-rate-defaults', {'upload_kib_s': 128, 'download_kib_s': None}),
+            saved_policies = {}
+            for path, setting in ((policy_path.replace('upload-concurrency', 'download-concurrency'), {'override': 6}),
+                                  ('/api/v1/admin/transfer-rate-defaults', {'upload_kib_s': 128, 'download_kib_s': None}),
                                   (policy_path.replace('upload-concurrency', 'transfer-rates'),
                                    {'upload_kib_s': None, 'download_kib_s': 256})):
                 h, _ = call('GET', path, 200, headers=read)
                 h, b = call('PUT', path, 200, setting, {**write, 'If-Match': h['etag']})
-                saved_rates[path] = (h['etag'], json.loads(b))
+                saved_policies[path] = (h['etag'], json.loads(b))
             call('GET','/api/unknown?secret_query_marker',404)
             logs+=stop(proxy,signal.SIGQUIT);proxy=None
             logs+=stop(server);server=None
@@ -249,17 +260,34 @@ def run(args):
             command([executable,'--json','fsck','--root',root,'--full','--work-dir',scratch])
             backup=base/'backup'; restored=base/'restored'
             command([executable,'--json','backup','--root',root,'--output',backup,'--work-dir',scratch])
-            command([executable,'--json','restore','--root',restored,'--backup',backup,'--config',config,'--work-dir',scratch])
-            command([executable,'--json','restore','--root',restored,'--backup',backup,'--config',config,'--work-dir',scratch],3)
+            old = base / 'old-backup'
+            shutil.copytree(backup, old)
+            manifest = old / 'manifest.json'
+            info = json.loads(manifest.read_bytes())
+            require(info['schema'] == info['format'] == 10, 'backup format')
+            manifest.write_text(json.dumps({**info, 'schema': 9, 'format': 9}) + '\n')
+            (old / 'COMPLETE').write_text(hashlib.sha256(manifest.read_bytes()).hexdigest() + '\n')
+            config.write_text(config_text.replace('max_active_uploads_per_user = 128', 'max_active_uploads_per_user = 12'))
+            restore = [executable, '--json', 'restore', '--root', restored, '--config', config, '--work-dir', scratch]
+            command([*restore, '--backup', old], 4)
+            require(not restored.exists(), 'published incompatible backup')
+            command([*restore, '--backup', backup])
+            command([*restore, '--backup', backup], 3)
+            users = json.loads(command([*limit, 'show', '--root', restored]).stdout)
+            require(users == {'max_users': 23, 'occupied_users': 1}, 'restored user limit')
             command([executable,'--json','fsck','--root',restored,'--full','--work-dir',scratch])
             server=subprocess.Popen([str(executable),'serve','--root',str(restored)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
             backend,startup=ready(server);logs+=startup;proxy=proxy_start(backend)
             call('GET','/api/v1/users/me',401,headers=read)
             read={'Cookie':login()};_,b=call('GET','/api/v1/users/me',200,headers=read);require(json.loads(b)['instance_id']==instance,'restore changed instance identity')
             _,b=call('GET',content,200,headers=read);require(b==payload,'restored download differs')
-            for path, saved in saved_rates.items():
+            _, b = call('GET', '/api/v1/users/me/upload-capacity', 200, headers=read)
+            capacity = json.loads(b)
+            require(capacity['max_active_uploads_per_user'] == 12 and capacity['record_count'] == '0',
+                    'restored target configuration or upload exclusion')
+            for path, saved in saved_policies.items():
                 h, b = call('GET', path, 200, headers=read)
-                require((h['etag'], json.loads(b)) == saved, 'restored rate values or revision changed')
+                require((h['etag'], json.loads(b)) == saved, 'restored transfer settings or revision changed')
             for file_path in copied_files:
                 require(call('GET', file_path, 200, headers=read)[1] == payload, 'restored copy content')
             h, b = call('GET', policy_path, 200, headers=read)

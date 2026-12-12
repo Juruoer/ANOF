@@ -120,12 +120,19 @@ struct DriveAuditProbe final : DriveAuditRepository {
         return inner.append(event);
     }
 };
-struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, TransferPolicyRepository {
+struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, TransferPolicyRepository, DownloadConcurrencyRepository {
     std::unique_ptr<MetadataTransaction> inner;
     AuditProbe audit;
     DriveAuditProbe driveAuditProbe;
     explicit UncertainTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)), audit(inner->identityAudit()), driveAuditProbe(dynamic_cast<DriveTransaction&>(*inner).driveAudit()) {}
     TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*inner); }
+    Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override {
+        return dynamic_cast<DownloadConcurrencyRepository&>(*inner).downloadLimit(id);
+    }
+    Result<ConcurrencyLimitSetting> setDownloadLimit(UserId id, Revision revision, std::optional<TransferCount> limit,
+                                                    PolicyChangeActor actor) override {
+        return dynamic_cast<DownloadConcurrencyRepository&>(*inner).setDownloadLimit(id, revision, limit, actor);
+    }
     Result<UploadLimitSetting> uploadLimit(UserId id) override { return policies().uploadLimit(id); }
     Result<RateSetting> instanceRates() override { return policies().instanceRates(); }
     Result<RateSetting> userRates(UserId id) override { return policies().userRates(id); }

@@ -1,4 +1,4 @@
-"""上传、下载在同一个真实实例和 TLS 代理上竞争名额。"""
+"""上传、下载在同一个真实实例和 TLS 代理上分别验证准入。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from threading import Barrier
@@ -45,22 +45,23 @@ def exercise(call, connect, root, space, read, write, auth, other, other_space, 
         assert response.status == 204 and response.getheader("Upload-Offset") == "3"
         response.read()
 
-    def publish(path, expected=b"abc"):
-        call("POST", path + "/complete", 202, {}, auth)
+    def publish(path, expected=b"abc", owner=auth):
+        call("POST", path + "/complete", 202, {}, owner)
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            _, row = call("GET", path, 200, headers=read)
+            _, row = call("GET", path, 200, headers=owner)
             if row["state"] == "COMPLETED":
-                _, data = call("GET", api + "/nodes/" + row["result_node_id"] + "/content", 200, headers=auth)
+                resource = api + "/nodes/" + row["result_node_id"] + "/content"
+                _, data = call("GET", resource, 200, headers=owner)
                 assert data == expected
-                return
+                return resource
         raise AssertionError("uploaded file not published")
 
     _, own = call("GET", api + "/users/me/upload-concurrency", 200, headers=read)
     count = api + "/admin/users/" + own["user_id"] + "/upload-concurrency"
     user_rates = api + "/admin/users/" + own["user_id"] + "/transfer-rates"
     defaults = api + "/admin/transfer-rate-defaults"
-    assert own["effective"] == 2 and own["instance_max"] == 10
+    assert own["effective"] == 2 and own["instance_max"] == 5
     spare = create(other_space, other)
     paths = [create(space, write) for _ in range(3)]
     with ExitStack() as stack:
@@ -73,6 +74,20 @@ def exercise(call, connect, root, space, read, write, auth, other, other_space, 
         publish(paths[1])
         finish(first)
         publish(paths[0])
+
+    member_file = publish(spare, owner=other)
+    download = count.replace("upload-concurrency", "download-concurrency")
+    self_download = api + "/users/me/download-concurrency"
+    initial, policy = call("GET", download, 200, headers=read)
+    assert policy == own and policy == call("GET", self_download, 200, headers=auth)[1]
+    call("GET", download, 403, headers=other)
+    for invalid in (0, 17):
+        call("PUT", download, 400, {"override": invalid}, {**write, "If-Match": initial["etag"]})
+    updated, policy = set_policy(download, {"override": 16})
+    assert policy["effective"] == 5 and policy["override"] == 16
+    assert set_policy(download, {"override": 16})[0]["etag"] == updated["etag"]
+    for stale in (initial["etag"], call("GET", count, 200, headers=read)[0]["etag"]):
+        call("PUT", download, 412, {"override": 16}, {**write, "If-Match": stale})
 
     old = call("GET", count, 200, headers=read)[0]["etag"]
     gate = Barrier(2)
@@ -93,7 +108,7 @@ def exercise(call, connect, root, space, read, write, auth, other, other_space, 
     assert [status for status, _ in outcomes] == [200, 412]
     assert call("GET", count, 200, headers=read)[1]["override"] == outcomes[0][1]
     set_policy(count, {"override": 10})
-    for uploads, downloads in ((10, 0), (0, 10), (6, 4)):
+    for uploads, downloads in ((5, 0), (0, 5), (5, 5)):
         spare = create(other_space, other)
         set_policy(defaults, {"upload_kib_s": None, "download_kib_s": 1})
         with ExitStack() as stack:
@@ -106,35 +121,43 @@ def exercise(call, connect, root, space, read, write, auth, other, other_space, 
                 response = stack.enter_context(conn.getresponse())
                 assert response.status == 200 and response.read(1) == payload[:1]
                 responses.append((conn, response))
-            denied(spare, other, 503, "TEMPORARILY_UNAVAILABLE")
-            call("HEAD", content, 200, headers=read)
-            if patches:
-                finish(patches.pop())
-            else:
+            if downloads:
+                set_policy(download, {"override": 1})
+                assert call("GET", content, 429, headers=auth)[1]["error"]["code"] == "DOWNLOAD_CONCURRENCY_LIMIT_REACHED"
+                assert call("GET", member_file, 503, headers=other)[1]["error"]["code"] == "TEMPORARILY_UNAVAILABLE"
+                call("HEAD", content, 200, headers=read)
                 conn, response = responses.pop()
                 response.close()
                 conn.close()
-            # 文件和代理可能仍在关闭；只重试被明确拒绝的请求，不重放未知结果。
-            deadline = time.monotonic() + 5
-            while True:
-                with closing(connect()) as probe:
-                    probe.request("PATCH", spare, b"abc", patch_headers(other))
-                    reply = probe.getresponse()
-                    body = reply.read()
-                    if reply.status == 204:
-                        assert reply.getheader("Upload-Offset") == "3"
-                        break
-                    assert reply.status == 503 and json.loads(body)["error"]["code"] == "TEMPORARILY_UNAVAILABLE"
-                    assert time.monotonic() < deadline, "slot was not retired"
-                    time.sleep(.01)
+                set_policy(download, {"override": None})
+                # 代理断连后等文件关闭，再接纳另一账户的下载。
+                deadline = time.monotonic() + 5
+                while True:
+                    with closing(connect()) as probe:
+                        probe.request("GET", member_file, headers=other)
+                        reply = probe.getresponse()
+                        body = reply.read()
+                        if reply.status == 200:
+                            assert body == b"abc"
+                            break
+                        assert reply.status == 503 and time.monotonic() < deadline
+                        time.sleep(.01)
+                set_policy(download, {"override": 5})
+            else:
+                call("GET", member_file, 200, headers=other)
+            if uploads:
+                denied(spare, other, 503, "TEMPORARILY_UNAVAILABLE")
+                finish(patches.pop())
+            call("PATCH", spare, 204, b"abc", patch_headers(other))
             set_policy(defaults, {"upload_kib_s": None, "download_kib_s": 0})
             for _, response in responses:
                 assert response.read() == payload[1:]
             for conn in patches:
                 finish(conn)
-        if uploads == 10:
+        if uploads == 5:
             for path in paths[:2]:
                 publish(path)
+    set_policy(download, {"override": None})
     set_policy(count, {"override": None})
 
     set_policy(defaults, {"upload_kib_s": 1, "download_kib_s": 1})

@@ -5,7 +5,7 @@
 #include <set>
 namespace anof::infrastructure::sqlite {
 namespace {
-constexpr const char* fields = "id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,expected_sha256,parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,result_node_id,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending,result_deleted_at";
+constexpr const char* fields = "id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,expected_sha256,parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,result_node_id,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending,result_deleted_at,idle_days,absolute_deadline,forget_after";
 template <class T, class F>
 Result<std::optional<T>> optional(SqliteStatement& s, int col, F decode) {
     auto nil = s.isNull(col);
@@ -64,6 +64,13 @@ Result<Upload> decode(SqliteStatement& s) {
     auto deleted = optional<UtcTime>(s, 24, readTime);
     if (!deleted) return deleted.error();
     u.resultDeletedAt = deleted.value();
+    auto idle = readQuantity<UploadDays>(s, 25);
+    auto absolute = readTime(s, 26);
+    auto forget = optional<UtcTime>(s, 27, readTime);
+    if (!idle || !absolute || !forget) return ErrorCode::IntegrityError;
+    u.deadline = UploadDeadline{idle.value(), absolute.value()};
+    u.forgetAfter = forget.value();
+    if (!validateUploadDeadlines(u)) return ErrorCode::IntegrityError;
     auto valid = validateUpload(u);
     if (!valid) return valid.error();
     return u;
@@ -78,7 +85,7 @@ Result<std::optional<Upload>> one(SqliteTransactionContext& c, Result<std::uniqu
     return std::optional<Upload>{ std::move(u).value() };
 }
 Result<Page<Upload, UploadPosition>> page(SqliteTransactionContext& c, const std::string& filter, std::optional<UserId> user, UtcTime now, PageSize size, std::optional<UploadPosition> after) {
-    auto q = detail::query(c, "SELECT " + std::string(fields) + " FROM uploads WHERE " + filter + " AND (?3 IS NULL OR (created_at,id)>(?3,?4)) ORDER BY created_at,id LIMIT ?5",
+    auto q = detail::query(c, "SELECT " + std::string(fields) + " FROM uploads WHERE " + filter + (after ? " AND (created_at,id)>(?3,?4)" : "") + " ORDER BY created_at,id LIMIT ?5",
                            { user ? detail::Parameter(user->toString()) : detail::Parameter(nullptr), now.time_since_epoch().count(),
                              after ? detail::Parameter(after->createdAt.time_since_epoch().count()) : detail::Parameter(nullptr),
                              after ? detail::Parameter(after->id.toString()) : detail::Parameter(nullptr), size.value() + 1 });
@@ -99,10 +106,11 @@ Result<Page<Upload, UploadPosition>> page(SqliteTransactionContext& c, const std
 }
 // 编码只绑定自有局部值，SQL 字段列表由内部常量生成。
 Result<void> writeUpload(SqliteTransactionContext& c, const Upload& u, bool insert, UploadMatch match) {
+    if (!validateUploadDeadlines(u) || !validateUpload(u)) return c.fail(ErrorCode::IntegrityError);
     std::string sql;
     if (insert) {
         sql = "INSERT INTO uploads(" + std::string(fields) + ") VALUES(";
-        for (int i = 1; i <= 25; ++i) sql += (i == 1 ? "" : ",") + std::string("?") + std::to_string(i);
+        for (int i = 1; i <= 28; ++i) sql += (i == 1 ? "" : ",") + std::string("?") + std::to_string(i);
         sql += ")";
     } else {
         sql = "UPDATE uploads SET ";
@@ -116,18 +124,20 @@ Result<void> writeUpload(SqliteTransactionContext& c, const Upload& u, bool inse
             sql += names.substr(pos, end - pos) + "=?" + std::to_string(i++);
             pos = end + 1;
         }
-        sql += " WHERE id=?1 AND state=?26 AND generation=?27 AND durable_offset=?28";
+        sql += " WHERE id=?1 AND state=?29 AND generation=?30 AND durable_offset=?31";
     }
     auto q = detail::query(c, sql);
     if (!q) return q.error();
     auto& s = *q.value();
     auto text = [&](int n, const std::string& v) { return s.bindText(n, v); };
     auto nullable = [&](int n, const auto& v) -> Result<void> { return v ? text(n, v->toString()) : s.bindNull(n); };
-    const Result<void> bindings[] = { text(1, u.id.toString()), text(2, u.userId.toString()), text(3, u.clientUploadId.toString()), text(4, u.original.spaceId.toString()), text(5, u.original.target.parentId.toString()), text(6, u.original.target.name), s.bindInt64(7, u.original.length.value()), nullable(8, u.original.expectedSha256), text(9, u.target.parentId.toString()), text(10, u.target.name), s.bindInt64(11, u.durableOffset.value()), s.bindInt64(12, static_cast<int>(u.state)), s.bindInt64(13, u.generation.value()), nullable(14, u.actualSha256), nullable(15, u.pendingBlobId), s.bindInt64(16, static_cast<int>(u.location)), nullable(17, u.resultNodeId), s.bindInt64(18, u.createdAt.time_since_epoch().count()), s.bindInt64(19, u.lastProgressAt.time_since_epoch().count()), s.bindInt64(20, u.expiresAt.time_since_epoch().count()), u.terminalAt ? s.bindInt64(21, u.terminalAt->time_since_epoch().count()) : s.bindNull(21), u.lastError ? s.bindInt64(22, static_cast<int>(*u.lastError)) : s.bindNull(22), s.bindInt64(23, u.cancelRequested), s.bindInt64(24, u.cleanupPending), u.resultDeletedAt ? s.bindInt64(25, u.resultDeletedAt->time_since_epoch().count()) : s.bindNull(25) };
+    const Result<void> bindings[] = { text(1, u.id.toString()), text(2, u.userId.toString()), text(3, u.clientUploadId.toString()), text(4, u.original.spaceId.toString()), text(5, u.original.target.parentId.toString()), text(6, u.original.target.name), s.bindInt64(7, u.original.length.value()), nullable(8, u.original.expectedSha256), text(9, u.target.parentId.toString()), text(10, u.target.name), s.bindInt64(11, u.durableOffset.value()), s.bindInt64(12, static_cast<int>(u.state)), s.bindInt64(13, u.generation.value()), nullable(14, u.actualSha256), nullable(15, u.pendingBlobId), s.bindInt64(16, static_cast<int>(u.location)), nullable(17, u.resultNodeId), s.bindInt64(18, u.createdAt.time_since_epoch().count()), s.bindInt64(19, u.lastProgressAt.time_since_epoch().count()), s.bindInt64(20, u.expiresAt.time_since_epoch().count()), u.terminalAt ? s.bindInt64(21, u.terminalAt->time_since_epoch().count()) : s.bindNull(21), u.lastError ? s.bindInt64(22, static_cast<int>(*u.lastError)) : s.bindNull(22), s.bindInt64(23, u.cancelRequested), s.bindInt64(24, u.cleanupPending), u.resultDeletedAt ? s.bindInt64(25, u.resultDeletedAt->time_since_epoch().count()) : s.bindNull(25),
+        s.bindInt64(26, u.deadline->idle.value()), s.bindInt64(27, u.deadline->absolute.time_since_epoch().count()),
+        u.forgetAfter ? s.bindInt64(28, u.forgetAfter->time_since_epoch().count()) : s.bindNull(28) };
     for (const auto& bound : bindings)
         if (!bound) return c.fail(bound.error());
     if (!insert) {
-        for (const auto& bound : { s.bindInt64(26, static_cast<int>(match.state)), s.bindInt64(27, match.generation.value()), s.bindInt64(28, match.offset.value()) })
+        for (const auto& bound : { s.bindInt64(29, static_cast<int>(match.state)), s.bindInt64(30, match.generation.value()), s.bindInt64(31, match.offset.value()) })
             if (!bound) return c.fail(bound.error());
     }
     auto row = s.step();
@@ -176,7 +186,7 @@ Result<Page<Upload, UploadPosition>> SqliteUploadRepository::scan(UploadScan sca
         filter = "state<4 AND expires_at<=?2";
         break;
     case UploadScan::RetentionElapsed:
-        filter = "state>=5 AND cleanup_pending=0 AND terminal_at<=9223371432054775807 AND terminal_at+604800000000<=?2";
+        filter = "state>=5 AND cleanup_pending=0 AND forget_after<=?2";
         break;
     default:
         return context_.fail(ErrorCode::InvalidArgument);
@@ -193,16 +203,60 @@ Result<ByteCount> SqliteUploadRepository::unwrittenCommitment() {
     if (!result) return context_.fail(result.error());
     return result.value();
 }
-Result<void> SqliteUploadRepository::insert(const Upload& u) {
-    if (!validateUpload(u) || u.state != UploadState::Creating || u.generation.value() != 1 || u.cancelRequested || u.cleanupPending) return context_.fail(ErrorCode::IntegrityError);
+Result<UserUploadCounts> SqliteUploadRepository::userCounts(UserId user) {
+    auto q = detail::query(context_, "SELECT count(*) FILTER (WHERE state<5),count(*) FROM uploads WHERE user_id=?1", {user.toString()});
+    if (!q) return q.error();
+    auto row = q.value()->step();
+    if (!row || !row.value()) return context_.fail(row ? Error{ErrorCode::IntegrityError} : row.error());
+    auto active = q.value()->integer(0);
+    auto total = q.value()->integer(1);
+    if (!active || !total) return context_.fail(ErrorCode::IntegrityError);
+    return UserUploadCounts{static_cast<std::uint64_t>(active.value()), static_cast<std::uint64_t>(total.value())};
+}
+
+Result<void> SqliteUploadRepository::insertWithLimits(const Upload& u, const UploadCapacityLimits& limits) {
+    if (!validateUploadDeadlines(u) || !validateUpload(u) || u.state != UploadState::Creating ||
+        u.generation.value() != 1 || u.cancelRequested || u.cleanupPending) return context_.fail(ErrorCode::IntegrityError);
     auto duplicate = findByClientId(u.userId, u.clientUploadId);
     if (!duplicate) return duplicate.error();
     if (duplicate.value()) return context_.fail(ErrorCode::Conflict);
-    auto c = counts(u.userId);
-    if (!c) return c.error();
-    auto allowed = requireUploadCapacity(c.value());
-    if (!allowed) return context_.fail(allowed.error());
-    return writeUpload(context_, u, true, { u.state, u.generation, u.durableOffset });
+    // LIMIT 1 OFFSET (limit-1) stops as soon as the threshold is reached.
+    struct Threshold { std::int64_t limit; const char* predicate; ErrorCode error; };
+    for (const Threshold& t : {
+            Threshold{limits.activeUser.value(), "user_id=?1 AND state<5", ErrorCode::UserActiveUploadLimit},
+            Threshold{limits.activeInstance.value(), "state<5", ErrorCode::InstanceActiveUploadLimit},
+            Threshold{limits.recordsUser.value(), "user_id=?1", ErrorCode::UserUploadRecordLimit},
+            Threshold{limits.recordsInstance.value(), "1", ErrorCode::InstanceUploadRecordLimit}}) {
+        if (!t.limit) continue;
+        auto q = detail::query(context_, std::string("SELECT 1 FROM uploads WHERE ") + t.predicate + " LIMIT 1 OFFSET ?2",
+                               {u.userId.toString(), t.limit - 1});
+        if (!q) return q.error();
+        auto full = q.value()->step();
+        if (!full) return context_.fail(full.error());
+        if (full.value()) return context_.fail(t.error);
+    }
+    return writeUpload(context_, u, true, {u.state, u.generation, u.durableOffset});
+}
+
+Result<std::size_t> SqliteUploadRepository::pruneExpiredHistory(UtcTime now, PageSize limit, std::optional<UserId> user) {
+    std::string sql = "DELETE FROM uploads WHERE id IN (SELECT id FROM uploads WHERE state>=5 AND cleanup_pending=0 AND forget_after<=?1";
+    if (user) sql += " AND user_id=?3";
+    sql += " ORDER BY forget_after,id LIMIT ?2)";
+    auto n = user ? detail::write(context_, sql, {now.time_since_epoch().count(), limit.value(), user->toString()})
+                  : detail::write(context_, sql, {now.time_since_epoch().count(), limit.value()});
+    if (!n) return n.error();
+    return static_cast<std::size_t>(n.value());
+}
+
+Result<void> SqliteUploadRepository::markUserCancellation(UserId user) {
+    auto changed = detail::write(context_, "UPDATE uploads SET cancel_requested=1,generation=generation+1 "
+                                 "WHERE user_id=?1 AND state<5 AND cancel_requested=0", {user.toString()});
+    if (!changed) return changed.error();
+    return {};
+}
+
+Result<void> SqliteUploadRepository::insert(const Upload& u) {
+    return insertWithLimits(u, UploadCapacityLimits{});
 }
 Result<void> SqliteUploadRepository::replace(UploadId id, UploadMatch match, const Upload& u) {
     auto old = find(id);
@@ -214,37 +268,28 @@ Result<void> SqliteUploadRepository::replace(UploadId id, UploadMatch match, con
     return writeUpload(context_, u, false, match);
 }
 Result<std::vector<UploadId>> SqliteUploadRepository::requestUserCancellation(UserId user) {
-    auto q = detail::query(context_, "SELECT " + std::string(fields) + " FROM uploads WHERE user_id=?1 AND state<5 AND cancel_requested=0 ORDER BY created_at,id LIMIT 65", { user.toString() });
+    auto q = detail::query(context_, "SELECT id FROM uploads WHERE user_id=?1 AND state<5 AND cancel_requested=0 ORDER BY created_at,id",
+                           {user.toString()});
     if (!q) return q.error();
-    std::vector<Upload> pending;
+    std::vector<UploadId> ids;
     for (;;) {
         auto row = q.value()->step();
         if (!row) return context_.fail(row.error());
         if (!row.value()) break;
-        auto u = decode(*q.value());
-        if (!u) return context_.fail(u.error());
-        pending.push_back(std::move(u).value());
+        auto id = readId<UploadId>(*q.value(), 0);
+        if (!id) return context_.fail(id.error());
+        ids.push_back(id.value());
     }
     q.value().reset();
-    if (pending.size() > 64) return context_.fail(ErrorCode::IntegrityError);
-    std::vector<UploadId> ids;
-    for (auto u : pending) {
-        auto generation = u.generation.add(1);
-        if (!generation) return context_.fail(generation.error());
-        auto match = UploadMatch{ u.state, u.generation, u.durableOffset };
-        u.generation = generation.value();
-        u.cancelRequested = true;
-        auto changed = replace(u.id, match, u);
-        if (!changed) return changed.error();
-        ids.push_back(u.id);
-    }
+    auto changed = markUserCancellation(user);
+    if (!changed) return changed.error();
     return ids;
 }
 Result<void> SqliteUploadRepository::eraseTerminal(UploadId id, UploadGeneration expected, UtcTime now) {
     auto u = find(id);
     if (!u) return u.error();
     if (!u.value()) return context_.fail(ErrorCode::NotFound);
-    if (u.value()->generation != expected || !mayForgetUpload(*u.value(), now)) return context_.fail(ErrorCode::Conflict);
+    if (u.value()->generation != expected || u.value()->cleanupPending || !u.value()->forgetAfter || *u.value()->forgetAfter > now) return context_.fail(ErrorCode::Conflict);
     return detail::one(context_, detail::write(context_, "DELETE FROM uploads WHERE id=?1 AND generation=?2", { id.toString(), expected.value() }));
 }
 Result<NodeCount> SqliteUploadRepository::markResultsDeleted(const std::vector<NodeId>& ids, UtcTime now) {

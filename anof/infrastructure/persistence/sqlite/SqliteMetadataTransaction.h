@@ -27,16 +27,20 @@
 namespace anof::infrastructure::sqlite {
 
 // 内部事务实现；生产代码由 MetadataStore 创建，构造本身不启动 SQL 事务。
-class SqliteMetadataTransaction final : public AccountDeletionTransaction, public TransferPolicyRepository, public DirectoryCopyRepository {
+class SqliteMetadataTransaction final : public AccountDeletionTransaction, public TransferPolicyRepository, public DownloadConcurrencyRepository, public DirectoryCopyRepository {
 public:
     SqliteMetadataTransaction(SqliteConnection& connection, bool& storeActive, PasswordHashLimits limits);
     ~SqliteMetadataTransaction() override;
     Result<void> begin();
+    Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override { return policies_.downloadLimit(id); }
     Result<UploadLimitSetting> uploadLimit(UserId user) override { return policies_.uploadLimit(user); }
     Result<RateSetting> instanceRates() override { return policies_.instanceRates(); }
     Result<RateSetting> userRates(UserId user) override { return policies_.userRates(user); }
     Result<UploadLimitSetting> setUploadLimit(UserId user, Revision expected, std::optional<TransferCount> value, PolicyChangeActor actor) override {
         return policies_.setUploadLimit(user, expected, value, actor);
+    }
+    Result<ConcurrencyLimitSetting> setDownloadLimit(UserId id, Revision revision, std::optional<TransferCount> value, PolicyChangeActor actor) override {
+        return policies_.setDownloadLimit(id, revision, value, actor);
     }
     Result<RateSetting> setInstanceRates(Revision expected, TransferRateOverrides value, PolicyChangeActor actor) override {
         return policies_.setInstanceRates(expected, value, actor);

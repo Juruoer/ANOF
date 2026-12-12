@@ -13,11 +13,18 @@ struct CommitFault {
     std::atomic<bool> failBrowseAfterCommit{ false };
 };
 class TransferFaultStore final : public BrowseMetadataStore {
-    struct Transaction final : BrowseTransaction, TransferPolicyRepository, DirectoryCopyRepository {
+    struct Transaction final : BrowseTransaction, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository {
         std::unique_ptr<BrowseTransaction> tx;
         CommitFault& fault;
         Transaction(std::unique_ptr<BrowseTransaction> t, CommitFault& f) : tx(std::move(t)), fault(f) {}
         TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*tx); }
+        Result<ConcurrencyLimitSetting> downloadLimit(UserId user) override {
+            return dynamic_cast<DownloadConcurrencyRepository&>(*tx).downloadLimit(user);
+        }
+        Result<ConcurrencyLimitSetting> setDownloadLimit(UserId user, Revision revision, std::optional<TransferCount> limit,
+                                                        PolicyChangeActor actor) override {
+            return dynamic_cast<DownloadConcurrencyRepository&>(*tx).setDownloadLimit(user, revision, limit, actor);
+        }
         Result<UploadLimitSetting> uploadLimit(UserId user) override { return policies().uploadLimit(user); }
         Result<RateSetting> instanceRates() override { return policies().instanceRates(); }
         Result<RateSetting> userRates(UserId user) override { return policies().userRates(user); }

@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 9);
+static_assert(kSqliteSchemaVersion == 10);
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}
@@ -74,6 +74,9 @@ Result<void> verifyDefinition(SqliteConnection& connection, const char* ddl) {
 }
 
 Result<void> verifyInside(SqliteConnection& connection, const char* ddl = kSchemaSql, std::int64_t expectedVersion = kSqliteSchemaVersion) {
+    auto marker = scalar(connection, "PRAGMA user_version");
+    if (!marker) return marker.error();
+    if (marker.value() != expectedVersion) return ErrorCode::IntegrityError;
     auto exists = scalar(connection, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schema_info'");
     if (!exists) return exists.error();
     if (exists.value() != 1) return ErrorCode::IntegrityError;
@@ -154,6 +157,9 @@ static Result<void> createSchema(SqliteConnection& connection, const char* ddl, 
         if (!deletion) return deletion.error();
         return connection.rollback();
     }
+    auto marker = scalar(connection, "PRAGMA user_version");
+    if (!marker) return marker.error();
+    if (marker.value() != 0) return ErrorCode::IntegrityError;
     auto created = connection.execute(ddl);
     if (!created) return created.error();
     {

@@ -34,7 +34,8 @@ enum class MaintenanceError { InvalidArgument,
                               CommitOutcomeUnknown,
                               PublicationOutcomeUnknown,
                               Cancelled,
-                              InternalError };
+                              InternalError,
+                              UserLimitBelowOccupancy };
 enum class MaintenanceOutcome { NotStarted,
                                 Confirmed,
                                 Unknown };

@@ -3,6 +3,9 @@ find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
 add_test(NAME anof_account_deletion_process_test COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/account_deletion.py" "$<TARGET_FILE:anof>")
 set_tests_properties(anof_account_deletion_process_test PROPERTIES TIMEOUT 90 LABELS "integration;identity;maintenance;http;sqlite;process")
+add_test(NAME anof_upload_window_process_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/upload_window.py" "$<TARGET_FILE:anof>")
+set_tests_properties(anof_upload_window_process_test PROPERTIES TIMEOUT 90 LABELS "integration;http;sqlite;process;transfer")
 if (ANOF_TEST_NGINX)
     if (NOT EXISTS "${ANOF_TEST_NGINX}")
         message(FATAL_ERROR "ANOF_TEST_NGINX must name an existing executable")

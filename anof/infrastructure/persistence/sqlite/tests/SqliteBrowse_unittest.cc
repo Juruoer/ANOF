@@ -27,20 +27,20 @@ void uploads(BrowseFixture& f) {
                                                                     : 8;
         f.sql(
             "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,"
-            "parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending)"
+            "parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after)"
             " VALUES('" +
             browseId<UploadId>(i).toString() + "','" + browseActor().userId.toString() + "','" + browseId<OperationId>(i).toString() + "','" +
             bootstrapId<SpaceId>(3).toString() + "','" + bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0,'" +
             bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0," + std::to_string(state) + ",1," +
             (state == 3 || state == 4 ? "'" + std::string(64, 'a') + "'" : "NULL") + "," + (state == 4 ? "'" + browseId<BlobId>(90).toString() + "'" : "NULL") +
-            ",0,200,200," + std::to_string(uploadExpiry(browseTime(200), browseTime(200)).value().time_since_epoch().count()) + "," + (state >= 5 ? "300" : "NULL") + "," + (i == 4 ? "0" : "NULL") + ",0," + (state >= 6 ? "1" : "0") + ")");
+            ",0,200,200," + std::to_string(uploadExpiry(browseTime(200), browseTime(200)).value().time_since_epoch().count()) + "," + (state >= 5 ? "300" : "NULL") + "," + (i == 4 ? "0" : "NULL") + ",0," + (state >= 6 ? "1" : "0") + ",7,2592000000200," + (state >= 5 ? "604800000300" : "NULL") + ")");
     }
     fileNode(f, 10, 0);
     f.sql(
-        "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,result_node_id,created_at,last_progress_at,expires_at,terminal_at,cancel_requested,cleanup_pending) "
+        "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,result_node_id,created_at,last_progress_at,expires_at,terminal_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after) "
         "SELECT '" +
         browseId<UploadId>(10).toString() + "',user_id,'" + browseId<OperationId>(10).toString() + "',space_id,original_parent_id,original_name,0,parent_id,'completed',0,5,1,'" +
-        std::string(64, 'a') + "','" + browseId<BlobId>(10).toString() + "',1,'" + browseId<NodeId>(10).toString() + "',created_at,last_progress_at,expires_at,350,0,0 FROM uploads WHERE id='" + browseId<UploadId>(6).toString() + "'");
+        std::string(64, 'a') + "','" + browseId<BlobId>(10).toString() + "',1,'" + browseId<NodeId>(10).toString() + "',created_at,last_progress_at,expires_at,350,0,0,idle_days,absolute_deadline,604800000350 FROM uploads WHERE id='" + browseId<UploadId>(6).toString() + "'");
 }
 void nodes(BrowseFixture& f) {
     for (unsigned i = 1; i <= 6; ++i) {
