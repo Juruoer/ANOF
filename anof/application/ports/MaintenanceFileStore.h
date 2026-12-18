@@ -67,6 +67,7 @@ public:
     virtual MaintenanceResult<void> sealBackup(const MaintenanceContext&,
                                                const MaintenanceDestination&, const BackupManifest&) = 0;
     // 写入format及恢复operationId，不包含旧锁/sidecar；完整验证后方可publish。
+    // Format 11: publish the already bound staging key with the database, never the source key.
     virtual MaintenanceResult<void> sealRestoredInstance(const MaintenanceContext&,
                                                          const MaintenanceDestination&, InstanceId) = 0;
     // 所有文件/index/manifest/COMPLETE已核对并sync；同父不覆盖rename+父fsync。

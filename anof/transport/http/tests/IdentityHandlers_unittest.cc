@@ -1,4 +1,5 @@
 #include <tests/support/BatchDispatcherFixture.h>
+#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE HttpIdentityHandlers
 #include <anof/transport/http/IdentityResponse.h>
@@ -70,6 +71,7 @@ public:
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
     anof::testing::BatchDispatcherFixture batches;
+    anof::testing::InviteHistoryDispatcherFixture invitesDispatcher;
     PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
@@ -78,7 +80,7 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }

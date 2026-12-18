@@ -1,5 +1,5 @@
--- 当前 schema 10；用于新实例建库，无开发版本升级链。
-PRAGMA user_version=10;
+-- 当前 schema 11；用于新实例建库，无开发版本升级链。
+PRAGMA user_version=11;
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -453,6 +453,12 @@ CREATE TABLE audit_events
 );
 
 
+CREATE TABLE invite_key
+(
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton=1),
+    key_id BLOB NOT NULL CHECK (typeof(key_id)='blob' AND length(key_id)=32)
+);
+
 CREATE TABLE invites
 (
     id         TEXT COLLATE BINARY NOT NULL PRIMARY KEY CHECK (anof_uuid(id)),
@@ -463,14 +469,22 @@ CREATE TABLE invites
     max_uses   INTEGER             NOT NULL CHECK (typeof(max_uses) = 'integer' AND max_uses BETWEEN 1 AND 10000),
     used_count INTEGER             NOT NULL CHECK (typeof(used_count) = 'integer' AND used_count BETWEEN 0 AND max_uses),
     revoked_at INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer'),
+    sealed_token BLOB,
+    hidden_at INTEGER,
+    CHECK (revoked_at IS NULL OR revoked_at>=created_at),
+    CHECK ((hidden_at IS NULL AND typeof(sealed_token)='blob' AND length(sealed_token)=96 AND substr(sealed_token,1,1)=x'01')
+        OR (typeof(hidden_at)='integer' AND sealed_token IS NULL AND hidden_at>=created_at
+            AND (revoked_at IS NULL OR hidden_at>=revoked_at)
+            AND (revoked_at IS NOT NULL OR used_count=max_uses OR hidden_at>=expires_at))),
     CHECK (expires_at > created_at AND
            (created_at > 9223372036854775807 - 2592000000000 OR expires_at <= created_at + 2592000000000))
 );
-CREATE INDEX invites_created ON invites (created_at, id);
+CREATE INDEX invites_created ON invites (created_at, id) WHERE hidden_at IS NULL;
+CREATE INDEX invites_recent ON invites (created_at DESC, id ASC) WHERE hidden_at IS NULL;
 CREATE TRIGGER invites_creator_insert
     BEFORE INSERT
     ON invites
-    WHEN NOT EXISTS (SELECT 1
+    WHEN NEW.hidden_at IS NOT NULL OR NEW.used_count<>0 OR NEW.revoked_at IS NOT NULL OR NOT EXISTS (SELECT 1
                      FROM users
                      WHERE id = NEW.created_by
                        AND role = 1
@@ -483,6 +497,9 @@ CREATE TRIGGER invites_identity_update
     ON invites
     WHEN NEW.id <> OLD.id OR NEW.token_hash <> OLD.token_hash OR NEW.created_by <> OLD.created_by
         OR NEW.created_at <> OLD.created_at OR NEW.expires_at <> OLD.expires_at OR NEW.max_uses <> OLD.max_uses
+        OR OLD.hidden_at IS NOT NULL
+        OR (NEW.hidden_at IS NULL AND NEW.sealed_token IS NOT OLD.sealed_token)
+        OR (NEW.hidden_at IS NOT NULL AND (NEW.used_count<>OLD.used_count OR NEW.revoked_at IS NOT OLD.revoked_at))
         OR NEW.used_count < OLD.used_count OR (OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NOT OLD.revoked_at)
 BEGIN
     SELECT RAISE(ABORT, 'invite identity is immutable');
@@ -529,7 +546,7 @@ CREATE TABLE identity_audit_events
     CHECK (
         (action='instance_initialized' AND actor_id IS NULL AND subject_user_id IS NOT NULL AND instance_id IS NOT NULL AND invite_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
             OR
-        (action IN ('invite_created','invite_revoked') AND actor_id IS NOT NULL AND invite_id IS NOT NULL AND subject_user_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
+        (action IN ('invite_created','invite_revoked','invite_revealed','invite_hidden') AND actor_id IS NOT NULL AND invite_id IS NOT NULL AND subject_user_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
             OR
         (action='user_registered' AND actor_id IS NULL AND subject_user_id IS NOT NULL AND invite_id IS NOT NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
             OR

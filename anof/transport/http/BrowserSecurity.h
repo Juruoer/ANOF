@@ -7,7 +7,6 @@ namespace anof::http {
 inline constexpr std::string_view kClearSessionCookie = "__Host-anof_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
 struct CookieResponseState {
     bool clear = false;
-    bool login = false;
     CredentialMode loginMode = CredentialMode::Bearer;
 };
 struct BrowserRequest {

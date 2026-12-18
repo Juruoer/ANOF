@@ -65,6 +65,12 @@ template<class T> struct TypedJob : Job {
     Result<T> result{ErrorCode::InternalError};
     TypedJob(std::shared_ptr<Control> c, Phase p, bool password, Completion<T> cb)
         : Job(std::move(c), p, password), callback(std::move(cb)) {}
+    bool guardUncertainWrite() const noexcept override {
+        return this->phase == Phase::Final && this->exceptionCode() == ErrorCode::CommitOutcomeUnknown;
+    }
+    bool uncertainWrite() const noexcept override {
+        return !result && result.error().code == ErrorCode::CommitOutcomeUnknown;
+    }
     void fail(ErrorCode error) noexcept override { result = error; this->failed = true; }
     void deliver() override {
         const auto previous = this->control->state.exchange(State::Terminal);
@@ -79,6 +85,7 @@ template<class C, class T, bool Account = false> struct SimpleJob final : TypedJ
         : TypedJob<T>(std::move(c), Phase::Final, false, std::move(cb)), context(std::move(ctx)), command(std::move(cmd)) {}
     ErrorCode exceptionCode() const noexcept override {
         constexpr bool writes = std::is_same_v<C, LogoutCommand> || std::is_same_v<C, CreateInviteCommand> || std::is_same_v<C, RevokeInviteCommand> ||
+            std::is_same_v<C, RevealInviteCommand> || std::is_same_v<C, HideInviteCommand> ||
             std::is_same_v<C, UpdateDisplayNameCommand> || std::is_same_v<C, SetUserEnabledCommand> || std::is_same_v<C, SetQuotaLimitCommand>;
         return writes ? ErrorCode::CommitOutcomeUnknown : ErrorCode::InternalError;
     }
@@ -163,8 +170,6 @@ struct DeletionJob final : TypedJob<AccountDeletionStatus> {
     DeletionJob(std::shared_ptr<Control> task, RequestContext ctx, RequestAccountDeletion cmd, Completion<AccountDeletionStatus> cb)
         : TypedJob(std::move(task), Phase::Read, true, std::move(cb)), context(std::move(ctx)), command(std::move(cmd)) {}
     bool cleanupBeforeFinal() const noexcept override { return false; }
-    bool guardUncertainWrite() const noexcept override { return phase == Phase::Final; }
-    bool uncertainWrite() const noexcept override { return !result && result.error().code == ErrorCode::CommitOutcomeUnknown; }
     bool admitPassword(AuthenticationLimiter& limiter) override {
         return limiter.allow(command.source, prepared->login, std::chrono::steady_clock::now());
     }
@@ -261,10 +266,11 @@ struct DisableBatchJob final : ManagementJob<DisableUsersBatch, UserId> {
         return std::monostate{};
     }
 };
-struct RevokeBatchJob final : ManagementJob<RevokeInvitesBatch, InviteId> {
-    using ManagementJob::ManagementJob;
+template <class Batch, class Command>
+struct InviteBatchJob final : ManagementJob<Batch, InviteId> {
+    using ManagementJob<Batch, InviteId>::ManagementJob;
     Result<std::monostate> writeItem(IdentityService& identity, AccountService&, std::size_t index) override {
-        auto outcome = identity.execute(context, RevokeInviteCommand{ command.targets.items()[index].id }, &*administrator);
+        auto outcome = identity.execute(this->context, Command{ this->command.targets.items()[index].id }, &*this->administrator);
         if (!outcome) return outcome.error();
         return std::monostate{};
     }
@@ -386,7 +392,8 @@ struct IdentityExecutor::Impl {
                 if (!resources.identity || !resources.identity->ids || !resources.identity->issuer || !resources.identity->invites)
                     return ErrorCode::InternalError;
                 IdentityService service(*resources.metadata, *resources.clock, *resources.identity->ids,
-                                        *resources.identity->issuer, *resources.identity->invites);
+                                        *resources.identity->issuer, *resources.identity->invites,
+                                        resources.identity->protection.get());
                 // 登录触发有界清理，独立短事务；不会持有事务等待密码。
                 if (job->cleanupBeforeFinal() && job->phase == Phase::Final) {
                     const auto now = std::chrono::steady_clock::now();
@@ -562,7 +569,10 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, DisableUsersBatc
     return impl_->submit<DisableBatchJob>(context, std::move(command), std::move(callback));
 }
 TaskSubmission IdentityExecutor::submit(RequestContext context, RevokeInvitesBatch command, Completion<BatchReply<InviteId>> callback) {
-    return impl_->submit<RevokeBatchJob>(context, std::move(command), std::move(callback));
+    return impl_->submit<InviteBatchJob<RevokeInvitesBatch, RevokeInviteCommand>>(context, std::move(command), std::move(callback));
+}
+TaskSubmission IdentityExecutor::submit(RequestContext context, HideInvitesBatch command, Completion<BatchReply<InviteId>> callback) {
+    return impl_->submit<InviteBatchJob<HideInvitesBatch, HideInviteCommand>>(context, std::move(command), std::move(callback));
 }
 #undef ANOF_ACCOUNT_SUBMIT
 #define ANOF_IDENTITY_SUBMIT(Command, ...) \
@@ -572,6 +582,8 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, Command command,
 ANOF_IDENTITY_SUBMIT(LogoutCommand, void)
 ANOF_IDENTITY_SUBMIT(GetMeCommand, CurrentUserView)
 ANOF_IDENTITY_SUBMIT(CreateInviteCommand, CreatedInvite)
+ANOF_IDENTITY_SUBMIT(RevealInviteCommand, RevealedInvite)
+ANOF_IDENTITY_SUBMIT(HideInviteCommand, InviteVisibility)
 ANOF_IDENTITY_SUBMIT(RevokeInviteCommand, void)
 ANOF_IDENTITY_SUBMIT(ListSpacesCommand, std::vector<SpaceView>)
 ANOF_IDENTITY_SUBMIT(GetNodeCommand, NodeDetails)

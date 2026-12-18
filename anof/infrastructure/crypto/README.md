@@ -1,8 +1,8 @@
 # 密码、凭据和标识适配器
 
-crypto 使用 libsodium 实现应用需要的密码哈希、随机凭据、摘要和 ID。它不查询用户、不写 Session，也不决定登录成功；这些决定由应用根据数据库中的账户与会话状态作出。
+crypto 使用 libsodium 实现应用需要的密码哈希、随机凭据、摘要、邀请码认证加密和 ID。它不查询用户、不写 Session，也不决定登录成功；这些决定由应用根据数据库中的账户与会话状态作出。
 
-一次登录先由元数据线程读取密码快照并结束数据库作用域，再由密码线程调用 `PasswordHasher::verify`。验证成功后，应用复核账户版本，生成随机凭据，将摘要与 Session 一起提交，最后才交付明文 token。后续请求只需要把 token 解码成摘要，再交给授权仓储；不会重新运行密码哈希。这样的拆分既避免占用 I/O loop，也避免在昂贵计算期间持有数据库事务。
+一次登录先由元数据线程读取密码快照并结束数据库作用域，再由密码线程调用 `PasswordHasher::verify`。禁用账户也要验证真实密码，找不到在册账户时使用占位哈希。对验密通过的启用账户，应用先在事务外生成随机凭据，再在写事务内[复核账户状态和版本](../persistence/sqlite/CONTRACTS.md#身份与账户更新)，将摘要与 Session 一起提交，最后才交付明文 token。后续请求只需要把 token 解码成摘要，再交给授权仓储；不会重新运行密码哈希。这样的拆分既避免占用 I/O loop，也避免在昂贵计算期间持有数据库事务。
 
 ## 选择入口
 
@@ -14,6 +14,7 @@ crypto 使用 libsodium 实现应用需要的密码哈希、随机凭据、摘�
 | Session 或邀请的随机明文和摘要 | [makeSodiumCredentialIssuer](SodiumCredentialIssuer.h) |
 | Session token 解码与摘要 | [makeSodiumSessionTokenCodec](SodiumSessionTokenCodec.h) |
 | 邀请 token 解码与摘要 | [makeSodiumInviteTokenCodec](SodiumInviteTokenCodec.h) |
+| 邀请码认证加密 | 从 [Linux 密钥仓储](../system/LinuxInviteKeyStore.h) 加载绑定实例的 [InviteProtection](CONTRACTS.md#邀请码的认证加密) |
 | 同一服务实例内的请求关联 ID | [makeSodiumRequestIdentity](SodiumRequestIdentity.h) |
 | 节点、账户和实例等随机 ID | [NodeIdGenerator](SodiumNodeIdGenerator.h)、[IdentityIdGenerator](SodiumIdentityIdGenerator.h) |
 | Upload/Blob、Trash 及维护实体随机 ID | [Transfer/Drive/Maintenance 工厂](SodiumTransferIdGenerator.h) |

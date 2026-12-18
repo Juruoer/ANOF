@@ -22,7 +22,7 @@
 
 ## 会话、模型与事件
 
-[User.h](User.h)、[Session.h](Session.h)、[Invite.h](Invite.h) 将公开用户属性与秘密密码快照分离。UserProfile 中 epoch 等内部字段不应直接全部序列化为 HTTP 用户表示。`UserListPosition` 仅保存用户 ID，供按规范 ID 升序的 seek 分页使用，不含游标编码或权限。Session 与 Invite 各自只向持久化模型提供摘要。这些类型检查各自的字段。用户、会话和邀请之间是否匹配，仍由应用和仓储检查。
+[User.h](User.h)、[Session.h](Session.h)、[Invite.h](Invite.h) 将公开用户属性与秘密密码快照分离。UserProfile 中 epoch 等内部字段不应直接全部序列化为 HTTP 用户表示。`UserListPosition` 仅保存用户 ID，供按规范 ID 升序的 seek 分页使用，不含游标编码或权限。会话只保存令牌摘要。邀请另存用于管理员回看的密文。[InviteHistory.h](InviteHistory.h) 用密文或首次隐藏时间表示两种互斥状态。有效邀请不能隐藏，已隐藏的邀请即使遇到时钟回拨也保持隐藏。这些类型检查各自的字段。用户、会话和邀请之间是否匹配，仍由应用和仓储检查。
 
 [IdentityEvent.h](IdentityEvent.h) 使用 variant 要求事件对应的归属字段，不接受任意 action 或秘密载荷。领域值不负责事件持久化。
 

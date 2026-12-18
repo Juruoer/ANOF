@@ -109,12 +109,25 @@ Result<JsonResponse> loginResponse(LoginResult result, RequestId id) {
     appendSecret(output, "access_token", result.accessToken.view());
     return output;
 }
-Result<JsonResponse> createdInviteResponse(CreatedInvite result, RequestId id) {
-    auto invite = inviteJsonValue(result.invite);
-    if (!invite || !SecretToken::invite(result.token.view())) return ErrorCode::InternalError;
-    auto output = response(201, id, { { "invite", invite.value() } });
-    appendSecret(output, "token", result.token.view());
+namespace {
+Result<JsonResponse> inviteWithToken(const InviteInfo& info, const SecretToken& token, int status, RequestId id) {
+    auto invite = inviteJsonValue(info);
+    if (!invite || !SecretToken::invite(token.view())) return ErrorCode::InternalError;
+    auto output = response(status, id, { { "invite", invite.value() } });
+    appendSecret(output, "token", token.view());
     return output;
+}
+}  // namespace
+Result<JsonResponse> createdInviteResponse(CreatedInvite result, RequestId id) {
+    return inviteWithToken(result.invite, result.token, 201, id);
+}
+Result<JsonResponse> revealedInviteResponse(RevealedInvite result, RequestId id) {
+    return inviteWithToken(result.invite, result.token, 200, id);
+}
+Result<JsonResponse> hiddenInviteResponse(const InviteVisibility& result, RequestId id) {
+    auto time = formatUtcTimestamp(result.hiddenAt);
+    if (!time) return time.error();
+    return response(200, id, { { "id", result.id.toString() }, { "hidden_at", time.value() } });
 }
 JsonResponse noContentResponse(RequestId id) {
     JsonResponse output;

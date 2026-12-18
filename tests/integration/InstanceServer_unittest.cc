@@ -55,6 +55,12 @@ struct Fixture {
     EventLoop loop;
     std::filesystem::path root;
     bool held = false;
+    bool initialized = false;
+    bool holdsLease() const {
+        if (!initialized) return held;
+        auto probe = acquireTestLease(root);
+        return !probe && probe.error().code == ErrorCode::Conflict;
+    }
     std::unique_ptr<InstanceServer> server;
     std::mutex mutex;
     std::condition_variable changed;
@@ -84,10 +90,14 @@ struct Fixture {
         configuration.port = 0;
         configuration.metadataQueue = 1;
         configuration.shutdownGraceSeconds = 0;
-        return { std::make_unique<Lease>(root, held), configuration };
+        if (!initialized) return { std::make_unique<Lease>(root, held), configuration };
+        auto lease = acquireTestLease(root);
+        BOOST_REQUIRE(lease);
+        return { std::move(lease).value(), configuration };
     }
     void initialize() {
         BOOST_REQUIRE(initializeTestInstance(root));
+        initialized = true;
     }
     Result<MetadataWorkerResources> resources() {
         return makeInstanceMetadataResources(root / ".anof" / "metadata.sqlite3");
@@ -109,11 +119,11 @@ struct Fixture {
         BOOST_REQUIRE(server->start([this, throwReady](Result<void> result) {
             ++readyCalls;
             if (!result) startupError = result.error().code;
-            BOOST_CHECK(held);
+            BOOST_CHECK(holdsLease());
             if (throwReady) throw std::runtime_error("ready observer failed");
         }, [this, throwStopped] {
             ++stoppedCalls;
-            BOOST_CHECK(held);
+            BOOST_CHECK(holdsLease());
             if (throwStopped) throw std::runtime_error("stopped observer failed");
         }));
     }
@@ -130,13 +140,13 @@ struct Fixture {
     }
     void stopped() {
         BOOST_REQUIRE(drive(loop, [&] { return server->state() == RuntimeState::Stopped; }));
-        BOOST_CHECK(held);
+        BOOST_CHECK(holdsLease());
         BOOST_CHECK_EQUAL(server->metadataSnapshot().outstanding, 0U);
         BOOST_CHECK_EQUAL(readyCalls, 1U);
         BOOST_CHECK_EQUAL(stoppedCalls, 1U);
         BOOST_CHECK(!server->ready());
         server.reset();
-        BOOST_CHECK(!held);
+        BOOST_CHECK(!holdsLease());
     }
 };
 
@@ -333,6 +343,24 @@ BOOST_AUTO_TEST_CASE(http_cleanup_precedes_upload_dispatcher_stop) {
     fixture.stopped();
 }
 
+BOOST_AUTO_TEST_CASE(replaced_invite_key_fails_before_listening_even_with_no_invites) {
+    Fixture fixture;
+    fixture.initialize();
+    fixture.production();
+    const auto key = fixture.root / ".anof/invite.key";
+    {
+        std::ofstream output(key, std::ios::binary | std::ios::trunc);
+        output << std::string(32, 'X');
+        BOOST_REQUIRE(output.good());
+    }
+    fixture.start();
+    BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.stoppedCalls == 1; }));
+    BOOST_CHECK(fixture.startupError == ErrorCode::IntegrityError);
+    BOOST_CHECK(!fixture.server->port());
+    fixture.stopped();
+    BOOST_CHECK_EQUAL(std::filesystem::file_size(key), 32U);
+}
+
 BOOST_AUTO_TEST_CASE(missing_database_fails_before_binding_without_creating_database) {
     Fixture fixture;
     fixture.production();
@@ -352,7 +380,7 @@ BOOST_AUTO_TEST_CASE(stop_during_worker_initialization_never_publishes_ready_or_
     BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.entered.load(); }));
     fixture.server->requestStop();
     BOOST_CHECK(fixture.server->state() == RuntimeState::Stopping);
-    BOOST_CHECK(fixture.held);
+    BOOST_CHECK(fixture.holdsLease());
     BOOST_CHECK(!fixture.server->port());
     BOOST_CHECK_EQUAL(fixture.stoppedCalls, 0U);
     fixture.release();
@@ -389,7 +417,7 @@ BOOST_AUTO_TEST_CASE(invalid_prepared_configuration_releases_lease_without_worke
     auto result = makeInstanceServer(fixture.loop, std::move(prepared));
     BOOST_REQUIRE(!result);
     BOOST_CHECK(result.error().code == ErrorCode::InvalidArgument);
-    BOOST_CHECK(!fixture.held);
+    BOOST_CHECK(!fixture.holdsLease());
 }
 
 BOOST_AUTO_TEST_CASE(real_lease_survives_cancelled_worker_start_until_instance_destruction) {
@@ -438,7 +466,7 @@ BOOST_AUTO_TEST_CASE(stop_before_start_is_terminal) {
     BOOST_CHECK(!fixture.server->start());
     BOOST_CHECK(!fixture.server->port());
     fixture.server.reset();
-    BOOST_CHECK(!fixture.held);
+    BOOST_CHECK(!fixture.holdsLease());
 }
 BOOST_AUTO_TEST_CASE(content_recovery_failure_never_listens_and_drains_before_lease_release) {
     Fixture fixture;
@@ -450,7 +478,7 @@ BOOST_AUTO_TEST_CASE(content_recovery_failure_never_listens_and_drains_before_le
     BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.stoppedCalls == 1; }));
     BOOST_CHECK(fixture.startupError == ErrorCode::IntegrityError);
     BOOST_CHECK(!fixture.server->port());
-    BOOST_CHECK(fixture.held);
+    BOOST_CHECK(fixture.holdsLease());
     BOOST_CHECK_EQUAL(std::filesystem::file_size(unknown), 8);
     fixture.stopped();
 }
@@ -496,7 +524,7 @@ BOOST_AUTO_TEST_CASE(active_drive_task_retires_before_instance_unlock_without_st
             BOOST_REQUIRE(std::holds_alternative<Result<void>>(c.outcome));
             auto& result = std::get<Result<void>>(c.outcome);
             BOOST_REQUIRE(!result); BOOST_CHECK(result.error().code == ErrorCode::Unauthenticated);
-            BOOST_CHECK(fixture.held); ++completed;
+            BOOST_CHECK(fixture.holdsLease()); ++completed;
         });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
     BOOST_REQUIRE(drive(fixture.loop, [&]{return fixture.entered.load();}));
@@ -506,7 +534,7 @@ BOOST_AUTO_TEST_CASE(active_drive_task_retires_before_instance_unlock_without_st
     BOOST_REQUIRE(drive(fixture.loop, [&]{return stopObserved;}));
     // 上传清理也可能等待metadata；不要求worker在运行中Drive退休前进入Stopping。
     BOOST_CHECK(fixture.server->state() == RuntimeState::Stopping);
-    BOOST_CHECK(fixture.held); BOOST_CHECK_EQUAL(fixture.stoppedCalls, 0); BOOST_CHECK_EQUAL(completed, 0);
+    BOOST_CHECK(fixture.holdsLease()); BOOST_CHECK_EQUAL(fixture.stoppedCalls, 0); BOOST_CHECK_EQUAL(completed, 0);
     fixture.release();
     fixture.stopped();
     BOOST_CHECK_EQUAL(completed, 1);

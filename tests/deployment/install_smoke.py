@@ -86,10 +86,10 @@ def run(args):
             command([executable, '--json', 'config', 'validate', '--root', root])
             marker = root / '.anof/instance.json'
             original = json.loads(marker.read_bytes())
-            require(original['format_version'] == 10, 'instance format')
-            marker.write_text(json.dumps({**original, 'format_version': 9}) + '\n')
+            require(original['format_version'] == 11, 'instance format')
+            marker.write_text(json.dumps({**original, 'format_version': 10}) + '\n')
             command([*limit, 'show', '--root', root], 3)
-            require(json.loads(marker.read_bytes())['format_version'] == 9, 'old marker changed')
+            require(json.loads(marker.read_bytes())['format_version'] == 10, 'old marker changed')
             return
         config = root / '.anof/config.toml'
         tls_port = unused_port()
@@ -166,6 +166,42 @@ def run(args):
                 require('access_token' not in json.loads(b),'Cookie response token')
                 cookie=h['set-cookie'].split(';',1)[0]; secrets.append(cookie); return cookie
             cookie=login(); read={'Cookie':cookie}; write={**read,**same}
+            invites = '/api/v1/admin/invites'
+            def issue(headers):
+                _, data = call('POST', invites, 201, {}, headers)
+                issued = json.loads(data)
+                secrets.append(issued['token'])
+                return invites + '/' + issued['invite']['id'], issued['token']
+
+            def reveal(path, token, headers):
+                h, data = call('POST', path + '/reveal', 200, {}, headers)
+                require(h.get('cache-control') == 'no-store', 'cacheable invitation')
+                require(json.loads(data)['token'] == token, 'invitation changed')
+
+            original_invite, original_token = issue(write)
+            reveal(original_invite, original_token, write)
+            for invalid in [read, {**write, 'Origin': 'https://evil.invalid'}]:
+                _, error = call('POST', original_invite + '/reveal', 403, {}, invalid)
+                require(original_token.encode() not in error, 'invitation in error')
+            _, data = call('GET', invites, 200, headers=read)
+            require(original_token.encode() not in data, 'invitation in list')
+            discarded, _ = issue(write)
+            call('DELETE', discarded, 204, headers=write)
+            batch_path = invites + '/batch/hide'
+            targets = [{'invite_id': discarded.rsplit('/', 1)[1]}]
+            targets.extend({'invite_id': str(uuid.uuid4())} for _ in range(99))
+            for invalid in ([], targets + [{'invite_id': str(uuid.uuid4())}], targets[:1] * 2):
+                call('POST', batch_path, 400, {'items': invalid}, write)
+            call('POST', discarded + '/reveal', 200, {}, write)
+            _, data = call('POST', batch_path, 200, {'items': targets}, write)
+            results = json.loads(data)['items']
+            require([r['id'] for r in results] == [t['invite_id'] for t in targets], 'batch targets reordered')
+            require(results[0]['outcome'] == 'SUCCEEDED' and
+                    all(r.get('code') == 'NOT_FOUND' for r in results[1:]), 'unexpected batch outcomes')
+            _, data = call('POST', batch_path, 200, {'items': targets[:1]}, write)
+            require(json.loads(data)['items'][0]['outcome'] == 'SUCCEEDED', 'repeat hide failed')
+            call('PUT', discarded + '/history', 200, {'hidden': True}, write)
+            call('POST', discarded + '/reveal', 404, {}, write)
             _,b=call('GET','/api/v1/users/me',200,headers=read); instance=json.loads(b)['instance_id']
             call('GET','/api/v1/users/me',200,headers={**read,'Forwarded':'for=bad','X-Real-IP':'bad','X-Forwarded-For':'bad','X-Forwarded-Proto':'http'})
             call('DELETE','/api/v1/auth/session',403,headers={**write,'Origin':'https://evil.invalid'})
@@ -264,8 +300,8 @@ def run(args):
             shutil.copytree(backup, old)
             manifest = old / 'manifest.json'
             info = json.loads(manifest.read_bytes())
-            require(info['schema'] == info['format'] == 10, 'backup format')
-            manifest.write_text(json.dumps({**info, 'schema': 9, 'format': 9}) + '\n')
+            require(info['schema'] == info['format'] == 11, 'backup format')
+            manifest.write_text(json.dumps({**info, 'schema': 10, 'format': 10}) + '\n')
             (old / 'COMPLETE').write_text(hashlib.sha256(manifest.read_bytes()).hexdigest() + '\n')
             config.write_text(config_text.replace('max_active_uploads_per_user = 128', 'max_active_uploads_per_user = 12'))
             restore = [executable, '--json', 'restore', '--root', restored, '--config', config, '--work-dir', scratch]
@@ -280,6 +316,14 @@ def run(args):
             backend,startup=ready(server);logs+=startup;proxy=proxy_start(backend)
             call('GET','/api/v1/users/me',401,headers=read)
             read={'Cookie':login()};_,b=call('GET','/api/v1/users/me',200,headers=read);require(json.loads(b)['instance_id']==instance,'restore changed instance identity')
+            restored_write = {**read, **same}
+            call('POST', original_invite + '/reveal', 404, {}, restored_write)
+            registration = {'login': 'old_invite', 'display_name': 'Old invite', 'password': PASSWORD,
+                            'invite_token': original_token, 'credential_mode': 'cookie'}
+            _, error = call('POST', '/api/v1/auth/register', 409, registration, same)
+            require(json.loads(error)['error']['code'] == 'INVITE_UNAVAILABLE', 'source invitation accepted')
+            replacement, replacement_token = issue(restored_write)
+            reveal(replacement, replacement_token, restored_write)
             _,b=call('GET',content,200,headers=read);require(b==payload,'restored download differs')
             _, b = call('GET', '/api/v1/users/me/upload-capacity', 200, headers=read)
             capacity = json.loads(b)
@@ -304,6 +348,7 @@ def run(args):
             logs += startup
             proxy = proxy_start(backend)
             read = {'Cookie': login()}
+            reveal(replacement, replacement_token, {**read, **same})
             h, b = call('GET', policy_path, 200, headers=read)
             require(json.loads(b) == {**expected_policy, 'default': 3} and h['etag'] != expected_tag,
                     'startup configuration changed without updating effective policy representation')

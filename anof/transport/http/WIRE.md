@@ -17,8 +17,10 @@ OPTIONS。
 | `POST /api/v1/auth/register`                                        | 匿名注册，201 用户资料，不创建 Session                                  |
 | `POST /api/v1/auth/sessions`                                        | 匿名登录，201 按模式返回 Bearer token 或 Set-Cookie、到期时间及用户资料 |
 | `DELETE /api/v1/auth/session`                                       | 登出当前 Session，成功 204                                              |
-| `POST /api/v1/admin/invites`                                        | 创建邀请，201 元信息及一次性明文 token                                  |
-| `GET /api/v1/admin/invites`                                         | 邀请元信息分页，包含已撤销/失效项                                       |
+| `POST /api/v1/admin/invites`                                        | 创建邀请，201 元信息及明文 token                                  |
+| `GET /api/v1/admin/invites`                                         | 未隐藏邀请的元信息分页，包含已撤销和失效项                                       |
+| `POST /api/v1/admin/invites/{invite_id}/reveal` | 回看未隐藏的邀请码，200 元信息及明文 token |
+| `PUT /api/v1/admin/invites/{invite_id}/history` | 隐藏失效邀请，200 返回 id、hidden_at |
 | `DELETE /api/v1/admin/invites/{invite_id}`                          | 撤销邀请，成功或已撤销为 204                                            |
 | `GET /api/v1/users/me`                                              | 当前用户资料、instance_id 及原用户 ETag                                 |
 | `PATCH /api/v1/users/me`                                            | 修改本人显示名，200 用户资料及 ETag                                     |
@@ -131,6 +133,34 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 
 用户和额度 ETag 来自返回资源的 revision；列表不生成单资源 ETag。元数据 JSON GET 不实现条件缓存，If-None-Match 不使其返回
 304。改密成功为 204，不返回新 token 或 ETag。旧密码不正确、最终 Session 失效和条件变化分别由应用返回 403、401、412。
+
+## 登录与邀请
+
+登录失败时按 `error.code` 判断原因。两种凭据模式使用相同的业务码，失败时保留旧 Cookie。
+
+| 状态和错误码 | 含义 |
+| --- | --- |
+| 401 `INVALID_CREDENTIALS` | 登录名不存在、已受理注销、密码错误或验密期间身份发生变化 |
+| 403 `ACCOUNT_DISABLED` | 密码正确且最终复核仍为同一禁用账户 |
+| 401 `UNAUTHENTICATED` | 旧会话 Cookie 编码不合法或受保护接口的凭据无效 |
+| 409 `SESSION_LIMIT_REACHED`、429 `RATE_LIMITED` | 活跃会话已满或触发请求限流 |
+
+管理员从 `GET /api/v1/admin/invites` 取得目标 ID，再向 `POST /api/v1/admin/invites/{invite_id}/reveal` 提交空对象 `{}`。回看和隐藏均要求 JSON，拒绝查询参数与请求级 If-Match。回看成功返回 200，正文包含与创建时相同的原码 `token` 和当前的 `invite` 元信息。列表只提供元信息。创建回执丢失时，先核对目标记录，避免重复创建。
+
+回看不会消耗次数、延长有效期或恢复注册资格。若回看收到 500 `COMMIT_OUTCOME_UNKNOWN`，可由管理员再次主动查看，每次成功查看都会单独记入审计。处理流程见[回看邀请码与审计提交](STREAMS.md#回看邀请码与审计提交)。
+
+向 `PUT /api/v1/admin/invites/{invite_id}/history` 提交 `{"hidden":true}`。应用在写事务中按当前时间判断，首次和重复成功均返回 200，正文包含 `id` 和首次隐藏时间 `hidden_at`。只有首次隐藏写入隐藏审计。单项与[批量隐藏](#批量操作与注销任务分页)遵循相同规则。
+
+| 目标状态 | 回看 | 单项隐藏 |
+| --- | --- | --- |
+| 未过期、未撤销且仍有可用次数，包括部分使用 | 200 | 409 `INVITE_STILL_VALID`，需要立即停用时先撤销 |
+| 已撤销、已过期或次数用尽，仍可见 | 200 | 200 |
+| 已隐藏 | 404 | 200，返回首次结果 |
+| 未知 ID | 404 | 404 |
+
+隐藏后撤销返回 404，批量撤销的对应项为 `REJECTED / NOT_FOUND`。即使时钟回拨，已隐藏的邀请码也无法再次注册。已注册成员不受影响。
+
+列表在排序和分页前排除隐藏项。游标的 `as_of` 固定过期判断时间，翻页时仍会排除新隐藏的记录。回执丢失后可以按原 ID 重试隐藏，单页列表缺项不足以确认提交结果。
 
 ## 永久注销账户
 
@@ -307,16 +337,19 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 | POST `/admin/user-deletions/batch` | `DeleteUsersBatch` | 每项 `user_id`、`if_match`，根字段 `current_password`，成功项含受理快照 `task` |
 | POST `/admin/users/batch/disable` | `DisableUsersBatch` | 每项 `user_id`、`if_match` |
 | POST `/admin/invites/batch/revoke` | `RevokeInvitesBatch` | 每项仅含 `invite_id` |
+| POST `/admin/invites/batch/hide` | `HideInvitesBatch` | 每项仅含 `invite_id`，成功项只含 `id`、`outcome` |
 | POST `/nodes/batch/move` | `MoveNodesBatch` | 每项 `node_id`、`if_match`，根字段 `parent_id` 指定共同目的地 |
 | POST `/nodes/batch/trash` | `TrashNodesBatch` | 每项 `node_id`、`if_match`，成功项含 `trash_id` |
 | POST `/trash/batch/restore` | `RestoreTrashBatch` | 每项 `trash_id`、`if_match`，成功项含 `node_id` |
 | POST `/trash/batch/purge` | `PurgeTrashBatch` | 每项 `trash_id`、`if_match` |
 
-前四条路由提交给 `ManagementBatchDispatcher`，后四条提交给 `DriveBatchDispatcher`。列表仅接受 `state`、`limit`（默认 100，范围 1～200）和签名 `cursor`。`state` 可取 `PROCESSING`、`BLOCKED` 或 `COMPLETED`。每次翻页重新授权、读取当时的快照，按受理时间降序、同时间原用户 ID 升序排列。完成任务的 `login_name` 为 null。末页的 `next_cursor` 为 null，空页的 `items` 为 []。游标限 2048 字节，HTTP 验签并校验集合，应用复核实例、操作者、筛选和页大小。切换状态或页大小时，从无游标的首页重新查询。正文上限为 128 KiB。
+前四条路由提交给 `ManagementBatchDispatcher`，批量隐藏邀请交给 `InviteHistoryDispatcher`，后四条提交给 `DriveBatchDispatcher`。列表仅接受 `state`、`limit`（默认 100，范围 1～200）和签名 `cursor`。`state` 可取 `PROCESSING`、`BLOCKED` 或 `COMPLETED`。每次翻页重新授权、读取当时的快照，按受理时间降序、同时间原用户 ID 升序排列。完成任务的 `login_name` 为 null。末页的 `next_cursor` 为 null，空页的 `items` 为 []。游标限 2048 字节，HTTP 验签并校验集合，应用复核实例、操作者、筛选和页大小。切换状态或页大小时，从无游标的首页重新查询。正文上限为 128 KiB。
 
-批量写入禁止查询参数和请求级 If-Match。除撤邀外，每项必填 `if_match`，值为包含双引号的强 ETag 字符串。缺字段或标签语法错误会整批返回 400；语法合法但绑定或版本不匹配，可在该目标的回执中返回 `REJECTED / PRECONDITION_FAILED`。HTTP 校验整份输入后提交，目标可见性及条件是否匹配由应用逐项判断。Cookie 写入需要通过同源和 CSRF 检查。管理员代办注销保留自己的 Cookie。
+批量写入禁止查询参数和请求级 If-Match。除撤销和隐藏邀请外，每项必填 `if_match`，值为包含双引号的强 ETag 字符串。缺字段或标签语法错误会整批返回 400；语法合法但绑定或版本不匹配，可在该目标的回执中返回 `REJECTED / PRECONDITION_FAILED`。HTTP 校验整份输入后提交，目标可见性及条件是否匹配由应用逐项判断。Cookie 写入需要通过同源和 CSRF 检查。管理员代办注销保留自己的 Cookie。
 
 批量请求和回执各限 64 KiB。有逐项结果时返回 200，每项含原目标 `id` 和 `outcome`。成功项为 `SUCCEEDED`，另三种状态用 `code` 说明原因：`REJECTED` 表示已确认该项没有写入，`UNKNOWN` 表示提交结果未知，`NOT_EXECUTED` 表示该项未开始。单项目标冲突可以与后续成功同时出现。提交未知项的 `code` 固定为 `COMMIT_OUTCOME_UNKNOWN`，剩余项以相同的码标记为 `NOT_EXECUTED`。其他未执行项用 `AUTHORIZATION_CHANGED`、`BUDGET_EXCEEDED` 或 `SERVICE_UNAVAILABLE` 表明停止原因。
+
+批量隐藏遇到有效邀请或未知 ID 时，当前项分别返回 `REJECTED / INVITE_STILL_VALID` 或 `REJECTED / NOT_FOUND`，可继续下一项。重复隐藏返回 `SUCCEEDED`。
 
 回执丢失后，管理员可用原用户 ID 单查永久注销任务；禁用查目标用户的当前状态，移动查节点当前父目录。回收站条目可能因恢复、清除或到期而消失，单凭缺席无法判定是哪次写入生效。请求 ID 用于关联诊断和审计，不提供幂等保证，应先核对目标再决定下一次操作。各路由的核对方式见 [OpenAPI](../../../api/openapi.yaml)。
 

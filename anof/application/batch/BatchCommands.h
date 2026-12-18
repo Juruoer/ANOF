@@ -65,6 +65,10 @@ struct DisableUsersBatch {
     UserTargets targets;
     BatchStopSignal stop;
 };
+struct HideInvitesBatch {
+    BatchItems<InviteTarget> targets;
+    BatchStopSignal stop;
+};
 struct RevokeInvitesBatch {
     BatchItems<InviteTarget> targets;
     BatchStopSignal stop;

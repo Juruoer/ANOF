@@ -28,7 +28,7 @@ sequenceDiagram
 
 同步拒绝没有完成回调。接纳后保存 TaskHandle，dispatcher 必须在所属 loop 延后恰好完成一次，不能在 submit 内同步回调。完成时先核对任务 ID 和 writer 是否仍活动，再调用 formatter。`mapError` 只处理已接纳任务的业务错误，同步提交拒绝保持公共映射。格式转换不负责事务或重试。
 
-完成闭包只弱引用 HTTP 状态，不持有 writer。若请求已经结束，迟到结果直接销毁，不再格式化成功结果，尤其不能序列化迟到的登录 token。错误任务 ID 会中止交换；重复完成不会生成第二份响应。接纳后抛异常且不给句柄属于 dispatcher 违约，HTTP 无法补建取消和完成关系。
+完成闭包只弱引用 HTTP 状态，不持有 writer。若请求已经结束，迟到结果直接销毁，不再格式化成功结果，尤其不能序列化迟到的登录凭据或邀请码。错误任务 ID 会中止交换；重复完成不会生成第二份响应。接纳后抛异常且不给句柄属于 dispatcher 违约，HTTP 无法补建取消和完成关系。
 
 创建目录使用独立 [CreateDirectoryHandler](CreateDirectoryHandler.cc)，以保留 `CreateDirectoryAttempt` 事务诊断。它同样只提交一次，并将 request ID、task ID、可选 attempt、取消／错误及交付时 HTTP 是否活动传给 `DirectoryTaskObserver`。观测异常不会改变业务结果。
 
@@ -38,7 +38,13 @@ sequenceDiagram
 
 JSON 响应先检查 512 KiB 上限，再复制到自有固定缓冲并清零临时正文。producer 每次最多取 writer 允许的 64 KiB，取出的区间立即清零，取消时清理剩余部分。[HttpStreamSender](../../../third_party/muduox/muduox/net/router/HttpStreamSender.h) 负责部分接纳、WouldBlock 和 writable 恢复；请求状态保留 sender 到结束或取消。
 
-这些清理只覆盖 transport 管理的存储，不能保证 JSON lexer、sender、连接或内核中的所有副本被擦除。Bearer 登录和邀请创建只把秘密写入最终成功正文；Cookie 登录把秘密写入最终 Set-Cookie。其清除响应策略与构造失败限制见[安全说明](SECURITY.md#哪些响应清除-cookie)。
+这些清理只覆盖 transport 管理的存储，不能保证 JSON lexer、sender、连接或内核中的所有副本被擦除。Bearer 登录、邀请创建和回看只把秘密写入最终成功正文；Cookie 登录把秘密写入最终 Set-Cookie。其清除响应策略与构造失败限制见[安全说明](SECURITY.md#哪些响应清除-cookie)。
+
+## 回看邀请码与审计提交
+
+`POST /api/v1/admin/invites/{invite_id}/reveal` 通过公共异步入口提交一次 `RevealInviteCommand`。[身份服务](../../application/identity/IdentityService.cc) 在读快照内确认管理员和邀请可见性，关闭快照后解密，再在写事务中复核同一操作者、目标可见性、摘要及密文。若期间发生注册消费或撤销，成功响应采用最终事务中的使用次数和撤销时间。若邀请已隐藏，回看返回 404。
+
+审计提交确认后，应用才交付 `RevealedInvite`。HTTP 先核对任务与交换状态，再核对返回的邀请 ID，最后由[响应转换器](IdentityResponse.cc) 校验元信息并追加原码。提交未知时返回 500 `COMMIT_OUTCOME_UNKNOWN`，正文不含原码。断连或超时后，即使审计已提交，迟到的原码也随结果释放。审计记录只能证明服务端处理了回看请求，无法证明管理员收到了响应。
 
 ## 上传如何暂停输入
 
@@ -111,6 +117,8 @@ route 字段根据登记路径形状生成静态模板，去除 query；未知�
 Browse 任务同样区分 HTTP 完成和外部任务退出。取消、超时或停止后的迟到结果不会再次序列化、签名或发送；签名器及 dispatcher 的借用寿命必须覆盖所有回调退休。页面过大时不发送部分成功，也不生成跨过未返回项的游标。上传变更结果包含必填 UploadPresentation，来自 runtime 的同一授权快照。HTTP 只消费该结果，不串接第二个任务；已确认写入后展示读取失败的 CommitOutcomeUnknown 原样映射为 500，不能据此推断写入回滚。
 
 ## 批次如何停止
+
+批量隐藏邀请和批量撤销共用目标解析及取消机制。两者分别通过 `InviteHistoryDispatcher` 和 `ManagementBatchDispatcher` 提交。批量隐藏只接收逐项结果，HTTP 按输入顺序核对每个 ID，数量或顺序不符时拒绝生成成功回执。
 
 执行器每次只处理一个目标，每项在独立事务中完成。首项开始时启动 5 秒单调时钟预算，项间检查期限并让出元数据 worker。预算耗尽时保留已有结果，将剩余项标为 `NOT_EXECUTED / BUDGET_EXCEEDED`。这段预算与 HTTP 收体和响应期限分别计时。[批量进度实现](../../application/batch/BatchProgress.h)
 

@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceBootstrap.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
@@ -24,6 +25,10 @@ public:
             if (!password) return InitFailure{ InitError::InvalidInput, stage };
             auto files = detail::verifyInitializationFiles(lease, seed.identity, true);
             if (!files) return files.error();
+            auto keys = system::makeLinuxInviteKeyStore();
+            if (!keys) return detail::maintenanceFailure(keys.error().code, stage);
+            auto protection = keys.value()->load(lease, seed.identity.instanceId);
+            if (!protection) return detail::maintenanceFailure(protection.error().code, stage);
             stage = InitStage::CreateDatabase;
             auto database = detail::openInstanceDatabase(lease, options_.connection, true);
             if (!database) return database.error();
@@ -36,6 +41,8 @@ public:
                     auto result = hook_(*database.value()->connection, detail::BootstrapPoint::Begun);
                     if (!result) return detail::maintenanceFailure(result.error().code, stage);
                 }
+                auto boundKey = detail::bindInviteKey(*database.value()->connection, protection.value()->keyId());
+                if (!boundKey) return detail::maintenanceFailure(boundKey.error().code, stage);
                 const NewUser admin{ { seed.adminUserId, seed.adminLogin, seed.adminDisplayName, UserRole::Administrator,
                     true, AuthEpoch{}, Revision{}, seed.createdAt, seed.createdAt }, std::move(password).value(), PasswordVersion{} };
                 if (auto inserted = tx.users().insert(admin); !inserted) return detail::maintenanceFailure(inserted.error().code, stage);
@@ -84,6 +91,8 @@ public:
             stage = InitStage::Verify;
             auto checked = detail::verifyInitialized(*database.value()->connection, options_.passwordHashLimits, true);
             if (!checked) return detail::maintenanceFailure(checked.error().code, stage);
+            if (!detail::verifyInvites(*database.value()->connection, *protection.value()))
+                return InitFailure{InitError::IntegrityError, stage};
             if (auto closed = database.value()->close(lease, true, stage); !closed) return closed.error();
             return checked.value();
         } catch (const std::bad_alloc&) { return InitFailure{ InitError::InternalError, stage }; }
@@ -93,12 +102,18 @@ public:
         constexpr auto stage = InitStage::Verify;
         try {
             if (auto files = detail::verifyInitializationFiles(lease, identity, false); !files) return files.error();
+            auto keys = system::makeLinuxInviteKeyStore();
+            if (!keys) return detail::maintenanceFailure(keys.error().code, stage);
+            auto protection = keys.value()->load(lease, identity.instanceId);
+            if (!protection) return detail::maintenanceFailure(protection.error().code, stage);
             auto database = detail::openInstanceDatabase(lease, options_.connection, false);
             if (!database) return database.error();
             auto checked = detail::verifyInitialized(*database.value()->connection, options_.passwordHashLimits, true);
             if (!checked) return detail::maintenanceFailure(checked.error().code, stage);
             if (checked.value().identity.instanceId != identity.instanceId || checked.value().identity.operationId != identity.operationId)
                 return InitFailure{ InitError::IntegrityError, stage };
+            if (!detail::verifyInvites(*database.value()->connection, *protection.value()))
+                return InitFailure{InitError::IntegrityError, stage};
             if (auto closed = database.value()->close(lease, true, stage); !closed) return closed.error();
             return checked.value();
         } catch (const std::bad_alloc&) { return InitFailure{ InitError::InternalError, stage }; }

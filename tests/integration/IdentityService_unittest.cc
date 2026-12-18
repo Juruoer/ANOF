@@ -5,6 +5,7 @@
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <tests/integration/InitializedInstance.h>
+#include <tests/support/InviteHistoryFixture.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -50,6 +51,7 @@ struct UnknownStore final : MetadataStore {
 struct Fixture {
     BrowseService browse() {return {dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds};}
     std::filesystem::path root;
+    std::unique_ptr<InstanceLease> lease;
     std::optional<MetadataWorkerResources> resources;
     std::optional<PasswordWorkerResources> password;
     std::unique_ptr<IdentityService> service;
@@ -59,20 +61,24 @@ struct Fixture {
         BOOST_REQUIRE(path);
         root = path;
         BOOST_REQUIRE(anof::testing::initializeTestInstance(root));
-        auto opened = makeInstanceMetadataResources(root / ".anof/metadata.sqlite3");
+        auto locked = anof::testing::acquireTestLease(root);
+        BOOST_REQUIRE(locked);
+        lease = std::move(locked).value();
+        auto opened = makeInstanceMetadataResources(*lease);
         BOOST_REQUIRE(opened);
         resources.emplace(std::move(opened).value());
         auto crypto = makeInstancePasswordResources();
         BOOST_REQUIRE(crypto);
         password.emplace(std::move(crypto).value());
         service = std::make_unique<IdentityService>(*resources->metadata, *resources->clock, *resources->identity->ids,
-                                                    *resources->identity->issuer, *resources->identity->invites);
+                                                    *resources->identity->issuer, *resources->identity->invites, resources->identity->protection.get());
     }
     ~Fixture() {
         service.reset();
         resources.reset();
         password.reset();
         std::error_code ec;
+        lease.reset();
         std::filesystem::remove_all(root, ec);
     }
     LoginResult login(std::string name = "administrator") {
@@ -196,7 +202,7 @@ BOOST_AUTO_TEST_CASE(password_snapshot_rechecked_and_session_cap_enforced) {
     tx.value().reset();
     auto stale = f.service->completeLogin(request(), command, snapshot.value(), true);
     BOOST_REQUIRE(!stale);
-    BOOST_CHECK(stale.error().code == ErrorCode::Unauthenticated);
+    BOOST_CHECK(stale.error().code == ErrorCode::InvalidCredentials);
     snapshot = f.service->prepareLogin(command.login);
     BOOST_REQUIRE(snapshot);
     for (int i = 0; i < 32; ++i) {
@@ -211,7 +217,7 @@ BOOST_AUTO_TEST_CASE(password_snapshot_rechecked_and_session_cap_enforced) {
     BOOST_REQUIRE(absent && !absent.value());
     auto unknown = f.service->completeLogin(request(), command, absent.value(), true);
     BOOST_REQUIRE(!unknown);
-    BOOST_CHECK(unknown.error().code == ErrorCode::Unauthenticated);
+    BOOST_CHECK(unknown.error().code == ErrorCode::InvalidCredentials);
 }
 
 BOOST_AUTO_TEST_CASE(uncertain_commit_returns_no_secrets_and_does_not_retry) {
@@ -220,7 +226,7 @@ BOOST_AUTO_TEST_CASE(uncertain_commit_returns_no_secrets_and_does_not_retry) {
     auto context = f.context(login);
     UnknownStore store(*f.resources->metadata);
     IdentityService service(store, *f.resources->clock, *f.resources->identity->ids,
-                            *f.resources->identity->issuer, *f.resources->identity->invites);
+                            *f.resources->identity->issuer, *f.resources->identity->invites, f.resources->identity->protection.get());
     auto cmd = loginCommand();
     auto snapshot = service.prepareLogin(cmd.login);
     BOOST_REQUIRE(snapshot);
@@ -266,7 +272,7 @@ BOOST_AUTO_TEST_CASE(password_change_and_disable_invalidate_verification_snapsho
     }
     auto stale = f.service->completeLogin(request(), command, snapshot.value(), true);
     BOOST_REQUIRE(!stale);
-    BOOST_CHECK(stale.error().code == ErrorCode::Unauthenticated);
+    BOOST_CHECK(stale.error().code == ErrorCode::InvalidCredentials);
     snapshot = f.service->prepareLogin(command.login);
     BOOST_REQUIRE(snapshot && snapshot.value());
     {
@@ -277,7 +283,22 @@ BOOST_AUTO_TEST_CASE(password_change_and_disable_invalidate_verification_snapsho
     }
     auto disabled = f.service->completeLogin(request(), command, snapshot.value(), true);
     BOOST_REQUIRE(!disabled);
-    BOOST_CHECK(disabled.error().code == ErrorCode::Unauthenticated);
+    BOOST_CHECK(disabled.error().code == ErrorCode::InvalidCredentials);
+    auto stable = f.service->prepareLogin(command.login);
+    BOOST_REQUIRE(stable && stable.value() && !stable.value()->enabled);
+    for (auto mode : {CredentialMode::Bearer, CredentialMode::Cookie}) {
+        command.mode = mode;
+        for (bool correct : {false, true}) {
+            auto rejected = f.service->completeLogin(request(), command, stable.value(), correct);
+            BOOST_REQUIRE(!rejected);
+            BOOST_CHECK(rejected.error().code == (correct ? ErrorCode::AccountDisabled : ErrorCode::InvalidCredentials));
+        }
+    }
+    auto read = f.resources->metadata->beginRead();
+    BOOST_REQUIRE(read);
+    auto count = read.value()->sessions().countActive(member.value().id, f.resources->clock->now());
+    BOOST_REQUIRE(count);
+    BOOST_CHECK_EQUAL(count.value().value(), 0);
 }
 
 BOOST_AUTO_TEST_CASE(child_cursor_observes_between_page_commits_and_rechecks_session) {
@@ -347,4 +368,102 @@ BOOST_AUTO_TEST_CASE(cookie_sessions_are_mode_bound_and_me_reads_instance_identi
     BOOST_REQUIRE(f.service->execute(context, LogoutCommand{}));
     BOOST_CHECK(!f.service->execute(context, GetMeCommand{}));
     BOOST_REQUIRE(f.service->execute(f.context(bearer), GetMeCommand{}));
+}
+
+BOOST_AUTO_TEST_CASE(invite_reveal_checks_current_authority_and_same_visible_record_after_decryption) {
+    Fixture f;
+    auto login = f.login();
+    auto actor = f.context(login);
+    auto created = f.invite(actor);
+    auto id = created.invite.id;
+    auto& r = *f.resources;
+    auto& real = *r.identity->protection;
+    anof::testing::InviteProtectionFixture gate;
+    gate.owner = real.instance();
+    gate.fingerprint = real.keyId();
+    IdentityService service(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites, &gate);
+
+    auto revealDuring = [&](auto action) {
+        gate.onOpen = [&](InviteId target, const SealedInvite& sealed, const InviteDigest& digest) {
+            auto token = real.open(target, sealed, digest);
+            BOOST_REQUIRE(token);
+            // 在同一连接执行其他事务，若仍持有首个快照则失败。
+            action();
+            return token;
+        };
+        auto result = service.execute(actor, RevealInviteCommand{ id });
+        gate.onOpen = {};
+        return result;
+    };
+    auto denied = service.execute(actor, HideInviteCommand{ id });
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::InviteStillValid);
+    auto revoked = revealDuring([&] { BOOST_REQUIRE(f.service->execute(actor, RevokeInviteCommand{ id })); });
+    BOOST_REQUIRE(revoked && revoked.value().invite.revokedAt);
+    BOOST_CHECK(revoked.value().token.view() == created.token.view());
+    auto hidden = revealDuring([&] { BOOST_REQUIRE(f.service->execute(actor, HideInviteCommand{ id })); });
+    BOOST_REQUIRE(!hidden);
+    BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
+    auto second = f.invite(actor);
+    id = second.invite.id;
+    auto expired = revealDuring([&] { BOOST_REQUIRE(f.service->execute(actor, LogoutCommand{})); });
+    BOOST_REQUIRE(!expired);
+    BOOST_CHECK(expired.error().code == ErrorCode::Unauthenticated);
+}
+
+BOOST_AUTO_TEST_CASE(invite_disclosure_and_hide_do_not_claim_success_after_uncertain_commit) {
+    Fixture f;
+    auto login = f.login();
+    auto actor = f.context(login);
+    auto created = f.invite(actor, 1);
+    auto id = created.invite.id;
+    BOOST_REQUIRE(f.registerUser("last_use", created));
+    auto& r = *f.resources;
+    UnknownStore store(*r.metadata);
+    IdentityService uncertain(store, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites,
+                              r.identity->protection.get());
+    auto reveal = uncertain.execute(actor, RevealInviteCommand{ id });
+    BOOST_REQUIRE(!reveal);
+    BOOST_CHECK(reveal.error().code == ErrorCode::CommitOutcomeUnknown);
+    auto hide = uncertain.execute(actor, HideInviteCommand{ id });
+    BOOST_REQUIRE(!hide);
+    BOOST_CHECK(hide.error().code == ErrorCode::CommitOutcomeUnknown);
+    auto repeated = f.service->execute(actor, HideInviteCommand{ id });
+    BOOST_REQUIRE(repeated);
+    auto hidden = f.service->execute(actor, RevealInviteCommand{ id });
+    BOOST_REQUIRE(!hidden);
+    BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
+}
+
+BOOST_AUTO_TEST_CASE(expiry_and_clock_rollback_preserve_the_first_hide_and_forbid_late_reveal) {
+    Fixture f;
+    auto login = f.login();
+    auto ctx = f.context(login);
+    auto created = f.invite(ctx);
+    auto id = created.invite.id;
+    auto& r = *f.resources;
+    anof::testing::InviteClock clock;
+    IdentityService service(*r.metadata, clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites,
+                            r.identity->protection.get());
+    clock.time = created.invite.expiresAt - std::chrono::microseconds(1);
+    auto early = service.execute(ctx, HideInviteCommand{ id });
+    BOOST_REQUIRE(!early);
+    BOOST_CHECK(early.error().code == ErrorCode::InviteStillValid);
+    clock.time = created.invite.expiresAt;
+    auto expired = service.execute(ctx, RevealInviteCommand{ id });
+    BOOST_REQUIRE(expired);
+    BOOST_CHECK(expired.value().token.view() == created.token.view());
+    auto hidden = service.execute(ctx, HideInviteCommand{ id });
+    BOOST_REQUIRE(hidden);
+    BOOST_CHECK(hidden.value().hiddenAt == clock.time);
+    clock.time = created.invite.createdAt;
+    auto repeated = service.execute(ctx, HideInviteCommand{ id });
+    BOOST_REQUIRE(repeated);
+    BOOST_CHECK(repeated.value().hiddenAt == hidden.value().hiddenAt);
+    auto lost = service.execute(ctx, RevealInviteCommand{ id });
+    BOOST_REQUIRE(!lost);
+    BOOST_CHECK(lost.error().code == ErrorCode::NotFound);
+    auto registration = f.registerUser("hidden_member", created);
+    BOOST_REQUIRE(!registration);
+    BOOST_CHECK(registration.error().code == ErrorCode::InviteUnavailable);
 }

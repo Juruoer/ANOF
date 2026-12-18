@@ -220,6 +220,9 @@ def exercise(exe, base):
             administrator = api.login()
             final = api.wait(task, administrator, "COMPLETED")
             require(final["accepted_at"] == pending["accepted_at"] and final["phase"] == "DONE", "task identity changed")
+            denied = api.call("POST", "/auth/sessions", 401, body={
+                "login": MEMBER, "password": MEMBER_PASSWORD, "credential_mode": "bearer"})
+            require(denied["error"]["code"] == "INVALID_CREDENTIALS", "deleted account disclosed")
             fresh_invite = api.call("POST", "/admin/invites", 201, administrator, {})["token"]
             reuse = api.register(fresh_invite)
             require(reuse["id"] != user["id"], "historical ID reused")

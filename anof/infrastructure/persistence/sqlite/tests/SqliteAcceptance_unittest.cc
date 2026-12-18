@@ -118,6 +118,37 @@ void verifyWalFailure(SqliteFaultVfs::Failure failure, int extendedCode) {
 
 }  // namespace
 
+BOOST_AUTO_TEST_CASE(invite_hide_wal_failure_reopens_with_matching_audit_and_ciphertext) {
+    SqliteFaultVfs vfs;
+    Scenario s;
+    SqliteTestMetadataBackend backend;
+    BOOST_REQUIRE(backend.reset(s.seed));
+    auto invite = id<InviteId>(4);
+    auto expires = s.now + std::chrono::seconds(1);
+    {
+        auto db = connect(backend);
+        bool active = false;
+        SqliteMetadataTransaction create(*db, active, {8192, 1, 1});
+        BOOST_REQUIRE(create.begin());
+        BOOST_REQUIRE(create.invites().insert({{invite, s.user, s.now, expires, InviteUseLimit::from(1).value(), {}, {}},
+                                                InviteDigest{InviteDigest::Bytes{1}}, SealedInvite::from({1}).value()}));
+        BOOST_REQUIRE(create.commit());
+        SqliteMetadataTransaction hide(*db, active, {8192, 1, 1});
+        BOOST_REQUIRE(hide.begin());
+        auto& repo = dynamic_cast<InviteHistoryRepository&>(hide.invites());
+        BOOST_REQUIRE(repo.hide(invite, expires));
+        BOOST_REQUIRE(repo.appendAccess({id<RequestId>(5), expires, s.user, invite, InviteAccessAction::Hidden}));
+        vfs.arm(SqliteFaultVfs::Failure::WalSync);
+        auto result = hide.commit();
+        BOOST_REQUIRE(vfs.triggered() && !result);
+        BOOST_CHECK(result.error().code == ErrorCode::CommitOutcomeUnknown);
+    }
+    auto reopened = connect(backend);
+    auto events = scalar(*reopened, "SELECT count(*) FROM identity_audit_events WHERE action='invite_hidden'");
+    BOOST_CHECK_EQUAL(scalar(*reopened, "SELECT count(*) FROM invites WHERE hidden_at IS NOT NULL AND sealed_token IS NULL"), events);
+    BOOST_CHECK_EQUAL(scalar(*reopened, "SELECT count(*) FROM invites WHERE hidden_at IS NULL AND length(sealed_token)=96"), 1-events);
+}
+
 BOOST_AUTO_TEST_CASE(wal_reader_snapshot_does_not_block_commit_and_pins_checkpoint) {
     Scenario s;
     SqliteTestMetadataBackend backend;

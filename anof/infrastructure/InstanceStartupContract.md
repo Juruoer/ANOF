@@ -6,12 +6,13 @@
 
 ## 实例布局
 
-以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **10**：
+以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **11**：
 
 ```text
 <instance>/
   .anof/
     instance.lock
+    invite.key
     config.toml
     instance.json
     metadata.sqlite3
@@ -22,9 +23,9 @@
     quarantine/<QuarantineId>
 ```
 
-初始化、启动和离线检查使用同一组[实例格式常量](../domain/instance/InstanceFormat.h)。schema 10 的结构校验包括上传期限字段和清理索引、支持上传与下载并发覆盖的传输策略表、策略及用户数上限审计表、注销时清除账户策略的触发器，以及支持目录复制事件的 Drive 审计表。注销任务分页和状态筛选所需的两个索引也参与校验。即使版本号正确，缺少这些对象或定义不符仍会导致校验失败。[当前表和触发器](persistence/sqlite/schema/current.sql) · [注销任务索引](persistence/sqlite/schema/deletion.sql)
+初始化、启动和离线检查使用同一组[实例格式常量](../domain/instance/InstanceFormat.h)。schema 11 的结构校验包括邀请密钥绑定、可见密文和隐藏时间约束、上传期限字段和清理索引、支持上传与下载并发覆盖的传输策略表、策略及用户数上限审计表、注销时清除账户策略的触发器，以及支持目录复制事件的 Drive 审计表。注销任务分页和状态筛选所需的两个索引也参与校验。即使版本号正确，缺少这些对象或定义不符仍会导致校验失败。[当前表和触发器](persistence/sqlite/schema/current.sql) · [注销任务索引](persistence/sqlite/schema/deletion.sql)
 
-备份清单分别记录 `backup_format=1`、`schema=10` 和 `format=10`。恢复时先核对清单的三个版本，再验证数据库副本的结构与实例身份。[清单解析](storage/local/internal/BackupEncoding.cc) · [副本验证](persistence/sqlite/MAINTENANCE.md)
+备份清单分别记录 `backup_format=1`、`schema=11` 和 `format=11`。恢复时先核对清单的三个版本，再验证数据库副本的结构与实例身份。[清单解析](storage/local/internal/BackupEncoding.cc) · [副本验证](persistence/sqlite/MAINTENANCE.md)
 
 业务打开和普通启动不创建缺失数据库、不升级或静默重置数据。格式不支持时拒绝打开，不能删除标记或手工改版本号来绕过检查。
 
@@ -38,7 +39,7 @@
 |---|---|
 | 实例根、`.anof`、内容目录及对象分片目录 | 服务账户所有，恰好 0700，无特殊权限位；内容布局要求同设备 |
 | 实例外祖先目录 | root 或服务账户所有，无 setuid/setgid，不允许 group/other 可写；root 所有且带 sticky 位的共享目录是例外，例如 `/tmp` |
-| 锁、主数据库、存在的 WAL/SHM、可写内容文件 | 服务账户所有的单链接普通文件，恰好 0600，无特殊位 |
+| 锁、邀请密钥、主数据库、存在的 WAL/SHM、可写内容文件 | 服务账户所有的单链接普通文件，恰好 0600，无特殊位 |
 | 只读配置和格式文件 | 同样要求单链接普通文件，允许 0400 或 0600 |
 
 普通启动要求实例根和 `.anof` 已存在；初始化只接纳调用者已创建的空 0700 根目录。`uploads`、`objects`、`quarantine` 与 `.anof` 必须位于同一设备，防止把原子移动依赖变成跨文件系统复制。
@@ -61,10 +62,12 @@
 
 一次初始化按以下顺序完成：
 
-1. 取得 InitializationLease，写出完整配置。新 lease 只允许成功写一次；`openPending` 重开后不能改写配置。
+1. 创建稳定锁并持久化 pending 后，初始化器独占创建并同步邀请密钥，再交回 InitializationLease。调用者写出完整配置。新 lease 只允许成功写一次；`openPending` 重开后不能改写配置。
 2. [SqliteInstanceBootstrap](persistence/sqlite/SqliteInstanceBootstrap.cc) 独占创建 schema，再用一个业务事务写入实例身份、管理员、空间/根、额度、账本和初始化审计。
 3. 引导提交并验证完成后，关闭 SQLite 连接并同步数据库及目录。数据库成功不代替文件同步。
 4. `publishFormat` 复验配置与内容目录，发布 `instance.json`；最后 `clearPending` 核对身份并删除 pending、同步目录。
+
+[邀请密钥](system/LinuxInviteKeyStore.h)是 32 字节随机值，文件必须由服务账户持有、单链接且权限为 0600。初始化使用同目录临时文件，先同步文件，再以不覆盖方式发布并同步目录。发布结果未知时保留现场。重开 pending 只允许核验既有密钥，不能补钥。引导事务把实例相关的密钥标识存入 `invite_key`。收尾和普通启动都要核对绑定，即使没有邀请也能识别换钥。
 
 schema 创建和业务引导是两个事务。引导失败保留文件和 pending，不自动重做。`verifyComplete` 用于核验同一初始化操作已经提交的精确初始状态，不重新哈希密码、不补记录、不重复计费；精确初始状态要求传输策略、策略审计和用户数上限审计三张表均为空，此时从配置取得传输默认值。通过后仍需发布格式和清除 pending。不能用普通业务 Store 代替这个收尾验证。
 
@@ -75,13 +78,13 @@ schema 创建和业务引导是两个事务。引导失败保留文件和 pendin
 `initialization.pending` 最多 4096 字节，精确包含五个字段。下例仅说明格式，不应手工写入运行中的实例：
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":10,"target_format":10}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":11,"target_format":11}
 ```
 
 `instance.json` 同样最多 4096 字节，只有两个字段：
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":10}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":11}
 ```
 
 解析要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复/未知字段、嵌套字段值、错误类型、越界数字和尾随 JSON；允许前后 JSON 空白。初始化解析区分 `UnsupportedFormat` 与格式损坏；普通启动把不支持或不一致的格式归为 `IntegrityError`。标记只标识实例与格式，不证明数据库已经引导或内容文件完整。
@@ -93,6 +96,8 @@ rename/unlink 已发生但同步无法确认时，返回带阶段的 `Publicatio
 ## 普通启动验证到哪里
 
 [SqliteInstanceMaintenance](persistence/sqlite/SqliteInstanceMaintenance.cc) 首先拒绝任何类型的 pending，再核对格式、内容目录、主数据库及伴随文件。它检查 schema 定义、完整性与外键、实例 ID、唯一启用管理员和公共空间、活动空间的根与额度、在册用户的密码编码读取预算及账本结构。在册和注销中的账户必须保有私有空间。注销完成后，启动校验要求活动私有空间已移除，并核对保留的历史身份与任务。运行后的实例允许合法用户、节点和 revision 变化；历史初始化审计可以按保留策略清理，不要求数据库一直保持初始行数。
+
+启动还要用 `.anof/invite.key` 核对数据库中的实例 ID 和密钥标识，并[分批验证邀请记录](persistence/sqlite/internal/InviteEvidence.cc)。可见记录即使已失效也要通过解密和摘要校验，隐藏记录须已清空密文且隐藏时已失效。密钥缺失、被替换或认证失败均阻止启动，不能通过生成新密钥绕过检查。
 
 若 `schema_info.version` 高于当前版本，启动校验返回 `IntegrityError` 并保留库中的版本值。此边界由[实例维护测试](persistence/sqlite/tests/SqliteInstanceMaintenance_unittest.cc)覆盖。
 

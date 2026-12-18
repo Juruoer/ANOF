@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
@@ -31,6 +32,9 @@ InitResult<std::unique_ptr<detail::InstanceDatabase>> detail::openVerifiedInstan
     auto checked = detail::verifyInitialized(*database.value()->connection, options.passwordHashLimits);
     if (!checked) return detail::maintenanceFailure(checked.error().code == ErrorCode::NotFound ? ErrorCode::IntegrityError : checked.error().code, stage);
     if (checked.value().identity.instanceId != format.value()) return InitFailure{InitError::IntegrityError, stage};
+    auto protection = files::instanceProtection(lease);
+    if (!protection || !detail::verifyInvites(*database.value()->connection, *protection.value()))
+        return InitFailure{InitError::IntegrityError, stage};
     return std::move(database).value();
 }
 namespace {

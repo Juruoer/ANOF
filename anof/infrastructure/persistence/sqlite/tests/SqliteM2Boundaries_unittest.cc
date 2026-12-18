@@ -101,7 +101,7 @@ void compete(Race race, bool rollbackFirst = false) {
         bool active = false;
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         require(tx.begin());
-        if (race == Race::Invite) require(tx.invites().insert({ { bootstrapId<InviteId>(1), seed.adminUserId, seed.createdAt, seed.createdAt + std::chrono::hours(1), InviteUseLimit::from(1).value(), InviteUseCount{}, {} }, inviteDigest() }));
+        if (race == Race::Invite) require(tx.invites().insert({ { bootstrapId<InviteId>(1), seed.adminUserId, seed.createdAt, seed.createdAt + std::chrono::hours(1), InviteUseLimit::from(1).value(), InviteUseCount{}, {} }, inviteDigest(), SealedInvite::from({1}).value() }));
         if (race == Race::SessionLimit)
             for (unsigned i = 0; i < 31; ++i) require(tx.sessions().insert(session(i)));
         require(tx.commit());

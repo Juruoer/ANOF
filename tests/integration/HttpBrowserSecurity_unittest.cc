@@ -118,18 +118,33 @@ BOOST_AUTO_TEST_CASE(cookie_registration_private_visibility_and_password_epoch) 
     auto disabled = f.send("PATCH", userPath, { { "enabled", false } }, admin + same + "If-Match: " + header(secondMe, "etag") + "\r\n");
     status(disabled, 200);
     status(f.send("GET", "/api/v1/users/me", nullptr, two), 401);
+    auto failedLogin = [&](const char* name, const char* password, int expected, const char* code) {
+        auto data = loginBody(name);
+        data["password"] = password;
+        data["credential_mode"] = "cookie";
+        auto response = f.send("POST", "/api/v1/auth/sessions", data, admin + same, {}, "203.0.113.8");
+        status(response, expected);
+        BOOST_CHECK(header(response, "set-cookie").empty());
+        BOOST_CHECK(body(response).at("error").at("code") == code);
+        BOOST_CHECK(!body(response).contains("access_token"));
+    };
+    failedLogin("missing_user", "fixture-password-only", 401, "INVALID_CREDENTIALS");
+    failedLogin("cookie_one", "fixture-password-only", 401, "INVALID_CREDENTIALS");
+    failedLogin("cookie_two", "wrong-password", 401, "INVALID_CREDENTIALS");
+    failedLogin("cookie_two", "fixture-password-only", 403, "ACCOUNT_DISABLED");
     auto enabled = f.send("PATCH", userPath, { { "enabled", true } }, admin + same + "If-Match: " + header(disabled, "etag") + "\r\n");
     status(enabled, 200);
+    f.cookieLogin("cookie_two", "203.0.113.9");
     status(f.send("GET", "/api/v1/users/me", nullptr, two), 401);
 }
-BOOST_AUTO_TEST_CASE(cookie_unknown_commit_clears_without_exposing_secret_or_retrying) {
+BOOST_AUTO_TEST_CASE(cookie_unknown_login_commit_preserves_cookie_without_exposing_secret_or_retrying) {
     BrowserFixture f;
     f.start({}, true);
     auto data = loginBody();
     data["credential_mode"] = "cookie";
     auto wire = f.send("POST", "/api/v1/auth/sessions", data, same);
     status(wire, 500);
-    cleared(wire);
+    BOOST_CHECK(header(wire, "set-cookie").empty());
     BOOST_CHECK_EQUAL(body(wire)["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
     BOOST_CHECK(!body(wire).contains("access_token"));
     f.stop();
@@ -151,7 +166,7 @@ BOOST_AUTO_TEST_CASE(forwarded_source_controls_real_login_limiter) {
     for (int i = 0; i < 3; ++i) status(f.send("POST", "/api/v1/auth/sessions", data, same), 401);
     auto limited = f.send("POST", "/api/v1/auth/sessions", data, same);
     status(limited, 429);
-    cleared(limited);
+    BOOST_CHECK(header(limited, "set-cookie").empty());
     status(f.send("POST", "/api/v1/auth/sessions", data, same, {}, "203.0.113.2"), 401);
     status(f.send("POST", "/api/v1/auth/sessions", data, same, {}, "203.0.113.2, 203.0.113.1"), 400);
 }
@@ -201,7 +216,7 @@ BOOST_AUTO_TEST_CASE(cookie_shutdown_waits_for_password_worker_and_does_not_issu
     BOOST_REQUIRE(drive(f.loop, [&] { return f.server->state() == RuntimeState::Stopped; }));
     BOOST_CHECK_EQUAL(f.server->metadataSnapshot().outstanding, 0);
     BOOST_CHECK(client.bytes.find("access_token") == std::string::npos);
-    if (!header(client.bytes, "set-cookie").empty()) cleared(client.bytes);
+    BOOST_CHECK(header(client.bytes, "set-cookie").empty());
     f.server.reset();
     auto locks = system::makeLinuxInstanceLockProvider();
     BOOST_REQUIRE(locks);

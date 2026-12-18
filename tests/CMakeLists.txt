@@ -70,6 +70,12 @@ add_subdirectory(integration)
 
 # 领域与端口独立于具体后端；每个头文件独立编译。
 set(contract_headers
+        anof/domain/identity/InviteHistory.h
+        anof/domain/identity/LoginPolicy.h
+        anof/application/ports/InviteHistoryRepository.h
+        anof/application/ports/InviteHistoryDispatcher.h
+        anof/application/ports/InviteProtection.h
+        tests/support/InviteHistoryFixture.h
         anof/domain/transfer/TransferPolicySettings.h
         anof/application/ports/TransferPolicyRepository.h
         anof/application/transfer/PolicyService.h
@@ -121,6 +127,7 @@ set(contract_headers
         anof/application/identity/AccountService.h
         anof/application/identity/AccountCommands.h
         anof/application/identity/IdentityService.h
+        anof/application/identity/InviteBinding.h
         anof/domain/identity/IdentityEvent.h
         anof/domain/identity/IdentityValues.h
         anof/domain/identity/Invite.h

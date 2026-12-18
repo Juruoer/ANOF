@@ -6,6 +6,7 @@
 #include <anof/application/ports/DriveIdGenerator.h>
 #include <anof/application/ports/IdentityIdGenerator.h>
 #include <anof/application/ports/InviteTokenCodec.h>
+#include <anof/application/ports/InviteProtection.h>
 #include <anof/application/ports/TransferIdGenerator.h>
 #include <anof/application/ports/TransferMetadataStore.h>
 
@@ -23,6 +24,7 @@ struct IdentityMetadataResources {
     std::unique_ptr<IdentityIdGenerator> ids;
     std::unique_ptr<CredentialIssuer> issuer;
     std::unique_ptr<InviteTokenCodec> invites;
+    std::unique_ptr<InviteProtection> protection{};
 };
 
 // 工厂在 worker 调用；所有成员也在 worker 销毁，禁止提前打开连接后跨线程搬运。

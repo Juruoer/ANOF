@@ -44,8 +44,10 @@ private:
     SqliteSessionRepository implementation_;
 };
 
-class InviteView final : public InviteReader {
+class InviteView final : public InviteReader, public InviteHistoryReader {
 public:
+    Result<InviteKeyId> inviteKeyId() override { return implementation_.inviteKeyId(); }
+    Result<std::optional<InviteHistoryRecord>> history(InviteId id) override { return implementation_.history(id); }
     InviteView(SqliteTransactionContext& context) : implementation_(context) {}
     Result<std::optional<InviteInfo>> find(InviteId id) override { return implementation_.find(id); }
 

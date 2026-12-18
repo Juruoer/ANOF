@@ -317,7 +317,7 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     auto creating = drive.uploads().create(*drive.admin, { creatingClient, { drive.personal->id, { drive.personal->rootNodeId, "creating" }, FileLength::from(0).value(), {} } }, ByteCount::from(1048576).value(), {});
     BOOST_REQUIRE(creating);
     const auto creatingId = creating.value().upload.id;
-    auto invite = drive.identity().execute(*drive.admin, CreateInviteCommand{ InviteUseLimit::from(1).value(), InviteLifetimeSeconds::from(3600).value() });
+    auto invite = anof::testing::issueTestInvite(drive.root, *drive.admin);
     BOOST_REQUIRE(invite);
     drive.resources = {};
     auto backup = artifacts.path / "backup", restored = artifacts.path / "restored";

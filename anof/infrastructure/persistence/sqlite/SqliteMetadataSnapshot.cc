@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataSnapshot.h>
@@ -34,6 +35,9 @@ private:
         if (!destination || destination.value()->sealed || destination.value()->failed) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
         auto source = detail::openInstanceDatabase(lease, {}, false);
         if (!source) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
+        auto protection = system::detail::instanceProtection(lease);
+        if (!protection || !detail::verifyInvites(*source.value()->connection, *protection.value(), &c.cancelled))
+            return system::maintenance::failure(c, MaintenanceStage::Export, c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);
         auto root = system::detail::openInstanceRoot(d.staging());
         if (!root) return failure(c, root.error().code, MaintenanceStage::Export);
         system::detail::OwnedFd file(::openat(root.value().rootFd.get(), "metadata.sqlite3", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -60,6 +64,7 @@ private:
         if (!db) return failure(c, db.error().code, MaintenanceStage::Normalize);
         auto schema = verifySqliteSchema(*db.value());
         if (!schema) return failure(c, schema.error().code, MaintenanceStage::Normalize);
+        if (!db.value()->execute("PRAGMA secure_delete=ON")) return failure(c, ErrorCode::InternalError, MaintenanceStage::Normalize);
         bool active = false;
         SqliteTransactionContext ctx(*db.value(), active);
         auto begun = ctx.begin();
@@ -80,7 +85,7 @@ private:
         auto sql = trigger.value()->text(0);
         if (!sql) return failure(c, sql.error().code);
         trigger.value().reset();
-        auto deleted = db.value()->execute("DELETE FROM sessions;DELETE FROM uploads;DELETE FROM invites;DELETE FROM quarantine_entries;DELETE FROM maintenance_actions;DELETE FROM maintenance_runs;DROP TRIGGER blobs_no_referenced_delete;DELETE FROM blobs WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=blobs.id)");
+        auto deleted = db.value()->execute("DELETE FROM sessions;DELETE FROM uploads;DELETE FROM invites;DELETE FROM invite_key;DELETE FROM quarantine_entries;DELETE FROM maintenance_actions;DELETE FROM maintenance_runs;DROP TRIGGER blobs_no_referenced_delete;DELETE FROM blobs WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=blobs.id)");
         if (!deleted) return failure(c, deleted.error().code, MaintenanceStage::Normalize);
         auto restore = db.value()->execute(sql.value());
         if (!restore) return failure(c, restore.error().code, MaintenanceStage::Normalize);
@@ -88,12 +93,15 @@ private:
         if (!ledger) return failure(c, ledger.error().code, MaintenanceStage::Normalize);
         auto committed = ctx.commit();
         if (!committed) return failure(c, committed.error().code, MaintenanceStage::Normalize);
+        // 重建副本，排除删除前已存在的空闲页和页内残留。
+        auto rebuilt = db.value()->execute("VACUUM");
+        if (!rebuilt) return failure(c, rebuilt.error().code, MaintenanceStage::Normalize);
         return out;
     }
     MaintenanceResult<BackupFileDigest> verifyBackup(const MaintenanceContext& c, const MaintenanceDestination& d) override {
         auto db = copyDatabase(d);
         if (!db) return failure(c, db.error().code, MaintenanceStage::Verify);
-        if (!verifySqliteSchema(*db.value()) || !detail::verifyInitialized(*db.value(), limits_)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
+        if (!verifySqliteSchema(*db.value()) || !detail::verifyInitialized(*db.value(), limits_, false, false, detail::InviteBinding::NormalizedBackup)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
         {
             bool active = false;
             SqliteTransactionContext transaction(*db.value(), active);
@@ -101,7 +109,7 @@ private:
             if (!begun || !accountingDigest(transaction, false) || !verifyRecordedAccounting(transaction)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
             // 读事务由上下文析构结束；写事务 commit 不适用于只读快照。
         }
-        auto check = SqliteStatement::prepare(*db.value(), "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM invites) AND NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM blobs b WHERE state<>0 OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))");
+        auto check = SqliteStatement::prepare(*db.value(), "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM invites) AND NOT EXISTS(SELECT 1 FROM invite_key) AND NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM blobs b WHERE state<>0 OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))");
         if (!check) return failure(c, check.error().code);
         auto row = check.value()->step();
         if (!row || !row.value() || check.value()->integer(0).value() != 1) return failure(c, ErrorCode::IntegrityError);
@@ -111,7 +119,7 @@ private:
         db.value().reset();
         auto root = system::detail::openInstanceRoot(d.staging());
         if (!root) return failure(c, root.error().code);
-        for (const auto* suffix : { "metadata.sqlite3-wal", "metadata.sqlite3-shm", "metadata.sqlite3-journal" }) {
+        for (const auto* suffix : { "invite.key", "invite.key.pending", "metadata.sqlite3-wal", "metadata.sqlite3-shm", "metadata.sqlite3-journal" }) {
             struct stat st{};
             if (::fstatat(root.value().rootFd.get(), suffix, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) return failure(c, ErrorCode::IntegrityError);
         }
@@ -151,11 +159,34 @@ private:
         auto row = q.value()->step();
         if (!row || !row.value() || q.value()->text(0).value() != id.toString()) return failure(c, ErrorCode::IntegrityError);
         q.value().reset();
-        auto wal = db.value()->execute("PRAGMA journal_mode=WAL");
-        if (!wal) return failure(c, wal.error().code);
-        db.value().reset();
         auto destination = system::maintenance::destination(d);
         if (!destination) return failure(c, destination.error().code);
+        auto keys = system::makeLinuxInviteKeyStore();
+        if (!keys) return failure(c, keys.error().code);
+        auto created = keys.value()->createForRestore(c, d, id);
+        if (!created) return created.error();
+        // 密钥已持久化。后续失败必须保留 staging，禁止以同一目标重试发布。
+        auto failed = [&](ErrorCode code) {
+            destination.value()->failed = true;
+            auto result = failure(c, code, MaintenanceStage::Verify);
+            result.outcome = MaintenanceOutcome::Unknown;
+            if (c.cancelled.load() && code != ErrorCode::CommitOutcomeUnknown) result.code = MaintenanceError::Cancelled;
+            return result;
+        };
+        auto wal = db.value()->execute("PRAGMA journal_mode=WAL");
+        if (!wal) return failed(wal.error().code);
+        auto begun = db.value()->beginWrite();
+        if (!begun) return failed(begun.error().code);
+        auto bound = detail::bindInviteKey(*db.value(), created.value());
+        if (!bound) return failed(bound.error().code);
+        if (c.cancelled.load()) return failed(ErrorCode::InvalidArgument);
+        auto committed = db.value()->commit();
+        if (!committed) return failed(committed.error().code);
+        auto key = system::detail::loadInviteKey(destination.value()->stage.get(), id);
+        if (!key || !detail::verifyInvites(*db.value(), *key.value(), &c.cancelled)) return failed(ErrorCode::IntegrityError);
+        auto checkpoint = sqlite3_wal_checkpoint_v2(db.value()->handle(), "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+        if (checkpoint != SQLITE_OK) return failed(ErrorCode::InternalError);
+        db.value().reset();
         destination.value()->restorePrepared = id;
         return {};
     }

@@ -46,6 +46,7 @@ add_library(anof_infrastructure STATIC
         SqliteMaintenanceRead.cc
         SqliteMetadataSnapshot.cc
         internal/RepairInvariant.cc
+        internal/InviteEvidence.cc
         SqliteMetadataInspection.cc
         SqliteAuditRetention.cc
         SqliteMetadataRepair.cc

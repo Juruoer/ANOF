@@ -10,7 +10,7 @@
 #include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <sys/wait.h>
-#include <tests/integration/InitializedInstance.h>
+#include <tests/integration/InviteSetup.h>
 #include <tests/integration/TransferFaultStore.h>
 #include <tests/support/EventLoopWait.h>
 #include <unistd.h>
@@ -45,7 +45,7 @@ struct Fixture {
             auto r = makeInstanceMetadataResources(root / ".anof/metadata.sqlite3");
             BOOST_REQUIRE(r);
             IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids,
-                                    *r.value().identity->issuer, *r.value().identity->invites);
+                                    *r.value().identity->issuer, *r.value().identity->invites, nullptr);
             LoginCommand command{ LoginName::parse("administrator").value(),
                                   PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer,
                                   AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
@@ -642,8 +642,8 @@ namespace {
 enum class Candidate { Moved, Corrupt, RemovedBeforeConfirmation };
 UserProfile enterNewMember(Fixture& seed, MetadataWorkerResources& r, const char* name, const char* password,
                            AuthenticationSource source) {
-    IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites);
-    auto invite = ids.execute(*seed.context, CreateInviteCommand{InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value()});
+    IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites, nullptr);
+    auto invite = anof::testing::issueTestInvite(seed.root, *seed.context);
     BOOST_REQUIRE(invite);
     RegisterCommand registration{LoginName::parse(name).value(), DisplayName::parse("Member").value(),
         PasswordInput::parse(password).value(), InviteTokenText::parse(invite.value().token.view()).value(), source};

@@ -1,3 +1,5 @@
+#include <anof/infrastructure/system/LinuxInviteKeyStore.h>
+#include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
 #define BOOST_TEST_MODULE AnofInstanceInitializer
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
@@ -142,6 +144,67 @@ std::unique_ptr<InstanceInitializer> faultInitializer() {
 }
 std::string temporary(std::string_view name) { return "." + std::string(name) + "." + identity.operationId.toString() + ".tmp"; }
 }  // namespace
+
+BOOST_AUTO_TEST_CASE(invite_key_survives_pending_reopen_and_rejects_wrong_evidence) {
+    Tree tree;
+    auto init = initializer();
+    auto lease = create(*init, tree);
+    auto keys = makeLinuxInviteKeyStore();
+    auto issuer = crypto::makeSodiumCredentialIssuer();
+    BOOST_REQUIRE(keys && issuer);
+    auto issued = issuer.value()->issueInvite();
+    BOOST_REQUIRE(issued);
+    auto invite = InviteId::parse(identity.operationId.toString()).value();
+    auto other = InviteId::parse(identity.instanceId.toString()).value();
+    auto key = keys.value()->load(lease->lease(), identity.instanceId);
+    BOOST_REQUIRE(key);
+    auto& token = issued.value();
+    auto sealed = key.value()->seal(invite, token.text, token.digest);
+    auto second = key.value()->seal(invite, token.text, token.digest);
+    BOOST_REQUIRE(sealed && second);
+    BOOST_CHECK(sealed.value().bytes() != second.value().bytes());
+    InviteDigest wrong(InviteDigest::Bytes{});
+    BOOST_CHECK(!key.value()->seal(invite, token.text, wrong));
+    key.value().reset();
+    lease.reset();
+    auto resumed = init->openPending(tree.root);
+    BOOST_REQUIRE(resumed);
+    auto& locked = resumed.value()->lease();
+    key = keys.value()->load(locked, identity.instanceId);
+    BOOST_REQUIRE(key);
+    auto opened = key.value()->open(invite, sealed.value(), token.digest);
+    BOOST_REQUIRE(opened);
+    BOOST_CHECK(opened.value().view() == token.text.view());
+    BOOST_CHECK(!key.value()->open(other, sealed.value(), token.digest));
+    BOOST_CHECK(!key.value()->open(invite, sealed.value(), wrong));
+    auto changed = sealed.value().bytes();
+    changed.back() ^= 1;
+    BOOST_CHECK(!key.value()->open(invite, SealedInvite::from(changed).value(), token.digest));
+    auto foreign = keys.value()->load(locked, InstanceId::parse(identity.operationId.toString()).value());
+    BOOST_REQUIRE(foreign);
+    BOOST_CHECK(!foreign.value()->open(invite, sealed.value(), token.digest));
+    auto path = tree.file("invite.key");
+    BOOST_REQUIRE_EQUAL(fileStatus(path).st_size, 32);
+    BOOST_REQUIRE_EQUAL(fileStatus(path).st_mode & 07777, 0600);
+    BOOST_REQUIRE_EQUAL(::chmod(path.c_str(), 0400), 0);
+    BOOST_CHECK(!keys.value()->load(locked, identity.instanceId));
+    BOOST_REQUIRE_EQUAL(::chmod(path.c_str(), 0600), 0);
+    std::filesystem::create_hard_link(path, tree.file("link"));
+    BOOST_CHECK(!keys.value()->load(locked, identity.instanceId));
+    std::filesystem::remove(path);
+    BOOST_CHECK(!keys.value()->create(*resumed.value()));
+    BOOST_CHECK(!std::filesystem::exists(path));
+    std::filesystem::create_symlink("link", path);
+    BOOST_CHECK(!keys.value()->load(locked, identity.instanceId));
+    std::filesystem::remove(path);
+    tree.put("invite.key", "short");
+    BOOST_CHECK(!keys.value()->load(locked, identity.instanceId));
+    tree.put("invite.key", std::string(32, 'x'));
+    auto replacement = keys.value()->load(locked, identity.instanceId);
+    BOOST_REQUIRE(replacement);
+    BOOST_CHECK(replacement.value()->keyId().bytes != key.value()->keyId().bytes);
+    BOOST_CHECK(!replacement.value()->open(invite, sealed.value(), token.digest));
+}
 
 BOOST_AUTO_TEST_CASE(create_holds_same_stable_lease_and_writes_only_current_files) {
     Tree tree;

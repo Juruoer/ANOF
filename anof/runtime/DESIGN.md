@@ -85,6 +85,8 @@ MetadataExecutor 停止时将尚未运行的任务标为取消，正在运行的
 
 ## 身份与密码任务
 
+[InstanceIdentity](InstanceIdentity.cc) 在元数据线程读取实例 ID 与密钥标识，关闭读快照后通过实例锁加载邀请密钥。绑定不符时启动失败。密钥由工作线程持有，先于服务器释放实例锁销毁。只传数据库路径的离线工厂无法签发或回看邀请。
+
 [IdentityExecutor](IdentityExecutor.h) 借用已经就绪的 MetadataExecutor。登录和改密先读取资料、关闭快照，再交给单独的密码线程计算，最后回到元数据线程复核并提交。注册先计算哈希，再提交邀请消费和账户创建。不存在的账户也执行 dummy 验证。
 
 最多 8 个密码工作流、128 个身份任务，计数一直保留到完成回调释放；构造选项只能收紧这些限制。密码线程一次使用一个 64 MiB 工作区。取消可以阻止进入最终事务，但不会强行终止正在计算的哈希或已经开始的事务。旧密码验证失败不计算新哈希，秘密输入用完后销毁。
@@ -150,7 +152,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 ## 离线装配与诊断
 
-[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 10。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
+[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 11。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
 
 [InstancePasswordPolicy](InstancePasswordPolicy.h) 统一新建与验证策略：Argon2id v19，65536 KiB、2 次迭代、parallelism=1；验证上限相同。测试使用的小参数不能改变生产装配策略。
 

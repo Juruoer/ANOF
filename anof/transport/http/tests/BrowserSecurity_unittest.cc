@@ -1,4 +1,5 @@
 #include <tests/support/BatchDispatcherFixture.h>
+#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE BrowserSecurity
 #include <anof/transport/http/BrowserSecurity.h>
@@ -87,6 +88,7 @@ public:
     UploadFake uploadDispatcher{ loop };
     UnexpectedDriveDispatcher driveDispatcher;
     anof::testing::BatchDispatcherFixture batches;
+    anof::testing::InviteHistoryDispatcherFixture invitesDispatcher;
     PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
@@ -95,7 +97,7 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         auto accept = [this](auto ctx, auto cmd, auto completion) {
             return dispatcher.accept(ctx, std::move(cmd), std::move(completion));
         };
@@ -109,6 +111,9 @@ public:
         batches.deleteUsers = accept;
         batches.disableUsers = accept;
         batches.revokeInvites = accept;
+        invitesDispatcher.reveal = accept;
+        invitesDispatcher.hide = accept;
+        invitesDispatcher.batch = accept;
         batches.move = accept;
         batches.trash = accept;
         batches.restore = accept;
@@ -315,12 +320,12 @@ BOOST_AUTO_TEST_CASE(meCarriesModeAndInstanceOnlyInMe) {
     auto wire = f.success<MeJob>(request("GET", "/api/v1/users/me", cookie), ErrorCode::Unauthenticated);
     status(wire, "401 Unauthorized");
 }
-BOOST_AUTO_TEST_CASE(cookieFailureAndUnknownResultsClearWithoutNewToken) {
+BOOST_AUTO_TEST_CASE(failedLoginPreservesCookieWhileLogoutAndPasswordChangeClearIt) {
     Fixture f;
     using PasswordJob = Fake::TypedJob<ChangePasswordCommand, void>;
     for (auto error : { ErrorCode::Unauthenticated, ErrorCode::CommitOutcomeUnknown, ErrorCode::Forbidden, ErrorCode::SessionLimitReached }) {
-        auto wire = f.success<LoginJob>(request("POST", loginPath, same, cookieLogin), error);
-        cleared(wire);
+        auto wire = f.success<LoginJob>(request("POST", loginPath, cookie + same, cookieLogin), error);
+        cleared(wire, false);
         BOOST_CHECK(wire.find(token) == std::string::npos);
         wire = f.success<LogoutJob>(request("DELETE", logoutPath, cookie + same), error);
         cleared(wire);
@@ -339,9 +344,9 @@ BOOST_AUTO_TEST_CASE(cookieFailureAndUnknownResultsClearWithoutNewToken) {
     status(wire, "204 No Content");
     cleared(wire);
     f.dispatcher.rejection = SubmitError::QueueFull;
-    wire = f.exchange(request("POST", loginPath, same, cookieLogin));
+    wire = f.exchange(request("POST", loginPath, cookie + same, cookieLogin));
     status(wire, "503 Service Unavailable");
-    cleared(wire);
+    cleared(wire, false);
     wire = f.exchange(request("DELETE", logoutPath, cookie + same));
     status(wire, "503 Service Unavailable");
     cleared(wire);
@@ -365,7 +370,7 @@ BOOST_AUTO_TEST_CASE(cookieTimeoutFrameworkEarlyResponseAndLateCompletion) {
     status(wire, "503 Service Unavailable");
     cleared(wire);
     f.until([&] { client.read(); return client.eof; });
-    cleared(client.bytes);
+    cleared(client.bytes, false);
     const auto before = client.bytes;
     job->result.emplace(loggedIn());
     f.dispatcher.release(job);
@@ -1205,4 +1210,216 @@ BOOST_AUTO_TEST_CASE(capacitySnapshotAndDirectionalConcurrency) {
     check(f.success<Read>(request("GET", admin), view), "3");
     auto unknown = f.success<Write>(put(tag("3"), reset), ErrorCode::CommitOutcomeUnknown);
     BOOST_CHECK(body(unknown)["error"]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+}
+
+namespace {
+using RevealJob = Fake::TypedJob<RevealInviteCommand, RevealedInvite>;
+using HideJob = Fake::TypedJob<HideInviteCommand, InviteVisibility>;
+using HideBatchJob = Fake::TypedJob<HideInvitesBatch, BatchReply<InviteId>>;
+const auto revealPath = revokePath + "/reveal";
+const auto historyPath = revokePath + "/history";
+const auto batchHidePath = invitesPath + "/batch/hide";
+const std::string hideBody = R"({"hidden":true})";
+
+RevealedInvite revealed() {
+    return { { iid, uid, UtcTime{}, UtcTime{} + std::chrono::hours(24), InviteUseLimit::from(2).value(),
+               InviteUseCount::from(1).value(), UtcTime{} + std::chrono::hours(1) },
+             SecretToken::invite(inviteToken).value() };
+}
+Json inviteBatch(unsigned count) {
+    Json items = Json::array();
+    for (unsigned i = 1; i <= count; ++i) items.push_back({ { "invite_id", targetId(i) } });
+    return { { "items", std::move(items) } };
+}
+void checkInviteHeaders(const Fixture& f, const std::string& wire, std::string_view path) {
+    BOOST_REQUIRE(!f.finished.empty());
+    BOOST_CHECK(f.finished.back().route == path);
+    BOOST_CHECK(wire.find("x-request-id: " + f.finished.back().requestId.toString()) != std::string::npos);
+    BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos);
+    cleared(wire, false);
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(loginBusinessFailuresPreserveOldCookieAndChallenge) {
+    Fixture f;
+    for (bool browser : { false, true }) {
+        auto input = request("POST", loginPath, browser ? cookie + same : "", browser ? cookieLogin : login);
+        for (auto [error, expected, code] : { std::tuple{ ErrorCode::InvalidCredentials, "401 Unauthorized", "INVALID_CREDENTIALS" },
+                                              { ErrorCode::AccountDisabled, "403 Forbidden", "ACCOUNT_DISABLED" },
+                                              { ErrorCode::SessionLimitReached, "409 Conflict", "SESSION_LIMIT_REACHED" },
+                                              { ErrorCode::RateLimited, "429 Too Many Requests", "RATE_LIMITED" } }) {
+            auto wire = f.success<LoginJob>(input, error);
+            status(wire, expected);
+            cleared(wire, false);
+            BOOST_CHECK(body(wire)["error"]["code"] == code);
+            BOOST_CHECK(body(wire)["error"]["details"] == Json::object());
+            BOOST_CHECK(wire.find(token) == std::string::npos && wire.find("..password..") == std::string::npos);
+            BOOST_CHECK((wire.find("www-authenticate: Bearer realm=\"anof\"") != std::string::npos) == (error == ErrorCode::InvalidCredentials));
+        }
+    }
+    using Me = Fake::TypedJob<GetMeCommand, CurrentUserView>;
+    auto wire = f.success<Me>(request("GET", "/api/v1/users/me"), ErrorCode::Unauthenticated);
+    BOOST_CHECK(body(wire)["error"]["code"] == "UNAUTHENTICATED");
+}
+
+BOOST_AUTO_TEST_CASE(inviteHistoryOnlyRevealsConfirmedSecret) {
+    Fixture f;
+    f.invitesDispatcher.reveal = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.id == iid);
+        return f.dispatcher.accept(ctx, cmd, std::move(done));
+    };
+    f.invitesDispatcher.hide = [&](auto ctx, auto cmd, auto done) {
+        BOOST_CHECK(cmd.id == iid);
+        return f.dispatcher.accept(ctx, cmd, std::move(done));
+    };
+    for (const auto& headers : { auth, cookie + same }) {
+        auto input = request("POST", revealPath, headers, "{}");
+        auto wire = f.success<RevealJob>(input, revealed());
+        status(wire, "200 OK");
+        checkInviteHeaders(f, wire, "/api/v1/admin/invites/:invite_id/reveal");
+        auto json = body(wire);
+        BOOST_CHECK(json.size() == 2 && json["token"] == inviteToken);
+        BOOST_CHECK(json["invite"]["id"] == iid.toString() && json["invite"]["used_count"] == 1);
+        BOOST_CHECK(!json["invite"]["revoked_at"].is_null() && json["invite"].size() == 7);
+        for (auto [error, expected, code] : { std::tuple{ ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
+                                              { ErrorCode::NotFound, "404 Not Found", "NOT_FOUND" },
+                                              { ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error", "COMMIT_OUTCOME_UNKNOWN" } }) {
+            wire = f.success<RevealJob>(input, error);
+            status(wire, expected);
+            BOOST_CHECK(body(wire)["error"]["code"] == code);
+            BOOST_CHECK(wire.find(inviteToken) == std::string::npos && wire.find(iid.toString()) == std::string::npos);
+            cleared(wire, false);
+        }
+        auto wrongTarget = revealed();
+        wrongTarget.invite.id = InviteId::parse(uid.toString()).value();
+        wire = f.success<RevealJob>(input, std::move(wrongTarget));
+        status(wire, "500 Internal Server Error");
+        BOOST_CHECK(wire.find(inviteToken) == std::string::npos);
+        auto invalid = revealed();
+        invalid.token = SecretToken::session(token).value();
+        wire = f.success<RevealJob>(input, std::move(invalid));
+        status(wire, "500 Internal Server Error");
+        BOOST_CHECK(wire.find(token) == std::string::npos);
+        input = request("PUT", historyPath, headers, hideBody);
+        wire = f.success<HideJob>(input, InviteVisibility{ iid, UtcTime{} });
+        checkInviteHeaders(f, wire, "/api/v1/admin/invites/:invite_id/history");
+        status(wire, "200 OK");
+        BOOST_CHECK(body(wire) == (Json{ { "id", iid.toString() }, { "hidden_at", "1970-01-01T00:00:00.000000Z" } }));
+        BOOST_CHECK(body(f.success<HideJob>(input, InviteVisibility{ iid, UtcTime{} })) == body(wire));
+        wire = f.success<HideJob>(input, ErrorCode::InviteStillValid);
+        status(wire, "409 Conflict");
+        BOOST_CHECK(body(wire)["error"]["code"] == "INVITE_STILL_VALID");
+        status(f.success<HideJob>(input, ErrorCode::NotFound), "404 Not Found");
+        status(f.success<RevokeJob>(request("DELETE", revokePath, headers), ErrorCode::NotFound), "404 Not Found");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(inviteHistoryRejectsEntireInvalidRequestBeforeDispatch) {
+    Fixture f;
+    for (const auto& path : { revealPath, historyPath, batchHidePath }) {
+        const auto method = path == historyPath ? "PUT" : "POST";
+        const auto data = path == historyPath ? hideBody : path == batchHidePath ? inviteBatch(1).dump() : "{}";
+        status(f.exchange(request(method, path, "", data)), "401 Unauthorized");
+        status(f.exchange(request(method, path, cookie, data)), "403 Forbidden");
+        status(f.exchange(request(method, path, cookie + "Origin: https://drive.example\r\n", data)), "403 Forbidden");
+        status(f.exchange(request(method, path, cookie + same + auth, data)), "400 Bad Request");
+        status(f.exchange(request(method, path + "?q=1", auth, data)), "400 Bad Request");
+        status(f.exchange(request(method, path, auth + userCondition, data)), "400 Bad Request");
+        status(f.exchange(request(method, path, auth + "Content-Type: text/plain\r\nContent-Length: 2\r\n") + "{}"), "415 Unsupported Media Type");
+        status(f.exchange(request(method, path, auth, std::string(kMaxJsonBytes + 1, ' '))), "413 Content Too Large");
+    }
+    for (auto invalid : { "", "null", "[]", R"({"token":"x"})", "{}{}" })
+        status(f.exchange(request("POST", revealPath, auth, invalid)), "400 Bad Request");
+    for (auto invalid : { "{}", R"({"hidden":false})", R"({"hidden":1})", R"({"hidden":true,"hidden":true})", R"({"hidden":true,"x":1})" })
+        status(f.exchange(request("PUT", historyPath, auth, invalid)), "400 Bad Request");
+    status(f.exchange(request("POST", invitesPath + "/bad/reveal", auth, "{}")), "400 Bad Request");
+    status(f.exchange(request("PUT", invitesPath + "/bad/history", auth, hideBody)), "400 Bad Request");
+    auto late = inviteBatch(100);
+    late["items"][99]["extra"] = 1;
+    for (const auto& invalid : std::vector<std::string>{
+             inviteBatch(0).dump(), inviteBatch(101).dump(), late.dump(),
+             R"({"items":[{"invite_id":"abcdef00-0000-4000-8000-000000000001"},{"invite_id":"ABCDEF00-0000-4000-8000-000000000001"}]})",
+             R"({"items":[{"invite_id":"abcdef00-0000-4000-8000-000000000001","invite_id":"abcdef00-0000-4000-8000-000000000002"}]})" })
+        status(f.exchange(request("POST", batchHidePath, auth, invalid)), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+BOOST_AUTO_TEST_CASE(batchHideOrderedOutcomesAndWholeBatchDenial) {
+    Fixture f;
+    auto data = inviteBatch(100).dump();
+    data.resize(kMaxJsonBytes, ' ');
+    BatchReply<InviteId> reply;
+    for (unsigned i = 1; i <= 100; ++i) reply.push_back({ InviteId::parse(targetId(i)).value(), {} });
+    reply[0].outcome = BatchRejected{ ErrorCode::InviteStillValid };
+    reply[1].outcome = BatchRejected{ ErrorCode::NotFound };
+    reply[98].outcome = BatchCommitUnknown{};
+    reply[99].outcome = BatchUnexecuted{ BatchStop::CommitUnknown };
+    auto input = request("POST", batchHidePath, cookie + same, data);
+    auto wire = f.success<HideBatchJob>(input, reply);
+    status(wire, "200 OK");
+    checkInviteHeaders(f, wire, batchHidePath);
+    BOOST_CHECK(wire.find(inviteToken) == std::string::npos && body(wire).dump().size() <= kMaxJsonBytes);
+    auto items = body(wire)["items"];
+    BOOST_REQUIRE_EQUAL(items.size(), 100u);
+    for (unsigned i = 0; i < 100; ++i) BOOST_CHECK(items[i]["id"] == targetId(i + 1));
+    BOOST_CHECK(items[0]["outcome"] == "REJECTED" && items[0]["code"] == "INVITE_STILL_VALID");
+    BOOST_CHECK(items[1]["outcome"] == "REJECTED" && items[1]["code"] == "NOT_FOUND");
+    BOOST_CHECK(items[2].size() == 2 && items[2]["outcome"] == "SUCCEEDED");
+    BOOST_CHECK(items[98]["outcome"] == "UNKNOWN" && items[98]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+    BOOST_CHECK(items[99]["outcome"] == "NOT_EXECUTED" && items[99]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+    auto one = request("POST", batchHidePath, auth, inviteBatch(1).dump());
+    status(f.success<HideBatchJob>(one, ErrorCode::Forbidden), "403 Forbidden");
+    std::swap(reply[0], reply[1]);
+    status(f.success<HideBatchJob>(input, reply), "500 Internal Server Error");
+}
+
+BOOST_AUTO_TEST_CASE(lateInviteSecretRetiresAfterTimeoutDisconnectOrShutdown) {
+    enum class End { Timeout, Disconnect, Shutdown };
+    for (auto end : { End::Timeout, End::Disconnect, End::Shutdown }) {
+        Fixture f({ 1, 1, 0.12 });
+        Client client(f.server.listenAddress());
+        client.send(request("POST", revealPath, cookie + same, "{}"));
+        f.until([&] { return !f.dispatcher.jobs.empty(); });
+        auto job = f.job<RevealJob>();
+        BOOST_REQUIRE(f.dispatcher.startFinal(job));
+        if (end == End::Disconnect) {
+            linger reset{ 1, 0 };
+            BOOST_REQUIRE_EQUAL(::setsockopt(client.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+            ::close(client.fd);
+            client.fd = -1;
+        }
+        if (end == End::Shutdown) f.server.stop(0, [&] { f.stopped = true; });
+        f.until([&] { return !f.finished.empty(); });
+        if (end == End::Timeout) BOOST_CHECK(f.finished.back().reason == HttpCancelReason::ResponseTimeout);
+        if (end != End::Disconnect) f.until([&] { client.read(); return client.eof; });
+        job->result.emplace(revealed());
+        f.dispatcher.release(job);
+        f.until([&] { return f.dispatcher.deliveries == 1; });
+        BOOST_CHECK(!job->result && !job->command && !job->cancelled);
+        BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+        BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+        BOOST_CHECK(client.bytes.find(inviteToken) == std::string::npos);
+        BOOST_CHECK(f.finished.back().route == "/api/v1/admin/invites/:invite_id/reveal");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(hideBatchCancellationNotifiesRunningCommand) {
+    Fixture f({ 1, 1, 0.1 });
+    Client client(f.server.listenAddress());
+    client.send(request("POST", batchHidePath, auth, inviteBatch(2).dump()));
+    f.until([&] { return !f.dispatcher.jobs.empty(); });
+    auto job = f.job<HideBatchJob>();
+    BOOST_REQUIRE(f.dispatcher.startFinal(job));
+    auto stop = job->command->stop;
+    BOOST_CHECK(!stop.requested());
+    ::shutdown(client.fd, SHUT_RDWR);
+    f.until([&] { return stop.requested() && !f.finished.empty(); });
+    job->result.emplace(BatchReply<InviteId>{
+        { InviteId::parse(targetId(1)).value(), {} },
+        { InviteId::parse(targetId(2)).value(), BatchUnexecuted{ BatchStop::ServiceUnavailable } }
+    });
+    f.dispatcher.release(job);
+    f.until([&] { return f.dispatcher.deliveries == 1; });
+    BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
 }

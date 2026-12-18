@@ -8,7 +8,7 @@
 namespace anof::infrastructure::sqlite {
 namespace detail {
 // 业务 Store 的数据库完整性门禁；文件发布和实例配置匹配由维护入口负责。
-Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHashLimits limits, bool initial, bool reopenDeletion) {
+Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHashLimits limits, bool initial, bool reopenDeletion, InviteBinding binding) {
     bool active = false;
     SqliteTransactionContext context(connection, active);
     auto begun = context.beginRead();
@@ -21,6 +21,7 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
     if (!stored.value()) return ErrorCode::NotFound;
     auto check = detail::query(context,
                                "SELECT EXISTS(SELECT 1 FROM node_accounting WHERE singleton=1 AND used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)) "
+                               "AND (SELECT count(*) FROM invite_key)=?3 "
                                "AND (SELECT count(*) FROM users WHERE role=1 AND enabled=1)=1 "
                                "AND (SELECT count(*) FROM spaces WHERE kind=1)=1 "
                                "AND (SELECT count(*) FROM users WHERE lifecycle=0)<=?1 "
@@ -31,7 +32,7 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
                                "OR (s.kind=1 AND n.created_by<>(SELECT id FROM users WHERE role=1))) "
                                "AND NOT EXISTS(SELECT 1 FROM users u CROSS JOIN spaces s LEFT JOIN public_contribution_quotas q ON q.space_id=s.id AND q.user_id=u.id "
                                "WHERE s.kind=1 AND (q.user_id IS NULL OR (u.role=1 AND q.used_nodes<1)))",
-                               { stored.value()->maxUsers.value(), std::int64_t(reopenDeletion) });
+                               { stored.value()->maxUsers.value(), std::int64_t(reopenDeletion), std::int64_t(binding == InviteBinding::Instance) });
     if (!check) return check.error();
     auto row = check.value()->step();
     if (!row) return row.error();

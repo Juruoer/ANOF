@@ -214,10 +214,13 @@ BOOST_AUTO_TEST_CASE(user_and_invite_all_fields_ranks_nulls_and_fixed_time) {
     }
     f.sql("UPDATE users SET enabled=0 WHERE id='" + browseId<UserId>(2).toString() + "'");
     for (unsigned i = 1; i <= 6; ++i) {
-        f.sql("INSERT INTO invites(id,token_hash,created_by,created_at,expires_at,max_uses,used_count,revoked_at) VALUES('" +
+        f.sql("INSERT INTO invites(id,token_hash,created_by,created_at,expires_at,max_uses,used_count,revoked_at,sealed_token) VALUES('" +
               browseId<InviteId>(i).toString() + "',X'" + std::string(62, '0') + "0" + std::to_string(i) + "','" +
-              browseActor().userId.toString() + "',100," + std::to_string(i % 2 ? 300 : 400) + ",2," + std::to_string(i % 3) + "," + (i >= 5 ? "200" : "NULL") + ")");
+              browseActor().userId.toString() + "',100," + std::to_string(i % 2 ? 300 : 400) + ",2,0,NULL,CAST(x'01'||zeroblob(95) AS BLOB))");
+        f.sql("UPDATE invites SET used_count=" + std::to_string(i % 3) + ",revoked_at=" + (i >= 5 ? "200" : "NULL") +
+              " WHERE id='" + browseId<InviteId>(i).toString() + "'");
     }
+    f.sql("UPDATE invites SET hidden_at=400,sealed_token=NULL WHERE id='" + browseId<InviteId>(3).toString() + "'");
     auto snap = f.read();
     auto users = snap->listings().users({ browseActor(), { kUserOrder, PageSize::from(20).value(), {} }, {} });
     BOOST_REQUIRE(users);
@@ -232,6 +235,8 @@ BOOST_AUTO_TEST_CASE(user_and_invite_all_fields_ranks_nulls_and_fixed_time) {
     for (auto time : { browseTime(299), browseTime(300), browseTime(301) }) {
         auto first = snap->listings().invites({ browseActor(), { kInviteOrder, PageSize::from(20).value(), {} }, time, {} });
         BOOST_REQUIRE(first);
+        BOOST_REQUIRE_EQUAL(first.value().items.size(), 5U);
+        for (const auto& item : first.value().items) BOOST_CHECK(item.id != browseId<InviteId>(3));
         allPages<InviteSort, InviteId>(first.value().items, InviteSort::Status, InviteSort::RevokedAt, [&](InviteWindow w) { return snap->listings().invites({ browseActor(), w, time, {} }); }, [&](InviteSort field, const InviteInfo& i) -> ListingKey {
             switch(field){
             case InviteSort::Status:return std::int64_t(inviteStatusRank(i,time));

@@ -1,5 +1,6 @@
 #pragma once
 #include <anof/application/ports/MaintenanceFileStore.h>
+#include <anof/domain/identity/InviteHistory.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
 #include <anof/infrastructure/system/internal/MaintenanceIo.h>
 namespace anof::infrastructure::system::maintenance {
@@ -28,6 +29,7 @@ public:
     mutable bool failed = false;
     mutable std::optional<BackupManifest> restoreManifest;
     mutable std::optional<InstanceId> restorePrepared;
+    mutable std::optional<InviteKeyId> restoreKey;
     const std::filesystem::path& target() const noexcept override { return finalPath; }
     const std::filesystem::path& staging() const noexcept override { return stagePath; }
     Result<void> validate() const;

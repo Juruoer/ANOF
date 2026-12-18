@@ -1,4 +1,5 @@
 #include <tests/support/BatchDispatcherFixture.h>
+#include <tests/support/InviteHistoryFixture.h>
 #pragma once
 #include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/transport/http/DriveRequest.h>
@@ -56,12 +57,13 @@ public:
     bool ready = true, stopped = false;
     std::size_t finished = 0;
     anof::testing::BatchDispatcherFixture batches;
+    anof::testing::InviteHistoryDispatcherFixture invitesDispatcher;
     PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "drive-test" };
-    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, identities, transfers, dispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DriveFixture(HttpApiOptions options = {}) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks { BOOST_ERROR("Unexpected mkdir"); return {}; }, identities, invitesDispatcher, identities, transfers, dispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

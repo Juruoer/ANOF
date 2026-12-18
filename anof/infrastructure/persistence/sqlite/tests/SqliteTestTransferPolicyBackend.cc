@@ -445,14 +445,9 @@ BOOST_AUTO_TEST_CASE(offline_limit_requires_matching_instance_and_owned_lease) {
     BOOST_REQUIRE(lease);
     auto writer = take(makeSqliteOfflineUserLimit({bootstrapBudget, {}}));
     auto result = writer->set(call, *lease.value(), take(UserLimit::from(21)));
-    if (InitializationIdentity::schemaVersion == kSqliteSchemaVersion && InitializationIdentity::formatVersion == kSqliteSchemaVersion) {
-        BOOST_REQUIRE(result && result.value().changed);
-        auto current = writer->read(call, *lease.value());
-        BOOST_REQUIRE(current);
-        BOOST_CHECK_EQUAL(current.value().limit.value(), 21);
-    } else {
-        BOOST_REQUIRE(!result);
-        BOOST_CHECK(result.error().code == MaintenanceError::UnsupportedFormat);
-    }
+    BOOST_REQUIRE(result && result.value().changed);
+    auto current = writer->read(call, *lease.value());
+    BOOST_REQUIRE(current);
+    BOOST_CHECK_EQUAL(current.value().limit.value(), 21);
 }
 }

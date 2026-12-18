@@ -15,6 +15,7 @@ public:
     virtual MaintenanceResult<BackupFileDigest> verifyBackup(const MaintenanceContext&,
                                                              const MaintenanceDestination&) = 0;
     // restore仅在本次新staging；复验无有效凭据，切WAL并关闭。不修改业务或实例ID。
+    // Format 11: provision a fresh staging key and bind its ID before sealing the restored instance.
     virtual MaintenanceResult<void> prepareRestore(const MaintenanceContext&, const MaintenanceDestination&,
                                                    InstanceId) = 0;
 };

@@ -94,8 +94,8 @@ std::optional<ProtocolError> BrowserSecurity::anonymousMode(CredentialMode mode,
     return std::nullopt;
 }
 muduox::net::HttpResponseHeaderPolicy BrowserSecurity::responsePolicy(std::shared_ptr<CookieResponseState> state) {
-    return [state](const auto&, auto, auto status, auto& headers) {
-        if (state->clear && (!state->login || static_cast<int>(status) >= 400)) headers.set("Set-Cookie", kClearSessionCookie);
+    return [state](const auto&, auto, auto, auto& headers) {
+        if (state->clear) headers.set("Set-Cookie", kClearSessionCookie);
     };
 }
 }  // namespace anof::http

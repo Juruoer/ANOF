@@ -104,7 +104,7 @@ void InstanceServer::transferInitialized(Result<void> result) {
 void InstanceServer::listen() {
     try {
         http::CreateDirectoryHandler handler(runtime_.dispatcher(), [this] { return ready(); }, taskObservation_);
-        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(), transferCapacityDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(), transferCapacityDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(muduox::net::HttpServer::DeferredListen{}, &loop_,
                                                             muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port, prepared_.configuration.listenAddress == "::1"), "anof");
         api_->configure(*server_);
@@ -206,6 +206,11 @@ AccountDeletionDispatcher& InstanceServer::accountDeletionDispatcher() {
     return identity_;
 }
 
+InviteHistoryDispatcher& InstanceServer::inviteHistoryDispatcher() {
+    loop_.assertInLoopThread();
+    return identity_;
+}
+
 IdentityDispatcher& InstanceServer::identityDispatcher() {
     loop_.assertInLoopThread();
     return identity_;
@@ -253,8 +258,8 @@ Result<std::unique_ptr<InstanceServer>> makeInstanceServer(muduox::net::EventLoo
         if (!tokens) return tokens.error();
         auto requests = infrastructure::crypto::makeSodiumRequestIdentity();
         if (!requests) return requests.error();
-        const auto database = prepared.lease->root() / ".anof" / "metadata.sqlite3";
-        auto worker = [database] { return makeInstanceMetadataResources(database); };
+        // prepared_ owns the lease until the metadata worker and its key have been destroyed.
+        auto worker = [lease = prepared.lease.get()] { return makeInstanceMetadataResources(*lease); };
         return std::make_unique<InstanceServer>(loop, std::move(prepared),
                                                 InstanceCrypto{ std::move(tokens).value(), std::move(requests).value() }, std::move(worker), makeInstancePasswordResources,
                                                 std::move(httpObservation), std::move(taskObservation));

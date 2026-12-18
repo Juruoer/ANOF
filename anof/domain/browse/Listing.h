@@ -63,9 +63,7 @@ Result<void> validateListingWindow(const ListingWindow<Field, Id>& window) {
     return window.after ? validateListingKey(window.order.field, window.after->key) : Result<void>{};
 }
 
-enum class InviteStatusRank : std::int64_t { Valid = 0, Exhausted = 1, Expired = 2, Revoked = 3 };
 enum class UploadStatusRank : std::int64_t { Active = 0, Completed = 1, NeedsAttention = 2, Cancelled = 3, Expired = 4 };
-InviteStatusRank inviteStatusRank(const InviteInfo&, UtcTime asOf) noexcept;
 Result<UploadStatusRank> uploadStatusRank(UploadState, bool hasTargetError);
 Result<std::int64_t> userRoleRank(UserRole);
 inline constexpr std::int64_t userStatusRank(bool enabled) noexcept { return enabled ? 0 : 1; }

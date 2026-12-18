@@ -583,20 +583,18 @@ BOOST_AUTO_TEST_CASE(instance_ready_waits_for_deleting_recovery_and_keeps_lease_
     take(service.mark(b.content.id, b.revision, request()));
     fileTake(files(f.root)->removeAndSync(ObjectFile{ b.content.id }));
     f.resources = {};
-    struct Lease : InstanceLease {
-        std::filesystem::path path;
-        bool& held;
-        Lease(std::filesystem::path p, bool& h) : path(std::move(p)), held(h) { held = true; }
-        ~Lease() override { held = false; }
-        const std::filesystem::path& root() const noexcept override { return path; }
+    auto lease = take(anof::testing::acquireTestLease(f.root));
+    auto held = [&] {
+        auto probe = anof::testing::acquireTestLease(f.root);
+        return !probe && probe.error().code == ErrorCode::Conflict;
     };
     muduox::net::EventLoop loop;
-    bool held = false, ready = false, stopped = false;
+    bool ready = false, stopped = false;
     InstanceConfiguration config;
     config.developmentHttp = true;
     config.port = 0;
     config.shutdownGraceSeconds = 0;
-    auto server = take(makeInstanceServer(loop, { std::make_unique<Lease>(f.root, held), config }));
+    auto server = take(makeInstanceServer(loop, { std::move(lease), config }));
     struct Drain {
         muduox::net::EventLoop& loop;
         std::unique_ptr<InstanceServer>& server;
@@ -608,15 +606,22 @@ BOOST_AUTO_TEST_CASE(instance_ready_waits_for_deleting_recovery_and_keeps_lease_
             }
         }
     } drain{ loop, server };
-    BOOST_REQUIRE(server->start([&](auto result) {BOOST_REQUIRE(result);BOOST_CHECK(held);ready=true; }, [&] {BOOST_CHECK(held);stopped=true; }));
+    BOOST_REQUIRE(server->start([&](auto result) {BOOST_REQUIRE(result);BOOST_CHECK(held());ready=true; }, [&] {BOOST_CHECK(held());stopped=true; }));
     BOOST_REQUIRE(anof::test::waitFor(loop, [&] { return ready; }));
     BOOST_CHECK(server->ready());
-    settled(f, b.content.id);
+    {
+        auto observer = take(makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3"));
+        auto& store = dynamic_cast<DriveMetadataStore&>(*observer.metadata);
+        auto read = take(store.beginDriveRead());
+        BOOST_CHECK(!take(read->blobLifecycle().record(b.content.id)));
+        BOOST_CHECK_EQUAL(take(read->storage().get()).retained.value(), 0);
+        BOOST_CHECK_EQUAL(take(read->blobLifecycle().gcStatistics()).pendingObjects.value(), 0);
+    }
     server->requestStop();
     BOOST_REQUIRE(anof::test::waitFor(loop, [&] { return stopped; }));
-    BOOST_CHECK(held);
+    BOOST_CHECK(held());
     server.reset();
-    BOOST_CHECK(!held);
+    BOOST_CHECK(!held());
 }
 
 BOOST_AUTO_TEST_CASE(full_metadata_queue_defers_expiry_without_blocking_loop_or_losing_work) {

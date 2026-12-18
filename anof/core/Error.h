@@ -46,7 +46,10 @@ enum class ErrorCode {
     InstanceActiveUploadLimit,
     UserUploadRecordLimit,
     InstanceUploadRecordLimit,
-    DownloadConcurrencyLimitReached
+    DownloadConcurrencyLimitReached,
+    InvalidCredentials,
+    AccountDisabled,
+    InviteStillValid
 };
 
 // 端口只传播稳定分类；后端诊断由适配层记录，不能泄漏到业务响应。

@@ -1,3 +1,4 @@
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceRead.h>
 #include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
@@ -476,7 +477,9 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
         if (io_->sync(file.value().get()) || io_->sync(loc.value().parent.get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     }
     if (!validator.finish(expected)) return bad(c);
-    auto count = scanFiles(dest.value()->stage.get(), { "metadata.sqlite3", "config.toml", "objects.jsonl" });
+    auto key = fs::loadInviteKey(dest.value()->stage.get(), id);
+    if (!key || !dest.value()->restoreKey || key.value()->keyId().bytes != dest.value()->restoreKey->bytes) return bad(c);
+    auto count = scanFiles(dest.value()->stage.get(), { "metadata.sqlite3", "config.toml", "objects.jsonl", "invite.key" });
     if (!count || count.value() != static_cast<std::size_t>(expected.count.value())) return bad(c);
     auto config = fs::openPrivateFile(dest.value()->stage.get(), "config.toml", false);
     if (!config) return bad(c);
@@ -492,7 +495,7 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
     if (!objects) return bad(c);
     // shard 的目录项属于 objects；必须先同步这一层，再同步其父目录。
     if (io_->sync(objects.value().get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
-    for (auto name : { "metadata.sqlite3", "config.toml", "objects" })
+    for (auto name : { "metadata.sqlite3", "config.toml", "objects", "invite.key" })
         if (io_->rename(dest.value()->stage.get(), name, anof.value().get(), name)) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     for (auto name : { "uploads", "quarantine" }) {
         auto sub = safe::directory(anof.value().get(), name, true);
@@ -528,6 +531,7 @@ MaintenanceResult<void> Files::preserveOriginal(const MaintenanceContext& c, con
     if (!access) return bad(c);
     auto capture = access.value()->captureInspection(c, lease, d.staging());
     if (!capture) return capture.error();
+    if (!fs::capturedProtection(*capture.value())) return bad(c, MaintenanceStage::PreserveOriginal);
     if (capture.value()->fingerprint().metadata != fingerprint.metadata || capture.value()->fingerprint().inventory != fingerprint.inventory) return safe::failure(c, MaintenanceStage::PreserveOriginal, MaintenanceError::StalePlan);
     auto input = fs::openInstanceRoot(capture.value()->root());
     if (!input) return bad(c);

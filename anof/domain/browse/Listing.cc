@@ -68,12 +68,6 @@ Result<void> validateListingKey(UploadSort field, const ListingKey& key) {
     }
     return ErrorCode::InvalidArgument;
 }
-InviteStatusRank inviteStatusRank(const InviteInfo& invite, UtcTime asOf) noexcept {
-    if (invite.revokedAt) return InviteStatusRank::Revoked;
-    if (invite.expiresAt <= asOf) return InviteStatusRank::Expired;
-    if (invite.usedCount.value() >= invite.maxUses.value()) return InviteStatusRank::Exhausted;
-    return InviteStatusRank::Valid;
-}
 Result<UploadStatusRank> uploadStatusRank(UploadState state, bool hasTargetError) {
     switch (state) {
         case UploadState::Creating: case UploadState::Open: case UploadState::Verifying:

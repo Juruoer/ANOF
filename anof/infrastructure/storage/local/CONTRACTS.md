@@ -36,6 +36,10 @@ Backup 和 Inventory 只保存创建时 operationId 的值，不保留上下文�
 
 原始保全制品使用独立的 `raw-manifest.json`，记录源 metadata/inventory 摘要和文件清单。`verifyOriginal` 核对受限 JSON、完成标记、逐文件哈希及精确平面目录集合，不打开副本 SQLite。原始保全与规范化产品备份是不同格式，`openBackup` 不接受前者。
 
-恢复目标来自[离线目标获取](../../system/README.md#离线获取和捕获)，在同一父目录的 staging 中准备。`copyBackup` 不继承运行配置，调用者须用[统一配置序列化器](../../config/README.md)显式写入完整配置，并先完成数据库恢复准备。
+[恢复用例](../../../application/maintenance/Backup.cc) 在[新目标的同级暂存目录](../../system/README.md#离线获取和捕获)中准备实例。产品备份不包含 `invite.key`，恢复沿用来源实例 ID，但使用独立的新密钥。
+
+1. `openBackup` 打开备份，`copyBackup` 复制并核对数据库、对象和索引。全部复制成功后，文件适配器将来源清单保存到目标的 `restoreManifest`。单独复制数据库文件不能代替这一步。
+2. 调用者通过 `writeConfiguration` 写入[显式提供的配置](../../config/README.md#初始化和恢复写入)，再调用 SQLite 的 [prepareRestore](../../persistence/sqlite/MAINTENANCE.md#导出规范化与恢复准备) 创建并绑定新密钥。
+3. `sealRestoredInstance` 核对清单、数据库准备结果、对象和密钥标识，将密钥、数据库、配置和对象目录移入新实例的 `.anof`。封存成功后才能调用 `publish`。
 
 封存按文件、分片、objects、.anof、staging 的子到父顺序同步；空对象恢复也必须同步 objects。必要同步失败不能将目标标为 sealed 或 publishable，发生文件变化后保留 Unknown 和 staging。发布以不覆盖 rename 完成，再同步目标父目录。失败 staging 和已发布但同步未知的目标都留给调用者复核，不自动删除或覆盖重试。

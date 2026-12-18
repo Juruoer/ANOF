@@ -1,0 +1,106 @@
+#include <anof/infrastructure/system/internal/InviteKeys.h>
+#include <anof/infrastructure/crypto/internal/InviteProtection.h>
+#include <anof/infrastructure/crypto/internal/SodiumSupport.h>
+#include <anof/infrastructure/system/internal/InitializationFiles.h>
+#include <anof/infrastructure/system/internal/BoundedFileRead.h>
+#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace anof::infrastructure::system {
+Result<std::unique_ptr<InviteProtection>> detail::loadInviteKey(int directory, InstanceId instance) {
+    if (!crypto::detail::initializeSodium()) return ErrorCode::InternalError;
+    auto file = openPrivateFile(directory, "invite.key", false);
+    if (!file || !validatePrivateFile(file.value().get(), true)) return ErrorCode::IntegrityError;
+    crypto::detail::InviteKey key;
+    std::size_t offset = 0;
+    while (offset < key.bytes.size()) {
+        auto n = ::read(file.value().get(), key.bytes.data()+offset, key.bytes.size()-offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return ErrorCode::IntegrityError;
+        offset += static_cast<std::size_t>(n);
+    }
+    struct stat held{}, named{};
+    if (::fstat(file.value().get(), &held) || held.st_size != 32 ||
+        ::fstatat(directory, "invite.key", &named, AT_SYMLINK_NOFOLLOW) ||
+        held.st_dev != named.st_dev || held.st_ino != named.st_ino || !validatePrivateFile(file.value().get(), true))
+        return ErrorCode::IntegrityError;
+    return crypto::detail::protect(instance, key);
+}
+
+Result<std::unique_ptr<InviteProtection>> detail::instanceProtection(const InstanceLease& lease) {
+    auto directory = instanceDirectory(lease);
+    if (!directory || !validateInstanceLease(lease)) return ErrorCode::IntegrityError;
+    auto file = openPrivateFile(directory.value(), "instance.json", false);
+    if (!file) return file.error();
+    auto text = readBoundedFile(file.value().get(), 4096, ErrorCode::IntegrityError);
+    if (!text) return text.error();
+    auto id = parseFormat(text.value(), InitStage::Verify);
+    if (!id) return ErrorCode::IntegrityError;
+    return loadInviteKey(directory.value(), id.value());
+}
+
+namespace {
+Result<InviteKeyId> generate(int directory, InstanceId instance) {
+    crypto::detail::InviteKey key;
+    randombytes_buf(key.bytes.data(), key.bytes.size());
+    constexpr auto temporary = "invite.key.pending";
+    detail::OwnedFd file(::openat(directory, temporary, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600));
+    if (file.get() < 0) return detail::filesystemError(errno);
+    if (!detail::validatePrivateFile(file.get(), true)) return ErrorCode::IntegrityError;
+    auto written = maintenance::writeAll(file.get(), key.bytes.data(), key.bytes.size());
+    if (!written) return written.error();
+    if (::fsync(file.get()) || ::renameat2(directory, temporary, directory, "invite.key", RENAME_NOREPLACE))
+        return detail::filesystemError(errno);
+    if (::fsync(directory)) return ErrorCode::CommitOutcomeUnknown;
+    auto checked = detail::loadInviteKey(directory, instance);
+    const auto id = crypto::detail::identify(instance, key);
+    if (!checked || checked.value()->keyId().bytes != id.bytes) return ErrorCode::IntegrityError;
+    return id;
+}
+
+class Store final : public InviteKeyStore {
+public:
+    InitResult<InviteKeyId> create(const InitializationLease& init) override {
+        constexpr auto stage = InitStage::WritePending;
+        auto directory = detail::instanceDirectory(init.lease());
+        if (!directory || !detail::validateInstanceLease(init.lease()) || !detail::takeFreshKeySlot(init))
+            return InitFailure{InitError::InvalidInput, stage};
+        auto result = generate(directory.value(), init.identity().instanceId);
+        if (result) return result.value();
+        if (result.error().code == ErrorCode::CommitOutcomeUnknown) return InitFailure{InitError::PublicationOutcomeUnknown, stage};
+        return detail::initializationError(result.error().code, stage);
+    }
+
+    Result<std::unique_ptr<InviteProtection>> load(const InstanceLease& lease, InstanceId id) override {
+        auto directory = detail::instanceDirectory(lease);
+        if (!directory || !detail::validateInstanceLease(lease)) return ErrorCode::IntegrityError;
+        return detail::loadInviteKey(directory.value(), id);
+    }
+
+    MaintenanceResult<InviteKeyId> createForRestore(const MaintenanceContext& call,
+                                                    const MaintenanceDestination& destination, InstanceId id) override {
+        constexpr auto stage = MaintenanceStage::Verify;
+        if (call.cancelled.load()) return maintenance::failure(call, stage, MaintenanceError::Cancelled);
+        auto dest = maintenance::destination(destination);
+        if (!dest || dest.value()->sealed || dest.value()->failed || dest.value()->restoreKey ||
+            !dest.value()->restoreManifest || dest.value()->restoreManifest->instance != id)
+            return maintenance::failure(call, stage, MaintenanceError::IntegrityError);
+        auto result = generate(dest.value()->stage.get(), id);
+        if (!result) {
+            dest.value()->failed = true;
+            if (result.error().code == ErrorCode::CommitOutcomeUnknown)
+                return maintenance::failure(call, stage, MaintenanceError::PublicationOutcomeUnknown, MaintenanceOutcome::Unknown);
+            return maintenance::failure(call, stage, MaintenanceError::IoError, MaintenanceOutcome::Unknown);
+        }
+        dest.value()->restoreKey = result.value();
+        return result.value();
+    }
+};
+}  // namespace
+
+Result<std::unique_ptr<InviteKeyStore>> makeLinuxInviteKeyStore() {
+    if (!crypto::detail::initializeSodium()) return ErrorCode::InternalError;
+    return std::unique_ptr<InviteKeyStore>(new Store);
+}
+}  // namespace anof::infrastructure::system

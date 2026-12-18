@@ -7,7 +7,7 @@
 #include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/InstanceIdentity.h>
-#include <tests/integration/InitializedInstance.h>
+#include <tests/integration/InviteSetup.h>
 #include <unistd.h>
 
 #include <boost/test/unit_test.hpp>
@@ -29,7 +29,7 @@ struct Fixture {
         BOOST_REQUIRE(path);
         root = path;
         BOOST_REQUIRE(initializeTestInstance(root));
-        resources = take(runtime::makeInstanceMetadataResources(root / ".anof/metadata.sqlite3"));
+        reopen();
         admin = login("administrator");
         auto read = take(store().beginDriveRead());
         auto actor = take(read->authorization().requireActiveSession(admin->credential, resources.clock->now()));
@@ -50,7 +50,7 @@ struct Fixture {
     }
     BrowseService browse() { return { dynamic_cast<BrowseMetadataStore&>(store()), *resources.clock, *resources.nodeIds }; }
     DriveService service() { return { store(), *resources.clock, *resources.nodeIds, *resources.driveIds }; }
-    IdentityService identity() { return { *resources.metadata, *resources.clock, *resources.identity->ids, *resources.identity->issuer, *resources.identity->invites }; }
+    IdentityService identity() { return { *resources.metadata, *resources.clock, *resources.identity->ids, *resources.identity->issuer, *resources.identity->invites, resources.identity->protection.get() }; }
     UploadService uploads() { return { store(), *resources.clock, *resources.transferIds, *resources.nodeIds }; }
     RequestContext login(const std::string& name) {
         auto s = identity();
@@ -64,7 +64,7 @@ struct Fixture {
     }
     RequestContext member(const std::string& name) {
         auto s = identity();
-        auto invite = take(s.execute(*admin, CreateInviteCommand{ InviteUseLimit::from(1).value(), InviteLifetimeSeconds::from(3600).value() }));
+        auto invite = take(issueTestInvite(root, *admin));
         RegisterCommand c{ LoginName::parse(name).value(), DisplayName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.token.view()).value(), AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
         auto hasher = take(infrastructure::crypto::makeSodiumPasswordHasher(runtime::instancePasswordPolicy()));
         auto hash = take(hasher->hash(c.password));

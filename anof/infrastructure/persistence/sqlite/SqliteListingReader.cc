@@ -227,7 +227,7 @@ Result<Page<UserProfile, ListingPosition<UserId>>> SqliteListingReader::users(co
 }
 Result<Page<InviteInfo, ListingPosition<InviteId>>> SqliteListingReader::invites(const InviteListing& input) {
     if (input.actor.role != UserRole::Administrator) return context_.fail(ErrorCode::Forbidden);
-    Query q{ "invites t", "?1 IS NOT NULL", { input.asOf.time_since_epoch().count() }, {}, false, false, {} };
+    Query q{ "invites t", "t.hidden_at IS NULL AND ?1 IS NOT NULL", { input.asOf.time_since_epoch().count() }, {}, false, false, {} };
     switch (input.window.order.field) {
     case InviteSort::Status:
         q.key = "CASE WHEN t.revoked_at IS NOT NULL THEN 3 WHEN t.expires_at<=?1 THEN 2 WHEN t.used_count>=t.max_uses THEN 1 ELSE 0 END";

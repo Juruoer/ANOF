@@ -73,7 +73,7 @@ BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
         auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
         auto p = makeInstancePasswordResources();
         BOOST_REQUIRE(r && p);
-        IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids, *r.value().identity->issuer, *r.value().identity->invites);
+        IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids, *r.value().identity->issuer, *r.value().identity->invites, nullptr);
         LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
         auto snapshot = service.prepareLogin(command.login);
         BOOST_REQUIRE(snapshot && snapshot.value());
@@ -287,4 +287,113 @@ BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives
         stored.erase("instance_id");
         BOOST_CHECK(stored == user);
     }
+}
+
+BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
+    Fixture f;
+    const std::string base = "/api/v1/admin/invites";
+    const Json hide{ { "hidden", true } };
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    f.controlledUtc = std::make_shared<std::atomic<std::int64_t>>(now);
+    f.start();
+    auto admin = f.login();
+    auto first = f.call("POST", base, 201, { { "max_uses", 2 } }, admin);
+    const auto token = first.at("token").get<std::string>();
+    first.clear();
+    f.stop();
+    f.start();
+    auto page = f.call("GET", base + "?limit=1", 200, nullptr, admin);
+    BOOST_REQUIRE_EQUAL(page.at("items").size(), 1U);
+    BOOST_CHECK(page.dump().find(token) == std::string::npos);
+    auto id = page.at("items").at(0).at("id").get<std::string>();
+    auto path = base + "/" + id;
+    auto reveal = [&](int used) {
+        auto result = f.call("POST", path + "/reveal", 200, Json::object(), admin);
+        BOOST_CHECK(result.at("token") == token);
+        BOOST_CHECK(result.at("invite").at("used_count") == used);
+    };
+    reveal(0);
+    reveal(0);
+    f.call("POST", "/api/v1/auth/register", 201, registration("first_user", token));
+    reveal(1);
+    auto partial = f.call("PUT", path + "/history", 409, hide, admin);
+    BOOST_CHECK(partial.at("error").at("code") == "INVITE_STILL_VALID");
+    auto member = f.login("first_user");
+    f.call("POST", path + "/reveal", 403, Json::object(), member);
+    f.call("PUT", path + "/history", 403, hide, member);
+    f.call("POST", "/api/v1/auth/register", 201, registration("second_user", token));
+    reveal(2);
+    f.call("POST", "/api/v1/auth/register", 409, registration("too_late", token));
+    auto hidden = f.call("PUT", path + "/history", 200, hide, admin);
+    BOOST_CHECK(hidden == f.call("PUT", path + "/history", 200, hide, admin));
+    f.call("POST", path + "/reveal", 404, Json::object(), admin);
+    f.call("DELETE", path, 404, nullptr, admin);
+    auto create = [&](int seconds) {
+        return f.call("POST", base, 201, { { "valid_for_seconds", seconds } }, admin);
+    };
+    auto expired = create(1);
+    auto revoked = create(60);
+    auto valid = create(60);
+    auto key = [](const Json& invite) { return invite.at("invite").at("id").get<std::string>(); };
+    f.call("DELETE", base + "/" + key(revoked), 204, nullptr, admin);
+    // 以持久化后的状态验证失效邀请，并将下一组注册与前面的认证限流窗口隔开。
+    f.stop();
+    f.start();
+    f.controlledUtc->store(now + 1000000);
+    for (const auto* item : { &expired, &revoked }) {
+        auto shown = f.call("POST", base + "/" + key(*item) + "/reveal", 200, Json::object(), admin);
+        BOOST_CHECK(shown.at("token") == item->at("token"));
+        f.call("POST", "/api/v1/auth/register", 409, registration("unavailable", item->at("token")));
+    }
+    auto batch = [&](const std::vector<std::string>& ids, int expected) {
+        Json items = Json::array();
+        for (const auto& target : ids) items.push_back({ { "invite_id", target } });
+        return f.call("POST", base + "/batch/hide", expected, { { "items", items } }, admin);
+    };
+    batch({ key(revoked), key(revoked) }, 400);
+    auto results = batch({ key(revoked), key(valid), id, "00000000-0000-4000-8000-000000000009", key(expired) }, 200).at("items");
+    BOOST_REQUIRE_EQUAL(results.size(), 5U);
+    BOOST_CHECK(results[0]["outcome"] == "SUCCEEDED");
+    BOOST_CHECK(results[1]["code"] == "INVITE_STILL_VALID");
+    BOOST_CHECK(results[2]["outcome"] == "SUCCEEDED");
+    BOOST_CHECK(results[3]["code"] == "NOT_FOUND");
+    BOOST_CHECK(results[4]["outcome"] == "SUCCEEDED");
+    f.controlledUtc->store(now);
+    f.stop();
+    f.start();
+    f.call("POST", "/api/v1/auth/register", 409, registration("rollback_user", expired.at("token")));
+    auto list = f.call("GET", base + "?limit=1&sort_by=used_count&sort_order=asc", 200, nullptr, admin);
+    BOOST_REQUIRE_EQUAL(list.at("items").size(), 1U);
+    BOOST_CHECK(list.at("items").at(0).at("id") == key(valid));
+    BOOST_CHECK(list.at("next_cursor").is_null());
+    BOOST_CHECK(hidden == f.call("PUT", path + "/history", 200, hide, admin));
+}
+
+BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_replays_the_batch) {
+    Fixture f;
+    f.start();
+    auto admin = f.login();
+    const std::string base = "/api/v1/admin/invites";
+    auto revoked = [&] {
+        auto reply = f.call("POST", base, 201, Json::object(), admin);
+        auto id = reply.at("invite").at("id").get<std::string>();
+        f.call("DELETE", base + "/" + id, 204, nullptr, admin);
+        return id;
+    };
+    auto first = revoked();
+    auto second = revoked();
+    f.stop();
+    f.start({}, true);
+    auto failure = f.call("POST", base + "/" + first + "/reveal", 500, Json::object(), admin);
+    BOOST_CHECK(failure.at("error").at("code") == "COMMIT_OUTCOME_UNKNOWN");
+    BOOST_CHECK(failure.dump().find("anof_invite_") == std::string::npos);
+    f.stop();
+    f.start({}, true);
+    Json items = Json::array({ { { "invite_id", first } }, { { "invite_id", second } } });
+    auto reply = f.call("POST", base + "/batch/hide", 200, { { "items", items } }, admin);
+    BOOST_CHECK(reply.at("items").at(0).at("outcome") == "UNKNOWN");
+    BOOST_CHECK(reply.at("items").at(1).at("outcome") == "NOT_EXECUTED");
+    f.call("POST", base + "/" + first + "/reveal", 404, Json::object(), admin);
+    f.call("POST", base + "/" + second + "/reveal", 200, Json::object(), admin);
 }

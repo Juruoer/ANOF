@@ -5,7 +5,9 @@
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
 #include <anof/infrastructure/persistence/sqlite/tests/DeletionFixture.h>
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteFaultVfs.h>
+#include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
+#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <anof/application/ports/TransferPolicyRepository.h>
 #include <sqlite3.h>
 
@@ -282,16 +284,28 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         }
         std::filesystem::permissions(destination.value()->staging() / "metadata.sqlite3", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         auto snapshot = take(makeSqliteMetadataSnapshot(bootstrapBudget));
-        BOOST_REQUIRE(snapshot->normalizeBackup(call, *destination.value()));
-        BOOST_REQUIRE(snapshot->verifyBackup(call, *destination.value()));
-        if (InitializationIdentity::schemaVersion == kSqliteSchemaVersion && InitializationIdentity::formatVersion == kSqliteSchemaVersion) {
-            BOOST_REQUIRE(snapshot->prepareRestore(call, *destination.value(), bootstrapId<InstanceId>(12)));
-        } else {
-            BOOST_CHECK(!snapshot->prepareRestore(call, *destination.value(), bootstrapId<InstanceId>(12)));
-            // 根侧切换前仅验证数据库副本续作，不发布实例或伪造共享格式常量。
-            auto copy = take(SqliteConnection::open(destination.value()->staging() / "metadata.sqlite3", {}, SqliteOpenMode::MaintenanceCopy));
-            sql(*copy, "PRAGMA journal_mode=WAL");
-        }
+        auto excluded = snapshot->normalizeBackup(call, *destination.value());
+        BOOST_REQUIRE(excluded);
+        auto verified = snapshot->verifyBackup(call, *destination.value());
+        BOOST_REQUIRE(verified);
+        auto files = take(anof::infrastructure::storage::makeLocalMaintenanceFileStore());
+        InstanceConfiguration config;
+        config.developmentHttp = true;
+        auto configuration = files->writeConfiguration(call, *destination.value(), config);
+        BOOST_REQUIRE(configuration);
+        auto index = files->finishObjectIndex(call, *destination.value());
+        BOOST_REQUIRE(index);
+
+        // 直接使用规范化副本，补入正常恢复流程在复制时传递的已核验清单。
+        const auto instance = bootstrapId<InstanceId>(12);
+        BackupManifest manifest{ kBackupFormat, "sqlite", "test", InitializationIdentity::schemaVersion,
+                                 InitializationIdentity::formatVersion, bootstrapId<BackupId>(15), instance,
+                                 f.accounts.now, verified.value(), configuration.value(), index.value(), excluded.value() };
+        BOOST_REQUIRE(validateBackupManifest(manifest));
+        auto dest = anof::infrastructure::system::maintenance::destination(*destination.value());
+        BOOST_REQUIRE(dest);
+        dest.value()->restoreManifest = manifest;
+        BOOST_REQUIRE(snapshot->prepareRestore(call, *destination.value(), instance));
         {
             auto copy = take(openSqliteDatabase(destination.value()->staging() / "metadata.sqlite3"));
             auto savedLimit = anof::infrastructure::sqlite::detail::userLimitTransaction(*copy, bootstrapBudget, call, {});
@@ -314,6 +328,12 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         auto saved = take(read->deletions().findTask(t.status.userId));
         BOOST_REQUIRE(saved);
         BOOST_CHECK(saved->revision == t.revision);
+        if (phase < 3) {
+            BOOST_REQUIRE(std::holds_alternative<ProcessingDeletion>(saved->status.progress));
+            BOOST_CHECK(std::get<ProcessingDeletion>(saved->status.progress).phase == std::get<ProcessingDeletion>(t.status.progress).phase);
+        } else {
+            BOOST_CHECK(std::holds_alternative<CompletedDeletion>(saved->status.progress));
+        }
         read.reset();
         if (phase < 3) {
             auto write = take(restored->beginDeletionWrite());

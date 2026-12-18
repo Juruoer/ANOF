@@ -1,3 +1,5 @@
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
+#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceRead.h>
@@ -403,6 +405,9 @@ class Repair final : public MetadataRepair {
         if (c.cancelled.load()) return MaintenanceFailure{ MaintenanceError::Cancelled, MaintenanceStage::AcquireLocks, c.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {} };
         auto db = detail::openInstanceDatabase(lease, {}, false);
         if (!db) return failure(c, ErrorCode::IntegrityError);
+        auto protection = system::detail::instanceProtection(lease);
+        if (!protection || !detail::verifyInvites(*db.value()->connection, *protection.value(), &c.cancelled))
+            return system::maintenance::failure(c, MaintenanceStage::Recover, c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);
         CallProgress progress(db.value()->connection.get(), c);
         auto schema = verifySqliteSchema(*db.value()->connection);
         if (!schema) return progress.error(c, schema.error().code, MaintenanceStage::Recover);

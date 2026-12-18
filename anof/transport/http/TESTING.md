@@ -8,7 +8,7 @@
 
 | 目标与源码 | 主要覆盖 |
 | --- | --- |
-| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销与任务分页、七项批量写入、断连和超时、Cookie 清除与保留、Host/Origin/CSRF、登录/注册、me 实例 ID、上传与下载 |
+| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销与任务分页、八项批量写入、断连和超时、Cookie 清除与保留、Host/Origin/CSRF、登录/注册、me 实例 ID、上传与下载 |
 | `anof_http_drive_protocol_unittest`：[DriveProtocol_unittest.cc](tests/DriveProtocol_unittest.cc) | Node/Trash 条件种类、严格 JSON/查询/游标、Trash DTO、上传删除证据、GC/节点统计和错误映射 |
 | `anof_http_drive_handlers_unittest`：[DriveHandlers_unittest.cc](tests/DriveHandlers_unittest.cc) | 八个类型化入口、异类条件交应用、成功头/204、过载/停止/迟到/超时、共享容量和 keep-alive |
 | `anof_http_download_protocol_unittest`：[DownloadProtocol_unittest.cc](tests/DownloadProtocol_unittest.cc) | 条件优先级、重复头、Range/If-Range、Unicode 附件名、HEAD/304/416、合成 1 TiB 长度 |
@@ -60,6 +60,19 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 
 签名夹具只模拟原始 payload 与标签的关联和失效，不实现生产密码学。真实 HMAC 与实例密钥寿命由 crypto/runtime 测试验证；HTTP 夹具通过不代表 SQLite、进程、TLS 或浏览器端到端验收。
 
+## 登录失败与邀请历史
+
+[浏览器回环测试](tests/BrowserSecurity_unittest.cc) 通过受控的 [InviteHistoryDispatcherFixture](../../../tests/support/InviteHistoryFixture.h) 交付结果。登录用例核对两种凭据模式的错误码、401 挑战头及旧 Cookie 保留。邀请用例核对单项回看和隐藏、匿名与越权拒绝、静态路由模板、64 KiB 与 100 项边界、重复 ID、混合回执和提交未知。超时、断连和停机用例在 HTTP 结束后交付带秘密的结果，检查回调只处理一次。
+
+跨模块复验可按故障发生的位置选择入口。
+
+| 场景 | 测试入口 |
+| --- | --- |
+| 错误密码与禁用账户的区别、保留旧 Cookie、重新启用后旧会话仍失效、登录提交未知 | [浏览器身份集成测试](../../../tests/integration/HttpBrowserSecurity_unittest.cc) |
+| 部分使用、用尽、重启后回看、混合隐藏、时钟回拨、列表过滤以及审计提交未知时禁止返回原码和继续批次 | [身份 HTTP 集成测试](../../../tests/integration/HttpIdentity_unittest.cc) |
+| 解密期间撤销、隐藏或退出登录，最终授权及可见性复核 | [身份服务测试](../../../tests/integration/IdentityService_unittest.cc) |
+| 同源保护、原码与创建结果一致、列表和错误体脱敏、100 项有序回执、恢复实例隔离及新邀请重启后回看 | [安装冒烟测试](../../../tests/deployment/install_smoke.py) |
+
 ## Browse 路由与上传 HEAD
 
 六类列表、回收站详情与恢复通过真实 HTTP 路由断言 Browse 命令；上传详情 GET 使用 GetUploadHistoryCommand，HEAD 使用 GetUploadCommand。两种详情均检查鉴权和未知结果，HEAD 另检查错误正文抑制。DriveHandlers 的取消、超时、强制停止和迟到完成覆盖移入回收站、原路径恢复与历史详情。
@@ -68,7 +81,7 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 
 ## 批量写入与注销任务分页
 
-[BrowserSecurity 回环测试](tests/BrowserSecurity_unittest.cc) 通过实际 HTTP 路由向两个可控批量端口提交命令。用例核对七种写入的成功字段、目标 ID 顺序、条件标签、逐项拒绝、提交未知和停止后的回执。拒绝用例检查派发计数，涵盖 Cookie 保护、重复目标、末项非法、数量与正文大小边界。断连和超时用例让首项保持运行，观察共享停止信号，再交付迟到结果并核对任务退休和交换次数。
+[BrowserSecurity 回环测试](tests/BrowserSecurity_unittest.cc) 通过实际 HTTP 路由向三个可控调度端口提交命令。用例核对八种写入的成功字段、目标 ID 顺序、条件标签、逐项拒绝、提交未知和停止后的回执。拒绝用例检查派发计数，涵盖 Cookie 保护、重复目标、末项非法、数量与正文大小边界。断连和超时用例让首项保持运行，观察共享停止信号，再交付迟到结果并核对任务退休和交换次数。
 
 列表用例以签名夹具翻页，检查状态筛选、授权错误、游标篡改与绑定、最大页及空末页。要检查生产端口和持久化效果，可按场景使用以下测试。
 

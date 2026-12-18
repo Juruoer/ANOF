@@ -1,3 +1,4 @@
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/application/maintenance/Initialization.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataInspection.h>
@@ -20,6 +21,7 @@ class Reader final : public MetadataInspectionReader {
     OperationId operation_;
     std::optional<QueryBudget> repairDigestBudget_;
     bool invalidated_ = false;
+    bool inviteDamage_ = false;
     system::detail::OwnedFd held_;
     std::unique_ptr<SqliteConnection> db_;
     bool active_ = false;
@@ -83,11 +85,16 @@ class Reader final : public MetadataInspectionReader {
 
 public:
     Reader(const MaintenanceContext& call, system::detail::OwnedFd held, std::unique_ptr<SqliteConnection> db, std::optional<InstanceId> format, std::optional<QueryBudget> budget) : operation_(call.operationId), repairDigestBudget_(budget), held_(std::move(held)), db_(std::move(db)), formatIdentity_(format) {}
-    MaintenanceResult<void> initialize(const MaintenanceContext& call) {
+    MaintenanceResult<void> initialize(const MaintenanceContext& call, const InviteProtection* protection) {
         CallProgress progress(db_.get(), call, std::nullopt);
         inspect(call, progress);
-        if (db_) sqlite3_progress_handler(db_->handle(), 0, nullptr, nullptr);
         ctx_.reset();
+        if (db_ && !call.cancelled.load() && (!protection || !detail::verifyInvites(*db_, *protection, &call.cancelled))) {
+            if (!call.cancelled.load()) finding(FindingCode::DatabaseCorrupt);
+            report_.complete = false;
+            inviteDamage_ = true;
+        }
+        if (db_) sqlite3_progress_handler(db_->handle(), 0, nullptr, nullptr);
         if (progress.interrupted() || call.cancelled.load()) {
             auto out = progress.error(call, ErrorCode::IntegrityError, MaintenanceStage::Inspect);
             if (call.cancelled.load()) out.code = MaintenanceError::Cancelled;
@@ -421,6 +428,7 @@ public:
         if (!valid) return valid.error();
         if (invalidated_) return failure(call, ErrorCode::IntegrityError, MaintenanceStage::Inspect);
         ReadCall read(*this);
+        if (inviteDamage_) return failure(call, ErrorCode::IntegrityError, MaintenanceStage::Inspect);
         CallProgress progress(db_.get(), call, repairDigestBudget_);
         if (!read.ready) return bad(call, progress);
         auto result = maintenance::repairInvariant(*ctx_, plan);
@@ -456,7 +464,7 @@ public:
             if (parsed) format = parsed.value();
         }
         auto reader = std::make_unique<Reader>(c, std::move(file).value(), db ? std::move(db).value() : nullptr, format, repairDigestBudget_);
-        auto initialized = reader->initialize(c);
+        auto initialized = reader->initialize(c, system::detail::capturedProtection(copy));
         if (!initialized) return initialized.error();
         return std::unique_ptr<MetadataInspectionReader>(std::move(reader));
     }

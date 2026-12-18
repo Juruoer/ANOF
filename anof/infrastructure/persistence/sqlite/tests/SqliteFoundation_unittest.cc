@@ -213,7 +213,8 @@ BOOST_AUTO_TEST_CASE(value_decoding_rejects_corrupt_persistent_values) {
 
 BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
     const std::pair<const char*, ErrorCode> changes[] = {
-        { "UPDATE schema_info SET version=11", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=12", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=10", ErrorCode::IntegrityError },
         { "PRAGMA user_version=9", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=9", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=8", ErrorCode::IntegrityError },
@@ -452,18 +453,20 @@ BOOST_AUTO_TEST_CASE(schema2_invites_enforce_administrator_uniqueness_and_usage)
     Database database;
     auto connection = database.current();
     seed(*connection);
-    const auto sql = "INSERT INTO invites VALUES(" + quoted(kOther) + ",zeroblob(32)," + quoted(kUser) + ",0,2592000000000,2,0,NULL)";
+    const auto sql = "INSERT INTO invites VALUES(" + quoted(kOther) + ",zeroblob(32)," + quoted(kUser) + ",0,2592000000000,2,0,NULL,CAST(x'01'||zeroblob(95) AS BLOB),NULL)";
     BOOST_REQUIRE(connection->execute(sql));
     for (const char* change : { "used_count=3", "used_count=-1", "used_count=0.5", "max_uses=0", "max_uses=10001", "revoked_at=0.5", "expires_at=2592000000001", "created_at=1" }) {
         errorIs(connection->execute(std::string("UPDATE invites SET ") + change), ErrorCode::IntegrityError);
     }
+    errorIs(connection->execute("UPDATE invites SET sealed_token=CAST(x'01'||randomblob(95) AS BLOB)"), ErrorCode::IntegrityError);
+    errorIs(connection->execute("UPDATE invites SET hidden_at=1,sealed_token=NULL"), ErrorCode::IntegrityError);
     BOOST_REQUIRE(connection->execute("UPDATE invites SET used_count=2,revoked_at=5"));
     errorIs(connection->execute("UPDATE invites SET used_count=1"), ErrorCode::IntegrityError);
     errorIs(connection->execute("UPDATE invites SET revoked_at=NULL"), ErrorCode::IntegrityError);
-    errorIs(connection->execute("INSERT INTO invites SELECT " + quoted(kChild) + ",token_hash,created_by,created_at,expires_at,max_uses,0,NULL FROM invites"), ErrorCode::IntegrityError);
+    errorIs(connection->execute("INSERT INTO invites SELECT " + quoted(kChild) + ",token_hash,created_by,created_at,expires_at,max_uses,0,NULL,sealed_token,NULL FROM invites"), ErrorCode::IntegrityError);
     BOOST_REQUIRE(connection->execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES(" + quoted(kChild) + ",0,1,0,'member','Member','" + std::string(kHash) + "',1,1,0,0)"));
-    errorIs(connection->execute("INSERT INTO invites VALUES(" + quoted(kBlob) + ",randomblob(32)," + quoted(kChild) + ",0,1,1,0,NULL)"), ErrorCode::IntegrityError);
-    errorIs(connection->execute("INSERT INTO invites VALUES(" + quoted(kBlob) + ",randomblob(32)," + quoted(kUser) + ",0,2592000000001,1,0,NULL)"), ErrorCode::IntegrityError);
+    errorIs(connection->execute("INSERT INTO invites VALUES(" + quoted(kBlob) + ",randomblob(32)," + quoted(kChild) + ",0,1,1,0,NULL,CAST(x'01'||zeroblob(95) AS BLOB),NULL)"), ErrorCode::IntegrityError);
+    errorIs(connection->execute("INSERT INTO invites VALUES(" + quoted(kBlob) + ",randomblob(32)," + quoted(kUser) + ",0,2592000000001,1,0,NULL,CAST(x'01'||zeroblob(95) AS BLOB),NULL)"), ErrorCode::IntegrityError);
     BOOST_REQUIRE(verifySqliteSchema(*connection));
 }
 

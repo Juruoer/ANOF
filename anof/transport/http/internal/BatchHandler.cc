@@ -201,7 +201,7 @@ Result<JsonResponse> listResponse(const BoundDeletionPage& page, const ListDelet
 }
 }  // namespace
 std::optional<muduox::net::HttpRequestDecision> batchDecision(const HttpRequest& head, std::string_view pattern, RequestContext ctx, AuthenticationSource source,
-                                                              ManagementBatchDispatcher& management, DriveBatchDispatcher& drive, const CursorAuthenticator& auth, const std::function<bool()>& ready) {
+                                                              ManagementBatchDispatcher& management, DriveBatchDispatcher& drive, InviteHistoryDispatcher& invites, const CursorAuthenticator& auth, const std::function<bool()>& ready) {
     auto reject = [&](ProtocolError e) { return HttpRequestDecision::respond(errorResponse(e, ctx.requestId).buffered(true)); };
     if (pattern == "/api/v1/admin/user-deletions") {
         if (auto e = validateBodylessHeaders(head.headers())) return reject(*e);
@@ -216,6 +216,7 @@ std::optional<muduox::net::HttpRequestDecision> batchDecision(const HttpRequest&
     if (auto e = validateJsonContentHeaders(head.headers())) return reject(*e);
     if (pattern == "/api/v1/admin/user-deletions/batch") return batchWrite<DeleteUsersBatch, AccountDeletionStatus>(management, ctx, source, ready, "user_id", "current_password");
     if (pattern == "/api/v1/admin/users/batch/disable") return batchWrite<DisableUsersBatch>(management, ctx, source, ready, "user_id");
+    if (pattern == "/api/v1/admin/invites/batch/hide") return batchWrite<HideInvitesBatch>(invites, ctx, source, ready, "invite_id");
     if (pattern == "/api/v1/admin/invites/batch/revoke") return batchWrite<RevokeInvitesBatch>(management, ctx, source, ready, "invite_id");
     if (pattern == "/api/v1/nodes/batch/move") return batchWrite<MoveNodesBatch>(drive, ctx, source, ready, "node_id", "parent_id");
     if (pattern == "/api/v1/nodes/batch/trash") return batchWrite<TrashNodesBatch, TrashId>(drive, ctx, source, ready, "node_id");

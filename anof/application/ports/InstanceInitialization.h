@@ -22,6 +22,8 @@ class InstanceInitializer {
 public:
     virtual ~InstanceInitializer() = default;
     // 原子创建 .anof、稳定锁及持久化 pending；既有目录明确拒绝，不另建替换锁。
+    // Format 11: create and sync the invitation key on this fresh lease before returning.
+    // openPending never replaces it. Bootstrap reads its binding before entering the transaction.
     virtual InitResult<std::unique_ptr<InitializationLease>> create(const std::filesystem::path&,
                                                                     const InitializationIdentity&) = 0;
     virtual InitResult<std::unique_ptr<InitializationLease>> openPending(const std::filesystem::path&) = 0;

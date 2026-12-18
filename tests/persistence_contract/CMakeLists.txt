@@ -41,3 +41,9 @@ add_library(anof_upload_capacity_contract_cases OBJECT UploadCapacityContract_un
 target_link_libraries(anof_upload_capacity_contract_cases PUBLIC anof_application Boost::unit_test_framework)
 target_compile_definitions(anof_upload_capacity_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_upload_capacity_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+# Linked by the format-11 backend with makeTestMetadataBackend().
+add_library(anof_invite_history_contract_cases OBJECT InviteHistoryContract_unittest.cc)
+target_link_libraries(anof_invite_history_contract_cases PUBLIC anof_application Boost::unit_test_framework)
+target_compile_definitions(anof_invite_history_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
+target_compile_options(anof_invite_history_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)

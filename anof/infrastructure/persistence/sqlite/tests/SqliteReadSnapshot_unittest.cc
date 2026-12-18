@@ -1,4 +1,5 @@
 #include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/InviteHistoryRepository.h>
 #define BOOST_TEST_MODULE AnofSqliteReadSnapshot
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -79,6 +80,44 @@ struct Fixture {
     }
 };
 }  // namespace
+
+BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_hide_and_fresh_transaction_observes_it) {
+    Fixture f;
+    auto invite = id<InviteId>(1);
+    auto expires = now + std::chrono::hours(1);
+    {
+        auto tx = f.write();
+        BOOST_REQUIRE(tx->invites().insert({{invite, id<UserId>(1), now, expires, InviteUseLimit::from(1).value(), {}, {}},
+                                             InviteDigest{InviteDigest::Bytes{1}}, SealedInvite::from({1}).value()}));
+        BOOST_REQUIRE(tx->commit());
+    }
+    auto snapshot = f.read();
+    auto& reader = dynamic_cast<InviteHistoryReader&>(snapshot->invites());
+    BOOST_CHECK(!dynamic_cast<InviteHistoryRepository*>(&snapshot->invites()));
+    auto binding = reader.inviteKeyId();
+    BOOST_REQUIRE(binding);
+    auto other = f.backend.connect();
+    BOOST_REQUIRE(other);
+    {
+        auto tx = other.value()->beginWrite();
+        BOOST_REQUIRE(tx);
+        auto& history = dynamic_cast<InviteHistoryRepository&>(tx.value()->invites());
+        BOOST_REQUIRE(history.hide(invite, expires));
+        BOOST_REQUIRE(history.appendAccess({id<RequestId>(2), expires, id<UserId>(1), invite, InviteAccessAction::Hidden}));
+        BOOST_REQUIRE(tx.value()->commit());
+    }
+    auto before = reader.history(invite);
+    BOOST_REQUIRE(before && before.value());
+    BOOST_CHECK(std::holds_alternative<SealedInvite>(before.value()->history));
+    snapshot.reset();
+    auto fresh = f.write();
+    auto& history = dynamic_cast<InviteHistoryRepository&>(fresh->invites());
+    auto after = history.history(invite);
+    BOOST_REQUIRE(after && after.value());
+    BOOST_CHECK(std::holds_alternative<HiddenInvite>(after.value()->history));
+    BOOST_CHECK(!fresh->invites().find(invite).value());
+    BOOST_CHECK(history.inviteKeyId().value().bytes == binding.value().bytes);
+}
 
 BOOST_AUTO_TEST_CASE(snapshot_readers_are_not_writable_repositories_and_values_are_owned) {
     Fixture f;

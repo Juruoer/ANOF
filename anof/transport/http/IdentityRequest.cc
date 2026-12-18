@@ -39,6 +39,17 @@ Parsed<GetNodeCommand> parseGetNode(std::string_view id) {
     if (!value) return ProtocolError::InvalidArgument;
     return GetNodeCommand{value.value()};
 }
+Parsed<RevealInviteCommand> parseRevealInvite(std::string_view body, InviteId id) {
+    FlatJson json{};
+    if (auto error = json.parse(body)) return *error;
+    return RevealInviteCommand{ id };
+}
+Parsed<HideInviteCommand> parseHideInvite(std::string_view body, InviteId id) {
+    FlatJson json{{ "hidden", FieldType::Boolean }};
+    if (auto error = json.parse(body)) return *error;
+    if (!json[0].boolean) return ProtocolError::InvalidArgument;
+    return HideInviteCommand{ id };
+}
 Parsed<RevokeInviteCommand> parseRevokeInvite(std::string_view id) {
     auto value = InviteId::parse(id);
     if (!value) return ProtocolError::InvalidArgument;

@@ -1,4 +1,9 @@
 #pragma once
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
+#include <anof/infrastructure/system/internal/InstanceFiles.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/random.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceBootstrap.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -29,6 +34,17 @@ inline void createBootstrappedTestDatabase(const std::filesystem::path& path) {
     auto db = openSqliteDatabase(path);
     BOOST_REQUIRE(db);
     auto seed = bootstrapSeed();
+    auto directory = system::detail::openInstanceRoot(path.parent_path());
+    BOOST_REQUIRE(directory);
+    const auto parent = directory.value().rootFd.get();
+    system::detail::OwnedFd file(::openat(parent, "invite.key", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+    BOOST_REQUIRE(file.get() >= 0);
+    std::array<unsigned char, 32> random{};
+    BOOST_REQUIRE_EQUAL(::getrandom(random.data(), random.size(), 0), 32);
+    BOOST_REQUIRE_EQUAL(::write(file.get(), random.data(), random.size()), 32);
+    auto protection = system::detail::loadInviteKey(parent, seed.identity.instanceId);
+    BOOST_REQUIRE(protection);
+    BOOST_REQUIRE(detail::bindInviteKey(*db.value(), protection.value()->keyId()));
     auto nodes = initialNodeAccounting(seed);
     BOOST_REQUIRE(nodes);
     bool active = false;

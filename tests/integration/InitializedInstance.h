@@ -1,8 +1,14 @@
 #pragma once
 #include <anof/runtime/InstanceInitialization.h>
+#include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/runtime/InstancePasswordPolicy.h>
 
 namespace anof::testing {
+inline Result<std::unique_ptr<InstanceLease>> acquireTestLease(const std::filesystem::path& root) {
+    auto locks = infrastructure::system::makeLinuxInstanceLockProvider();
+    if (!locks) return locks.error();
+    return locks.value()->acquire(root);
+}
 inline TransferInitOptions testInitOptions(const std::filesystem::path& root) {
     const QuotaDelta quota{ ByteCount::from(1LL << 40).value(), NodeCount::from(100).value() };
     InstanceConfiguration config;

@@ -35,6 +35,7 @@ struct BrowseFixture {
         bool active = false;
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         BOOST_REQUIRE(tx.begin());
+        BOOST_REQUIRE(db->execute("INSERT INTO invite_key VALUES(1,randomblob(32))"));
         BOOST_REQUIRE(tx.users().insert({ { seed.adminUserId, seed.adminLogin, seed.adminDisplayName, UserRole::Administrator, true,
                                             AuthEpoch{}, Revision{}, seed.createdAt, seed.createdAt },
                                           std::move(seed.encodedPassword),

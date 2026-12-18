@@ -449,6 +449,8 @@ BOOST_AUTO_TEST_CASE(newErrorsAndSubmissionRejectionsRemainDistinct) {
         const char* code;
     };
     for (const auto& entry : {
+             Case{ ErrorCode::InvalidCredentials, 401, "INVALID_CREDENTIALS" }, Case{ ErrorCode::AccountDisabled, 403, "ACCOUNT_DISABLED" },
+             Case{ ErrorCode::InviteStillValid, 409, "INVITE_STILL_VALID" },
              Case{ ErrorCode::LoginConflict, 409, "LOGIN_CONFLICT" }, Case{ ErrorCode::InviteUnavailable, 409, "INVITE_UNAVAILABLE" },
              Case{ ErrorCode::UserLimitReached, 409, "USER_LIMIT_REACHED" }, Case{ ErrorCode::Forbidden, 403, "FORBIDDEN" },
              Case{ ErrorCode::PreconditionFailed, 412, "PRECONDITION_FAILED" }, Case{ ErrorCode::PreconditionRequired, 428, "PRECONDITION_REQUIRED" },

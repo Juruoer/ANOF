@@ -17,6 +17,9 @@ ErrorDescription describe(ProtocolError error) {
     case ProtocolError::CsrfRequired: return {403, "Forbidden", "CSRF_REQUIRED", "Request protection required"};
     case ProtocolError::IntegrityError: return {500, "Internal Server Error", "INTEGRITY_ERROR", "Integrity error"};
     case ProtocolError::LoginConflict: return {409, "Conflict", "LOGIN_CONFLICT", "Login unavailable"};
+    case ProtocolError::InvalidCredentials: return {401, "Unauthorized", "INVALID_CREDENTIALS", "Invalid credentials"};
+    case ProtocolError::AccountDisabled: return {403, "Forbidden", "ACCOUNT_DISABLED", "Account disabled"};
+    case ProtocolError::InviteStillValid: return {409, "Conflict", "INVITE_STILL_VALID", "Invite still valid"};
     case ProtocolError::InviteUnavailable: return {409, "Conflict", "INVITE_UNAVAILABLE", "Invitation unavailable"};
     case ProtocolError::UserLimitReached: return {409, "Conflict", "USER_LIMIT_REACHED", "User limit reached"};
     case ProtocolError::Forbidden: return {403, "Forbidden", "FORBIDDEN", "Operation forbidden"};
@@ -116,6 +119,9 @@ ProtocolError protocolError(ErrorCode code) {
     case ErrorCode::QueryLimitExceeded: return ProtocolError::QueryLimitExceeded;
     case ErrorCode::NotAFile: return ProtocolError::NotAFile;
     case ErrorCode::LoginConflict: return ProtocolError::LoginConflict;
+    case ErrorCode::InvalidCredentials: return ProtocolError::InvalidCredentials;
+    case ErrorCode::AccountDisabled: return ProtocolError::AccountDisabled;
+    case ErrorCode::InviteStillValid: return ProtocolError::InviteStillValid;
     case ErrorCode::InviteUnavailable: return ProtocolError::InviteUnavailable;
     case ErrorCode::UserLimitReached: return ProtocolError::UserLimitReached;
     case ErrorCode::Forbidden: return ProtocolError::Forbidden;
@@ -165,7 +171,7 @@ JsonResponse errorResponse(ProtocolError error, RequestId requestId) {
     auto result = jsonResponse(description.status, description.reason, requestId,
         {{"error", {{"code", description.code}, {"message", description.message},
                      {"request_id", requestId.toString()}, {"details", std::move(details)}}}});
-    if (error == ProtocolError::Unauthenticated) result.headers.addHeader("WWW-Authenticate", "Bearer realm=\"anof\"");
+    if (description.status == 401) result.headers.addHeader("WWW-Authenticate", "Bearer realm=\"anof\"");
     return result;
 }
 

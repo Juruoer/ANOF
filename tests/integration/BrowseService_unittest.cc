@@ -59,7 +59,7 @@ BOOST_AUTO_TEST_CASE(sorted_pages_recheck_binding_and_authority) {
 }
 BOOST_AUTO_TEST_CASE(invite_chain_retains_first_expiry_reference) {
     Fixture f;
-    for (int i = 0; i < 3; ++i) take(f.identity().execute(*f.admin, CreateInviteCommand{ InviteUseLimit::from(1).value(), InviteLifetimeSeconds::from(3600).value() }));
+    for (int i = 0; i < 3; ++i) take(anof::testing::issueTestInvite(f.root, *f.admin));
     auto s = service(f);
     BrowseInvitesCommand c{ kInviteOrder, PageSize::from(1).value(), {} };
     auto first = take(s.execute(*f.admin, c));
@@ -312,14 +312,14 @@ BOOST_AUTO_TEST_CASE(current_format_fsck_backup_restore_preserves_trash_paths_an
     BOOST_REQUIRE_MESSAGE(inspection, "FSCK failed");
     BOOST_CHECK(inspection.value().report.status() == MaintenanceReportStatus::Healthy);
     BOOST_REQUIRE(inspection.value().plan);
-    BOOST_CHECK_EQUAL(inspection.value().plan->schemaVersion, 10);
-    BOOST_CHECK_EQUAL(inspection.value().plan->formatVersion, 10);
+    BOOST_CHECK_EQUAL(inspection.value().plan->schemaVersion, 11);
+    BOOST_CHECK_EQUAL(inspection.value().plan->formatVersion, 11);
     auto config = maintenance.configuration(call, f.root);
     BOOST_REQUIRE(config);
     auto backup = maintenance.backups().backup(call, { f.root, work / "backup", work, false });
     BOOST_REQUIRE_MESSAGE(backup, "backup failed");
-    BOOST_CHECK_EQUAL(backup.value().manifest.schemaVersion, 10);
-    BOOST_CHECK_EQUAL(backup.value().manifest.formatVersion, 10);
+    BOOST_CHECK_EQUAL(backup.value().manifest.schemaVersion, 11);
+    BOOST_CHECK_EQUAL(backup.value().manifest.formatVersion, 11);
     auto restored = maintenance.backups().restore(call, { work / "backup", work / "restored", config.value() });
     BOOST_REQUIRE_MESSAGE(restored, "restore failed");
     auto verified = maintenance.fsck().inspect(call, { work / "restored", work, InspectionMode::Full, true });

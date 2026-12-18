@@ -1,4 +1,5 @@
 target_sources(anof_infrastructure PRIVATE
+        LinuxInviteKeyStore.cc
         LinuxOfflineInstanceAccess.cc
         internal/MaintenanceFiles.cc
         internal/MaintenanceIo.cc
@@ -19,7 +20,7 @@ target_sources(anof_infrastructure PRIVATE
 )
 
 if (ANOF_BUILD_TESTS)
-    set(system_headers SystemClock.h LinuxInstanceLock.h LinuxInstanceInitializer.h)
+    set(system_headers LinuxInviteKeyStore.h SystemClock.h LinuxInstanceLock.h LinuxInstanceInitializer.h)
     set(system_header_sources)
     foreach (header IN LISTS system_headers)
         set(source "${CMAKE_CURRENT_BINARY_DIR}/headers/${header}.cc")

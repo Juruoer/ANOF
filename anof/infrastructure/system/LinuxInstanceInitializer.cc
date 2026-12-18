@@ -1,3 +1,4 @@
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/LinuxInstanceInitializer.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
@@ -126,6 +127,7 @@ public:
     LinuxInitializationLease(std::unique_ptr<InstanceLease> lease, InitializationIdentity identity, struct stat pending,
                              InitializationFileOps ops, std::optional<InstanceConfiguration> config, bool resumed)
         : lease_(std::move(lease)), identity_(identity), pending_(pending), ops_(ops), configuration_(std::move(config)), resumed_(resumed) {}
+    bool takeFreshKeySlot() const { return !resumed_ && std::exchange(fresh_, false); }
     const InstanceLease& lease() const override { return *lease_; }
     const InitializationIdentity& identity() const override { return identity_; }
     InitResult<void> writeConfiguration(const InstanceConfiguration& value) override {
@@ -229,6 +231,7 @@ private:
     struct stat pending_;
     InitializationFileOps ops_;
     std::optional<InstanceConfiguration> configuration_;
+    mutable bool fresh_ = true;
     bool resumed_;
     bool published_ = false;
 };
@@ -276,7 +279,12 @@ public:
             if (auto result = syncFile(directory, ops_, stage, false); !result) return result.error();
             auto pending = readFile(directory, "initialization.pending", 4096, stage);
             if (!pending) return pending.error();
-            return std::unique_ptr<InitializationLease>(new LinuxInitializationLease(std::move(locked).value(), identity, pending.value().status, ops_, std::nullopt, false));
+            std::unique_ptr<InitializationLease> init(new LinuxInitializationLease(std::move(locked).value(), identity, pending.value().status, ops_, std::nullopt, false));
+            auto keys = makeLinuxInviteKeyStore();
+            if (!keys) return initializationError(keys.error().code, stage);
+            auto createdKey = keys.value()->create(*init);
+            if (!createdKey) return createdKey.error();
+            return init;
         } catch (const std::bad_alloc&) { return InitFailure{ InitError::InternalError, stage }; }
         catch (const std::filesystem::filesystem_error&) { return InitFailure{ InitError::IoError, stage }; }
     }
@@ -315,6 +323,11 @@ private:
     InitializationFileOps ops_;
 };
 }  // namespace
+
+bool detail::takeFreshKeySlot(const InitializationLease& lease) {
+    auto* local = dynamic_cast<const LinuxInitializationLease*>(&lease);
+    return local && local->takeFreshKeySlot();
+}
 
 detail::InitializationFileOps detail::initializationFileOps() { return { ::write, ::fsync, renameNoReplace, ::unlinkat }; }
 InitResult<std::unique_ptr<InstanceInitializer>> detail::makeLinuxInstanceInitializerWith(InitializationFileOps ops) {

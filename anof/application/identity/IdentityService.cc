@@ -1,5 +1,7 @@
 #include <anof/application/identity/IdentityService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
+#include <anof/application/identity/InviteBinding.h>
+#include <anof/domain/identity/LoginPolicy.h>
 #include <limits>
 
 namespace anof {
@@ -53,7 +55,17 @@ Result<std::optional<PasswordSnapshot>> IdentityService::prepareLogin(const Logi
 Result<LoginResult> IdentityService::completeLogin(RequestId request, const LoginCommand& command,
                                                   const std::optional<PasswordSnapshot>& snapshot, bool verified) {
     if (command.mode != CredentialMode::Bearer && command.mode != CredentialMode::Cookie) return ErrorCode::InvalidArgument;
-    if (!verified || !snapshot || !snapshot->enabled) return ErrorCode::Unauthenticated;
+    if (!verified || !snapshot) return ErrorCode::InvalidCredentials;
+    // 禁用账户也要复核验密期间的变化，无需准备会话凭据。
+    if (!snapshot->enabled) {
+        auto read = store_.beginRead();
+        if (!read) return read.error();
+        if (!read.value()) return ErrorCode::InternalError;
+        auto current = read.value()->users().findPasswordById(snapshot->userId);
+        if (!current) return current.error();
+        auto checked = checkLoginCredentials(verified, &*snapshot, current.value() ? &*current.value() : nullptr);
+        return checked ? ErrorCode::InternalError : checked.error().code;
+    }
     // 随机源不在事务内执行；明文只在确定提交之后释放给调用者。
     auto token = issuer_.issueSession();
     if (!token) return token.error();
@@ -63,9 +75,8 @@ Result<LoginResult> IdentityService::completeLogin(RequestId request, const Logi
     if (!tx) return ErrorCode::InternalError;
     auto current = tx->users().findPasswordById(snapshot->userId);
     if (!current) return current.error();
-    if (!current.value() || !current.value()->enabled || current.value()->passwordVersion != snapshot->passwordVersion ||
-        current.value()->authEpoch != snapshot->authEpoch || current.value()->userRevision != snapshot->userRevision)
-        return ErrorCode::Unauthenticated;
+    auto checked = checkLoginCredentials(verified, &*snapshot, current.value() ? &*current.value() : nullptr);
+    if (!checked) return checked.error();
     auto user = tx->users().find(snapshot->userId);
     if (!user) return user.error();
     if (!user.value()) return ErrorCode::IntegrityError;
@@ -166,26 +177,106 @@ Result<CurrentUserView> IdentityService::execute(const RequestContext& context, 
     return CurrentUserView{std::move(*profile.value()), settings.value()->instanceId};
 }
 Result<CreatedInvite> IdentityService::execute(const RequestContext& context, CreateInviteCommand command) {
+    if (!protection_) return ErrorCode::InternalError;
     auto id = ids_.nextInvite();
     if (!id) return id.error();
     auto token = issuer_.issueInvite();
     if (!token) return token.error();
+    auto sealed = protection_->seal(id.value(), token.value().text, token.value().digest);
+    if (!sealed) return sealed.error();
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();
     auto tx = std::move(opened).value();
     if (!tx) return ErrorCode::InternalError;
     auto user = authorize(tx->authorization(), context, clock_, true);
     if (!user) return user.error();
+    auto binding = readInviteBinding(*tx);
+    if (!binding) return binding.error();
+    if (!binding.value().matches(*protection_)) return ErrorCode::IntegrityError;
     const auto now = clock_.now();
     auto expiry = later(now, command.validFor.value());
     if (!expiry) return expiry.error();
     InviteInfo info{id.value(), user.value().userId, now, expiry.value(), command.maxUses, InviteUseCount{}, std::nullopt};
-    if (auto inserted = tx->invites().insert({info, token.value().digest}); !inserted) return inserted.error();
+    if (auto inserted = tx->invites().insert({info, token.value().digest, sealed.value()}); !inserted) return inserted.error();
     if (auto valid = recheck(*tx, context, clock_, user.value()); !valid) return valid.error();
     if (auto audited = tx->identityAudit().append({context.requestId, clock_.now(), InviteCreated{user.value().userId, id.value()}}); !audited) return audited.error();
     CreatedInvite result{info, std::move(token.value().text)};
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
+}
+namespace {
+template <class View>
+Result<InviteHistoryRecord> visibleInvite(View& view, InviteId id, const InviteProtection& protection) {
+    auto binding = readInviteBinding(view);
+    if (!binding) return binding.error();
+    if (!binding.value().matches(protection)) return ErrorCode::IntegrityError;
+    auto* reader = dynamic_cast<InviteHistoryReader*>(&view.invites());
+    if (!reader) return ErrorCode::InternalError;
+    auto row = reader->history(id);
+    if (!row) return row.error();
+    if (!row.value() || std::holds_alternative<HiddenInvite>(row.value()->history)) return ErrorCode::NotFound;
+    if (row.value()->info.id != id) return ErrorCode::IntegrityError;
+    return *row.value();
+}
+}  // namespace
+
+Result<RevealedInvite> IdentityService::execute(const RequestContext& context, RevealInviteCommand command) {
+    if (!protection_) return ErrorCode::InternalError;
+    auto read = store_.beginRead();
+    if (!read) return read.error();
+    if (!read.value()) return ErrorCode::InternalError;
+    auto actor = authorize(read.value()->authorization(), context, clock_, true);
+    if (!actor) return actor.error();
+    auto before = visibleInvite(*read.value(), command.id, *protection_);
+    if (!before) return before.error();
+    read.value().reset();
+
+    const auto& sealed = std::get<SealedInvite>(before.value().history);
+    auto token = protection_->open(command.id, sealed, before.value().digest);
+    if (!token) return token.error();
+
+    // 使用次数和撤销时间可以变化。只交付最终授权事务中仍可见的同一份邀请码。
+    auto opened = store_.beginWrite();
+    if (!opened) return opened.error();
+    auto tx = std::move(opened).value();
+    if (!tx) return ErrorCode::InternalError;
+    auto user = authorize(tx->authorization(), context, clock_, true, &actor.value());
+    if (!user) return user.error();
+    auto latest = visibleInvite(*tx, command.id, *protection_);
+    if (!latest) return latest.error();
+    if (!(latest.value().digest == before.value().digest) ||
+        std::get<SealedInvite>(latest.value().history).bytes() != sealed.bytes())
+        return ErrorCode::IntegrityError;
+    auto* history = dynamic_cast<InviteHistoryRepository*>(&tx->invites());
+    if (!history) return ErrorCode::InternalError;
+    auto audit = history->appendAccess({ context.requestId, clock_.now(), user.value().userId, command.id,
+                                         InviteAccessAction::Revealed });
+    if (!audit) return audit.error();
+    if (auto valid = recheck(*tx, context, clock_, actor.value()); !valid) return valid.error();
+    if (auto committed = tx->commit(); !committed) return committed.error();
+    return RevealedInvite{ latest.value().info, std::move(token).value() };
+}
+
+Result<InviteVisibility> IdentityService::execute(const RequestContext& context, HideInviteCommand command,
+                                                 const Principal* batchActor) {
+    auto opened = store_.beginWrite();
+    if (!opened) return opened.error();
+    auto tx = std::move(opened).value();
+    if (!tx) return ErrorCode::InternalError;
+    auto user = authorize(tx->authorization(), context, clock_, true, batchActor);
+    if (!user) return user.error();
+    auto* history = dynamic_cast<InviteHistoryRepository*>(&tx->invites());
+    if (!history) return ErrorCode::InternalError;
+    auto hidden = history->hide(command.id, clock_.now());
+    if (!hidden) return hidden.error();
+    if (hidden.value().changed) {
+        auto audit = history->appendAccess({ context.requestId, hidden.value().hiddenAt, user.value().userId,
+                                             command.id, InviteAccessAction::Hidden });
+        if (!audit) return audit.error();
+    }
+    if (auto valid = recheck(*tx, context, clock_, user.value()); !valid) return valid.error();
+    if (auto committed = tx->commit(); !committed) return committed.error();
+    return InviteVisibility{ command.id, hidden.value().hiddenAt };
 }
 Result<void> IdentityService::execute(const RequestContext& context, RevokeInviteCommand command, const Principal* batchActor) {
     auto opened = store_.beginWrite();

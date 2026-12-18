@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/InviteHistoryDispatcher.h>
 
 #include <anof/application/identity/IdentityCommands.h>
 #include <anof/transport/http/JsonResponse.h>
@@ -22,6 +23,8 @@ Parsed<RegistrationRequest> parseRegisterJson(std::string_view body, Authenticat
 Parsed<LoginCommand> parseLoginJson(std::string_view body, AuthenticationSource source);
 Parsed<CreateInviteCommand> parseCreateInviteJson(std::string_view body);
 Parsed<GetNodeCommand> parseGetNode(std::string_view id);
+Parsed<RevealInviteCommand> parseRevealInvite(std::string_view body, InviteId id);
+Parsed<HideInviteCommand> parseHideInvite(std::string_view body, InviteId id);
 Parsed<RevokeInviteCommand> parseRevokeInvite(std::string_view id);
 
 std::optional<ProtocolError> validateAnonymousCredentials(const muduox::net::HttpHeaders& headers);

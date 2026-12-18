@@ -2,7 +2,7 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: ANOF HTTP API
-  version: 0.2.4
+  version: 0.2.5
   description: 个人与家庭云盘 HTTP 接口。浏览器通过同源 HTTPS 入口访问服务。
 servers:
 - url: /
@@ -818,7 +818,7 @@ paths:
       operationId: revokeInvitesBatch
       x-anof-implementation-status: implemented
       summary: 管理员批量撤销邀请
-      description: 已撤销为成功，未知 ID 为 NOT_FOUND。在管理员邀请列表按原 ID 核对撤销时间。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      description: 未隐藏且已撤销为成功，未知或已隐藏 ID 为 NOT_FOUND。在管理员邀请列表按原 ID 核对撤销时间。 请求及逐项结果遵循 Batch*Targets 与批次规则。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -1344,7 +1344,7 @@ paths:
       - Identity
       summary: Bearer或Cookie登录
       description: credential_mode必填bearer|cookie。匿名端点拒绝Authorization；bearer模式拒绝会话Cookie，cookie模式同源检查通过后忽略规范旧Cookie的身份状态并验证密码；非规范旧会话Cookie仍401且不清除。Cookie模式必须Origin及X-ANOF-Request:1；任何模式携带浏览器意图头均须同源验证。固定7天，两模式合计32会话，满409
-        SESSION_LIMIT_REACHED；限流429。未知提交不返回新token或新Cookie。
+        SESSION_LIMIT_REACHED；限流429。未知提交不返回新token或新Cookie。账户不存在、已受理注销、密码错误或验密期间身份变化统一为401 INVALID_CREDENTIALS。密码正确且最终复核一致的禁用账户返回403 ACCOUNT_DISABLED。登录失败不设置或清除Cookie。
       responses:
         '201':
           description: 已完成读取或已确认提交；不表示客户端已经收到。
@@ -1368,8 +1368,6 @@ paths:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1379,7 +1377,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '401':
-          description: 401；具体触发条件见操作描述及 wire 补充。
+          description: 登录凭据错误，或请求携带的会话凭据不合法。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1389,12 +1387,12 @@ paths:
               schema:
                 type: string
               description: Bearer realm="anof"，不暴露会话失效原因。
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/M2M2UnauthenticatedBody'
+                oneOf:
+                - $ref: '#/components/schemas/M2M2UnauthenticatedBody'
+                - $ref: '#/components/schemas/InvalidCredentialsError'
         '409':
           description: 409；具体触发条件见操作描述及 wire 补充。
           headers:
@@ -1402,8 +1400,6 @@ paths:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1415,8 +1411,6 @@ paths:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1432,8 +1426,6 @@ paths:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1450,8 +1442,6 @@ paths:
                 type: string
                 pattern: ^[0-9]+$
               description: 可选等待秒数，不保证可安全重试写入。
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1463,8 +1453,6 @@ paths:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1485,8 +1473,6 @@ paths:
                 type: string
                 pattern: ^[0-9]+$
               description: 可选等待秒数，不保证可安全重试写入。
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1498,8 +1484,6 @@ paths:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
           content:
             application/json:
               schema:
@@ -1511,18 +1495,18 @@ paths:
         default:
           $ref: '#/components/responses/M2ProtocolError'
         '403':
-          description: 浏览器模式/同源/CSRF安全拒绝；未进入业务事务。
+          description: 密码正确但账户已禁用，或浏览器安全检查拒绝。
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/M5SecurityError'
+                oneOf:
+                - $ref: '#/components/schemas/M5SecurityError'
+                - $ref: '#/components/schemas/AccountDisabledError'
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
             Cache-Control:
               $ref: '#/components/headers/M2NoStore'
-            Set-Cookie:
-              $ref: '#/components/headers/M5SetCookie'
       security: []
       requestBody:
         required: true
@@ -1833,12 +1817,272 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
       parameters:
       - $ref: '#/components/parameters/M5Origin'
+  /api/v1/admin/invites/{invite_id}/reveal:
+    post:
+      operationId: revealInvite
+      tags:
+      - Invites
+      summary: 查看未隐藏邀请的原码
+      description: 仅管理员。正文必须为空对象。失效记录仍可查看，不改变次数和期限。通过最终身份复核且审计提交后返回。未知或已隐藏为404。禁止查询参数、请求级 If-Match、重复或未知字段。
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/M2CreatedInvite'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/M2M2ForbiddenBody'
+                - $ref: '#/components/schemas/M5SecurityError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '429':
+          $ref: '#/components/responses/M2M2RateLimited'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: []
+              properties: {}
+      x-anof-max-body-bytes: 65536
+      x-anof-max-json-depth: 32
+      x-anof-body-timeout-seconds: 15
+      x-anof-response-timeout-seconds: 30
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+      parameters:
+      - name: invite_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M2InputId'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+  /api/v1/admin/invites/{invite_id}/history:
+    put:
+      operationId: hideInviteHistory
+      tags:
+      - Invites
+      summary: 隐藏已失效的邀请
+      description: 仅管理员。用尽、过期或已撤销方可隐藏。有效返回409 INVITE_STILL_VALID，未知为404。重复操作返回首次隐藏时间。隐藏后不能回看或注册。禁止查询参数、请求级 If-Match、重复或未知字段。
+      responses:
+        '200':
+          description: 成功。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InviteVisibility'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/M2M2ForbiddenBody'
+                - $ref: '#/components/schemas/M5SecurityError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '429':
+          $ref: '#/components/responses/M2M2RateLimited'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+        '404':
+          $ref: '#/components/responses/M2M2NotFound'
+        '409':
+          description: 邀请码仍然有效。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InviteStillValidError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - hidden
+              properties:
+                hidden:
+                  type: boolean
+                  const: true
+      x-anof-max-body-bytes: 65536
+      x-anof-max-json-depth: 32
+      x-anof-body-timeout-seconds: 15
+      x-anof-response-timeout-seconds: 30
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+      parameters:
+      - name: invite_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M2InputId'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+  /api/v1/admin/invites/batch/hide:
+    post:
+      operationId: hideInvitesBatch
+      tags:
+      - Invites
+      summary: 批量隐藏已失效的邀请
+      description: 仅管理员。遵循 BatchInviteTargets 批次规则。有效项拒绝，不自动撤销。重复隐藏成功。逐项结果不含原码。禁止查询参数、请求级 If-Match、重复或未知字段。
+      responses:
+        '200':
+          description: 按输入顺序返回逐项结果。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchHideInviteReply'
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                anyOf:
+                - $ref: '#/components/schemas/M2M2ForbiddenBody'
+                - $ref: '#/components/schemas/M5SecurityError'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '429':
+          $ref: '#/components/responses/M2M2RateLimited'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - items
+              properties:
+                items:
+                  $ref: '#/components/schemas/BatchInviteTargets'
+      x-anof-max-body-bytes: 65536
+      x-anof-max-json-depth: 32
+      x-anof-body-timeout-seconds: 15
+      x-anof-response-timeout-seconds: 30
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
   /api/v1/admin/invites:
     post:
       operationId: createInvite
       tags:
       - Invites
-      summary: 创建邀请码，仅一次返回明文
+      summary: 创建邀请并返回邀请码
       description: 仅启用管理员；空对象使用默认 1 次、7 天。邀请 max_uses 上限 10000、有效期上限 30 天。创建后元信息与明文分开，token 不出现在 Location 或日志。
       responses:
         '201':
@@ -1912,7 +2156,7 @@ paths:
       - Invites
       summary: 分页列出邀请元信息
       description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。
+        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。分页前排除已隐藏项；列表不返回原码。
       responses:
         '200':
           description: 已完成读取或已确认提交；不表示客户端已经收到。
@@ -2008,7 +2252,7 @@ paths:
       tags:
       - Invites
       summary: 撤销邀请码
-      description: 仅管理员；未知 ID 返回 404，已撤销返回 204且不重复审计，不删除历史。无需 If-Match；禁止正文。
+      description: 仅管理员；未知或已隐藏 ID 返回 404，已撤销返回 204且不重复审计，不删除历史。无需 If-Match；禁止正文。
       responses:
         '204':
           description: 已完成读取或已确认提交；不表示客户端已经收到。
@@ -8643,7 +8887,7 @@ components:
     M2InviteToken:
       type: string
       pattern: ^anof_invite_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$
-      description: 仅创建成功返回；注册提交。
+      description: 创建邀请或管理员回看成功时返回。注册时提交此码，邀请列表不返回原码。
     M2UserProfile:
       type: object
       additionalProperties: false
@@ -8750,6 +8994,140 @@ components:
           maximum: 2592000
           default: 604800
       required: []
+    InvalidCredentialsError:
+      type: object
+      additionalProperties: false
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required:
+          - code
+          - message
+          - request_id
+          - details
+          properties:
+            code:
+              type: string
+              const: INVALID_CREDENTIALS
+            message:
+              type: string
+            request_id:
+              $ref: '#/components/schemas/M2OutputId'
+            details:
+              type: object
+              additionalProperties: false
+    AccountDisabledError:
+      type: object
+      additionalProperties: false
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required:
+          - code
+          - message
+          - request_id
+          - details
+          properties:
+            code:
+              type: string
+              const: ACCOUNT_DISABLED
+            message:
+              type: string
+            request_id:
+              $ref: '#/components/schemas/M2OutputId'
+            details:
+              type: object
+              additionalProperties: false
+    InviteStillValidError:
+      type: object
+      additionalProperties: false
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required:
+          - code
+          - message
+          - request_id
+          - details
+          properties:
+            code:
+              type: string
+              const: INVITE_STILL_VALID
+            message:
+              type: string
+            request_id:
+              $ref: '#/components/schemas/M2OutputId'
+            details:
+              type: object
+              additionalProperties: false
+    InviteVisibility:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - hidden_at
+      properties:
+        id:
+          $ref: '#/components/schemas/M2OutputId'
+        hidden_at:
+          $ref: '#/components/schemas/M2UtcTimestamp'
+    BatchHideInviteRejected:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - outcome
+      - code
+      properties:
+        id:
+          $ref: '#/components/schemas/M2OutputId'
+        outcome:
+          const: REJECTED
+        code:
+          type: string
+          enum:
+          - INVITE_STILL_VALID
+          - NOT_FOUND
+          - UNAUTHENTICATED
+          - FORBIDDEN
+          - STORAGE_FULL
+          - TEMPORARILY_UNAVAILABLE
+          - INTEGRITY_ERROR
+          - INTERNAL_ERROR
+    BatchHideInviteReply:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: SUCCEEDED
+            - $ref: '#/components/schemas/BatchHideInviteRejected'
+            - $ref: '#/components/schemas/BatchUnknownResult'
+            - $ref: '#/components/schemas/BatchUnexecutedResult'
     M2InviteInfo:
       type: object
       additionalProperties: false

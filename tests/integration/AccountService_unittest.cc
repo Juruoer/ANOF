@@ -62,6 +62,7 @@ struct TestClock : Clock {
 struct Fixture {
     BrowseService browse() {return {dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds};}
     std::filesystem::path root;
+    std::unique_ptr<InstanceLease> lease;
     std::optional<MetadataWorkerResources> resources;
     std::optional<PasswordWorkerResources> password;
     std::unique_ptr<IdentityService> service;
@@ -73,7 +74,10 @@ struct Fixture {
         BOOST_REQUIRE(path);
         root = path;
         BOOST_REQUIRE(anof::testing::initializeTestInstance(root));
-        auto opened = makeInstanceMetadataResources(root / ".anof/metadata.sqlite3");
+        auto locked = anof::testing::acquireTestLease(root);
+        BOOST_REQUIRE(locked);
+        lease = std::move(locked).value();
+        auto opened = makeInstanceMetadataResources(*lease);
         BOOST_REQUIRE(opened);
         resources.emplace(std::move(opened).value());
         auto crypto = makeInstancePasswordResources();
@@ -84,7 +88,7 @@ struct Fixture {
         resources->clock = std::move(testClock);
         accounts = std::make_unique<AccountService>(*resources->metadata, *resources->clock);
         service = std::make_unique<IdentityService>(*resources->metadata, *resources->clock, *resources->identity->ids,
-                                                    *resources->identity->issuer, *resources->identity->invites);
+                                                    *resources->identity->issuer, *resources->identity->invites, resources->identity->protection.get());
     }
     ~Fixture() {
         accounts.reset();
@@ -92,6 +96,7 @@ struct Fixture {
         resources.reset();
         password.reset();
         std::error_code ec;
+        lease.reset();
         std::filesystem::remove_all(root, ec);
     }
     LoginResult login(std::string name = "administrator") {
@@ -273,7 +278,7 @@ BOOST_AUTO_TEST_CASE(password_change_commits_then_invalidates_all_sessions_and_s
     errorIs(f.accounts->completePasswordChange(f.context(second), condition(second.user), other.value(), newHash(f)), ErrorCode::Unauthenticated);
     errorIs(f.service->execute(context, GetMeCommand{}), ErrorCode::Unauthenticated);
     errorIs(f.service->execute(f.context(second), GetMeCommand{}), ErrorCode::Unauthenticated);
-    errorIs(f.service->completeLogin(request(), loginCommandValue, oldLogin.value(), true), ErrorCode::Unauthenticated);
+    errorIs(f.service->completeLogin(request(), loginCommandValue, oldLogin.value(), true), ErrorCode::InvalidCredentials);
     auto now = f.service->prepareLogin(loginCommandValue.login);
     BOOST_REQUIRE(now && now.value());
     auto password = PasswordInput::parse("replacement-password-only").value();

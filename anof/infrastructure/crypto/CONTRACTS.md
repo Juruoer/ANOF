@@ -33,6 +33,14 @@ SessionDigest 与 InviteDigest 是不同类型。相同原始字节的数学摘�
 
 [InviteTokenCodec](SodiumInviteTokenCodec.cc) 复验自有 InviteTokenText 的长度、前缀及同样的规范编码。非法或已移走的输入为 `InvalidArgument`，内部哈希失败为 `InternalError`。它复用固定长度的解码逻辑，但不把带前缀邀请当作 Session 凭据。
 
+## 邀请码的认证加密
+
+[LinuxInviteKeyStore](../system/LinuxInviteKeyStore.h) 在持锁时读取实例密钥，返回绑定实例 ID 的 [InviteProtection](SodiumInviteProtection.cc)。装配者要核对数据库中的密钥标识，等最后一个借用任务退出后销毁对象，再释放实例锁。密钥标识是 ASCII 串 `ANOF:invite-key:v1:`、规范实例 UUID 与 32 字节密钥依次拼接的 SHA-256。
+
+`seal` 和 `open` 在数据库事务外运行。两者都复核 55 字节规范邀请码和注册摘要，摘要按恒定时间比较。XChaCha20-Poly1305-IETF 的附加认证数据按顺序拼接 `ANOF:invite:v1:`、实例 UUID、邀请 UUID 和 32 字节原始摘要。UUID 使用小写带连字符形式，文本不含末尾 NUL。每次加密独立生成 nonce。96 字节载荷依次为版本 1、24 字节 nonce、55 字节密文和 16 字节认证标签。
+
+解密认证或摘要复核失败返回 `IntegrityError`。成功时由调用方接管可移动的 `SecretToken`，适配器清零临时明文。持有密钥和数据库的人仍有能力恢复可见邀请码。
+
 ## 请求 ID 与随机实体 ID
 
 [RequestIdentity](SodiumRequestIdentity.cc) 在构造时取得 32 字节随机启动种子，只在对象内保存并在析构时清零。生产工厂不接受固定种子，不持久化或记录种子。实例复用同一个 provider，不按请求重新创建。

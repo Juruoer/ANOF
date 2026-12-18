@@ -61,7 +61,7 @@ InviteDigest inviteDigest(unsigned n) {
 }
 
 NewInvite newInvite(unsigned n, std::int64_t maximum = 1, std::int64_t created = 0, std::int64_t expires = 100) {
-    return { { id<InviteId>(n), id<UserId>(1), time(created), time(expires), InviteUseLimit::from(maximum).value(), InviteUseCount{}, {} }, inviteDigest(n) };
+    return { { id<InviteId>(n), id<UserId>(1), time(created), time(expires), InviteUseLimit::from(maximum).value(), InviteUseCount{}, {} }, inviteDigest(n), SealedInvite::from({1}).value() };
 }
 
 NewSession newSession(unsigned n, unsigned user = 2, std::int64_t epoch = 0, std::int64_t expires = 100) {
@@ -628,6 +628,35 @@ BOOST_AUTO_TEST_CASE(session_cleanup_is_bounded_ordered_and_does_not_remove_acti
     BOOST_CHECK_EQUAL(t.sessions.eraseInactive(time(10), PageSize::from(200).value()).value().value(), 2);
     BOOST_CHECK_EQUAL(t.sessions.eraseInactive(time(10), PageSize{}).value().value(), 0);
     BOOST_REQUIRE(t.context.commit());
+}
+
+BOOST_AUTO_TEST_CASE(invite_missing_ciphertext_and_failed_access_audit_rollback) {
+    Database f;
+    {
+        Transaction t(*f.connection, f.active);
+        BOOST_REQUIRE(t.context.begin());
+        auto row = newInvite(3);
+        row.sealed.reset();
+        errorIs(t.invites.insert(row), ErrorCode::InvalidArgument);
+        BOOST_CHECK(!t.context.commit());
+    }
+    {
+        Transaction t(*f.connection, f.active);
+        BOOST_REQUIRE(t.context.begin());
+        BOOST_REQUIRE(t.invites.insert(newInvite(3)));
+        BOOST_REQUIRE(t.context.commit());
+    }
+    BOOST_REQUIRE(f.connection->execute("CREATE TRIGGER deny_access BEFORE INSERT ON identity_audit_events "
+        "BEGIN SELECT RAISE(ABORT,'audit failure'); END"));
+    {
+        Transaction t(*f.connection, f.active);
+        BOOST_REQUIRE(t.context.begin());
+        BOOST_REQUIRE(t.invites.hide(id<InviteId>(3), time(100)));
+        BOOST_CHECK(!t.invites.appendAccess({id<RequestId>(4), time(100), id<UserId>(1), id<InviteId>(3), InviteAccessAction::Hidden}));
+        BOOST_CHECK(!t.context.commit());
+    }
+    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM invites WHERE hidden_at IS NULL AND length(sealed_token)=96"), 1);
+    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events WHERE action='invite_hidden'"), 0);
 }
 
 BOOST_AUTO_TEST_CASE(invite_consume_rollback_unavailability_and_seek_pagination) {

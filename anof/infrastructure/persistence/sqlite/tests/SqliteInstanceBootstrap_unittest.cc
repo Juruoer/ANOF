@@ -215,11 +215,11 @@ BOOST_AUTO_TEST_CASE(finish_rejects_changed_identity_configuration_and_versions_
     f.write("config.toml", "development_http = true\n");
     failure(f.verify(), InitError::InvalidInput, InitStage::Verify);
     f.write("config.toml", config);
-    for (int version : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 11 }) {
+    for (int version : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12 }) {
         BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=" + std::to_string(version)));
         failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     }
-    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=10"));
+    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=11"));
     BOOST_REQUIRE(f.verify());
 }
 BOOST_AUTO_TEST_CASE(missing_rows_wrong_audit_and_unbilled_roots_are_not_repaired) {
@@ -234,6 +234,25 @@ BOOST_AUTO_TEST_CASE(missing_rows_wrong_audit_and_unbilled_roots_are_not_repaire
         BOOST_CHECK(!std::filesystem::exists(f.path("instance.json")));
     }
 }
+BOOST_AUTO_TEST_CASE(finish_and_startup_reject_a_missing_or_replaced_key_even_without_invitations) {
+    Fixture f;
+    BOOST_REQUIRE(f.create());
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM invite_key"), 1);
+    const auto original = f.path("original.key");
+    std::filesystem::rename(f.path("invite.key"), original);
+    failure(f.verify(), InitError::IntegrityError, InitStage::Verify);
+    BOOST_CHECK(!std::filesystem::exists(f.path("invite.key")));
+    f.write("invite.key", std::string(32, 'x'));
+    failure(f.verify(), InitError::IntegrityError, InitStage::Verify);
+    std::filesystem::remove(f.path("invite.key"));
+    std::filesystem::rename(original, f.path("invite.key"));
+    f.finish();
+    BOOST_REQUIRE(f.maintenance->verify(f.lease->lease()));
+    f.write("invite.key", std::string(32, 'y'));
+    BOOST_CHECK(!f.maintenance->verify(f.lease->lease()));
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM invites"), 0);
+}
+
 BOOST_AUTO_TEST_CASE(normal_maintenance_accepts_later_revisions_and_rejects_instance_mismatch) {
     Fixture f;
     BOOST_REQUIRE(f.create());
@@ -351,7 +370,7 @@ BOOST_AUTO_TEST_CASE(explicit_budget_current_format_and_typed_production_store) 
             BOOST_CHECK_EQUAL(status.st_dev, base.st_dev);
         }
         f.finish();
-        BOOST_CHECK(f.read("instance.json").find("\"format_version\":10") != std::string::npos);
+        BOOST_CHECK(f.read("instance.json").find("\"format_version\":11") != std::string::npos);
         auto store = openSqliteDriveMetadataStore(f.path("metadata.sqlite3"), { bootstrapBudget, { 0 } });
         BOOST_REQUIRE(store);
         auto snapshot = store.value()->beginTransferRead();
@@ -370,7 +389,7 @@ BOOST_AUTO_TEST_CASE(old_versions_and_missing_prerequisites_never_reset_instance
     BOOST_REQUIRE(f.create());
     auto pending = f.read("initialization.pending");
     auto old = pending;
-    old.replace(old.find("\"target_schema\":10"), std::string("\"target_schema\":10").size(), "\"target_schema\":2");
+    old.replace(old.find("\"target_schema\":11"), std::string("\"target_schema\":11").size(), "\"target_schema\":2");
     f.write("initialization.pending", old);
     failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM users"), 1);
@@ -380,7 +399,7 @@ BOOST_AUTO_TEST_CASE(old_versions_and_missing_prerequisites_never_reset_instance
     failure(f.verify(), InitError::UnsupportedFormat, InitStage::Verify);
     BOOST_CHECK(!openSqliteTransferMetadataStore(f.path("metadata.sqlite3"), { bootstrapBudget, {} }));
     BOOST_CHECK_EQUAL(f.scalar("SELECT version FROM schema_info"), 2);
-    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=10"));
+    BOOST_REQUIRE(f.raw()->execute("UPDATE schema_info SET version=11"));
     std::filesystem::rename(f.path("uploads"), f.path("evidence"));
     BOOST_CHECK(!f.verify());
     BOOST_CHECK(!f.lease->publishFormat());

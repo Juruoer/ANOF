@@ -57,6 +57,7 @@ LoginCommand command(std::string name = "administrator") {
 }
 struct Fixture {
     std::filesystem::path root;
+    std::unique_ptr<InstanceLease> lease;
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop, { 8, 32 } };
     IdentityExecutor identity{ loop, metadata, { 4, 1 } };
@@ -67,8 +68,11 @@ struct Fixture {
         BOOST_REQUIRE(path);
         root = path;
         BOOST_REQUIRE(anof::testing::initializeTestInstance(root));
+        auto locked = anof::testing::acquireTestLease(root);
+        BOOST_REQUIRE(locked);
+        lease = std::move(locked).value();
         bool ready = false;
-        BOOST_REQUIRE(metadata.start([this] { return makeInstanceMetadataResources(root / ".anof/metadata.sqlite3"); },
+        BOOST_REQUIRE(metadata.start([this] { return makeInstanceMetadataResources(*lease); },
                                      [&](Result<void> result) { BOOST_REQUIRE(result); ready = true; }));
         BOOST_REQUIRE(drive(loop, [&] { return ready; }));
     }
@@ -88,6 +92,7 @@ struct Fixture {
         metadata.requestStop();
         if (!drive(loop, [&] { return metadata.snapshot().state == MetadataExecutorState::Stopped; })) std::terminate();
         std::error_code ec;
+        lease.reset();
         std::filesystem::remove_all(root, ec);
     }
     template <class T, class Context, class Command>
@@ -175,7 +180,7 @@ BOOST_AUTO_TEST_CASE(real_login_invite_register_read_and_dummy_verify) {
     for (int i = 0; i < 3; ++i) {
         auto unknown = f.execute<LoginResult>(request(), command("missing_user"));
         BOOST_REQUIRE(!unknown);
-        BOOST_CHECK(unknown.error().code == ErrorCode::Unauthenticated);
+        BOOST_CHECK(unknown.error().code == ErrorCode::InvalidCredentials);
     }
     BOOST_CHECK_EQUAL(f.gate.calls.load(), 4);
     auto limited = f.identity.submit(request(), command("missing_user"), [](auto) { BOOST_FAIL("Rejected work completed"); });
@@ -578,4 +583,127 @@ BOOST_AUTO_TEST_CASE(disable_batch_stops_on_lost_commit_acknowledgement) {
     BOOST_REQUIRE(f.execute<BoundDeletionPage>(ctx, ListDeletions{}));
     BOOST_CHECK(!f.execute<AdminUserView>(ctx, GetUserCommand{ second.id }).value().user.enabled);
     BOOST_CHECK(f.execute<AdminUserView>(ctx, GetUserCommand{ last.id }).value().user.enabled);
+}
+
+BOOST_AUTO_TEST_CASE(invite_history_dispatch_preserves_batch_order_and_repeat_visibility) {
+    Fixture f;
+    f.start();
+    auto login = f.execute<LoginResult>(request(), command()).value();
+    auto ctx = accountContext(login);
+    auto member = batchMember(f, ctx, "history_reader", 2);
+    auto other = f.execute<LoginResult>(request(), command(member.login.value())).value();
+    auto create = [&] {
+        return f.execute<CreatedInvite>(ctx, CreateInviteCommand{ {}, InviteLifetimeSeconds::from(3600).value() }).value();
+    };
+    auto first = create();
+    auto valid = create();
+    auto last = create();
+    auto id = first.invite.id;
+    const auto absent = InviteId::parse(request().toString()).value();
+    auto denied = f.execute<RevealedInvite>(accountContext(other), RevealInviteCommand{ absent });
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::Forbidden);
+    BOOST_REQUIRE(f.execute<void>(ctx, RevokeInviteCommand{ id }));
+    BOOST_REQUIRE(f.execute<void>(ctx, RevokeInviteCommand{ last.invite.id }));
+    auto visible = f.execute<RevealedInvite>(ctx, RevealInviteCommand{ id });
+    BOOST_REQUIRE(visible);
+    BOOST_CHECK(visible.value().token.view() == first.token.view());
+    auto targets = BatchItems<InviteTarget>::from({ { id }, { valid.invite.id }, { absent }, { last.invite.id } }).value();
+    auto refused = f.execute<BatchReply<InviteId>>(accountContext(other), HideInvitesBatch{ targets, {} });
+    BOOST_REQUIRE(!refused);
+    BOOST_CHECK(refused.error().code == ErrorCode::Forbidden);
+    HideInvitesBatch cancelled{ targets, {} };
+    cancelled.stop.requestStop();
+    auto skipped = f.execute<BatchReply<InviteId>>(ctx, std::move(cancelled));
+    BOOST_REQUIRE(skipped);
+    BOOST_REQUIRE_EQUAL(skipped.value().size(), 4U);
+    for (const auto& item : skipped.value())
+        BOOST_CHECK(std::get<BatchUnexecuted>(item.outcome).reason == BatchStop::ServiceUnavailable);
+    BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ id }));
+    auto single = f.execute<InviteVisibility>(ctx, HideInviteCommand{ id });
+    BOOST_REQUIRE(single);
+    auto batch = f.execute<BatchReply<InviteId>>(ctx, HideInvitesBatch{ targets, {} });
+    BOOST_REQUIRE(batch);
+    BOOST_REQUIRE_EQUAL(batch.value().size(), 4U);
+    BOOST_CHECK(std::holds_alternative<std::monostate>(batch.value()[0].outcome));
+    BOOST_CHECK(std::get<BatchRejected>(batch.value()[1].outcome).code == ErrorCode::InviteStillValid);
+    BOOST_CHECK(std::get<BatchRejected>(batch.value()[2].outcome).code == ErrorCode::NotFound);
+    BOOST_CHECK(std::holds_alternative<std::monostate>(batch.value()[3].outcome));
+    auto retry = f.execute<InviteVisibility>(ctx, HideInviteCommand{ id });
+    BOOST_REQUIRE(retry);
+    BOOST_CHECK(retry.value().hiddenAt == single.value().hiddenAt);
+    auto hidden = f.execute<RevealedInvite>(ctx, RevealInviteCommand{ last.invite.id });
+    BOOST_REQUIRE(!hidden);
+    BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
+}
+
+BOOST_AUTO_TEST_CASE(invite_unknown_commit_reopens_connection_and_stops_the_batch) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    auto revoked = [&] {
+        auto item = f.execute<CreatedInvite>(ctx, CreateInviteCommand{ {}, InviteLifetimeSeconds::from(3600).value() });
+        BOOST_REQUIRE(item);
+        auto id = item.value().invite.id;
+        BOOST_REQUIRE(f.execute<void>(ctx, RevokeInviteCommand{ id }));
+        return id;
+    };
+    auto first = revoked();
+    auto last = revoked();
+    auto arm = [&] {
+        bool ready = false;
+        auto job = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
+            resources.metadata = std::make_unique<testing::UnknownStore>(std::move(resources.metadata));
+            return {};
+        }, [&](auto done) { ready = bool(std::get<Result<void>>(done.outcome)); });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
+        BOOST_REQUIRE(drive(f.loop, [&] { return ready; }));
+    };
+    arm();
+    auto uncertain = f.execute<RevealedInvite>(ctx, RevealInviteCommand{ first });
+    BOOST_REQUIRE(!uncertain);
+    BOOST_CHECK(uncertain.error().code == ErrorCode::CommitOutcomeUnknown);
+    BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ first }));
+    arm();
+    auto batch = f.execute<BatchReply<InviteId>>(ctx, HideInvitesBatch{
+        BatchItems<InviteTarget>::from({ { first }, { last } }).value(), {} });
+    BOOST_REQUIRE(batch);
+    BOOST_REQUIRE_EQUAL(batch.value().size(), 2U);
+    BOOST_CHECK(std::holds_alternative<BatchCommitUnknown>(batch.value()[0].outcome));
+    BOOST_CHECK(std::get<BatchUnexecuted>(batch.value()[1].outcome).reason == BatchStop::CommitUnknown);
+    auto hidden = f.execute<RevealedInvite>(ctx, RevealInviteCommand{ first });
+    BOOST_REQUIRE(!hidden);
+    BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
+    BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ last }));
+}
+
+BOOST_AUTO_TEST_CASE(disabling_during_password_verification_does_not_disclose_state_until_next_correct_login) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    auto user = batchMember(f, ctx, "login_gate", 2);
+    f.gate.block = true;
+    std::optional<Result<LoginResult>> result;
+    auto job = f.identity.submit(request(), command(user.login.value()), [&](TaskCompletion<LoginResult> done) {
+        result.emplace(std::move(std::get<Result<LoginResult>>(done.outcome)));
+    });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.gate.calls.load() == 2; }));
+    BOOST_REQUIRE(f.execute<AdminUserView>(ctx, SetUserEnabledCommand{ user.id, UserCondition{ user.id, user.revision }, false }));
+    BOOST_CHECK(!result);
+    f.gate.release();
+    BOOST_REQUIRE(drive(f.loop, [&] { return result.has_value(); }));
+    BOOST_REQUIRE(!*result);
+    BOOST_CHECK(result->error().code == ErrorCode::InvalidCredentials);
+    auto wrong = command(user.login.value());
+    wrong.password = PasswordInput::parse("incorrect-password").value();
+    auto invalid = f.execute<LoginResult>(request(), std::move(wrong));
+    BOOST_REQUIRE(!invalid);
+    BOOST_CHECK(invalid.error().code == ErrorCode::InvalidCredentials);
+    auto cookie = command(user.login.value());
+    cookie.mode = CredentialMode::Cookie;
+    auto disabled = f.execute<LoginResult>(request(), std::move(cookie));
+    BOOST_REQUIRE(!disabled);
+    BOOST_CHECK(disabled.error().code == ErrorCode::AccountDisabled);
+    BOOST_CHECK_EQUAL(f.gate.verified.load(), 4U);
 }

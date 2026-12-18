@@ -1,4 +1,6 @@
 #define BOOST_TEST_MODULE SqliteMaintenance
+#include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
+#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
@@ -188,6 +190,112 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
     BOOST_REQUIRE(retention.value()->eraseCompletedRuns(UtcTime{ std::chrono::seconds{ 100000000 } }, AuditBatchSize::from(1).value()));
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM maintenance_runs"), 1);
 }
+BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_backup_copy) {
+    Fixture f;
+    auto seed = bootstrapSeed();
+    auto key = system::detail::instanceProtection(*f.lease);
+    auto issuer = crypto::makeSodiumCredentialIssuer();
+    BOOST_REQUIRE(key && issuer);
+    auto token = issuer.value()->issueInvite();
+    BOOST_REQUIRE(token);
+    const auto invite = id<InviteId>(8);
+    auto sealed = key.value()->seal(invite, token.value().text, token.value().digest);
+    BOOST_REQUIRE(sealed);
+    const auto expires = now() + std::chrono::hours(1);
+    {
+        auto db = f.db();
+        bool active = false;
+        SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
+        BOOST_REQUIRE(tx.begin());
+        BOOST_REQUIRE(tx.invites().insert({{invite, seed.adminUserId, now(), expires, InviteUseLimit::from(1).value(), {}, {}},
+                                           token.value().digest, sealed.value()}));
+        BOOST_REQUIRE(tx.identityAudit().append({seed.requestId, now(), InviteCreated{seed.adminUserId, invite}}));
+        BOOST_REQUIRE(tx.commit());
+    }
+    auto fresh = system::detail::instanceProtection(*f.lease);
+    BOOST_REQUIRE(fresh);
+    BOOST_REQUIRE(sqlite::detail::verifyInvites(*f.db(), *fresh.value()));
+    f.cancelled = true;
+    BOOST_CHECK(!sqlite::detail::verifyInvites(*f.db(), *fresh.value(), &f.cancelled));
+    f.cancelled = false;
+
+    auto destination = f.access->acquireDestination(f.call, f.root, f.base / "product");
+    BOOST_REQUIRE(destination);
+    auto stage = destination.value()->staging();
+    auto file = stage / "metadata.sqlite3";
+    // 源库已关闭并完成 checkpoint。隔离验证 schema 11 副本，生产导出另受实例格式门禁约束。
+    BOOST_REQUIRE(std::filesystem::copy_file(f.root / ".anof/metadata.sqlite3", file));
+    auto snapshot = makeSqliteMetadataSnapshot(bootstrapBudget);
+    BOOST_REQUIRE(snapshot);
+    BOOST_CHECK(!snapshot.value()->verifyBackup(f.call, *destination.value()));
+    BOOST_REQUIRE(snapshot.value()->normalizeBackup(f.call, *destination.value()));
+    auto verified = snapshot.value()->verifyBackup(f.call, *destination.value());
+    BOOST_REQUIRE(verified);
+    BOOST_CHECK(!std::filesystem::exists(stage / "invite.key"));
+    std::ifstream input(file, std::ios::binary);
+    const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    BOOST_REQUIRE(!bytes.empty());
+    auto absent = [&](const auto& value) {
+        return bytes.find(reinterpret_cast<const char*>(value.data()), 0, value.size()) == std::string::npos;
+    };
+    BOOST_CHECK(absent(sealed.value().bytes()));
+    BOOST_CHECK(absent(token.value().digest.bytes()));
+    BOOST_CHECK(absent(key.value()->keyId().bytes));
+    auto dest = system::maintenance::destination(*destination.value());
+    BOOST_REQUIRE(dest);
+    auto index = f.files->finishObjectIndex(f.call, *destination.value());
+    BOOST_REQUIRE(index);
+    // 只模拟已经核验的来源清单，测试空副本上新密钥的创建及不可重复性。
+    dest.value()->restoreManifest = BackupManifest{1, "sqlite", "test", kSqliteSchemaVersion, kSqliteSchemaVersion,
+        id<BackupId>(15), seed.identity.instanceId, now(), verified.value(), verified.value(), index.value(), {}};
+    auto keys = system::makeLinuxInviteKeyStore();
+    BOOST_REQUIRE(keys);
+    auto restored = keys.value()->createForRestore(f.call, *destination.value(), seed.identity.instanceId);
+    BOOST_REQUIRE(restored);
+    BOOST_CHECK(restored.value().bytes != key.value()->keyId().bytes);
+    BOOST_CHECK(!keys.value()->createForRestore(f.call, *destination.value(), seed.identity.instanceId));
+    auto newKey = system::detail::loadInviteKey(dest.value()->stage.get(), seed.identity.instanceId);
+    BOOST_REQUIRE(newKey);
+    BOOST_CHECK(!newKey.value()->open(invite, sealed.value(), token.value().digest));
+    {
+        auto target = SqliteConnection::open(file, {}, SqliteOpenMode::MaintenanceCopy);
+        BOOST_REQUIRE(target);
+        BOOST_REQUIRE(target.value()->execute("PRAGMA journal_mode=WAL"));
+        BOOST_REQUIRE(sqlite::detail::bindInviteKey(*target.value(), restored.value()));
+        BOOST_REQUIRE(sqlite::detail::verifyInvites(*target.value(), *newKey.value()));
+        BOOST_CHECK(!sqlite::detail::verifyInvites(*target.value(), *fresh.value()));
+    }
+    auto replacement = newKey.value()->seal(invite, token.value().text, token.value().digest);
+    BOOST_REQUIRE(replacement);
+    BOOST_CHECK(newKey.value()->open(invite, replacement.value(), token.value().digest));
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM invites"), 1);
+    BOOST_REQUIRE(sqlite::detail::verifyInvites(*f.db(), *fresh.value()));
+
+    auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
+    BOOST_REQUIRE(capture);
+    BOOST_CHECK(!std::filesystem::exists(capture.value()->root() / "invite.key"));
+    auto copy = openSqliteDatabase(capture.value()->root() / "metadata.sqlite3");
+    BOOST_REQUIRE(copy);
+    BOOST_REQUIRE(copy.value()->execute("DROP TRIGGER invites_identity_update; UPDATE invites SET sealed_token=CAST(x'01'||zeroblob(95) AS BLOB)"));
+    BOOST_CHECK(!sqlite::detail::verifyInvites(*copy.value(), *fresh.value()));
+    {
+        auto db = f.db();
+        bool active = false;
+        SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
+        BOOST_REQUIRE(tx.begin());
+        auto& history = dynamic_cast<InviteHistoryRepository&>(tx.invites());
+        BOOST_REQUIRE(history.hide(invite, expires));
+        BOOST_REQUIRE(history.appendAccess({seed.requestId, expires, seed.adminUserId, invite, InviteAccessAction::Hidden}));
+        BOOST_REQUIRE(tx.commit());
+    }
+    BOOST_REQUIRE(sqlite::detail::verifyInvites(*f.db(), *fresh.value()));
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM invites WHERE sealed_token IS NULL AND hidden_at IS NOT NULL"), 1);
+    f.write(f.root / ".anof/invite.key", std::string(32, 'x'));
+    auto wrong = system::detail::instanceProtection(*f.lease);
+    BOOST_REQUIRE(wrong);
+    BOOST_CHECK(!sqlite::detail::verifyInvites(*f.db(), *wrong.value()));
+}
+
 BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) {
     Fixture f;
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "backup");

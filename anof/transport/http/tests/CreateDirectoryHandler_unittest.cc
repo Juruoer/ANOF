@@ -1,4 +1,5 @@
 #include <tests/support/BatchDispatcherFixture.h>
+#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE CreateDirectoryHttp
 #include <anof/transport/http/CreateDirectoryHandler.h>
@@ -124,6 +125,7 @@ public:
     UnexpectedTransferDispatcher uploadDispatcher;
     UnexpectedDriveDispatcher driveDispatcher;
     anof::testing::BatchDispatcherFixture batches;
+    anof::testing::InviteHistoryDispatcherFixture invitesDispatcher;
     PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
@@ -134,7 +136,7 @@ public:
     explicit Fixture(HttpApiOptions options = {}, bool failHeaders = false)
         : api(codec, identity, [this] { return ready; }, [this, stream = handler.stream()](auto context, const auto& request, const auto& writer) {
                   writers.push_back(writer);
-                  return stream(context, request, writer); }, identityDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto record) {
+                  return stream(context, request, writer); }, identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto record) {
                   exchanges.push_back(std::move(record));
                   if (throwHttpObserver) throw std::runtime_error("injected HTTP observer failure"); } }, options) {
         api.configure(server);

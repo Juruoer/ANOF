@@ -1,3 +1,4 @@
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <dirent.h>
@@ -28,6 +29,7 @@ class Capture final : public InspectionCapture {
     OwnedFd owned_;
 
 public:
+    std::unique_ptr<InviteProtection> protection;
     Capture(std::filesystem::path p, MaintenanceFingerprint f, Sha256 configuration, OwnedFd fd) : path_(std::move(p)), fingerprint_(std::move(f)), configuration_(configuration), owned_(std::move(fd)) {}
     ~Capture() override {
         try {
@@ -115,6 +117,8 @@ class Access final : public OfflineInstanceAccess {
         auto parent = detail::openControlledDirectory(work);
         if (!parent) return failure(c, MaintenanceStage::Capture, MaintenanceError::UnsafePath);
         auto input = detail::instanceDirectory(lease).value();
+        auto protection = detail::instanceProtection(lease);
+        // 允许读取损坏格式的诊断信息。缺少保护对象的捕获不能用于修复。
         auto before = inventoryFingerprint(c, input);
         if (!before) return failure(c, MaintenanceStage::Capture, MaintenanceError::CheckIncomplete);
         std::string pattern = "/proc/self/fd/" + std::to_string(parent.value().rootFd.get()) + "/inspection-" + c.operationId.toString() + "-XXXXXX";
@@ -166,7 +170,12 @@ class Access final : public OfflineInstanceAccess {
         crypto_hash_sha256_final(&hash, bytes.data());
         std::array<std::uint8_t, 32> configHash{};
         crypto_hash_sha256_final(&configuration, configHash.data());
-        return std::unique_ptr<InspectionCapture>(new Capture(path, { Sha256(bytes), before.value() }, Sha256(configHash), std::move(output).value()));
+        auto checked = detail::instanceProtection(lease);
+        if (bool(checked) != bool(protection) || (checked && checked.value()->keyId().bytes != protection.value()->keyId().bytes))
+            return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
+        auto capture = std::make_unique<Capture>(path, MaintenanceFingerprint{Sha256(bytes), before.value()}, Sha256(configHash), std::move(output).value());
+        if (protection) capture->protection = std::move(protection).value();
+        return std::unique_ptr<InspectionCapture>(std::move(capture));
     }
     MaintenanceResult<std::unique_ptr<MaintenanceDestination>> acquireDestination(const MaintenanceContext& c, const std::filesystem::path& source, const std::filesystem::path& target) override {
         if (c.cancelled.load()) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::Cancelled);
@@ -204,5 +213,9 @@ class Access final : public OfflineInstanceAccess {
     }
 };
 }  // namespace
+const InviteProtection* detail::capturedProtection(const InspectionCapture& capture) {
+    auto* local = dynamic_cast<const Capture*>(&capture);
+    return local ? local->protection.get() : nullptr;
+}
 Result<std::unique_ptr<OfflineInstanceAccess>> makeLinuxOfflineInstanceAccess() { return std::unique_ptr<OfflineInstanceAccess>(new Access); }
 }  // namespace anof::infrastructure::system

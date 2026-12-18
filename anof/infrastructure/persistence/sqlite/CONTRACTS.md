@@ -6,7 +6,7 @@
 
 连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。
 
-[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 10 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 11 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -27,13 +27,18 @@
 | 操作 | 当前目标的事务 |
 |---|---|
 | 管理员注销 | 整批在事务外验密一次，每项在注销事务内复核会话、密码快照和用户版本，再受理任务并撤销目标会话。 |
-| 禁用账户、撤销邀请 | 沿用身份写事务。已撤销的邀请再次撤销仍成功，只保留首次撤销的审计。 |
+| 禁用账户、撤销邀请 | 沿用身份写事务。已撤销且仍可见的邀请再次撤销仍成功，只保留首次撤销的审计。 |
+| 隐藏邀请 | 每项重新验证管理员权限并判断邀请是否失效。首次隐藏与审计一起提交，重复隐藏返回首次时间。 |
 | 移动节点、永久删除回收站条目 | 使用 Drive 写事务，按该项实际涉及的节点、引用和账目提交变更。 |
 | 移入回收站、按原路径恢复 | 使用 Browse 写事务，将树变更、删除时的路径证据及相应账目一起提交。 |
 
 例如，父目录先成功移入回收站后，下一项按子节点此时的状态判断。普通目标冲突只影响该项。若提交返回 `CommitOutcomeUnknown`，执行器停止后续目标，保留此前已确认的结果，再次访问元数据时重开连接。注销可按原用户 ID 查询永久任务，移动和回收站操作需核对当前资源状态。项间预算、断连和停机由执行器处理。[运行时设计](../../../runtime/DESIGN.md)
 
 ## 身份与账户更新
+
+[用户仓储](SqliteUserRepository.cc) 的 `findPassword` 和 `findPasswordById` 都只读在册账户，包含已禁用账户。登录先按登录名取快照，在事务外验密，再按原用户 ID 复核，避免把同名新账户当成原账户。[登录策略](../../../domain/identity/LoginPolicy.h) 比较用户 ID、密码版本、认证 epoch、资料 revision 和启用状态。密码错误、快照缺失或复核不一致均返回 `InvalidCredentials`。
+
+[登录用例](../../../application/identity/IdentityService.cc) 对验密通过的禁用账户另开读快照，只有复核一致才返回 `AccountDisabled`，不签发会话。启用账户在创建 Session 的写事务内完成复核。已有会话的授权仍使用下述规则。
 
 授权读取同时核对凭据所属 Bearer/Cookie 模式、会话撤销与到期、账户启用状态和凭据 epoch。正常的无效凭据返回 `Unauthenticated`，不合法持久行返回完整性错误。用户列表按 ID seek，每页最多 200 项并多读一行判断后续页；只返回在册账户，包括停用账户和管理员。注销任务按原用户 ID 单独查询，见[账户注销持久化](ACCOUNT-DELETION.md)。
 
@@ -50,6 +55,20 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 普通节点读取隐藏回收站成员及其后代。路径最多 129 个节点，文件不能作为父目录。子节点按名称二进制顺序及 ID seek，单页最多 200；新文件引用只能指向 AVAILABLE Blob。父目录 revision 由调用者按操作契约推进。
 
 额度上限更新先检查预期 revision，再判断无变化，并要求新上限不低于 used 加 reserved。逻辑空间额度、公共贡献额度和物理容量分别记账，算术溢出视为完整性错误。节点账本的 used 加 reserved 上限为 100000，charge、reserve、publish、release 不代替 Node 或 Upload 写入。调用者在同一事务中组合实体变更、计费和审计。
+
+## 邀请历史与审计
+
+[邀请仓储](SqliteInviteRepository.cc) 为读快照的 `invites()` 提供 [InviteHistoryReader](../../../application/ports/InviteHistoryRepository.h)，为写事务提供 `InviteHistoryRepository`。创建时，[身份用例](../../../application/identity/IdentityService.cc) 在事务外生成并[加密邀请码](../../crypto/CONTRACTS.md#邀请码的认证加密)，事务内核对管理员权限、实例和密钥标识，将摘要、密文与创建审计一起提交。缺少密文时插入返回 `InvalidArgument`。
+
+注册使用 `token_hash` 条件消费，列表和普通查询只读可见记录的元信息。管理员可以回看任何未隐藏的邀请，包括已撤销、用尽或到期的邀请。回看不增加使用次数，也不恢复注册资格。
+
+1. 在读快照中验证管理员权限和实例密钥绑定，通过 `history` 取得摘要和密文。记录不存在或已隐藏时返回 `NotFound`。
+2. 释放快照后解密。再开写事务复核操作者、绑定和可见性。期间若发生消费或撤销，返回最终事务中的最新元信息。若已隐藏则拒绝交付，摘要或密文变化则返回 `IntegrityError`。
+3. 通过 `appendAccess` 写入 `invite_revealed` 并复核会话，确认提交后才返回原码。审计记录操作者、邀请 ID、请求 ID、动作和时间，只能证明服务端准许读取。提交结果未知时不交付明文。
+
+单项与批量隐藏共用 [隐藏判定](../../../domain/identity/InviteHistory.h)。仍然有效的邀请即使已部分使用也返回 `InviteStillValid`。首次隐藏已撤销、用尽或到期的邀请时，条件更新清空 `sealed_token`，写入不早于创建和撤销的 `hidden_at`，保留摘要、使用次数和原始元信息。调用者仅在 `changed=true` 时同事务追加 `invite_hidden`。重复隐藏从 `history` 取得首次时间。隐藏后普通查询和撤销看不到该行，即使时钟回拨也不能再消费。
+
+[快照测试](tests/SqliteReadSnapshot_unittest.cc) 对照隐藏前后的读取结果。[身份测试](tests/SqliteIdentity_unittest.cc) 和 [WAL 故障测试](tests/SqliteAcceptance_unittest.cc) 分别核对审计失败回滚和重开后密文、隐藏时间与审计的一致性。
 
 ## 传输策略与目录复制
 

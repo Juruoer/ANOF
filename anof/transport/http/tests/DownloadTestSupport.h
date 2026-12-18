@@ -1,4 +1,5 @@
 #include <tests/support/BatchDispatcherFixture.h>
+#include <tests/support/InviteHistoryFixture.h>
 #pragma once
 #include <anof/transport/http/internal/DownloadState.h>
 
@@ -104,12 +105,13 @@ public:
     std::weak_ptr<internal::DownloadState> state;
     UnexpectedDriveDispatcher drives;
     anof::testing::BatchDispatcherFixture batches;
+    anof::testing::InviteHistoryDispatcherFixture invitesDispatcher;
     PolicyFixture policy;
     CursorFixture cursors;
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "download-test" };
-    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {

@@ -1,5 +1,6 @@
 #pragma once
 #include <anof/application/identity/IdentityService.h>
+#include <anof/application/ports/InviteHistoryRepository.h>
 #include <anof/application/ports/DriveMetadataStore.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
@@ -120,10 +121,29 @@ struct DriveAuditProbe final : DriveAuditRepository {
         return inner.append(event);
     }
 };
+struct InviteAuditProbe final : InviteRepository, InviteHistoryRepository {
+    InviteRepository& inner;
+    InviteHistoryRepository& historyRepo;
+    bool wrote = false;
+    explicit InviteAuditProbe(InviteRepository& repo)
+        : inner(repo), historyRepo(dynamic_cast<InviteHistoryRepository&>(repo)) {}
+    Result<std::optional<InviteInfo>> find(InviteId id) override { return inner.find(id); }
+    Result<void> insert(const NewInvite& invite) override { return inner.insert(invite); }
+    Result<InviteInfo> consume(const InviteDigest& digest, UtcTime now) override { return inner.consume(digest, now); }
+    Result<bool> revoke(InviteId id, UtcTime now) override { return inner.revoke(id, now); }
+    Result<InviteKeyId> inviteKeyId() override { return historyRepo.inviteKeyId(); }
+    Result<std::optional<InviteHistoryRecord>> history(InviteId id) override { return historyRepo.history(id); }
+    Result<InviteHideResult> hide(InviteId id, UtcTime now) override { return historyRepo.hide(id, now); }
+    Result<void> appendAccess(const InviteAccessEvent& event) override {
+        wrote = true;
+        return historyRepo.appendAccess(event);
+    }
+};
 struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, TransferPolicyRepository, DownloadConcurrencyRepository {
     std::unique_ptr<MetadataTransaction> inner;
     AuditProbe audit;
     DriveAuditProbe driveAuditProbe;
+    InviteAuditProbe inviteProbe{ inner->invites() };
     explicit UncertainTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)), audit(inner->identityAudit()), driveAuditProbe(dynamic_cast<DriveTransaction&>(*inner).driveAudit()) {}
     TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*inner); }
     Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override {
@@ -157,7 +177,7 @@ struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, T
     AuthorizationReader& authorization() override { return inner->authorization(); }
     UserRepository& users() override { return inner->users(); }
     SessionRepository& sessions() override { return inner->sessions(); }
-    InviteRepository& invites() override { return inner->invites(); }
+    InviteRepository& invites() override { return inviteProbe; }
     SpaceRepository& spaces() override { return inner->spaces(); }
     FileNodeRepository& nodes() override { return dynamic_cast<TransferTransaction&>(*inner).nodes(); }
     DriveQuotaRepository& quotas() override { return dynamic_cast<DriveTransaction&>(*inner).quotas(); }
@@ -170,7 +190,7 @@ struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, T
     IdentityAuditRepository& identityAudit() override { return audit; }
     Result<void> commit() override {
         auto result = inner->commit();
-        return result && (audit.wrote || driveAuditProbe.wrote) ? Result<void>{ ErrorCode::CommitOutcomeUnknown } : result;
+        return result && (audit.wrote || driveAuditProbe.wrote || inviteProbe.wrote) ? Result<void>{ ErrorCode::CommitOutcomeUnknown } : result;
     }
 };
 struct UncertainStore final : DriveMetadataStore {
@@ -260,8 +280,9 @@ struct Fixture {
             auto codec = crypto::makeSodiumSessionTokenCodec();
             auto ids = crypto::makeSodiumRequestIdentity();
             BOOST_REQUIRE(codec && ids);
-            server = std::make_unique<InstanceServer>(loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() }, [this, uncertain, transferFaults]() -> Result<MetadataWorkerResources> {
-                    auto resources = makeInstanceMetadataResources(root / ".anof/metadata.sqlite3");
+            auto* lease = prepared.value().lease.get();
+            server = std::make_unique<InstanceServer>(loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() }, [this, uncertain, transferFaults, lease]() -> Result<MetadataWorkerResources> {
+                    auto resources = makeInstanceMetadataResources(*lease);
                     if (!resources) return resources.error();
                     if (configureMetadata) configureMetadata(resources.value());
                     if (controlledUtc) resources.value().clock = std::make_unique<ControlledClock>(controlledUtc);
@@ -289,7 +310,7 @@ struct Fixture {
     Json call(std::string method, std::string path, int status, const Json& body = nullptr, std::string token = {}, std::string extra = {}) {
         auto wire = exchange(request(method, path, body, token, extra));
         BOOST_REQUIRE_MESSAGE(wire.find("HTTP/1.1 " + std::to_string(status) + " ") == 0,
-                              method << " " << path.substr(0, path.find('?')) << " expected=" << status << " response=" << wire);
+                              method << " " << path.substr(0, path.find('?')) << " expected=" << status << " response=" << wire.substr(0, wire.find("\r\n")));
         BOOST_CHECK(wire.find("cache-control: no-store\r\n") != std::string::npos);
         BOOST_CHECK(wire.find("x-request-id: ") != std::string::npos);
         auto split = wire.find("\r\n\r\n");
