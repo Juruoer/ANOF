@@ -1,7 +1,7 @@
 #pragma once
 #include <anof/core/Clock.h>
 #include <anof/core/Id.h>
-#include <anof/domain/transfer/TransferValues.h>
+#include <anof/domain/transfer/Content.h>
 
 #include <optional>
 
@@ -11,6 +11,8 @@ struct Blob {
     BlobId id;
     FileLength size;
     Sha256 sha256;
+    ContentFormat format = ContentFormat::Plain;
+    std::optional<ContentId> contentId{};
     std::string storageKey() const {
         auto text = id.toString();
         return "objects/" + text.substr(0, 2) + "/" + text;

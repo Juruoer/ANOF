@@ -80,7 +80,7 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }

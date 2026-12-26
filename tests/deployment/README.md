@@ -1,6 +1,16 @@
 # 服务进程、HTTPS 与安装测试
 
-这些测试在临时目录中运行真实服务进程。账户注销和上传窗口测试随测试配置注册；HTTPS 和安装测试按下文的构建选项启用。
+这些测试在临时目录中运行真实服务进程。账户注销、上传窗口和内容维护测试随测试配置注册。HTTPS 和安装测试按下文的构建选项启用。
+
+## 明文和加密实例
+
+[content_maintenance.py](content_maintenance.py) 分别创建明文和加密实例。`anof_content_maintenance_process_test` 检查上传、检查报告、修复、备份和新目录恢复。测试还会移走或替换临时密钥，核对失败时没有生成可执行计划或发布恢复目录。`anof_content_user_limit_process_test` 单独检查停机修改人数上限。
+
+临时密钥放在当前用户主目录下的私有目录中。如果初始化失败，先检查主目录是否可写，以及上级目录是否符合[密钥路径要求](../../deploy/README.md#选择文件内容的存储方式)。
+
+```sh
+ctest --preset debug-tests -R '^anof_content_(maintenance|user_limit)_process_test$'
+```
 
 ## 注销与离线恢复
 
@@ -40,11 +50,11 @@ ctest --test-dir cmake-build-debug --output-on-failure -R '^anof_tls_proxy_integ
 
 ## 安装与部署示例
 
-启用安装并随附 SQLite 时，`anof_server_install_test` 会安装并移动整个 Runtime 目录，检查程序版本、SQLite 加载路径、初始化、就绪和停机解锁。它只需本机回环 HTTP。
+启用安装并随附 SQLite 时，`anof_server_install_test` 会安装并移动整个 Runtime 目录，检查程序版本、SQLite 加载路径、初始化、就绪和停机解锁。它只需本机回环 HTTP。测试还会逐字节比对安装的 OpenAPI 文件和仓库版本，并检查程序是否拒绝旧格式和无效配置。
 
-另外指定 nginx 后，`anof_install_deployment_test` 会使用安装的代理模板验证 HTTPS 就绪、未配置路径返回 404、Cookie 登录与来源校验、上传、范围下载和日志脱敏。停止实例后，它还会运行完整检查、备份并恢复到新目录，确认旧会话失效且下载内容一致。[传输策略用例](transfer_policy.py)在代理后验证并发名额和同账户多连接共享带宽。
+另外指定 nginx 后，`anof_install_deployment_test` 会分别运行明文和加密实例，使用安装的代理模板验证 HTTPS 就绪、未配置路径返回 404、Cookie 登录与来源校验、上传、范围下载和日志脱敏。停止实例后，它还会运行完整检查、备份并恢复到新目录，确认旧会话失效且下载内容一致。[传输策略用例](transfer_policy.py)在代理后验证并发名额和同账户多连接共享带宽。
 
-[安装测试](install_smoke.py)还核对目录复制、恢复后的策略值和版本条件。邀请用例通过 HTTPS 创建和回看邀请码，检查批量隐藏的数量边界、重复 ID 和逐项结果。恢复后，旧码既不能回看也不能注册。测试会再创建一个邀请，重启服务后核对能否取回同一个新码。
+[安装测试](install_smoke.py)还核对目录复制、注册默认额度、恢复后的策略值和版本条件。邀请用例通过 HTTPS 创建和回看邀请码，检查批量隐藏的数量边界、重复 ID 和逐项结果。恢复后，旧码既不能回看也不能注册。测试会再创建一个邀请，重启服务后核对能否取回同一个新码。
 
 ```sh
 cmake --preset debug-tests -DANOF_ENABLE_INSTALL=ON -DANOF_BUNDLE_SQLITE=ON -DANOF_TEST_NGINX=/absolute/path/to/nginx

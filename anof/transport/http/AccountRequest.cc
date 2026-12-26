@@ -22,12 +22,15 @@ std::optional<IdType> takeId(std::string_view& text) {
     text.remove_prefix(37);
     return id.value();
 }
-// 只允许 {limit:{bytes:string,nodes:string}}，不建立通用 DOM；两层分别记录重复键。
+// 个人额度只允许 limit，注册默认额度要求 private 和 contribution。两种结构共享内层校验。
 class QuotaJson final : public nlohmann::json_sax<nlohmann::json> {
 public:
-    std::optional<std::int64_t> bytes;
-    std::optional<std::int64_t> nodes;
-    bool ended = false;
+    explicit QuotaJson(bool defaults) : defaults_(defaults) {}
+    std::optional<QuotaDelta> first;
+    std::optional<QuotaDelta> contribution;
+    bool parse(std::string_view body) {
+        return body.find('\0') == body.npos && nlohmann::json::sax_parse(body.begin(), body.end(), this) && first && (!defaults_ || contribution);
+    }
     bool null() override { return false; }
     bool boolean(bool) override { return false; }
     bool number_integer(number_integer_t) override { return false; }
@@ -38,54 +41,52 @@ public:
     bool end_array() override { return false; }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
     bool start_object(std::size_t) override {
-        if (ended || depth_ >= 2 || (depth_ == 1 && field_ != 1)) return false;
+        if (depth_ >= 2 || (depth_ == 1 && !group_)) return false;
         ++depth_;
-        field_ = 0;
         return true;
     }
     bool key(string_t& key) override {
-        if (depth_ == 1 && key == "limit" && !limitSeen_) {
-            limitSeen_ = true;
-            field_ = 1;
-            return true;
-        }
-        if (depth_ == 2 && key == "bytes" && !bytes) {
-            field_ = 2;
-            return true;
-        }
-        if (depth_ == 2 && key == "nodes" && !nodes) {
-            field_ = 3;
-            return true;
-        }
-        return false;
-    }
-    bool string(string_t& value) override {
-        const auto parsed = decimal(value);
-        if (depth_ != 2 || !parsed) return false;
-        if (field_ == 2)
-            bytes = *parsed;
-        else if (field_ == 3)
-            nodes = *parsed;
-        else
+        if (depth_ == 1) {
+            if (key == (defaults_ ? "private" : "limit") && !first)
+                group_ = &first;
+            else if (defaults_ && key == "contribution" && !contribution)
+                group_ = &contribution;
+            else
+                return false;
+        } else if (key == "bytes" && !bytes_) {
+            field_ = &bytes_;
+        } else if (key == "nodes" && !nodes_) {
+            field_ = &nodes_;
+        } else {
             return false;
-        field_ = 0;
+        }
         return true;
     }
+    bool string(string_t& value) override {
+        if (!field_) return false;
+        *field_ = decimal(value);
+        return field_->has_value();
+    }
     bool end_object() override {
-        if (field_ || !bytes || !nodes || depth_ == 0) return false;
-        --depth_;
-        ended = depth_ == 0;
+        if (--depth_ == 0) return true;
+        if (!bytes_ || !nodes_) return false;
+        *group_ = QuotaDelta{ ByteCount::from(*bytes_).value(), NodeCount::from(*nodes_).value() };
+        bytes_.reset();
+        nodes_.reset();
+        field_ = nullptr;
+        group_ = nullptr;
         return true;
     }
 
 private:
+    bool defaults_;
     unsigned depth_ = 0;
-    unsigned field_ = 0;
-    bool limitSeen_ = false;
+    std::optional<QuotaDelta>* group_ = nullptr;
+    std::optional<std::int64_t> bytes_, nodes_;
+    std::optional<std::int64_t>* field_ = nullptr;
 };
-}  // namespace
 
-Parsed<AccountCondition> parseAccountCondition(const muduox::net::HttpHeaders& headers) {
+Parsed<std::string_view> strongCondition(const muduox::net::HttpHeaders& headers) {
     using Status = muduox::net::HttpHeaders::SingleStatus;
     const auto header = headers.getSingle("if-match");
     if (header.status == Status::Missing) return ProtocolError::PreconditionRequired;
@@ -93,7 +94,37 @@ Parsed<AccountCondition> parseAccountCondition(const muduox::net::HttpHeaders& h
     auto tag = header.value;
     while (!tag.empty() && (tag.front() == ' ' || tag.front() == '\t')) tag.remove_prefix(1);
     while (!tag.empty() && (tag.back() == ' ' || tag.back() == '\t')) tag.remove_suffix(1);
-    return parseAccountTag(tag);
+    return tag;
+}
+}  // namespace
+
+Parsed<AccountCondition> parseAccountCondition(const muduox::net::HttpHeaders& headers) {
+    const auto tag = strongCondition(headers);
+    if (auto error = std::get_if<ProtocolError>(&tag)) return *error;
+    return parseAccountTag(std::get<std::string_view>(tag));
+}
+Parsed<QuotaDefaultsTag> parseQuotaDefaultsCondition(const muduox::net::HttpHeaders& headers) {
+    const auto tag = strongCondition(headers);
+    if (auto error = std::get_if<ProtocolError>(&tag)) return *error;
+    auto text = std::get<std::string_view>(tag);
+    if (text.substr(0, 4) != "\"qd." || text.back() != '"') return ProtocolError::InvalidArgument;
+    text.remove_prefix(4);
+    text.remove_suffix(1);
+    const auto dot = text.find('.');
+    if (dot == text.npos) return ProtocolError::InvalidArgument;
+    const auto raw = text.substr(0, dot);
+    const auto instance = InstanceId::parse(raw);
+    const auto revision = decimal(text.substr(dot + 1));
+    if (!instance || instance.value().toString() != raw || !revision || !*revision) return ProtocolError::InvalidArgument;
+    return QuotaDefaultsTag{ instance.value(), Revision::from(*revision).value() };
+}
+Parsed<SetQuotaDefaults> parseQuotaDefaultsJson(std::string_view body, QuotaDefaultsTag expected) {
+    if (body.size() > kMaxJsonBytes) return ProtocolError::RequestTooLarge;
+    QuotaJson json(true);
+    if (!json.parse(body)) return ProtocolError::InvalidArgument;
+    auto value = QuotaDefaults::from(*json.first, *json.contribution);
+    if (!value) return ProtocolError::InvalidArgument;
+    return SetQuotaDefaults{ expected, value.value() };
 }
 Parsed<AccountCondition> parseAccountTag(std::string_view tag) {
     if (tag.size() < 2 || tag.front() != '"' || tag.back() != '"') return ProtocolError::InvalidArgument;
@@ -156,8 +187,8 @@ Parsed<SetUserEnabledCommand> parseSetUserEnabledJson(std::string_view body, Use
 }
 Parsed<SetQuotaLimitCommand> parseSetQuotaLimitJson(std::string_view body, QuotaScope scope, AccountCondition expected) {
     if (body.size() > kMaxJsonBytes) return ProtocolError::RequestTooLarge;
-    QuotaJson json;
-    if (!nlohmann::json::sax_parse(body.begin(), body.end(), &json) || !json.ended) return ProtocolError::InvalidArgument;
-    return SetQuotaLimitCommand{ std::move(scope), std::move(expected), { ByteCount::from(*json.bytes).value(), NodeCount::from(*json.nodes).value() } };
+    QuotaJson json(false);
+    if (!json.parse(body)) return ProtocolError::InvalidArgument;
+    return SetQuotaLimitCommand{ std::move(scope), std::move(expected), *json.first };
 }
 }  // namespace anof::http

@@ -1,5 +1,7 @@
+#include "PlainContentFixture.h"
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/InviteHistoryRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
 #define BOOST_TEST_MODULE AnofSqliteReadSnapshot
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -56,6 +58,7 @@ struct Fixture {
         BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(2).value()));
         BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(1) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
         BOOST_REQUIRE(tx->settings().insertBootstrap({ id<InstanceId>(1), id<OperationId>(1), now, UserLimit::from(10).value(), amount(100, 10), amount(100, 10), Revision{} }));
+        BOOST_REQUIRE(dynamic_cast<SqliteMetadataTransaction&>(*tx).insertContentBinding({}));
         BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(1), now, InstanceInitialized{ id<UserId>(1), id<InstanceId>(1) } }));
         BOOST_REQUIRE(tx->sessions().insert({ SessionDigest{ SessionDigest::Bytes{ 1 } }, id<UserId>(1), AuthEpoch{}, CredentialMode::Bearer, now, now + std::chrono::hours(1) }));
         BOOST_REQUIRE(tx->commit());
@@ -525,8 +528,8 @@ BOOST_AUTO_TEST_CASE(node_seek_pagination_has_binary_order_and_file_metadata) {
     }
     auto raw = f.raw();
     BOOST_REQUIRE(raw->execute(
-        "INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('00000000-0000-4000-8000-000000000009',1099511627776,zeroblob(32),0,0,0,1,1099511627776); "
-        "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('00000000-0000-4000-8000-000000000009','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000001','file',1,'00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000009',1,0,123,123)"));
+        plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('00000000-0000-4000-8000-000000000009',0,'00000000-0000-4000-8000-000000000009',1099511627776,zeroblob(32),0,0,0,1,1099511627776); "
+        "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('00000000-0000-4000-8000-000000000009','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000001','file',1,'00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000009',1,0,123,123)")));
     auto snapshot = f.read();
     std::vector<std::string> names;
     std::optional<ChildPosition> after;
@@ -713,7 +716,8 @@ BOOST_AUTO_TEST_CASE(quota_compare_after_independent_writer_and_set_limit_overfl
 
 BOOST_AUTO_TEST_CASE(production_open_rejects_missing_required_rows_and_unbilled_roots) {
     for (const char* damage : {
-             "DELETE FROM identity_audit_events; DELETE FROM instance_settings",
+             "DELETE FROM content_binding",
+             "DELETE FROM identity_audit_events; DELETE FROM content_binding; DELETE FROM instance_settings",
              "DELETE FROM space_quotas",
              "UPDATE space_quotas SET used_nodes=0",
              "UPDATE public_contribution_quotas SET used_nodes=0" }) {

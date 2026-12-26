@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/TransferPolicyRepository.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
@@ -13,10 +14,28 @@ struct CommitFault {
     std::atomic<bool> failBrowseAfterCommit{ false };
 };
 class TransferFaultStore final : public BrowseMetadataStore {
-    struct Transaction final : BrowseTransaction, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository {
+    struct Transaction final : BrowseTransaction, ContentRepository, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository {
         std::unique_ptr<BrowseTransaction> tx;
         CommitFault& fault;
         Transaction(std::unique_ptr<BrowseTransaction> t, CommitFault& f) : tx(std::move(t)), fault(f) {}
+        ContentRepository& contents() { return dynamic_cast<ContentRepository&>(*tx); }
+        Result<ContentBinding> contentBinding() override { return contents().contentBinding(); }
+        Result<ContentCheckpoint> checkpoint(UploadId id) override { return contents().checkpoint(id); }
+        Result<ContentCheckpoint> checkpoint(BlobId id) override { return contents().checkpoint(id); }
+        Result<VersionWindow> versions(ContentId id, VersionRange r) override { return contents().versions(id, r); }
+        Result<ByteCount> unwrittenPhysicalBytes() override { return contents().unwrittenPhysicalBytes(); }
+        Result<void> registerContent(UploadId id, const ContentDescriptor& c) override {
+            return contents().registerContent(id, c);
+        }
+        Result<void> confirmPatch(UploadId id, const ContentPatch& p) override { return contents().confirmPatch(id, p); }
+        Result<void> confirmSeal(UploadId id, UploadGeneration g, const Sha256& h) override {
+            return contents().confirmSeal(id, g, h);
+        }
+        Result<void> publishContent(UploadId id, UploadGeneration g, BlobId b) override {
+            return contents().publishContent(id, g, b);
+        }
+        Result<void> releaseContent(UploadId id, UploadGeneration g) override { return contents().releaseContent(id, g); }
+        Result<void> releaseContent(BlobId id) override { return contents().releaseContent(id); }
         TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*tx); }
         Result<ConcurrencyLimitSetting> downloadLimit(UserId user) override {
             return dynamic_cast<DownloadConcurrencyRepository&>(*tx).downloadLimit(user);

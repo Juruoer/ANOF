@@ -16,7 +16,9 @@ namespace anof::infrastructure::sqlite {
 enum class SqliteOpenMode { Existing,
                             Create,
                             Inspect,
-                            MaintenanceCopy };
+                            MaintenanceCopy,
+                            OnlineRead,
+                            BackupRead };
 
 // SQLite 内部基础设施，不是业务端口；连接必须比借用它的语句活得久。
 // 单线程使用，禁止共享到其他 worker。open 只配置连接，不执行建库或 schema 升级。

@@ -42,6 +42,7 @@ struct BrowseFixture {
                                           PasswordVersion{} }));
         BOOST_REQUIRE(tx.settings().insertBootstrap({ seed.identity.instanceId, seed.identity.operationId, seed.createdAt, seed.maxUsers,
                                                       seed.quotas.privateSpace, seed.quotas.contribution, Revision{} }));
+        BOOST_REQUIRE(tx.insertContentBinding(seed.identity.content));
         const QuotaSnapshot quota{ { seed.quotas.privateSpace, { ByteCount{}, NodeCount::from(1).value() }, { ByteCount{}, NodeCount{} } }, Revision{} };
         for (auto space : { Space{ seed.publicSpaceId, SpaceKind::Public, std::nullopt, seed.publicRootId }, Space{ seed.privateSpaceId, SpaceKind::Private, seed.adminUserId, seed.privateRootId } }) {
             BOOST_REQUIRE(tx.spaces().insert(space));

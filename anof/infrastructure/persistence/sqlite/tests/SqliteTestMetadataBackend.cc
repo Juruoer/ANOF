@@ -1,3 +1,4 @@
+#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTrashRepository.h>
@@ -26,10 +27,14 @@ Result<void> finish(SqliteStatement& statement, std::initializer_list<Result<voi
     return {};
 }
 
-Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::MetadataSeed& seed, const anof::testing::DriveSeed* drive = nullptr) {
+Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::MetadataSeed& seed, const anof::testing::DriveSeed* drive = nullptr, bool transfer = false) {
     // 节点种子顺序不必按拓扑排序；所有外键仍须在提交时成立。
     auto deferred = connection.execute("PRAGMA defer_foreign_keys=ON");
     if (!deferred) return deferred.error();
+    if (drive || transfer || !seed.blobs.empty()) {
+        auto settings = connection.execute(plainSettings);
+        if (!settings) return settings.error();
+    }
     std::size_t userIndex = 0;
     for (const auto& user : seed.users) {
         auto p = SqliteStatement::prepare(connection,
@@ -70,12 +75,14 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
             if (it == drive->blobRecords.end()) return ErrorCode::IntegrityError;
             record = *it;
         }
-        auto p = SqliteStatement::prepare(connection, "INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?2)");
+        auto p = SqliteStatement::prepare(connection, "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes) VALUES(?10,0,?1,?2,?3,?4,?5,?6,?7,?8,?9,?2)");
         if (!p) return p.error();
         auto& q = *p.value();
-        auto r = finish(q, { q.bindText(1, blob.id.toString()), q.bindInt64(2, blob.size.value()), q.bindBlob(3, blob.sha256.data(), 32), q.bindInt64(4, static_cast<int>(record.state)), q.bindInt64(5, record.createdAt.time_since_epoch().count()), q.bindInt64(6, record.updatedAt.time_since_epoch().count()), q.bindInt64(7, record.revision.value()), record.unreferencedAt ? q.bindInt64(8, record.unreferencedAt->time_since_epoch().count()) : q.bindNull(8), record.deleteStartedAt ? q.bindInt64(9, record.deleteStartedAt->time_since_epoch().count()) : q.bindNull(9) });
+        auto r = finish(q, { q.bindText(1, blob.id.toString()), q.bindInt64(2, blob.size.value()), q.bindBlob(3, blob.sha256.data(), 32), q.bindInt64(4, static_cast<int>(record.state)), q.bindInt64(5, record.createdAt.time_since_epoch().count()), q.bindInt64(6, record.updatedAt.time_since_epoch().count()), q.bindInt64(7, record.revision.value()), record.unreferencedAt ? q.bindInt64(8, record.unreferencedAt->time_since_epoch().count()) : q.bindNull(8), record.deleteStartedAt ? q.bindInt64(9, record.deleteStartedAt->time_since_epoch().count()) : q.bindNull(9), q.bindText(10, record.content.contentId ? record.content.contentId->toString() : blob.id.toString()) });
         if (!r) return r.error();
     }
+    auto owners = connection.execute(plainBlobOwners);
+    if (!owners) return owners.error();
     for (const auto& node : seed.nodes) {
         auto p = SqliteStatement::prepare(connection, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at,trash_entry_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,?12)");
         if (!p) return p.error();
@@ -181,7 +188,7 @@ std::filesystem::path SqliteTestMetadataBackend::databasePath() const { return d
 
 Result<void> seedDriveMetadata(SqliteConnection& c, const anof::testing::DriveSeed& seed) { return seedDatabase(c, seed.transfer.metadata, &seed); }
 
-Result<void> seedTransferMetadata(SqliteConnection& c, const anof::testing::MetadataSeed& seed) { return seedDatabase(c, seed); }
+Result<void> seedTransferMetadata(SqliteConnection& c, const anof::testing::MetadataSeed& seed) { return seedDatabase(c, seed, nullptr, true); }
 
 Result<void> SqliteTestMetadataBackend::reset(const anof::testing::MetadataSeed& seed) {
     std::error_code error;

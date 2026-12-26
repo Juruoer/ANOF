@@ -81,21 +81,17 @@ Result<bool> idExists(SqliteConnection& connection, NodeId id) {
     return prepared.value()->step();
 }
 
-Result<bool> nameExists(SqliteConnection& connection, const NewDirectory& directory) {
-    auto prepared = SqliteStatement::prepare(connection,
-                                             "SELECT 1 FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name=?3 COLLATE BINARY AND trashed=0");
-    if (!prepared) return prepared.error();
-    auto& statement = *prepared.value();
-    auto bound = statement.bindText(1, directory.spaceId.toString());
-    if (!bound) return bound.error();
-    bound = statement.bindText(2, directory.parentId.toString());
-    if (!bound) return bound.error();
-    bound = statement.bindText(3, directory.name);
-    if (!bound) return bound.error();
-    return statement.step();
-}
-
 }  // namespace
+
+Result<bool> SqliteNodeRepository::activeNameExists(SpaceId space, NodeId parent, const std::string& name) {
+    auto query = detail::query(context_,
+        "SELECT 1 FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name COLLATE BINARY=?3 AND trashed=0",
+        { space.toString(), parent.toString(), name });
+    if (!query) return query.error();
+    auto row = query.value()->step();
+    if (!row) return context_.fail(row.error());
+    return row.value();
+}
 
 Result<DirectoryPath> SqliteNodeRepository::readPath(const Space& space, NodeId parentId) {
     DirectoryPath reversePath;
@@ -254,8 +250,8 @@ Result<DirectorySnapshot> SqliteNodeRepository::insertDirectory(const NewDirecto
         // 只将已确认的活动名称冲突映射为 NameConflict；不解析 SQLite 错误字符串。
         const int code = context_.connection().diagnostic().extendedCode;
         if (code == SQLITE_CONSTRAINT_UNIQUE) {
-            auto duplicate = nameExists(context_.connection(), directory);
-            if (!duplicate) return context_.fail(duplicate.error());
+            auto duplicate = activeNameExists(directory.spaceId, directory.parentId, directory.name);
+            if (!duplicate) return duplicate.error();
             if (duplicate.value()) return context_.fail(ErrorCode::NameConflict);
         }
         return context_.fail(row.error());
@@ -320,8 +316,8 @@ Result<NodeDetails> SqliteNodeRepository::insertFile(const NewFile& file) {
     auto existing = idExists(context_.connection(), directory.id);
     if (!existing) return context_.fail(existing.error());
     if (existing.value()) return context_.fail(ErrorCode::IntegrityError);
-    auto duplicate = nameExists(context_.connection(), directory);
-    if (!duplicate) return context_.fail(duplicate.error());
+    auto duplicate = activeNameExists(directory.spaceId, directory.parentId, directory.name);
+    if (!duplicate) return duplicate.error();
     if (duplicate.value()) return context_.fail(ErrorCode::NameConflict);
     SqliteBlobRepository blobs(context_);
     auto blob = blobs.record(file.blobId);

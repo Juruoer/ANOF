@@ -261,9 +261,12 @@ Result<void> SqliteAccountDeletionRepository::transfersClear(UserId id) {
     return {};
 }
 static Result<void> verifyTransferReservations(SqliteTransactionContext& context, UserId user) {
-    auto reservations = truth(context, "SELECT EXISTS(SELECT 1 FROM account_deletions WHERE user_id=?1) "
-        "AND (SELECT reserved_bytes FROM storage_accounting WHERE singleton=1)=(SELECT coalesce(sum(length),0) FROM uploads WHERE state<5 OR cleanup_pending=1) "
-        "AND (SELECT reserved_nodes FROM node_accounting WHERE singleton=1)=(SELECT count(*) FROM uploads WHERE state<5)", user);
+    auto reservations = truth(context,
+                              "SELECT EXISTS(SELECT 1 FROM account_deletions WHERE user_id=?1) "
+                              "AND (SELECT reserved_bytes FROM storage_accounting WHERE singleton=1)=" +
+                                  std::string("(SELECT coalesce(sum(reserved),0) FROM contents WHERE upload_id IS NOT NULL) ") +
+                                  "AND (SELECT reserved_nodes FROM node_accounting WHERE singleton=1)=(SELECT count(*) FROM uploads WHERE state<5)",
+                              user);
     if (!reservations) return reservations.error();
     if (!reservations.value()) return context.fail(ErrorCode::IntegrityError);
     return {};

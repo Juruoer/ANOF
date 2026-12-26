@@ -7,6 +7,16 @@ add_subdirectory(storage/local)
 if (ANOF_BUILD_TESTS)
     # 工厂声明独立编译，仅依赖应用端口，避免隐式引入 SQLite 实现或 transport。
     set(m2_adapter_headers
+            crypto/SodiumContentKeyStore.h
+            config/TomlInstanceConfiguration.h
+            storage/local/LocalContentFileStore.h
+            storage/local/LocalMaintenanceFileStore.h
+            system/LinuxOfflineInstanceAccess.h
+            persistence/sqlite/SqliteContent.h
+            persistence/sqlite/SqliteMetadataInspection.h
+            persistence/sqlite/SqliteMetadataRepair.h
+            persistence/sqlite/SqliteMetadataSnapshot.h
+            persistence/sqlite/SqliteInstanceMaintenance.h
             crypto/SodiumPasswordPolicy.h
             crypto/SodiumPasswordHasher.h
             crypto/SodiumCredentialIssuer.h

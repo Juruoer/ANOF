@@ -2,14 +2,16 @@
 
 infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。应用通过类型化仓储读写元数据，通过文件端口处理内容；SQL、文件描述符和第三方库细节留在这里。服务线程和离线命令的装配由 [runtime](../runtime/README.md) 负责。
 
-以创建目录为例，元数据线程先打开 Store，再开始一个写事务。在这个事务内，应用完成授权、父目录检查、节点插入、额度计费和审计，最后一次提交。适配器保证这些数据库变化一起成功或回滚。如果操作还需要发布内容文件，调用者必须先结束数据库事务，再把文件工作交给磁盘线程，随后以新的事务确认结果。
+一次上传会跨越两种持久化介质。元数据线程先检查名称和额度，在同一事务中登记上传、内容身份和预留。磁盘线程写入并同步数据后，元数据线程再提交确认偏移和块版本。请求完成或文件写入成功都不能代替这次提交。发生中断时，从 SQLite 的确认点判断应保留哪些字节。
 
 ## 从哪里开始
 
 | 要接入或修改的行为 | 阅读入口 |
 |---|---|
 | 连接、快照、目录和账户仓储 | [SQLite](persistence/sqlite/README.md)；详细规则见[事务与仓储](persistence/sqlite/CONTRACTS.md) |
-| 上传登记、期限与历史清理 | [上传与物理计量](persistence/sqlite/CONTRACTS.md#上传与物理计量) |
+| 成员默认配额、设置版本及审计 | [默认配额与设置版本](persistence/sqlite/CONTRACTS.md#默认配额与设置版本) |
+| 上传重名、期限与历史清理 | [上传与物理计量](persistence/sqlite/CONTRACTS.md#上传与物理计量) |
+| 内容密钥、加密块与中断恢复 | [内容密钥与身份](crypto/CONTRACTS.md#内容密钥与身份) · [文件确认与恢复](storage/local/CONTRACTS.md#确认一次-patch) |
 | 停机查询或调整最大用户数 | [离线调整用户数上限](persistence/sqlite/MAINTENANCE.md#离线调整用户数上限) |
 | 账户传输策略和跨空间目录复制 | [SQLite 传输策略与目录复制](persistence/sqlite/CONTRACTS.md#传输策略与目录复制)及[启动配置](config/README.md#文件内容和模式) |
 | 批量操作的逐项提交与失败处理 | [批量写入的事务边界](persistence/sqlite/CONTRACTS.md#批量写入的事务边界) |
@@ -26,7 +28,7 @@ infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。
 
 工厂位于 `anof::infrastructure::{sqlite,system,config,crypto,storage}`，返回类型化端口的独占对象。先检查构造结果，再将对象交给使用它的线程；成功创建一个适配器并不意味着实例已经可以监听请求。
 
-普通启动通过应用的 `prepareInstance` 先取得实例锁、读取配置，再检查数据库。成功后移交锁和自有配置；runtime 随后创建业务连接，完成内容恢复和对账。实例锁必须覆盖 Store、文件句柄、worker 及完成回调的全部清理，不能在收到停止通知时提前释放。
+[prepareContentInstance](../runtime/InstanceInitialization.cc) 取得实例锁，读取配置，核对内容绑定和密钥，再验证数据库。明文实例也携带 `ContentProtection`。成功后 runtime 持有锁、配置和保护对象，完成上传恢复和对账后才允许监听。[资源装配](../runtime/InstanceIdentity.cc)为元数据线程打开业务 Store 和审计保留连接，为每个磁盘线程分别打开文件仓储、只读内容索引和磁盘工具。所有任务、回调和借用对象退出后，先销毁保护对象，再释放实例锁。
 
 Store、快照和事务在所属元数据线程构造、使用和销毁；文件操作在磁盘线程同步执行。密码计算在密码线程或离线流程中完成，计算前结束数据库快照。密码验证的接纳预算需要与 SQLite 读取密码编码的预算一致。请求 ID provider 在启动时创建并由实例复用，销毁前等待所有使用者退出。
 

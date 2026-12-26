@@ -1,3 +1,4 @@
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <tests/persistence_contract/TestMaintenanceBackend.h>
 #include <tests/integration/InitializedInstance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataInspection.h>
@@ -14,6 +15,7 @@ template<class R> auto take(R r) { BOOST_REQUIRE(r); return std::move(r).value()
 class Backend final : public TestMaintenanceBackend {
     std::filesystem::path base_, root_;
     std::optional<InstanceId> instance_;
+    std::unique_ptr<ContentProtection> protection_;
     std::unique_ptr<OfflineInstanceAccess> access_;
     std::unique_ptr<InstanceLease> lease_;
     std::unique_ptr<MetadataInspection> inspection_;
@@ -27,11 +29,13 @@ public:
         BOOST_REQUIRE(::mkdir(root_.c_str(),0700)==0);
         BOOST_REQUIRE(::mkdir((base_/"work").c_str(),0700)==0);
         BOOST_REQUIRE(initializeTestInstance(root_));
-        access_=take(infrastructure::system::makeLinuxOfflineInstanceAccess());
+        auto keys = take(infrastructure::crypto::makeSodiumContentKeyStore());
+        protection_ = std::get<std::unique_ptr<ContentProtection>>(keys->load({}, { root_ }, ContentBinding{}));
+        access_=take(infrastructure::system::makeLinuxOfflineInstanceAccess(*protection_));
         inspection_=take(infrastructure::sqlite::makeSqliteMetadataInspection());
         repair_=take(infrastructure::sqlite::makeSqliteMetadataRepair());
-        snapshot_=take(infrastructure::sqlite::makeSqliteMetadataSnapshot(runtime::instancePasswordPolicy().verification));
-        files_=take(infrastructure::storage::makeLocalMaintenanceFileStore());
+        snapshot_=take(infrastructure::sqlite::makeSqliteMetadataSnapshot(*protection_, runtime::instancePasswordPolicy().verification));
+        files_=take(infrastructure::storage::makeLocalMaintenanceFileStore(*protection_));
         std::atomic<bool> cancel{false};
         MaintenanceContext call{OperationId::parse("00000000-0000-4000-8000-000000000099").value(),cancel};
         lease_=take(access_->acquireExisting(call,root_));

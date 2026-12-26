@@ -23,6 +23,28 @@ Result<std::optional<InstanceSettings>> SqliteSettingsRepository::get() {
     return std::optional<InstanceSettings>{InstanceSettings{ instance.value(), operation.value(), time.value(), users.value(), {pb.value(), pn.value() }, {cb.value(), cn.value() }, revision.value() } };
 }
 
+Result<QuotaDefaultsChange> SqliteSettingsRepository::replaceQuotaDefaults(QuotaDefaultsTag expected, const QuotaDefaults& value) {
+    auto settings = get();
+    if (!settings) return settings.error();
+    if (!settings.value()) return context_.fail(ErrorCode::IntegrityError);
+    auto plan = planQuotaDefaultsChange(*settings.value(), expected, value);
+    if (!plan) return context_.fail(plan.error());
+    if (!plan.value().changed) return plan;
+
+    // BEGIN IMMEDIATE 已排除其他写者。标签匹配后若未更新恰好一行，说明持久状态异常。
+    const auto space = value.privateSpace();
+    const auto contribution = value.contribution();
+    auto changed = detail::write(context_,
+        "UPDATE instance_settings SET default_private_bytes=?1,default_private_nodes=?2,"
+        "default_contribution_bytes=?3,default_contribution_nodes=?4,revision=?5 "
+        "WHERE singleton=1 AND instance_id=?6 AND revision=?7",
+        { space.bytes.value(), space.nodes.value(), contribution.bytes.value(), contribution.nodes.value(),
+          plan.value().current.tag.revision.value(), expected.instance.toString(), expected.revision.value() });
+    auto written = detail::one(context_, changed);
+    if (!written) return written.error();
+    return plan;
+}
+
 Result<void> SqliteSettingsRepository::insertBootstrap(const InstanceSettings& s) {
     auto existing = get();
     if (!existing) return existing.error();

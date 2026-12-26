@@ -14,7 +14,7 @@
 
 [Trash.h](Trash.h) 定义回收站条目及 30 天保留期。[Blob.h](Blob.h) 区分文件内容的固定描述和它的生命周期状态：普通内容失去最后引用后，经过 24 小时宽限才可能进入清理。
 
-UNAVAILABLE 表示已登记的异常内容，保留原内容身份、文件证据和计费字节数。即使它没有引用，也不会自动成为清理候选。普通 Available/Deleting 内容的计费应与长度相等；Missing、Length、Hash 异常分别要求相应证据。
+UNAVAILABLE 表示已登记的异常内容，保留原内容身份、文件证据和计费字节数。即使它没有引用，也不会自动成为清理候选。AVAILABLE 和 DELETING 对象按[内容格式的保留量](../transfer/README.md#内容预算怎么算)计费。Missing、Length、Hash 异常分别要求相应证据。
 
 `validateStorageStatistics` 检查待清理、隔离、不可用占用之间的关系及求和溢出。这些统计属于已保留物理占用的子集，不能再加到总占用里。领域判断只选出清理候选，真正删除前 runtime 仍要取得排他资格。
 

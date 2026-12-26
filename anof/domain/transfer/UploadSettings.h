@@ -19,6 +19,7 @@ struct UploadLifetimePolicy {
     UploadDays idle = UploadDays::from(7).value();
     UploadDays lifetime = UploadDays::from(30).value();
     UploadDays retention = UploadDays::from(7).value();
+    bool valid() const noexcept { return idle.value() <= lifetime.value(); }
 };
 struct UploadSettings {
     UploadCapacityLimits capacity;

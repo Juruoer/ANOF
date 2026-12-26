@@ -11,7 +11,7 @@
 ./cmake-build-release/apps/anof/anof --help
 ```
 
-程序位于 `cmake-build-release/apps/anof/anof`。安装、创建实例与 HTTPS 部署见 [部署说明](../../deploy/README.md)。`init` 要求已有空的 0700 目录，密码在终端无回显输入；`serve` 不会自动创建实例。
+程序位于 `cmake-build-release/apps/anof/anof`。安装、创建实例与 HTTPS 部署见 [部署说明](../../deploy/README.md)。`init` 要求已有空的 0700 目录，密码在终端无回显输入；`serve` 不会自动创建实例。需要加密文件内容时，在首次 `init` 时指定 [`--content-key-file`](COMMANDS.md#创建实例与完成中断的初始化)，并将密钥与备份分开保管。
 
 ```sh
 anof init --help

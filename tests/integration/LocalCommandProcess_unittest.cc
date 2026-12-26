@@ -1,17 +1,19 @@
 #define BOOST_TEST_MODULE LocalCommandProcess
 #include <anof/application/maintenance/Initialization.h>
-#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
+#include <tests/integration/TestContentKey.h>
+#include <anof/runtime/InstanceInitialization.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/runtime/InstancePasswordPolicy.h>
 #include <tests/integration/LocalCommandProcess.h>
 using namespace anof::testing::cli;
 namespace {
 constexpr const char* password = "fixture-secret-password";
-void initialize(const std::filesystem::path& root) {
-    Process p({ "init", "--root", root.string(), "--admin-login", "admin", "--admin-display-name", "Administrator", "--development-http",
-                "--content-budget-bytes", "1048576", "--disk-safety-min-bytes", "12345", "--disk-safety-percent", "17", "--private-bytes", "1099511627776", "--private-nodes", "4", "--public-bytes", "1099511627776", "--public-nodes", "10", "--contribution-bytes", "1099511627776", "--contribution-nodes", "10" },
-              true);
+void initialize(const std::filesystem::path& root, const std::filesystem::path& key) {
+    std::vector<std::string> args{ "init", "--root", root.string(), "--admin-login", "admin", "--admin-display-name", "Administrator", "--development-http",
+                "--content-budget-bytes", "1048576", "--disk-safety-min-bytes", "12345", "--disk-safety-percent", "17", "--private-bytes", "1099511627776", "--private-nodes", "4", "--public-bytes", "1099511627776", "--public-nodes", "10", "--contribution-bytes", "1099511627776", "--contribution-nodes", "10" };
+    if (!key.empty()) args.insert(args.end(), { "--content-key-file", key.string() });
+    Process p(std::move(args), true);
     p.input("Administrator password: ", password);
     p.input("Confirm password: ", password);
     p.finish(0);
@@ -20,17 +22,16 @@ void initialize(const std::filesystem::path& root) {
     BOOST_CHECK_EQUAL(jsonFile(root / ".anof/instance.json")["format_version"].get<int>(), anof::InitializationIdentity::formatVersion);
     {
         namespace infra = anof::infrastructure;
-        auto locks = infra::system::makeLinuxInstanceLockProvider();
-        auto loader = infra::config::makeTomlInstanceConfigurationLoader();
-        BOOST_REQUIRE(locks && loader);
-        auto lease = locks.value()->acquire(root);
-        BOOST_REQUIRE(lease);
-        auto config = loader.value()->load(*lease.value());
-        BOOST_REQUIRE(config);
-        BOOST_CHECK_EQUAL(config.value().diskSafety.minimum.value(), 12345);
-        BOOST_CHECK_EQUAL(config.value().diskSafety.percent.value(), 17);
-        auto store = infra::sqlite::openSqliteTransferMetadataStore(root / ".anof/metadata.sqlite3",
-                                                                    { anof::runtime::instancePasswordPolicy().verification, {} });
+        const auto marker = jsonFile(root / ".anof/instance.json");
+        BOOST_CHECK_EQUAL(marker.at("key_id").is_null(), key.empty());
+        auto instance = anof::runtime::prepareContentInstance(root);
+        BOOST_REQUIRE(instance);
+        const auto& config = instance.value().configuration;
+        BOOST_CHECK_EQUAL(config.diskSafety.minimum.value(), 12345);
+        BOOST_CHECK_EQUAL(config.diskSafety.percent.value(), 17);
+        BOOST_CHECK(config.content.keyFile == key);
+        auto store = infra::sqlite::openSqliteContentStore(*instance.value().lease, *instance.value().protection,
+            { anof::runtime::instancePasswordPolicy().verification, {} });
         BOOST_REQUIRE(store);
         auto read = store.value()->beginTransferRead();
         BOOST_REQUIRE(read);
@@ -46,7 +47,11 @@ BOOST_AUTO_TEST_CASE(init_persists_requested_limits) {
     Temp temp;
     const auto root = temp.path / "instance";
     BOOST_REQUIRE_EQUAL(::mkdir(root.c_str(), 0700), 0);
-    initialize(root);
+    initialize(root, {});
+    TestKey secret(true);
+    const auto encrypted = temp.path / "encrypted";
+    BOOST_REQUIRE_EQUAL(::mkdir(encrypted.c_str(), 0700), 0);
+    initialize(encrypted, secret.key);
 }
 BOOST_AUTO_TEST_CASE(init_rejects_missing_budget_and_finish_overrides_before_prompt) {
     Temp temp;
@@ -59,7 +64,7 @@ BOOST_AUTO_TEST_CASE(init_rejects_missing_budget_and_finish_overrides_before_pro
                     true);
     missing.finish(2);
     BOOST_CHECK(missing.tty.empty());
-    for (const auto* flag : { "--content-budget-bytes", "--disk-safety-min-bytes", "--disk-safety-percent" }) {
+    for (const auto* flag : { "--content-key-file", "--content-budget-bytes", "--disk-safety-min-bytes", "--disk-safety-percent" }) {
         Process rejected({ "init", "--root", root.string(), "--finish", flag, "0" }, true);
         rejected.finish(2);
         BOOST_CHECK(rejected.tty.empty());

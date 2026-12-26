@@ -75,16 +75,9 @@ Result<void> target(TransferTransaction& tx, const Principal& actor, SpaceId spa
     return validateDirectoryParent(*space.value(), destination.parentId, path.value());
 }
 Result<void> availableName(NodeReader& nodes, SpaceId space, const UploadTarget& target) {
-    std::optional<ChildPosition> after;
-    do {
-        auto page = nodes.listChildren(space, target.parentId, PageSize::from(200).value(), after);
-        if (!page) return page.error();
-        for (const auto& item : page.value().items) {
-            if (item.metadata.name == target.name) return ErrorCode::NameConflict;
-            if (item.metadata.name > target.name) return {};
-        }
-        after = page.value().next;
-    } while (after);
+    auto exists = nodes.activeNameExists(space, target.parentId, target.name);
+    if (!exists) return exists.error();
+    if (exists.value()) return ErrorCode::NameConflict;
     return {};
 }
 QuotaDelta reservation(const Upload& u) {
@@ -193,10 +186,12 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
         if (!refreshed) return refreshed.error();
         return UploadCreation{ refreshed.value(), false };
     }
-    auto id = ids_.uploadId();
-    if (!id) return id.error();
     auto valid = target(tx, actor.value(), command.parameters.spaceId, command.parameters.target);
     if (!valid) return valid.error();
+    auto name = availableName(tx.nodes(), command.parameters.spaceId, command.parameters.target);
+    if (!name) return name.error();
+    auto id = ids_.uploadId();
+    if (!id) return id.error();
     auto now = clock_.now();
     auto deadline = makeUploadDeadline(now, uploads_.time);
     if (!deadline) return deadline.error();
@@ -224,7 +219,9 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
               {},
               deadline.value(),
               {} };
-    auto unwritten = tx.uploads().unwrittenCommitment();
+    auto* content = dynamic_cast<ContentRepository*>(&tx);
+    if (!content) return ErrorCode::InternalError;
+    auto unwritten = content->unwrittenPhysicalBytes();
     if (!unwritten) return unwritten.error();
     auto* rows = dynamic_cast<UploadCapacityRepository*>(&tx.uploads());
     if (!rows) return ErrorCode::InternalError;
@@ -240,7 +237,19 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
         if (!pruned) return pruned.error();
         return registerUpload(ctx, command, free, margin, false);
     }
-    auto capacity = requireDiskCapacity(free, unwritten.value(), u.original.length, margin);
+    auto physical = reservation(u).bytes;
+    {
+        auto binding = content->contentBinding();
+        if (!binding) return binding.error();
+        auto cost = contentCharge(binding.value().format, u.original.length);
+        if (!cost) return cost.error();
+        physical = cost.value().reservation;
+        auto contentId = contents_.contentId();
+        if (!contentId) return contentId.error();
+        auto registered = content->registerContent(u.id, { contentId.value(), binding.value().format, u.original.length });
+        if (!registered) return registered.error();
+    }
+    auto capacity = requireContentCapacity(free, unwritten.value(), physical, margin);
     if (!capacity) return capacity.error();
     auto charge = scopes(tx.spaces(), u);
     if (!charge) return charge.error();
@@ -250,7 +259,7 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
     }
     auto counted = tx.nodeAccounting().reserve(reservation(u).nodes);
     if (!counted) return counted.error();
-    auto reserved = tx.storage().reserve(reservation(u).bytes);
+    auto reserved = tx.storage().reserve(physical);
     if (!reserved) return reserved.error();
 
     auto event = audit(tx, u, TransferEventKind::Create, ctx.requestId, now);
@@ -350,7 +359,10 @@ Result<UploadPatch> UploadService::preparePatch(const RequestContext& ctx, const
     if (!policy) return policy.error();
     return UploadPatch{ u.value(), end.value(), policy.value() };
 }
-Result<Upload> UploadService::commitPatch(const RequestContext& ctx, const UploadPatch& patch) {
+Result<Upload> UploadService::commitPatch(const RequestContext& ctx, const UploadPatch& patch,
+                                          std::optional<CommittedContentPatch>& receipt) {
+    receipt.reset();
+    std::optional<CommittedContentPatch> pending;
     auto begun = store_.beginTransferWrite();
     if (!begun) return begun.error();
     auto& tx = *begun.value();
@@ -371,11 +383,29 @@ Result<Upload> UploadService::commitPatch(const RequestContext& ctx, const Uploa
     if (patch.end.value() <= old.value().durableOffset.value() ||
         patch.end.value() > old.value().original.length.value())
         return ErrorCode::InvalidArgument;
+    {
+        auto* repo = dynamic_cast<ContentRepository*>(&tx);
+        if (!repo || !patch.synced || patch.synced->end != patch.end ||
+            patch.synced->expected != patch.upload.generation || patch.synced->start != patch.upload.durableOffset)
+            return ErrorCode::IntegrityError;
+        auto before = repo->checkpoint(patch.upload.id);
+        if (!before) return before.error();
+        auto point = confirmContentPatch(before.value(), old.value().generation, *patch.synced);
+        if (!point) return point.error();
+        pending.emplace(CommittedContentPatch{ old.value().id, old.value().generation, point.value(), patch.synced->changed });
+        auto confirmed = repo->confirmPatch(patch.upload.id, *patch.synced);
+        if (!confirmed) return confirmed.error();
+    }
     auto next = old.value();
     next.durableOffset = patch.end;
     auto moved = progress(next, clock_.now());
     if (!moved) return moved.error();
-    return save(tx, old.value(), next, &ctx, &clock_);
+    auto saved = save(tx, old.value(), next, &ctx, &clock_);
+    if (saved && pending) {
+        pending->generation = saved.value().generation;
+        receipt = std::move(pending);
+    }
+    return saved;
 }
 Result<Upload> UploadService::acceptComplete(const RequestContext& ctx, const CompleteUploadCommand& command) {
     auto refreshed = refresh(ctx, command.id);
@@ -447,8 +477,15 @@ Result<Upload> UploadService::recordVerification(UploadId id, UploadGeneration g
         if (!counted) return counted.error();
         auto event = audit(tx, u, TransferEventKind::Fail, request, clock_.now());
         if (!event) return event.error();
-    } else
+    } else {
+        {
+            auto* repo = dynamic_cast<ContentRepository*>(&tx);
+            if (!repo) return ErrorCode::InternalError;
+            auto sealed = repo->confirmSeal(id, generation, digest);
+            if (!sealed) return sealed.error();
+        }
         u.state = UploadState::Ready;
+    }
     return save(tx, old.value(), u);
 }
 Result<Upload> UploadService::preparePublish(UploadId id, UploadGeneration generation) {
@@ -503,16 +540,35 @@ Result<Upload> UploadService::commitPublish(UploadId id, UploadGeneration genera
     auto valid = target(tx, actor.value(), u.original.spaceId, u.target);
     if (!valid) return valid.error();
     const auto publishedAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
-    auto inserted = tx.blobs().insert({ { *u.pendingBlobId, u.original.length, *u.actualSha256 },
+    Blob blob{ *u.pendingBlobId, u.original.length, *u.actualSha256 };
+    auto retained = reservation(u).bytes;
+    auto* repo = dynamic_cast<ContentRepository*>(&tx);
+    if (!repo) return ErrorCode::InternalError;
+    {
+        auto point = repo->checkpoint(id);
+        if (!point) return point.error();
+        const auto& c = point.value().content;
+        if (c.length != blob.size || point.value().seal != u.actualSha256) return ErrorCode::IntegrityError;
+        blob.format = c.format;
+        blob.contentId = c.id;
+        auto cost = contentCharge(c.format, c.length);
+        if (!cost) return cost.error();
+        retained = cost.value().retained;
+    }
+    auto inserted = tx.blobs().insert({ blob,
                                         BlobState::Available,
                                         publishedAt,
                                         publishedAt,
                                         Revision{},
                                         {},
                                         {},
-                                        ByteCount::from(u.original.length.value()).value(),
+                                        retained,
                                         {} });
     if (!inserted) return inserted.error();
+    {
+        auto published = repo->publishContent(id, generation, blob.id);
+        if (!published) return published.error();
+    }
     auto file = tx.nodes().insertFile(
         { { node.value(), u.original.spaceId, u.target.parentId, u.target.name, u.userId, publishedAt },
           *u.pendingBlobId });
@@ -530,7 +586,7 @@ Result<Upload> UploadService::commitPublish(UploadId id, UploadGeneration genera
     }
     auto counted = tx.nodeAccounting().commitReservation(reservation(u).nodes);
     if (!counted) return counted.error();
-    auto accounting = tx.storage().publishReservation(reservation(u).bytes);
+    auto accounting = publishContentReservation(tx.storage(), { *blob.contentId, blob.format, blob.size });
     if (!accounting) return accounting.error();
     u.state = UploadState::Completed;
     u.location = StagingLocation::Object;
@@ -639,7 +695,20 @@ Result<Upload> UploadService::confirmCleanup(UploadId id, UploadGeneration gener
     if (!old) return old.error();
     if (old.value().generation != generation || !isTerminal(old.value().state)) return ErrorCode::Conflict;
     if (!old.value().cleanupPending) return old.value();
-    auto released = tx.storage().releaseReservation(reservation(old.value()).bytes);
+    auto physical = reservation(old.value()).bytes;
+    {
+        auto* repo = dynamic_cast<ContentRepository*>(&tx);
+        if (!repo) return ErrorCode::InternalError;
+        auto point = repo->checkpoint(id);
+        if (!point) return point.error();
+        const auto& c = point.value().content;
+        auto cost = contentCharge(c.format, c.length);
+        if (!cost) return cost.error();
+        physical = cost.value().reservation;
+        auto cleared = repo->releaseContent(id, generation);
+        if (!cleared) return cleared.error();
+    }
+    auto released = tx.storage().releaseReservation(physical);
     if (!released) return released.error();
     auto u = old.value();
     u.cleanupPending = false;

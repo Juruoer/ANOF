@@ -315,8 +315,8 @@ BOOST_AUTO_TEST_CASE(pending_json_is_bounded_exact_canonical_and_versioned) {
     }
     BOOST_REQUIRE(detail::parsePending(valid, InitStage::Verify));
     for (const auto& [key, current] : { std::pair<std::string, int>{ "version", 1 },
-                                        { "target_schema", InitializationIdentity::schemaVersion },
-                                        { "target_format", InitializationIdentity::formatVersion } }) {
+                                        { "target_schema", kContentSchemaVersion },
+                                        { "target_format", kContentInstanceFormat } }) {
         auto text = valid;
         const auto prefix = "\"" + key + "\":";
         const auto field = prefix + std::to_string(current);

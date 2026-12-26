@@ -58,6 +58,14 @@ prepare／feed 拒绝时可能还留有未消费输入。小型错误响应自�
 
 取消会尝试取消任务并取消流，不自动执行逻辑 DELETE。迟到 prepare 即使带来流也要取消；缓冲和实际文件清理仍按 runtime 的任务完成规则释放。HTTP 请求结束不表示磁盘写入、同步或元数据确认已经结束。
 
+## 内容加密与传输
+
+[启用文件内容加密](../../../deploy/README.md#选择文件内容的存储方式) 后，客户端仍发送原始文件字节，无需提供密钥或对齐磁盘块。HTTP 层按原文字节计算偏移、长度和速率额度。服务端负责加解密，文件名、长度和摘要等元数据仍需单独保护。对外传输仍需 HTTPS。
+
+PATCH 可以在加密块中间结束。文件适配器先同步候选数据，元数据事务再确认偏移和对应的块版本。遇到断连或 `COMMIT_OUTCOME_UNKNOWN` 时，客户端用上传 HEAD 读取已确认的 `Upload-Offset`，从该位置续传。服务端如何处理未确认的尾部见[确认一次 PATCH](../../infrastructure/storage/local/CONTRACTS.md#确认一次-patch)。
+
+下载时，文件适配器[验证与读取范围相交的块](../../infrastructure/storage/local/CONTRACTS.md#内容格式与随机读取)，只交付请求范围内的原文。HEAD 不读取正文，局部 Range 成功也只证明该范围可读。认证失败时，本次读取的数据不会交给 writer。若响应头已经发出，客户端可能收到 200 或 206 后连接中断，需核对实际接收长度。
+
 ## 下载如何等待输出
 
 [DownloadStream](DownloadStream.cc) 收齐无正文请求后异步 open。应用／runtime 完成授权和文件检查，再交付描述与读取流；HTTP 此时才求值 ETag 和 Range。HEAD 只返回描述，不带流。GET 即使最终是 304、412、416 或空文件，也必须释放已取得的读取流。

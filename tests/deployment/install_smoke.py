@@ -34,7 +34,7 @@ def unused_port():
         return sock.getsockname()[1]
 
 
-def run(args):
+def run(args, content_key=None):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='anof-install-') as directory:
         base = Path(directory)
@@ -52,7 +52,9 @@ def run(args):
             result = command([executable, *arguments])
             require(result.stdout == f'ANOF {args.anof_version}\n'.encode() and result.stderr == b'',
                     'installed version output mismatch')
-        require((data / 'api/openapi.yaml').is_file(), 'installed API specification absent')
+        spec = (data / 'api/openapi.yaml').read_bytes()
+        require(spec == (Path(__file__).resolve().parents[2] / 'api/openapi.yaml').read_bytes()
+                and f'  version: {args.anof_version}\n'.encode() in spec, 'installed API specification mismatch')
         needed = command(['readelf', '-d', executable]).stdout.decode()
         require(not re.search(r'NEEDED.*\[/[^]]*sqlite', needed), 'absolute SQLite DT_NEEDED')
         linked = command(['ldd', executable]).stdout.decode()
@@ -63,7 +65,7 @@ def run(args):
         sqlite = ctypes.CDLL(str(library)); sqlite.sqlite3_libversion.restype = ctypes.c_char_p
         require(sqlite.sqlite3_libversion().decode() == args.sqlite_version, 'SQLite runtime version mismatch')
         root = base / 'instance'; root.mkdir(mode=0o700)
-        initialize(str(executable), root)
+        initialize(str(executable), root, key_file=content_key)
         limit = [executable, '--json', 'users', 'limit']
         command([*limit, 'set', '--root', root, '--max-users', '23'])
         if not args.nginx:
@@ -84,12 +86,22 @@ def run(args):
             finally:
                 stop(server)
             command([executable, '--json', 'config', 'validate', '--root', root])
+            current = config.read_text()
+            old_config = current.split('[content]')[0]
+            require(old_config != current, 'missing content configuration')
+            config.write_text(old_config)
+            rejected = command([executable, '--json', 'config', 'validate', '--root', root], 3)
+            reason = json.loads(rejected.stderr)
+            require(reason['code'] == 'INVALID_ARGUMENT' and reason['outcome'] == 'not_started',
+                    'unexpected old configuration rejection')
+            require(config.read_text() == old_config, 'old configuration changed')
+            config.write_text(current)
             marker = root / '.anof/instance.json'
             original = json.loads(marker.read_bytes())
-            require(original['format_version'] == 11, 'instance format')
-            marker.write_text(json.dumps({**original, 'format_version': 10}) + '\n')
+            require(original['format_version'] == 12, 'instance format')
+            marker.write_text(json.dumps({**original, 'format_version': 11}) + '\n')
             command([*limit, 'show', '--root', root], 3)
-            require(json.loads(marker.read_bytes())['format_version'] == 10, 'old marker changed')
+            require(json.loads(marker.read_bytes())['format_version'] == 11, 'old marker changed')
             return
         config = root / '.anof/config.toml'
         tls_port = unused_port()
@@ -97,6 +109,8 @@ def run(args):
         config_text = (deploy / 'config.toml').read_text().replace('https://cloud.example.test', origin)
         config_text = re.sub(r'^port = .*$', 'port = 0', config_text, flags=re.M)
         config_text = re.sub(r'^disk_safety_min_bytes = .*$', 'disk_safety_min_bytes = 0', config_text, flags=re.M)
+        if content_key:
+            config_text = config_text.replace('mode = "plain"', 'mode = "xchacha20poly1305-v1"\nkey_file = ' + json.dumps(str(content_key)))
         config.write_text(config_text)
         command([executable, '--json', 'config', 'validate', '--root', root])
         # 占用端口拒绝后实例锁必须可重新取得。
@@ -281,7 +295,19 @@ def run(args):
             h, b = call('PUT', policy_path, 200, {'override': 4}, {**write, 'If-Match': h['etag']})
             expected_policy = json.loads(b)
             expected_tag = h['etag']
-            saved_policies = {}
+            _, response = call('GET', '/api/v1/admin/transfer-limits', 200, headers=read)
+            limits = json.loads(response)
+            require(len(limits) == 13 and limits['max_active_uploads_per_user'] == 128, 'transfer limits')
+            quota_path = '/api/v1/admin/quota-defaults'
+            h, response = call('GET', quota_path, 200, headers=read)
+            defaults = json.loads(response)
+            defaults['private']['nodes'] = '42'
+            conditional = {**write, 'If-Match': h['etag']}
+            call('PUT', quota_path, 403, defaults, {**conditional, 'Origin': 'https://evil.invalid'})
+            h, response = call('PUT', quota_path, 200, defaults, conditional)
+            require(json.loads(response) == defaults, 'changed quota defaults')
+            call('PUT', quota_path, 412, defaults, conditional)
+            saved_policies = {quota_path: (h['etag'], defaults)}
             for path, setting in ((policy_path.replace('upload-concurrency', 'download-concurrency'), {'override': 6}),
                                   ('/api/v1/admin/transfer-rate-defaults', {'upload_kib_s': 128, 'download_kib_s': None}),
                                   (policy_path.replace('upload-concurrency', 'transfer-rates'),
@@ -300,8 +326,10 @@ def run(args):
             shutil.copytree(backup, old)
             manifest = old / 'manifest.json'
             info = json.loads(manifest.read_bytes())
-            require(info['schema'] == info['format'] == 11, 'backup format')
-            manifest.write_text(json.dumps({**info, 'schema': 10, 'format': 10}) + '\n')
+            require(info['schema'] == info['format'] == 12 and info['backup_format'] == 2
+                    and info['application_version'] == args.anof_version
+                    and bool(info['key_id']) == bool(content_key), 'backup format')
+            manifest.write_text(json.dumps({**info, 'schema': 11, 'format': 11, 'backup_format': 1}) + '\n')
             (old / 'COMPLETE').write_text(hashlib.sha256(manifest.read_bytes()).hexdigest() + '\n')
             config.write_text(config_text.replace('max_active_uploads_per_user = 128', 'max_active_uploads_per_user = 12'))
             restore = [executable, '--json', 'restore', '--root', restored, '--config', config, '--work-dir', scratch]
@@ -371,4 +399,10 @@ if __name__=='__main__':
         parser.add_argument('--'+name,required=True)
     for name in ['nginx', 'openssl']:
         parser.add_argument('--' + name)
-    run(parser.parse_args())
+    args = parser.parse_args()
+    run(args)
+    if args.nginx:
+        with tempfile.TemporaryDirectory(dir=Path.home()) as keys:
+            content_key = Path(keys) / 'content.key'
+            content_key.write_bytes(os.urandom(32))
+            run(args, content_key)

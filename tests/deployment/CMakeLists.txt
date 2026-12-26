@@ -3,6 +3,12 @@ find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
 add_test(NAME anof_account_deletion_process_test COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/account_deletion.py" "$<TARGET_FILE:anof>")
 set_tests_properties(anof_account_deletion_process_test PROPERTIES TIMEOUT 90 LABELS "integration;identity;maintenance;http;sqlite;process")
+add_test(NAME anof_content_maintenance_process_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/content_maintenance.py" "$<TARGET_FILE:anof>")
+set_tests_properties(anof_content_maintenance_process_test PROPERTIES TIMEOUT 90 LABELS "integration;http;sqlite;maintenance;process")
+add_test(NAME anof_content_user_limit_process_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/content_maintenance.py" "$<TARGET_FILE:anof>" --limits)
+set_tests_properties(anof_content_user_limit_process_test PROPERTIES TIMEOUT 30 LABELS "integration;sqlite;maintenance;process")
 add_test(NAME anof_upload_window_process_test COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/upload_window.py" "$<TARGET_FILE:anof>")
 set_tests_properties(anof_upload_window_process_test PROPERTIES TIMEOUT 90 LABELS "integration;http;sqlite;process;transfer")

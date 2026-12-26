@@ -7,7 +7,7 @@
 
 namespace anof::infrastructure::system::detail {
 InitResult<InitializationIdentity> parsePending(std::string_view, InitStage);
-InitResult<InstanceId> parseFormat(std::string_view, InitStage);
+InitResult<InstanceId> parseFormat(std::string_view, InitStage, ContentBinding* content = nullptr);
 std::string pendingText(const InitializationIdentity&);
 std::string formatText(const InitializationIdentity&);
 InitFailure initializationError(ErrorCode, InitStage);

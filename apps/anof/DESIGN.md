@@ -4,8 +4,7 @@
 
 ## 参数解析与装配
 
-[Main.cc](Main.cc) 负责命令解析；[Serve.cc](Serve.cc) 创建真实锁、TOML 和 SQLite 维护适配，调用 prepareInstance，再把持锁结果移交
-InstanceServer。业务连接由元数据线程打开，密码和磁盘资源在各自的工作线程初始化。资源就绪后，runtime 先恢复上传、待删除对象和空间计数，再开始监听
+[Main.cc](Main.cc) 负责命令解析；[Serve.cc](Serve.cc) 调用 [prepareContentInstance](../../anof/runtime/InstanceInitialization.cc)，核对配置、格式标记、数据库和内容密钥绑定，再将实例锁、配置和保护对象一起交给 `InstanceServer`。业务连接由元数据线程打开，密码和磁盘资源在各自的工作线程初始化。资源就绪后，runtime 先恢复上传、待删除对象和空间计数，再开始监听
 HTTP；具体顺序见 [runtime 生命周期](../../anof/runtime/DESIGN.md)。
 
 CLI11 负责参数解析。服务命令通过 process_support、instance_runtime 和 infrastructure 装配依赖；离线初始化通过
@@ -26,6 +25,8 @@ CLI11 负责参数解析。服务命令通过 process_support、instance_runtime
 [OfflineCommands](OfflineCommands.cc) 将 `users limit show` 和 `users limit set` 交给 [InstanceMaintenance::userLimit](../../anof/runtime/InstanceMaintenance.cc)。不传新值时只读取上限和当前占用。修改时，适配器持有实例锁，在写事务中重新统计在册人数。两次命令之间可能有新成员注册，不能用上次查询的人数代替写入时的检查。
 
 ## 离线报告与计划编码
+
+格式 2 的 FSCK 报告在首行标明实例、数据库版本、实例格式、内容格式和密钥标识。标识只能用于比对，报告不包含内容主密钥。截尾计划还保存确认点、版本摘要、主文件和两个尾槽的证据。只有检查产生了可执行计划，程序才会创建计划文件。
 
 JSON FSCK 输出为 header/finding/summary；文本模式输出摘要与报告位置，未指定报告时在外部工作目录生成随机报告名。报告和计划文件为
 0600，独占创建，不能覆盖既有文件或写进源实例。详细 finding 最多 10000 条、每行 4096 字节，报告最多 48 MiB；计划最多 10000

@@ -1,5 +1,3 @@
-#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
-#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceRead.h>
@@ -7,7 +5,10 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCall.h>
+#include <anof/infrastructure/persistence/sqlite/internal/OfflineContent.h>
+#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 namespace anof::infrastructure::sqlite {
 namespace {
 using namespace maintenance;
@@ -56,7 +57,13 @@ class RepairTransaction final : public MetadataRepairTransaction {
             auto u = uploads.find(payload2->id);
             if (!u) return u.error();
             if (!u.value() || u.value()->generation.value() < payload2->generation.value()) return ctx_.fail(ErrorCode::Conflict);
-            auto valid = validateMaintenanceUploadFacts(*u.value(), *payload2, e);
+            std::optional<ContentCheckpoint> point;
+            if ((!isTerminal(u.value()->state) || (u.value()->state == UploadState::Completed && !u.value()->resultDeletedAt))) {
+                auto checked = detail::ContentRows(ctx_).checkpoint(payload2->id);
+                if (!checked) return checked.error();
+                point = checked.value();
+            }
+            auto valid = validateMaintenanceUploadFacts(*u.value(), *payload2, e, point ? &*point : nullptr);
             if (!valid) return ctx_.fail(valid.error());
         } else if (auto* payload3 = std::get_if<ResumeDeletingBlob>(&a.action.payload)) {
             auto b = blobs.record(payload3->id);
@@ -81,7 +88,7 @@ class RepairTransaction final : public MetadataRepairTransaction {
             auto b = blobs.record(payload5->id);
             if (!b) return b.error();
             auto revised = payload5->revision.add(1);
-            if (!b.value() || !revised || b.value()->revision != revised.value() || b.value()->state != BlobState::Available || b.value()->content.sha256 != payload5->sha256 || b.value()->content.size.value() != payload5->observed.size.value()) return ctx_.fail(ErrorCode::Conflict);
+            if (!b.value() || !revised || b.value()->revision != revised.value() || b.value()->state != BlobState::Available || b.value()->content.sha256 != payload5->sha256 || contentCharge(b.value()->content.format, b.value()->content.size).value().file != payload5->observed.size) return ctx_.fail(ErrorCode::Conflict);
         } else if (auto* payload6 = std::get_if<QuarantineOrphan>(&a.action.payload)) {
             auto q = detail::query(ctx_, "SELECT state,plan_id,action_id,charged_bytes,source_area,source_id,evidence,sha256,revision FROM quarantine_entries WHERE id=?1", { payload6->destination.toString() });
             if (!q) return q.error();
@@ -141,6 +148,13 @@ public:
         }
         CallProgress progress(&ctx_.connection(), call);
         action_ = a.action.id;
+        if (auto* tail = std::get_if<TruncateUnconfirmedTail>(&a.action.payload)) {
+            {
+                if (!tail->checkpoint || tail->checkpoint->seal || !tail->versionDigest || tail->confirmed != tail->checkpoint->confirmed ||
+                    !contentLayout(*tail->checkpoint) || detail::tailPostcondition(*tail) != a.action.expectedPostcondition)
+                    return fail(call, progress);
+            }
+        }
         if (a.index.value() >= static_cast<std::int64_t>(kMaintenanceActionLimit) || !validateMaintenanceActionRecord(a) || a.state != MaintenanceActionState::Prepared || a.revision.value() != 1 || a.createdAt != a.updatedAt) return fail(call, progress);
         auto run = readRun(ctx_, id);
         if (!run) return fail(call, progress, run.error().code);
@@ -223,13 +237,13 @@ public:
         SqliteBlobRepository repo(ctx_);
         auto b = repo.record(p.id);
         if (!b) return fail(call, progress, b.error().code);
-        if (!b.value() || b.value()->revision != p.revision || b.value()->state != BlobState::Unavailable || p.observed.size.value() != b.value()->content.size.value() || p.sha256 != b.value()->content.sha256) return fail(call, progress, ErrorCode::Conflict);
+        if (!b.value() || b.value()->revision != p.revision || b.value()->state != BlobState::Unavailable || p.observed.size != contentCharge(b.value()->content.format, b.value()->content.size).value().file || p.sha256 != b.value()->content.sha256) return fail(call, progress, ErrorCode::Conflict);
         auto rev = p.revision.add(1);
         if (!rev) return fail(call, progress, rev.error().code);
         auto time = nondecreasingEventTime(now, b.value()->createdAt, b.value()->updatedAt);
-        auto saved = detail::one(ctx_, detail::write(ctx_, "UPDATE blobs SET state=0,charged_bytes=size,unavailable_reason=NULL,observed_size=NULL,observed_sha256=NULL,observed_device=NULL,observed_inode=NULL,observed_mtime_ns=NULL,observed_ctime_ns=NULL,updated_at=?1,revision=?2,unreferenced_at=CASE WHEN EXISTS(SELECT 1 FROM nodes WHERE blob_id=?3) OR EXISTS(SELECT 1 FROM uploads WHERE pending_blob_id=?3 AND (state IN (3,4) OR cleanup_pending=1)) THEN NULL ELSE coalesce(unreferenced_at,?1) END WHERE id=?3 AND revision=?4", { time.time_since_epoch().count(), rev.value().value(), p.id.toString(), p.revision.value() }));
+        auto saved = detail::one(ctx_, detail::write(ctx_, std::string("UPDATE blobs SET state=0,charged_bytes=") + "file_bytes+index_bytes" + ",unavailable_reason=NULL,observed_size=NULL,observed_sha256=NULL,observed_device=NULL,observed_inode=NULL,observed_mtime_ns=NULL,observed_ctime_ns=NULL,updated_at=?1,revision=?2,unreferenced_at=CASE WHEN EXISTS(SELECT 1 FROM nodes WHERE blob_id=?3) OR EXISTS(SELECT 1 FROM uploads WHERE pending_blob_id=?3 AND (state IN (3,4) OR cleanup_pending=1)) THEN NULL ELSE coalesce(unreferenced_at,?1) END WHERE id=?3 AND revision=?4", { time.time_since_epoch().count(), rev.value().value(), p.id.toString(), p.revision.value() }));
         if (!saved) return fail(call, progress, saved.error().code);
-        return result(call, progress, detail::one(ctx_, detail::write(ctx_, "UPDATE storage_accounting SET retained_bytes=retained_bytes-?1+?2,revision=revision+1 WHERE singleton=1 AND retained_bytes>=?1 AND revision<9223372036854775807", { b.value()->chargedBytes.value(), b.value()->content.size.value() })));
+        return result(call, progress, detail::one(ctx_, detail::write(ctx_, "UPDATE storage_accounting SET retained_bytes=retained_bytes-?1+?2,revision=revision+1 WHERE singleton=1 AND retained_bytes>=?1 AND revision<9223372036854775807", { b.value()->chargedBytes.value(), contentCharge(b.value()->content.format, b.value()->content.size).value().retained.value() })));
     }
     MaintenanceResult<void> recomputeAccounting(const MaintenanceContext& call, const RecomputeAccounting& p) override {
         auto valid = validateMaintenanceCall(call, operation_, MaintenanceStage::Recover);
@@ -401,11 +415,16 @@ public:
     }
 };
 class Repair final : public MetadataRepair {
+    const ContentProtection* keys_;
+
+public:
+    explicit Repair(const ContentProtection* keys = nullptr) : keys_(keys) {}
     MaintenanceResult<std::unique_ptr<MetadataRepairSession>> open(const MaintenanceContext& c, const InstanceLease& lease) override {
         if (c.cancelled.load()) return MaintenanceFailure{ MaintenanceError::Cancelled, MaintenanceStage::AcquireLocks, c.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {} };
+        if (keys_ && !detail::matchesContent(lease, *keys_)) return failure(c, ErrorCode::IntegrityError);
         auto db = detail::openInstanceDatabase(lease, {}, false);
         if (!db) return failure(c, ErrorCode::IntegrityError);
-        auto protection = system::detail::instanceProtection(lease);
+        auto protection = system::detail::instanceProtection(lease, keys_);
         if (!protection || !detail::verifyInvites(*db.value()->connection, *protection.value(), &c.cancelled))
             return system::maintenance::failure(c, MaintenanceStage::Recover, c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);
         CallProgress progress(db.value()->connection.get(), c);
@@ -415,6 +434,9 @@ class Repair final : public MetadataRepair {
     }
 };
 }  // namespace
+Result<std::unique_ptr<MetadataRepair>> makeSqliteMetadataRepair(const ContentProtection& keys) {
+    return std::unique_ptr<MetadataRepair>(new Repair(&keys));
+}
 Result<std::unique_ptr<MetadataRepair>> makeSqliteMetadataRepair() {
     try {
         return std::unique_ptr<MetadataRepair>(new Repair);

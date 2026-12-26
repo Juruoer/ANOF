@@ -1,7 +1,6 @@
 #include <anof/infrastructure/crypto/SodiumCursorAuthenticator.h>
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
-#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/InstanceServer.h>
 #include <anof/runtime/internal/ListenerFailure.h>
@@ -13,16 +12,28 @@
 #include <utility>
 
 namespace anof::runtime {
+namespace {
+InstanceTransferLimits transferLimits(const InstanceConfiguration& config) {
+    auto limits = InstanceTransferLimits::from(config.transferPolicy, config.uploads);
+    if (!limits) throw std::invalid_argument("Invalid instance transfer limits");
+    return limits.value();
+}
+}  // namespace
 
 InstanceServer::InstanceServer(muduox::net::EventLoop& loop, PreparedInstance prepared, InstanceCrypto crypto,
                                MetadataExecutor::Factory worker, IdentityExecutor::Factory passwordWorker, http::HttpObservation httpObservation,
                                http::DirectoryTaskObserver taskObservation)
-    : loop_(loop), prepared_(std::move(prepared)), crypto_(std::move(crypto)), worker_(std::move(worker)), passwordWorker_(std::move(passwordWorker)), httpObservation_(std::move(httpObservation)), taskObservation_(std::move(taskObservation)), runtime_(loop, { prepared_.configuration.metadataQueue, 32 }), identity_(loop, runtime_.metadataExecutor()), drive_(loop, runtime_.metadataExecutor()), browse_(loop, runtime_.metadataExecutor()), disk_(loop), uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety, prepared_.configuration.transferPolicy, prepared_.configuration.uploads), maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()), auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
+    : loop_(loop), prepared_(std::move(prepared)), crypto_(std::move(crypto)), worker_(std::move(worker)), passwordWorker_(std::move(passwordWorker)), httpObservation_(std::move(httpObservation)), taskObservation_(std::move(taskObservation)), runtime_(loop, { prepared_.configuration.metadataQueue, 32 }), identity_(loop, runtime_.metadataExecutor()), drive_(loop, runtime_.metadataExecutor()), browse_(loop, runtime_.metadataExecutor()),
+      adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration)),
+      disk_(loop), uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety, prepared_.configuration.transferPolicy, prepared_.configuration.uploads), maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()), auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
     loop_.assertInLoopThread();
     auto cursors = infrastructure::crypto::makeSodiumCursorAuthenticator();
     if (!cursors) throw std::runtime_error("Cursor authenticator initialization failed");
     cursors_ = std::move(cursors).value();
     identity_.setUserDisabledObserver([this](UserId user, bool confirmed) { uploads_.notifyUserDisabled(user, confirmed); });
+    if (!prepared_.protection || !prepared_.protection->binding().valid() ||
+        prepared_.configuration.content.format != prepared_.protection->binding().format)
+        throw std::invalid_argument("Invalid content dependencies");
     if (!prepared_.lease || !prepared_.lease->root().is_absolute() || !crypto_.tokens || !crypto_.requests || !worker_ || !passwordWorker_ ||
         !validateInstanceConfiguration(prepared_.configuration)) throw std::invalid_argument("Invalid instance dependencies");
 }
@@ -67,11 +78,11 @@ void InstanceServer::identityInitialized(Result<void> result) {
         notifyReady(result ? Result<void>{ ErrorCode::Retryable } : result);
         return;
     }
-    const auto root = prepared_.lease->root();
-    auto started = disk_.start([root]() -> Result<std::unique_ptr<TransferFileStore>> {
-        auto opened=infrastructure::storage::openLocalTransferFileStore(root);
-        if(auto* store=std::get_if<std::unique_ptr<TransferFileStore>>(&opened))return std::move(*store);
-        return ErrorCode::IntegrityError; }, [this](auto ready) { transferInitialized(ready); }, [this] { stopMetadata(); });
+    auto diskFactory = [lease = prepared_.lease.get(), keys = prepared_.protection.get()]()
+        -> Result<std::unique_ptr<TransferFileStore>> {
+        return makeInstanceTransferFiles(*lease, *keys);
+    };
+    auto started = disk_.start(std::move(diskFactory), [this](auto ready) { transferInitialized(ready); }, [this] { stopMetadata(); });
     if (!started) {
         requestStop();
         notifyReady(started);
@@ -104,7 +115,7 @@ void InstanceServer::transferInitialized(Result<void> result) {
 void InstanceServer::listen() {
     try {
         http::CreateDirectoryHandler handler(runtime_.dispatcher(), [this] { return ready(); }, taskObservation_);
-        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(), transferCapacityDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(), transferCapacityDispatcher(), adminResourceDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(muduox::net::HttpServer::DeferredListen{}, &loop_,
                                                             muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port, prepared_.configuration.listenAddress == "::1"), "anof");
         api_->configure(*server_);
@@ -151,6 +162,7 @@ void InstanceServer::requestStop() {
     auditRetention_.requestStop([this] { stopMetadata(); });
     drive_.requestStop();
     browse_.requestStop();
+    adminResources_.requestStop();
     maintenance_.requestStop([this] { stopDisk(); });
     identity_.requestStop();
     // ready() 已关闭新 HTTP 准入；现有 PATCH 在 HTTP grace 内仍可 feed/finish。
@@ -251,7 +263,7 @@ std::size_t InstanceServer::notificationExceptions() const {
 Result<std::unique_ptr<InstanceServer>> makeInstanceServer(muduox::net::EventLoop& loop, PreparedInstance prepared,
                                                            http::HttpObservation httpObservation, http::DirectoryTaskObserver taskObservation) {
     try {
-        if (!prepared.lease || !prepared.lease->root().is_absolute()) return ErrorCode::InvalidArgument;
+        if (!prepared.protection || !prepared.lease || !prepared.lease->root().is_absolute()) return ErrorCode::InvalidArgument;
         auto valid = validateInstanceConfiguration(prepared.configuration);
         if (!valid) return valid.error();
         auto tokens = infrastructure::crypto::makeSodiumSessionTokenCodec();
@@ -259,7 +271,9 @@ Result<std::unique_ptr<InstanceServer>> makeInstanceServer(muduox::net::EventLoo
         auto requests = infrastructure::crypto::makeSodiumRequestIdentity();
         if (!requests) return requests.error();
         // prepared_ owns the lease until the metadata worker and its key have been destroyed.
-        auto worker = [lease = prepared.lease.get()] { return makeInstanceMetadataResources(*lease); };
+        auto worker = [lease = prepared.lease.get(), keys = prepared.protection.get()] {
+            return makeInstanceMetadataResources(*lease, *keys);
+        };
         return std::make_unique<InstanceServer>(loop, std::move(prepared),
                                                 InstanceCrypto{ std::move(tokens).value(), std::move(requests).value() }, std::move(worker), makeInstancePasswordResources,
                                                 std::move(httpObservation), std::move(taskObservation));

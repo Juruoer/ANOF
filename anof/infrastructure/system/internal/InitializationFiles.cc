@@ -9,9 +9,13 @@ namespace {
 class MarkerSax final : public nlohmann::json_sax<nlohmann::json> {
 public:
     explicit MarkerSax(bool pending) : pending_(pending) {}
-    bool null() override { return false; }
+    bool null() override {
+        if (field_ != 7) return false;
+        field_ = 0;
+        return true;
+    }
     bool boolean(bool) override { return false; }
-    bool number_integer(number_integer_t value) override { return number(value >= 0 ? static_cast<std::uint64_t>(value) : 0); }
+    bool number_integer(number_integer_t value) override { return value >= 0 && number(static_cast<std::uint64_t>(value)); }
     bool number_unsigned(number_unsigned_t value) override { return number(value); }
     bool number_float(number_float_t, const string_t&) override { return false; }
     bool string(string_t& value) override {
@@ -23,7 +27,12 @@ public:
             auto id = OperationId::parse(value);
             if (!id || id.value().toString() != value) return false;
             operation = id.value();
-        } else return false;
+        } else if (field_ == 7) {
+            auto key = Sha256::parse(value);
+            if (!key || key.value().toString() != value) return false;
+            binding.keyId = key.value();
+        } else
+            return false;
         field_ = 0;
         return true;
     }
@@ -31,7 +40,12 @@ public:
     bool start_object(std::size_t) override { if (started_) return false; started_ = true; return true; }
     bool key(string_t& key) override {
         if (field_ || ended_) return false;
-        if (key == "instance_id") field_ = 1;
+        if (key == "content_format")
+            field_ = 6;
+        else if (key == "key_id")
+            field_ = 7;
+        else if (key == "instance_id")
+            field_ = 1;
         else if (pending_ && key == "operation_id") field_ = 2;
         else if (pending_ && key == "version") field_ = 3;
         else if (pending_ && key == "target_schema") field_ = 4;
@@ -43,19 +57,28 @@ public:
         return true;
     }
     bool end_object() override {
-        ended_ = started_ && field_ == 0 && seen_ == (pending_ ? 62U : 34U);
+        ended_ = started_ && field_ == 0 && seen_ == ((pending_ ? 62U : 34U) | 192U) && binding.valid();
         return ended_;
     }
     bool start_array(std::size_t) override { return false; }
     bool end_array() override { return false; }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+    ContentBinding binding;
     bool unsupported = false;
     std::optional<InstanceId> instance;
     std::optional<OperationId> operation;
 private:
     bool number(std::uint64_t value) {
+        if (field_ == 6) {
+            if (value > 1) return false;
+            binding.format = static_cast<ContentFormat>(value);
+            field_ = 0;
+            return true;
+        }
         if (field_ < 3 || field_ > 5) return false;
-        if (value != (field_ == 3 ? 1U : static_cast<unsigned>(field_ == 4 ? InitializationIdentity::schemaVersion : InitializationIdentity::formatVersion))) unsupported = true;
+        const auto schema = kContentSchemaVersion;
+        const auto format = kContentInstanceFormat;
+        if (value != static_cast<std::uint64_t>(field_ == 3 ? 1 : field_ == 4 ? schema : format)) unsupported = true;
         field_ = 0;
         return true;
     }
@@ -77,19 +100,25 @@ InitResult<InitializationIdentity> parsePending(std::string_view text, InitStage
     MarkerSax sax(true);
     auto valid = parse(text, sax, stage);
     if (!valid) return valid.error();
-    return InitializationIdentity{ *sax.instance, *sax.operation };
+    return InitializationIdentity{ *sax.instance, *sax.operation, sax.binding };
 }
-InitResult<InstanceId> parseFormat(std::string_view text, InitStage stage) {
+InitResult<InstanceId> parseFormat(std::string_view text, InitStage stage, ContentBinding* content) {
     MarkerSax sax(false);
     auto valid = parse(text, sax, stage);
     if (!valid) return valid.error();
+    if (!content && !(sax.binding == ContentBinding{})) return InitFailure{ InitError::IntegrityError, stage };
+    if (content) *content = sax.binding;
     return *sax.instance;
 }
+static std::string bindingText(const ContentBinding& binding) {
+    return ",\"content_format\":" + std::to_string(static_cast<int>(binding.format)) + ",\"key_id\":" +
+           (binding.keyId ? "\"" + binding.keyId->toString() + "\"" : "null");
+}
 std::string pendingText(const InitializationIdentity& identity) {
-    return "{\"version\":1,\"operation_id\":\"" + identity.operationId.toString() + "\",\"instance_id\":\"" + identity.instanceId.toString() + "\",\"target_schema\":" + std::to_string(InitializationIdentity::schemaVersion) + ",\"target_format\":" + std::to_string(InitializationIdentity::formatVersion) + "}\n";
+    return "{\"version\":1,\"operation_id\":\"" + identity.operationId.toString() + "\",\"instance_id\":\"" + identity.instanceId.toString() + "\",\"target_schema\":" + std::to_string(kContentSchemaVersion) + ",\"target_format\":" + std::to_string(kContentInstanceFormat) + bindingText(identity.content) + "}\n";
 }
 std::string formatText(const InitializationIdentity& identity) {
-    return "{\"instance_id\":\"" + identity.instanceId.toString() + "\",\"format_version\":" + std::to_string(InitializationIdentity::formatVersion) + "}\n";
+    return "{\"instance_id\":\"" + identity.instanceId.toString() + "\",\"format_version\":" + std::to_string(kContentInstanceFormat) + bindingText(identity.content) + "}\n";
 }
 InitFailure initializationError(ErrorCode code, InitStage stage) {
     switch (code) {

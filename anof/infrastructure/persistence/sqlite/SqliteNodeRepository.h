@@ -9,6 +9,7 @@ namespace anof::infrastructure::sqlite {
 class SqliteNodeRepository final : public FileNodeRepository {
 public:
     explicit SqliteNodeRepository(SqliteTransactionContext& context) : context_(context) {}
+    Result<bool> activeNameExists(SpaceId, NodeId parent, const std::string& name) override;
     Result<std::optional<NodeDetails>> find(NodeId) override;
     Result<Page<NodeDetails, ChildPosition>> listChildren(SpaceId, NodeId, PageSize, std::optional<ChildPosition>) override;
     Result<NodeDetails> insertFile(const NewFile&) override;

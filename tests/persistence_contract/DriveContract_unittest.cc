@@ -1,3 +1,4 @@
+#include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
 #define BOOST_TEST_MODULE AnofDriveContract
 #include <tests/persistence_contract/TestDriveBackend.h>
@@ -85,6 +86,7 @@ BOOST_AUTO_TEST_CASE(gc_intent_survives_reopen_and_physical_release_is_exactly_o
         auto held = tx.value()->storage().get();
         BOOST_REQUIRE(held);
         BOOST_CHECK_EQUAL(held.value().retained.value(), 7);
+        BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx.value()).releaseContent(id<BlobId>()));
         BOOST_REQUIRE(tx.value()->blobs().eraseDeleting(id<BlobId>(), deletingRevision));
         BOOST_REQUIRE(tx.value()->storage().releaseRetained(bytes(7)));
         BOOST_REQUIRE(tx.value()->commit());

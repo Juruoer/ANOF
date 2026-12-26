@@ -91,6 +91,8 @@ C++ 测试要求 Boost.Test >= 1.74、Python >= 3.12；已有测试使用 Boost 
 ./scripts/build.sh --preset release-tests --test
 ```
 
+加密测试会在当前用户的主目录下创建临时密钥。请确保主目录可写，并且从根目录到密钥目录的各级目录都归当前用户或 root 所有，组和其他用户没有写权限。详见[密钥文件要求](deploy/README.md#选择文件内容的存储方式)。
+
 普通 `debug` 和 `release` preset 不启用测试。测试类型及单独运行的方法见 [测试说明](tests/README.md)；HTTPS 和安装测试见[部署测试](tests/deployment/README.md)。
 
 ## 直接使用 CMake

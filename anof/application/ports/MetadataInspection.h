@@ -15,6 +15,7 @@ struct InspectedObject {
 struct InspectionIdentity {
     std::optional<InstanceId> instance;
     std::optional<std::int64_t> schemaVersion, formatVersion;
+    std::optional<ContentBinding> content{};
 };
 struct AccountingFacts {
     StorageSnapshot recordedStorage;

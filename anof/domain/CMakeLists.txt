@@ -1,4 +1,5 @@
 add_library(anof_domain STATIC
+        instance/QuotaDefaults.cc
         browse/Listing.cc
         drive/SpacePath.cc
         maintenance/MaintenanceValues.cc
@@ -7,6 +8,7 @@ add_library(anof_domain STATIC
         drive/DirectoryPolicy.cc
         identity/IdentityValues.cc
         identity/AccountDeletion.cc
+        transfer/Content.cc
         transfer/TransferValues.cc
         transfer/TransferPolicy.cc
         transfer/Storage.cc

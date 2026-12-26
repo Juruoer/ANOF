@@ -1,3 +1,4 @@
+#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteTestStore.h>
 #define BOOST_TEST_MODULE AnofSqliteNodeRepository
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -6,6 +7,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
 
 #include <boost/test/unit_test.hpp>
+#include <sqlite3.h>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -52,7 +54,8 @@ struct Database {
         connection = std::move(opened).value();
         BOOST_REQUIRE(connection->beginWrite());
         sql("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0)");
-        sql("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)");
+        sql(plainSettings);
+        sql(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0," + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)"));
         sql("INSERT INTO spaces VALUES (" + quoted(kSpace) + ", 1, NULL, " + quoted(kRoot) + ")");
         sql("INSERT INTO spaces VALUES (" + quoted(kOtherSpace) + ", 0, " + quoted(kUser) + ", " + quoted(kOtherRoot) + ")");
         node(kRoot, std::nullopt, "");
@@ -120,6 +123,43 @@ struct Database {
 };
 
 }  // namespace
+
+BOOST_AUTO_TEST_CASE(active_name_uses_the_complete_unique_index_and_propagates_query_failure) {
+    Database db;
+    db.node(id<NodeId>(10), kRoot, "child");
+    auto& nodes = db.start();
+    std::string sql;
+    auto trace = [](unsigned, void* data, void* statement, void*) {
+        *static_cast<std::string*>(data) = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+        return 0;
+    };
+    auto* handle = db.connection->handle();
+    // 记录仓储实际执行的语句，避免另写一份与实现脱节的 EXPLAIN 查询。
+    BOOST_REQUIRE_EQUAL(sqlite3_trace_v2(handle, SQLITE_TRACE_STMT, trace, &sql), SQLITE_OK);
+    auto found = nodes.activeNameExists(kSpace, kRoot, "child");
+    BOOST_REQUIRE_EQUAL(sqlite3_trace_v2(handle, 0, nullptr, nullptr), SQLITE_OK);
+    BOOST_REQUIRE(found && found.value());
+    auto plan = SqliteStatement::prepare(*db.connection, "EXPLAIN QUERY PLAN " + sql);
+    BOOST_REQUIRE(plan);
+    auto row = plan.value()->step();
+    BOOST_REQUIRE(row && row.value());
+    auto description = plan.value()->text(3);
+    BOOST_REQUIRE(description);
+    BOOST_TEST_MESSAGE(description.value());
+    BOOST_CHECK(description.value().find("SEARCH nodes") != std::string::npos);
+    BOOST_CHECK(description.value().find("nodes_active_name (space_id=? AND parent_id=? AND name=?)") != std::string::npos);
+    row = plan.value()->step();
+    BOOST_CHECK(row && !row.value());
+
+    auto deny = [](void*, int action, const char*, const char*, const char*, const char*) {
+        return action == SQLITE_READ ? SQLITE_DENY : SQLITE_OK;
+    };
+    BOOST_REQUIRE_EQUAL(sqlite3_set_authorizer(handle, deny, nullptr), SQLITE_OK);
+    auto failed = nodes.activeNameExists(kSpace, kRoot, "child");
+    BOOST_REQUIRE_EQUAL(sqlite3_set_authorizer(handle, nullptr, nullptr), SQLITE_OK);
+    BOOST_CHECK(!failed);
+    BOOST_CHECK(!db.transaction->commit());
+}
 
 BOOST_AUTO_TEST_CASE(insert_returns_exact_snapshot_and_path_persists_after_reopen) {
     Database db;

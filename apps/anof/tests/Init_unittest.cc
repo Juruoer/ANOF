@@ -69,3 +69,29 @@ BOOST_AUTO_TEST_CASE(transfer_budget_and_safety_are_explicit_checked_values) {
     args.diskSafetyMinimum = "9223372036854775808";
     BOOST_CHECK(!parseInitOptions(args));
 }
+
+BOOST_AUTO_TEST_CASE(content_key_option_is_an_external_path_only) {
+    InitArguments args;
+    args.root = "/test/instance";
+    args.login = "Admin";
+    args.displayName = "Family";
+    args.quotas = { "0", "1", "0", "1", "0", "1" };
+    args.developmentHttp = true;
+    args.contentBudget = "176";
+    auto plain = parseInitOptions(args);
+    BOOST_REQUIRE(plain);
+    BOOST_CHECK(plain.value().instance.configuration.content.format == ContentFormat::Plain);
+    for (auto path : { "", "/", "key", "/test/instance", "/test/instance/key", "/test/../key", "/test//key",
+                       "/test/./key", "/test/key/", "/test/key\n" }) {
+        args.contentKeyFile = path;
+        BOOST_CHECK(!parseInitOptions(args));
+    }
+    args.contentKeyFile = "/test/instance-keys/master";
+    auto encrypted = parseInitOptions(args);
+    BOOST_REQUIRE(encrypted);
+    auto config = encrypted.value().instance.configuration.content;
+    BOOST_CHECK(config.format == ContentFormat::XChaCha20Poly1305V1);
+    BOOST_CHECK(config.keyFile == *args.contentKeyFile);
+    config.format = ContentFormat::Plain;
+    BOOST_CHECK(!validateContentConfiguration(config));
+}

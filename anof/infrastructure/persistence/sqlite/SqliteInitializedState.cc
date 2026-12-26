@@ -5,6 +5,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 namespace anof::infrastructure::sqlite {
 namespace detail {
 // 业务 Store 的数据库完整性门禁；文件发布和实例配置匹配由维护入口负责。
@@ -109,7 +110,14 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
         auto validInitial = readBoolean(*exact.value(), 0);
         if (!validInitial || !validInitial.value()) return ErrorCode::IntegrityError;
     }
-    return InitReceipt{ { stored.value()->instanceId, stored.value()->bootstrapOperationId }, admin.value(), common.value(), personal.value() };
+    ContentBinding content;
+    {
+        auto found = ContentRows(context).contentBinding();
+        if (!found) return found.error();
+        content = found.value();
+        if (auto rows = verifyContentRows(context); !rows) return rows.error();
+    }
+    return InitReceipt{ { stored.value()->instanceId, stored.value()->bootstrapOperationId, content }, admin.value(), common.value(), personal.value() };
 }
 }  // namespace detail
 

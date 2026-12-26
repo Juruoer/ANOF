@@ -1,15 +1,18 @@
-#include <anof/infrastructure/system/internal/InviteKeys.h>
+#include <anof/application/maintenance/PrepareInstance.h>
+#include <anof/infrastructure/config/internal/ConfigurationText.h>
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <anof/infrastructure/system/LinuxInstanceInitializer.h>
+#include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
-#include <anof/infrastructure/system/internal/BoundedFileRead.h>
-#include <anof/infrastructure/config/internal/ConfigurationText.h>
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
 #include <cerrno>
 #include <cstring>
 #include <new>
@@ -42,7 +45,7 @@ InitResult<ReadFile> readFile(int directory, const char* name, std::size_t limit
 InitResult<InstanceConfiguration> configuration(int directory, InitStage stage) {
     auto file = readFile(directory, "config.toml", 65536, stage);
     if (!file) return file.error();
-    auto parsed = config::detail::parseConfiguration(file.value().text, true);
+    auto parsed = config::detail::parseConfiguration(file.value().text, true, true);
     if (!parsed) return initializationError(parsed.error().code, stage);
     return std::move(parsed).value();
 }
@@ -63,9 +66,10 @@ InitResult<void> publish(int directory, int root, const char* name, std::string_
         // 只复用本 operation 的已完整写出文件；不截断、不改写、不扫描清理。
         auto previous = readFile(directory, temporary.c_str(), 4096, stage);
         if (!previous) return previous.error();
-        auto marker = detail::parseFormat(previous.value().text, stage);
+        ContentBinding binding;
+        auto marker = detail::parseFormat(previous.value().text, stage, &binding);
         if (!marker) return marker.error();
-        if (marker.value() != identity.instanceId) return InitFailure{ InitError::IntegrityError, stage };
+        if (marker.value() != identity.instanceId || !(binding == identity.content)) return InitFailure{ InitError::IntegrityError, stage };
         auto opened = detail::openPrivateFile(directory, temporary.c_str(), true);
         if (!opened) return initializationError(opened.error().code, stage);
         file = std::move(opened).value();
@@ -122,6 +126,11 @@ InitResult<void> emptyRoot(int directory) {
     }
 }
 
+bool validKey(const InstanceConfiguration& config, const std::filesystem::path& root, const ContentBinding& binding) {
+    auto keys = crypto::makeSodiumContentKeyStore();
+    return keys && !std::holds_alternative<ContentError>(keys.value()->load(config.content, { root }, binding));
+}
+
 class LinuxInitializationLease final : public InitializationLease {
 public:
     LinuxInitializationLease(std::unique_ptr<InstanceLease> lease, InitializationIdentity identity, struct stat pending,
@@ -135,6 +144,7 @@ public:
         try {
             if (auto failure = preflight(stage)) return *failure;
             if (resumed_ || configuration_) return InitFailure{ InitError::AlreadyExists, stage };
+            if (!validKey(value, lease_->root(), identity_.content)) return InitFailure{ InitError::IntegrityError, stage };
             auto text = config::detail::serializeConfiguration(value);
             if (!text) return initializationError(text.error().code, stage);
             struct stat existing{};
@@ -207,7 +217,7 @@ private:
         if (!pending) return pending.error();
         auto identity = detail::parsePending(pending.value().text, stage);
         if (!identity) return identity.error();
-        if (identity.value().instanceId != identity_.instanceId || identity.value().operationId != identity_.operationId ||
+        if (identity.value().instanceId != identity_.instanceId || identity.value().operationId != identity_.operationId || !(identity.value().content == identity_.content) ||
             pending.value().status.st_dev != pending_.st_dev || pending.value().status.st_ino != pending_.st_ino) return InitFailure{ InitError::IntegrityError, stage };
         auto content = detail::openContentDirectories(directory());
         if (!content) return initializationError(content.error().code, stage);
@@ -217,13 +227,14 @@ private:
         if (!configuration_) return InitFailure{ InitError::IncompleteInitialization, stage };
         auto stored = configuration(directory(), stage);
         if (!stored) return stored.error();
-        if (!config::detail::sameConfiguration(*configuration_, stored.value())) return InitFailure{ InitError::IntegrityError, stage };
+        if ((!validKey(stored.value(), lease_->root(), identity_.content)) || !config::detail::sameConfiguration(*configuration_, stored.value())) return InitFailure{ InitError::IntegrityError, stage };
         return {};
     }
     InitResult<void> matchingFormat(std::string_view text, InitStage stage) {
-        auto marker = detail::parseFormat(text, stage);
+        ContentBinding binding;
+        auto marker = detail::parseFormat(text, stage, &binding);
         if (!marker) return marker.error();
-        if (marker.value() != identity_.instanceId) return InitFailure{ InitError::IntegrityError, stage };
+        if (marker.value() != identity_.instanceId || !(binding == identity_.content)) return InitFailure{ InitError::IntegrityError, stage };
         return {};
     }
     std::unique_ptr<InstanceLease> lease_;
@@ -238,10 +249,13 @@ private:
 
 class LinuxInstanceInitializer final : public InstanceInitializer {
 public:
-    explicit LinuxInstanceInitializer(InitializationFileOps ops) : ops_(ops) {}
+    explicit LinuxInstanceInitializer(InitializationFileOps ops, std::optional<InstanceConfiguration> cfg = {})
+        : ops_(ops), config_(std::move(cfg)) {}
     InitResult<std::unique_ptr<InitializationLease>> create(const std::filesystem::path& path, const InitializationIdentity& identity) override {
         auto stage = InitStage::CreateDirectory;
         try {
+            if (!config_ || !validKey(*config_, path, identity.content))
+                return InitFailure{ InitError::InvalidInput, InitStage::Validate };
             auto root = detail::openInstanceRoot(path);
             if (!root) return initializationError(root.error().code, root.error().code == ErrorCode::InvalidArgument ? InitStage::Validate : stage);
             auto empty = emptyRoot(root.value().rootFd.get());
@@ -309,11 +323,13 @@ public:
             if (!content) return content.error().code == ErrorCode::NotFound ? InitFailure{InitError::IncompleteInitialization, stage} : initializationError(content.error().code, stage);
             auto config = configuration(directory, stage);
             if (!config) return config.error().code == InitError::NotFound ? InitFailure{ InitError::IncompleteInitialization, stage } : config.error();
+            if (!validKey(config.value(), path, identity.value().content)) return InitFailure{ InitError::IntegrityError, stage };
             auto marker = readFile(directory, "instance.json", 4096, stage);
             if (marker) {
-                auto parsed = detail::parseFormat(marker.value().text, stage);
+                ContentBinding binding;
+                auto parsed = detail::parseFormat(marker.value().text, stage, &binding);
                 if (!parsed) return parsed.error();
-                if (parsed.value() != identity.value().instanceId) return InitFailure{ InitError::IntegrityError, stage };
+                if (parsed.value() != identity.value().instanceId || !(binding == identity.value().content)) return InitFailure{ InitError::IntegrityError, stage };
             } else if (marker.error().code != InitError::NotFound) return marker.error();
             return std::unique_ptr<InitializationLease>(new LinuxInitializationLease(std::move(locked).value(), identity.value(), pending.value().status, ops_, std::move(config).value(), true));
         } catch (const std::bad_alloc&) { return InitFailure{ InitError::InternalError, stage }; }
@@ -321,6 +337,7 @@ public:
     }
 private:
     InitializationFileOps ops_;
+    std::optional<InstanceConfiguration> config_;
 };
 }  // namespace
 
@@ -332,8 +349,15 @@ bool detail::takeFreshKeySlot(const InitializationLease& lease) {
 detail::InitializationFileOps detail::initializationFileOps() { return { ::write, ::fsync, renameNoReplace, ::unlinkat }; }
 InitResult<std::unique_ptr<InstanceInitializer>> detail::makeLinuxInstanceInitializerWith(InitializationFileOps ops) {
     if (!ops.write || !ops.sync || !ops.renameNoReplace || !ops.unlink) return InitFailure{ InitError::InvalidInput, InitStage::Validate };
-    try { return std::unique_ptr<InstanceInitializer>(new LinuxInstanceInitializer(ops)); }
+    try { return std::unique_ptr<InstanceInitializer>(new LinuxInstanceInitializer(ops, InstanceConfiguration{})); }
     catch (const std::bad_alloc&) { return InitFailure{ InitError::InternalError, InitStage::Validate }; }
+}
+InitResult<std::unique_ptr<InstanceInitializer>> makeLinuxContentInitializer() {
+    return std::unique_ptr<InstanceInitializer>(new LinuxInstanceInitializer(detail::initializationFileOps()));
+}
+InitResult<std::unique_ptr<InstanceInitializer>> makeLinuxContentInitializer(const InstanceConfiguration& cfg) {
+    if (!validateInstanceConfiguration(cfg)) return InitFailure{ InitError::InvalidInput, InitStage::Validate };
+    return std::unique_ptr<InstanceInitializer>(new LinuxInstanceInitializer(detail::initializationFileOps(), cfg));
 }
 InitResult<std::unique_ptr<InstanceInitializer>> makeLinuxInstanceInitializer() {
     return detail::makeLinuxInstanceInitializerWith(detail::initializationFileOps());

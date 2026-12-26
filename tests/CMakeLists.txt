@@ -3,6 +3,12 @@ add_subdirectory(support)
 
 # 每个公共头文件单独编译，防止依赖其他头文件的偶然 include 顺序。
 set(public_headers
+        anof/application/ports/ContentStore.h
+        anof/application/transfer/ContentTransfer.h
+        anof/application/ports/ContentPatchCleanup.h
+        anof/application/ports/ContentMaintenance.h
+        anof/domain/transfer/Content.h
+        anof/domain/transfer/ContentEncoding.h
         anof/domain/instance/InstanceFormat.h
         anof/domain/browse/Listing.h
         anof/domain/drive/SpacePath.h
@@ -70,6 +76,13 @@ add_subdirectory(integration)
 
 # 领域与端口独立于具体后端；每个头文件独立编译。
 set(contract_headers
+        anof/application/identity/AdminResourceService.h
+        anof/runtime/AdminResourceExecutor.h
+        anof/domain/instance/QuotaDefaults.h
+        anof/domain/transfer/InstanceTransferLimits.h
+        anof/application/ports/AdminResourceDispatcher.h
+        tests/support/AdminResourceDispatcherFixture.h
+        tests/persistence_contract/TestAdminResourceBackend.h
         anof/domain/identity/InviteHistory.h
         anof/domain/identity/LoginPolicy.h
         anof/application/ports/InviteHistoryRepository.h

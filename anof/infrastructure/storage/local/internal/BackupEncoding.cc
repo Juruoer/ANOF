@@ -57,24 +57,59 @@ Result<Blob> object(const Json& j) {
         return ErrorCode::IntegrityError;
     }
 }
+Json encode(const BackupContent& b) {
+    auto result = encode(b.blob);
+    result["content_id"] = b.blob.contentId.value().toString();
+    result["physical_bytes"] = std::to_string(b.stored.size.value());
+    result["stored_sha256"] = b.stored.sha256.toString();
+    return result;
+}
+Result<BackupContent> entry(const Json& j, const BackupManifest& m) {
+    try {
+        auto fields = j;
+        if (m.backupFormat != kContentBackupFormat) return ErrorCode::IntegrityError;
+        for (auto name : { "content_id", "physical_bytes", "stored_sha256" }) fields.erase(name);
+        auto b = object(fields);
+        if (!b) return b.error();
+        BackupContent result{ b.value(), { ByteCount::from(number(j.at("physical_bytes"))).value(), hash(j.at("stored_sha256")) } };
+        result.blob.contentId = id<ContentId>(j.at("content_id"));
+        result.blob.format = m.content.format;
+        if (encode(result) != j) return ErrorCode::IntegrityError;
+        return result;
+    } catch (const std::exception&) {
+        return ErrorCode::IntegrityError;
+    }
+}
 Json encode(const BackupManifest& m) {
     auto index = digest(m.objects.file);
     index["count"] = std::to_string(m.objects.count.value());
     index["total_bytes"] = std::to_string(m.objects.totalBytes.value());
-    return { { "backup_format", m.backupFormat }, { "backend", m.backend }, { "application_version", m.applicationVersion }, { "schema", m.schemaVersion }, { "format", m.formatVersion }, { "backup_id", m.id.toString() }, { "instance_id", m.instance.toString() }, { "created_at", std::to_string(m.createdAt.time_since_epoch().count()) }, { "database", digest(m.database) }, { "configuration", digest(m.configuration) }, { "object_index", index }, { "exclusions", { { "quarantine_objects", std::to_string(m.exclusions.quarantineObjects.value()) }, { "quarantine_bytes", std::to_string(m.exclusions.quarantineBytes.value()) }, { "unreferenced_objects", std::to_string(m.exclusions.unreferencedObjects.value()) }, { "unreferenced_bytes", std::to_string(m.exclusions.unreferencedBytes.value()) }, { "uploads", std::to_string(m.exclusions.uploads.value()) } } } };
+    Json result{ { "backup_format", m.backupFormat }, { "backend", m.backend }, { "application_version", m.applicationVersion }, { "schema", m.schemaVersion }, { "format", m.formatVersion }, { "backup_id", m.id.toString() }, { "instance_id", m.instance.toString() }, { "created_at", std::to_string(m.createdAt.time_since_epoch().count()) }, { "database", digest(m.database) }, { "configuration", digest(m.configuration) }, { "object_index", index }, { "exclusions", { { "quarantine_objects", std::to_string(m.exclusions.quarantineObjects.value()) }, { "quarantine_bytes", std::to_string(m.exclusions.quarantineBytes.value()) }, { "unreferenced_objects", std::to_string(m.exclusions.unreferencedObjects.value()) }, { "unreferenced_bytes", std::to_string(m.exclusions.unreferencedBytes.value()) }, { "uploads", std::to_string(m.exclusions.uploads.value()) } } } };
+    result["content_format"] = static_cast<int>(m.content.format);
+    result["key_id"] = m.content.keyId ? Json(m.content.keyId->toString()) : Json(nullptr);
+    result["physical_bytes"] = std::to_string(m.physicalBytes.value());
+    result["version_bytes"] = std::to_string(m.versionBytes.value());
+    return result;
 }
 Result<BackupManifest> manifest(const Json& j) {
     try {
-        keys(j, { "backup_format", "backend", "application_version", "schema", "format", "backup_id", "instance_id", "created_at", "database", "configuration", "object_index", "exclusions" });
+        auto fields = j;
+        for (auto name : { "content_format", "key_id", "physical_bytes", "version_bytes" }) fields.erase(name);
+        keys(fields, { "backup_format", "backend", "application_version", "schema", "format", "backup_id", "instance_id", "created_at", "database", "configuration", "object_index", "exclusions" });
         auto& i = j.at("object_index");
         keys(i, { "size", "sha256", "count", "total_bytes" });
         auto& e = j.at("exclusions");
         keys(e, { "quarantine_objects", "quarantine_bytes", "unreferenced_objects", "unreferenced_bytes", "uploads" });
         for (auto key : { "backup_format", "schema", "format" })
             if (!j.at(key).is_number_integer()) return ErrorCode::IntegrityError;
-        if (j.at("backup_format") != 1 || j.at("schema") != InitializationIdentity::schemaVersion || j.at("format") != InitializationIdentity::formatVersion) return ErrorCode::IntegrityError;
+        if (j.at("backup_format") != kContentBackupFormat || j.at("schema") != kContentSchemaVersion || j.at("format") != kContentInstanceFormat) return ErrorCode::IntegrityError;
         BackupManifest m{ j.at("backup_format").get<int>(), j.at("backend").get<std::string>(), j.at("application_version").get<std::string>(), j.at("schema").get<std::int64_t>(), j.at("format").get<std::int64_t>(), id<BackupId>(j.at("backup_id")), id<InstanceId>(j.at("instance_id")), UtcTime{ std::chrono::microseconds{ number(j.at("created_at"), true) } }, digest(j.at("database")), digest(j.at("configuration")), { { ByteCount::from(number(i.at("size"))).value(), hash(i.at("sha256")) }, NodeCount::from(number(i.at("count"))).value(), ByteCount::from(number(i.at("total_bytes"))).value() }, { NodeCount::from(number(e.at("quarantine_objects"))).value(), ByteCount::from(number(e.at("quarantine_bytes"))).value(), NodeCount::from(number(e.at("unreferenced_objects"))).value(), ByteCount::from(number(e.at("unreferenced_bytes"))).value(), NodeCount::from(number(e.at("uploads"))).value() } };
-        if (!validateBackupManifest(m)) return ErrorCode::IntegrityError;
+        if (!j.at("content_format").is_number_integer() || (j.at("content_format") != 0 && j.at("content_format") != 1)) return ErrorCode::IntegrityError;
+        m.content.format = static_cast<ContentFormat>(j.at("content_format").get<int>());
+        if (!j.at("key_id").is_null()) m.content.keyId = hash(j.at("key_id"));
+        m.physicalBytes = ByteCount::from(number(j.at("physical_bytes"))).value();
+        m.versionBytes = ByteCount::from(number(j.at("version_bytes"))).value();
+        if (!validateContentManifest(m) || encode(m) != j) return ErrorCode::IntegrityError;
         return m;
     } catch (const std::exception&) {
         return ErrorCode::IntegrityError;

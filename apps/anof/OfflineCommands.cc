@@ -96,6 +96,7 @@ std::string input(const MaintenanceContext& c, const std::filesystem::path& path
 J configurationData(const InstanceConfiguration& v) {
     return {
         { "source", "instance-file" },
+        { "content_mode", v.content.format == ContentFormat::Plain ? "plain" : "xchacha20poly1305-v1" },
         { "listen_address", v.listenAddress },
         { "port", v.port },
         { "development_http", v.developmentHttp },
@@ -149,6 +150,10 @@ struct Report {
     }
     void output(const MaintenanceContext& c, const FsckResult& r, InspectionMode mode, int fd) {
         J h = { { "type", "header" }, { "format", kMaintenanceReportFormat }, { "run_id", c.operationId.toString() }, { "instance_id", r.identity.instance ? J(r.identity.instance->toString()) : J(nullptr) }, { "mode", mode == InspectionMode::Full ? "full" : "quick" } };
+        h["schema"] = r.identity.schemaVersion ? J(*r.identity.schemaVersion) : J(nullptr);
+        h["instance_format"] = r.identity.formatVersion ? J(*r.identity.formatVersion) : J(nullptr);
+        h["content_format"] = r.identity.content ? J(static_cast<int>(r.identity.content->format)) : J(nullptr);
+        h["key_id"] = r.identity.content && r.identity.content->keyId ? J(r.identity.content->keyId->toString()) : J(nullptr);
         if (!writeBytes(fd, h.dump() + "\n") || ::lseek(::fileno(spool.get()), 0, SEEK_SET) < 0) throw failure(c, MaintenanceError::IoError);
         char b[65536];
         for (;;) {
@@ -240,16 +245,18 @@ struct OfflineCommands::State {
                 return 0;
             }
             if (*backup) {
-                auto value = take(maintenance.backups().backup(c, { root, output, work, exclude }));
+                auto value = take(maintenance.backup(c, { root, output, work, exclude }));
                 outcome = MaintenanceOutcome::Confirmed;
                 const auto& e = value.manifest.exclusions;
-                emit({ { "operation_id", c.operationId.toString() }, { "backup_id", value.manifest.id.toString() }, { "instance_id", value.manifest.instance.toString() }, { "outcome", "confirmed" }, { "artifact", value.artifact.string() }, { "exclusions", { { "quarantine_objects", std::to_string(e.quarantineObjects.value()) }, { "quarantine_bytes", std::to_string(e.quarantineBytes.value()) }, { "unreferenced_objects", std::to_string(e.unreferencedObjects.value()) }, { "unreferenced_bytes", std::to_string(e.unreferencedBytes.value()) }, { "uploads", std::to_string(e.uploads.value()) } } } });
+                emit({ { "operation_id", c.operationId.toString() }, { "backup_id", value.manifest.id.toString() },
+                       { "backup_format", value.manifest.backupFormat }, { "physical_bytes", std::to_string(value.manifest.physicalBytes.value()) },
+                       { "version_bytes", std::to_string(value.manifest.versionBytes.value()) }, { "instance_id", value.manifest.instance.toString() }, { "outcome", "confirmed" }, { "artifact", value.artifact.string() }, { "exclusions", { { "quarantine_objects", std::to_string(e.quarantineObjects.value()) }, { "quarantine_bytes", std::to_string(e.quarantineBytes.value()) }, { "unreferenced_objects", std::to_string(e.unreferencedObjects.value()) }, { "unreferenced_bytes", std::to_string(e.unreferencedBytes.value()) }, { "uploads", std::to_string(e.uploads.value()) } } } });
                 return 0;
             }
             if (*restore) {
-                auto configValue = infrastructure::config::loadExplicitInstanceConfiguration(configInput);
+                auto configValue = infrastructure::config::loadExplicitContentConfiguration(configInput);
                 if (!configValue) throw failure(c, MaintenanceError::InvalidArgument, MaintenanceStage::Validate);
-                auto value = take(maintenance.backups().restore(c, { backupInput, root, configValue.value() }));
+                auto value = take(maintenance.restore(c, { backupInput, root, configValue.value(), work }));
                 outcome = MaintenanceOutcome::Confirmed;
                 emit({ { "operation_id", c.operationId.toString() }, { "instance_id", value.instance.toString() }, { "outcome", "confirmed" }, { "artifact", value.artifact.string() } });
                 return 0;
@@ -260,19 +267,19 @@ struct OfflineCommands::State {
                 if (!parsed) throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Validate);
                 plan = std::move(parsed).value();
             }
-            // 输出目的预先独占创建，禁止用报告/计划路径覆盖源、输入或彼此。
-            std::unique_ptr<OutputFile> reportFile, planFile;
+            // 执行修复前先独占报告路径。计划只在检查成功且可执行时创建。
+            std::unique_ptr<OutputFile> reportFile;
             if (!report.empty()) reportFile = std::make_unique<OutputFile>(c, report);
-            if (repair) planFile = std::make_unique<OutputFile>(c, planOut);
             Report details(c);
             FindingSink sink = [&](const auto& f) { return details.finding(c, f); };
-            FsckResult result = plan ? [&] {auto applied=take(maintenance.fsck().apply(c,{root,work,backupDir,confirm},*plan,sink));outcome=MaintenanceOutcome::Confirmed;return std::move(applied.verification); }() : take(maintenance.fsck().inspect(c, { root, work, full ? InspectionMode::Full : InspectionMode::Quick, repair }, sink));
+            FsckResult result = plan ? [&] {auto applied=take(maintenance.apply(c,{root,work,backupDir,confirm},*plan,sink));outcome=MaintenanceOutcome::Confirmed;return std::move(applied.verification); }() : take(maintenance.inspect(c, { root, work, full ? InspectionMode::Full : InspectionMode::Quick, repair }, sink));
             if (!plan) outcome = MaintenanceOutcome::Confirmed;
             if (repair && result.plan) {
                 auto bytes = maintenancePlanData(*result.plan).dump() + "\n";
                 if (bytes.size() > kMaintenancePlanBytes) throw failure(c, MaintenanceError::InvalidPlan);
-                if (!writeBytes(planFile->fd.get(), bytes)) throw failure(c, MaintenanceError::IoError);
-                planFile->finish(c);
+                OutputFile planFile(c, planOut);
+                if (!writeBytes(planFile.fd.get(), bytes)) throw failure(c, MaintenanceError::IoError);
+                planFile.finish(c);
             }
             const auto mode = plan ? plan->mode : full ? InspectionMode::Full
                                                        : InspectionMode::Quick;

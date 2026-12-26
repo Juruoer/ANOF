@@ -9,6 +9,7 @@ class SqliteSettingsRepository final : public SettingsRepository {
 public:
     explicit SqliteSettingsRepository(SqliteTransactionContext& context) : context_(context) {}
     Result<std::optional<InstanceSettings>> get() override;
+    Result<QuotaDefaultsChange> replaceQuotaDefaults(QuotaDefaultsTag expected, const QuotaDefaults&) override;
     Result<void> insertBootstrap(const InstanceSettings&) override;
 
 private:

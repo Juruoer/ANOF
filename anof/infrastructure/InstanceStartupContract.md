@@ -2,11 +2,11 @@
 
 一个实例把元数据、上传暂存和不可变内容放在同一私有目录中。服务启动和离线维护先取得该实例的排他锁，再读取配置和数据库；锁持续到所有文件句柄、数据库连接及使用它们的任务结束。本页是这些路径和权限规则的主要参考，供维护者修改启动、初始化及文件适配器时核对。
 
-普通启动由应用 [prepareInstance](../application/maintenance/PrepareInstance.cc) 依次执行 `acquire → load → validate → verify`。配置错误会在数据库打开之前返回；失败释放局部 lease，成功将锁和自有配置交给 runtime。此时完成的是启动前结构检查，[runtime](../runtime/DESIGN.md)还需执行内容恢复和对账，才允许监听。
+[prepareContentInstance](../runtime/InstanceInitialization.cc) 取锁并加载 TOML 后，通过 [protectInstance](../application/ports/ContentStore.h) 核对格式标记、数据库中的实例 ID 和内容绑定，再按该绑定加载保护对象。即使没有上传过任何文件也要完成这项核对。随后验证已引导状态和账目，成功才将锁、配置及保护对象交给 [runtime](../runtime/DESIGN.md)。
 
 ## 实例布局
 
-以下路径相对调用者提供的实例根目录，此适配器要求实例格式和数据库 schema 均为 **11**：
+实例格式与 SQLite schema 均为 **12**。以下路径相对实例根目录。加密实例的内容主密钥由部署者单独保管，位于实例目录之外。
 
 ```text
 <instance>/
@@ -19,13 +19,14 @@
     metadata.sqlite3-wal / metadata.sqlite3-shm  （存在时）
     initialization.pending                     （初始化未收尾时）
     uploads/<UploadId>.part
+    uploads/<UploadId>.part.a / .part.b         （加密上传的尾槽，按需存在）
     objects/<BlobId 前两位>/<BlobId>
     quarantine/<QuarantineId>
 ```
 
-初始化、启动和离线检查使用同一组[实例格式常量](../domain/instance/InstanceFormat.h)。schema 11 的结构校验包括邀请密钥绑定、可见密文和隐藏时间约束、上传期限字段和清理索引、支持上传与下载并发覆盖的传输策略表、策略及用户数上限审计表、注销时清除账户策略的触发器，以及支持目录复制事件的 Drive 审计表。注销任务分页和状态筛选所需的两个索引也参与校验。即使版本号正确，缺少这些对象或定义不符仍会导致校验失败。[当前表和触发器](persistence/sqlite/schema/current.sql) · [注销任务索引](persistence/sqlite/schema/deletion.sql)
+初始化、启动和离线检查使用同一组[格式常量](../domain/instance/InstanceFormat.h)。SQLite 同时核对 `user_version`、`schema_info` 和表、索引及触发器的实际定义。改动 DDL 时核对[建库与校验](persistence/sqlite/CONTRACTS.md#打开连接与校验结构)，不能只修改版本号。
 
-备份清单分别记录 `backup_format=1`、`schema=11` 和 `format=11`。恢复时先核对清单的三个版本，再验证数据库副本的结构与实例身份。[清单解析](storage/local/internal/BackupEncoding.cc) · [副本验证](persistence/sqlite/MAINTENANCE.md)
+[产品备份清单](storage/local/internal/BackupEncoding.cc)记录 `backup_format=2`、`schema=12`、`format=12` 及内容绑定。检查报告和修复计划格式也为 2。[恢复](storage/local/CONTRACTS.md#备份与恢复发布)保留内容密钥绑定，重新生成邀请密钥。
 
 业务打开和普通启动不创建缺失数据库、不升级或静默重置数据。格式不支持时拒绝打开，不能删除标记或手工改版本号来绕过检查。
 
@@ -58,12 +59,12 @@
 
 ## 初始化文件与数据库如何衔接
 
-[LinuxInstanceInitializer](system/LinuxInstanceInitializer.cc) 创建 `.anof`、稳定锁和 pending，并创建、核验和同步三个内容目录。已有 `.anof`（包括其他类型）返回 `AlreadyExists`。InitializationLease 独占 InstanceLease，`lease()` 仅借用；析构不会删除半成品。
+[makeLinuxContentInitializer(configuration)](system/LinuxInstanceInitializer.cc) 在创建前核验内容配置与绑定，创建 `.anof`、稳定锁和 pending，并创建、核验和同步三个内容目录。已有 `.anof` 返回 `AlreadyExists`。`InitializationLease` 独占实例锁，析构不会删除半成品。续作使用无参数重载打开已有 pending，不能用它创建实例。
 
 一次初始化按以下顺序完成：
 
 1. 创建稳定锁并持久化 pending 后，初始化器独占创建并同步邀请密钥，再交回 InitializationLease。调用者写出完整配置。新 lease 只允许成功写一次；`openPending` 重开后不能改写配置。
-2. [SqliteInstanceBootstrap](persistence/sqlite/SqliteInstanceBootstrap.cc) 独占创建 schema，再用一个业务事务写入实例身份、管理员、空间/根、额度、账本和初始化审计。
+2. [makeSqliteContentBootstrap](persistence/sqlite/SqliteInstanceBootstrap.cc) 独占建库，再用一个业务事务写入实例设置、内容与邀请密钥绑定、管理员、空间及根节点、配额、账本和初始化审计。
 3. 引导提交并验证完成后，关闭 SQLite 连接并同步数据库及目录。数据库成功不代替文件同步。
 4. `publishFormat` 复验配置与内容目录，发布 `instance.json`；最后 `clearPending` 核对身份并删除 pending、同步目录。
 
@@ -73,21 +74,23 @@ schema 创建和业务引导是两个事务。引导失败保留文件和 pendin
 
 ### 文件表示
 
-初始化写出 0600、单链接文件。配置最多 65536 字节，完整 30 键配置的格式与校验见[配置说明](config/README.md#文件内容和模式)，这里不重复维护字段表。
+初始化写出 0600、单链接文件。配置最多 65536 字节，完整字段及 `[content]` 的要求见[配置说明](config/README.md#文件内容和模式)。
 
-`initialization.pending` 最多 4096 字节，精确包含五个字段。下例仅说明格式，不应手工写入运行中的实例：
-
-```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":11,"target_format":11}
-```
-
-`instance.json` 同样最多 4096 字节，只有两个字段：
+`initialization.pending` 最多 4096 字节，精确包含七个字段。`version` 是初始化协议版本。下面是明文实例的示例。
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":11}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":12,"target_format":12,"content_format":0,"key_id":null}
 ```
 
-解析要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复/未知字段、嵌套字段值、错误类型、越界数字和尾随 JSON；允许前后 JSON 空白。初始化解析区分 `UnsupportedFormat` 与格式损坏；普通启动把不支持或不一致的格式归为 `IntegrityError`。标记只标识实例与格式，不证明数据库已经引导或内容文件完整。
+`instance.json` 同样最多 4096 字节，精确包含四个字段。
+
+```json
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":12,"content_format":0,"key_id":null}
+```
+
+两个标记中的 `content_format` 和 `key_id` 必须与数据库 `content_binding` 匹配。明文使用 0 和 null，加密使用 1 和 64 位小写十六进制[密钥标识](crypto/CONTRACTS.md#内容密钥与身份)。标记中没有密钥原文或路径。
+
+[解析器](system/internal/InitializationFiles.cc)要求小写规范非 nil UUID 和整数版本，拒绝 BOM、重复或未知字段、错误类型、越界数字和尾随 JSON。初始化区分 `UnsupportedFormat` 与格式损坏。普通启动不能仅凭标记推断数据库已引导或内容完整。
 
 文件通过同目录、带 operation ID 的临时名独占创建，完整写入并 fsync，以 `renameat2(RENAME_NOREPLACE)` 发布，再同步 `.anof` 和根目录。`publishFormat` 可复用同一操作留下的完整匹配临时文件或已有匹配格式；不覆盖不匹配或损坏文件。每次写操作复验目录、锁和 pending 身份，清除 pending 前复验配置和格式。
 
@@ -95,17 +98,17 @@ rename/unlink 已发生但同步无法确认时，返回带阶段的 `Publicatio
 
 ## 普通启动验证到哪里
 
-[SqliteInstanceMaintenance](persistence/sqlite/SqliteInstanceMaintenance.cc) 首先拒绝任何类型的 pending，再核对格式、内容目录、主数据库及伴随文件。它检查 schema 定义、完整性与外键、实例 ID、唯一启用管理员和公共空间、活动空间的根与额度、在册用户的密码编码读取预算及账本结构。在册和注销中的账户必须保有私有空间。注销完成后，启动校验要求活动私有空间已移除，并核对保留的历史身份与任务。运行后的实例允许合法用户、节点和 revision 变化；历史初始化审计可以按保留策略清理，不要求数据库一直保持初始行数。
+[带保护对象的实例维护](persistence/sqlite/SqliteInstanceMaintenance.cc)和业务 Store 共用 [openVerifiedContentConnection](persistence/sqlite/SqliteInstanceFiles.cc)。它拒绝 pending，复核持锁路径、格式、数据库身份和内容绑定，检查 schema、外键、引导记录、空间根、额度、密码编码预算、内容归属、块版本及账目。注销中的账户仍须保有私有空间，注销完成后检查历史身份与任务。已过保留期的初始化审计可以被清理。
 
 启动还要用 `.anof/invite.key` 核对数据库中的实例 ID 和密钥标识，并[分批验证邀请记录](persistence/sqlite/internal/InviteEvidence.cc)。可见记录即使已失效也要通过解密和摘要校验，隐藏记录须已清空密文且隐藏时已失效。密钥缺失、被替换或认证失败均阻止启动，不能通过生成新密钥绕过检查。
 
 若 `schema_info.version` 高于当前版本，启动校验返回 `IntegrityError` 并保留库中的版本值。此边界由[实例维护测试](persistence/sqlite/tests/SqliteInstanceMaintenance_unittest.cc)覆盖。
 
-安全数据库打开要求主文件有完整 SQLite 头、WAL 读写标记，拒绝空文件、非 WAL 库及存在的 rollback journal。打开前后核对主文件、WAL/SHM 属性；主文件 fd 保留到 SQLite 连接关闭以后，避免提前 close 干扰进程级 POSIX 锁。连接使用既有绝对文件名，以保持 WAL/SHM 命名关系。返回前结束语句、事务并关闭维护连接，业务 worker 后续自行打开 Store。
+[持锁连接](persistence/sqlite/SqliteInstanceFiles.cc)在 SQLite 打开前后核对主文件的设备号、inode、伴随文件和锁身份。使用既有绝对文件名保持 WAL/SHM 命名关系。绑定读取使用只读 WAL 连接，不能忽略尚未 checkpoint 的提交。启动校验用的连接在返回前关闭，业务线程自行打开连接。避免在 SQLite 持有进程级 POSIX 锁时另开再关闭主库文件描述符。
 
 这种检查可能触发 SQLite 的 WAL/SHM 管理，不能当作源文件字节不变的检查工具。需要保留损坏源原样时，使用[离线捕获](system/README.md#离线获取和捕获)，只在副本打开 SQLite。
 
-结构维护允许可解释的待恢复上传和超预算状态。随后应用的 [TransferRecovery](../application/transfer/TransferRecovery.cc) 使用 typed 维护状态与文件证据，拒绝未完成离线维护、变化的隔离证据和不一致内容，处理可恢复上传/DELETING 对象，再核对账本。不能把 `InstanceMaintenance::verify` 成功单独解释为内容恢复完成或可以直接监听。
+结构维护允许可解释的待恢复上传和超预算状态。[上传恢复](../application/transfer/TransferRecovery.cc)还要核对维护状态、隔离证据、上传确认点和删除意图，按[文件恢复规则](storage/local/CONTRACTS.md#确认一次-patch)处理可恢复内容并复核账本。未完成离线维护或无法确认内容时不能进入正常服务。
 
 ## 错误与实现入口
 

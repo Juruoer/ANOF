@@ -6,6 +6,9 @@
 
 namespace anof::infrastructure::config {
 
+Result<std::unique_ptr<InstanceConfigurationLoader>> makeTomlContentConfigurationLoader();
+Result<InstanceConfiguration> loadExplicitContentConfiguration(const std::filesystem::path&);
+
 // 恢复用显式完整配置；沿用安全目录/文件权限与同一TOML解析器，不写回默认值。
 Result<InstanceConfiguration> loadExplicitInstanceConfiguration(const std::filesystem::path&);
 

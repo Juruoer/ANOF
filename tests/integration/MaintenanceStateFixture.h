@@ -1,10 +1,15 @@
 #pragma once
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataRepair.h>
 #include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <sys/stat.h>
 #include <tests/integration/DriveFixture.h>
 namespace anof::testing::drive {
+inline auto plainProtection(const std::filesystem::path& root) {
+    auto keys = take(infrastructure::crypto::makeSodiumContentKeyStore());
+    return std::get<std::unique_ptr<ContentProtection>>(keys->load({}, { root }, ContentBinding{}));
+}
 // 通过真实维护端口标记缺失，不绕过动作证据/事务，也不删除内容文件。
 inline void markUnavailable(Fixture& f, BlobId blob, UnavailableEvidence evidence) {
     auto nonce = take(f.resources.transferIds->uploadId()).toString();
@@ -12,7 +17,8 @@ inline void markUnavailable(Fixture& f, BlobId blob, UnavailableEvidence evidenc
     if (!std::filesystem::exists(shard)) BOOST_REQUIRE(::mkdir(shard.c_str(), 0700) == 0);
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ OperationId::parse(nonce).value(), cancelled };
-    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
+    auto protection = plainProtection(f.root);
+    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess(*protection));
     auto locked = access->acquireExisting(call, f.root);
     BOOST_REQUIRE(locked);
     auto repair = take(infrastructure::sqlite::makeSqliteMetadataRepair());
@@ -31,7 +37,7 @@ inline void markUnavailable(Fixture& f, BlobId blob, UnavailableEvidence evidenc
         BOOST_REQUIRE(tx.value()->prepareAction(call, run.id, { {}, action, MaintenanceActionState::Prepared, {}, time, time, {} }));
         BOOST_REQUIRE(tx.value()->commit(call));
     }
-    auto files = take(infrastructure::storage::makeLocalMaintenanceFileStore());
+    auto files = take(infrastructure::storage::makeLocalMaintenanceFileStore(*protection));
     MaintenanceEvidenceBinding binding{ run.instance, run.id, run.plan, run.planDigest, action.id, {} };
     auto receipt = files->verifyAction(call, *locked.value(), binding, action);
     BOOST_REQUIRE(receipt);

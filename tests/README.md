@@ -37,6 +37,8 @@
 | 应用授权和多项写入 | integration 中的 Service/CreateDirectory 测试，检查真实事务、审计及失败后的持久状态 |
 | 异步调度与停止 | runtime 的队列、回调和线程测试，以及 integration 中 Executor/InstanceServer 的真实资源寿命测试 |
 | HTTP 请求和浏览器身份 | transport 的解析、映射和受控端口测试，以及 integration 中 Http 测试的真实身份和数据库行为 |
+| 注册默认额度和实例限制 | [管理员资源夹具与契约](support/AdminResource_unittest.cc)、真实 HTTP 请求和[安装后恢复](deployment/install_smoke.py) |
+| 内容计量、断点续传和密钥 | [内容领域值](support/Content_unittest.cc)、[上传执行器](integration/UploadExecutor_unittest.cc)和[明文及加密进程测试](deployment/README.md#明文和加密实例) |
 | 本地命令与终端 | apps 的参数/PTY 测试，以及 integration 中 LocalCommandProcess/ServeProcess 的可执行程序流程 |
 | 检查、修复、备份与恢复 | 维护共享契约、Fsck、MaintenanceStartup 和 OfflineMaintenance 分别检查端口、修复证据、启动拒绝和命令执行 |
 

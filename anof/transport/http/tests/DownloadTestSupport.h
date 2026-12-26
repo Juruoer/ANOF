@@ -111,7 +111,7 @@ public:
     UnexpectedBrowseDispatcher unexpectedBrowse;
     HttpApi api;
     HttpServer server{ &loop, InetAddress(0, true), "download-test" };
-    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy, policy.capacity, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+    explicit DownloadFixture(HttpApiOptions options = {}, bool component = false) : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {BOOST_ERROR("Unexpected mkdir");return {}; }, identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {

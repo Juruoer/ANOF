@@ -1,5 +1,6 @@
 #include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/transfer/TransferRecovery.h>
+#include <anof/application/ports/ContentStore.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/application/ports/AccountDeletionStore.h>
 #include <functional>
@@ -154,13 +155,22 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
         }
         blobAfter = page.value().next;
     } while (blobAfter);
+    auto* reader = dynamic_cast<ContentReader*>(&r);
+    if (!reader) return ErrorCode::InternalError;
     for (auto scan : { UploadScan::Active, UploadScan::CleanupPending }) {
         std::optional<UploadPosition> after;
         do {
             auto page = r.uploads().scan(scan, now, PageSize::from(64).value(), after);
             if (!page) return page.error();
             for (const auto& u : page.value().items) {
-                auto n = reservedBytes.add(u.original.length.value());
+                auto point = reader->checkpoint(u.id);
+                if (!point) return point.error();
+                const auto& c = point.value().content;
+                if (c.length != u.original.length || point.value().confirmed != u.durableOffset)
+                    return ErrorCode::IntegrityError;
+                auto cost = contentCharge(c.format, c.length);
+                if (!cost) return cost.error();
+                auto n = reservedBytes.add(cost.value().reservation.value());
                 if (!n) return ErrorCode::IntegrityError;
                 reservedBytes = n.value();
             }

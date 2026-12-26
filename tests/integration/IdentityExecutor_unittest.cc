@@ -1,6 +1,7 @@
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE IdentityExecutorIntegration
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
+#include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/integration/InitializedInstance.h>
@@ -706,4 +707,95 @@ BOOST_AUTO_TEST_CASE(disabling_during_password_verification_does_not_disclose_st
     BOOST_REQUIRE(!disabled);
     BOOST_CHECK(disabled.error().code == ErrorCode::AccountDisabled);
     BOOST_CHECK_EQUAL(f.gate.verified.load(), 4U);
+}
+
+BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_after_stop) {
+    Fixture f;
+    f.start();
+    const auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    TransferPolicySettings policy;
+    policy.defaultUploads = TransferCount::from(13).value();
+    auto limits = InstanceTransferLimits::from(policy, {}).value();
+    AdminResourceExecutor executor(f.loop, f.metadata, limits);
+    policy.defaultUploads = TransferCount::from(4).value();
+    std::optional<QuotaDefaultsView> initial;
+    auto get = executor.submit(ctx, GetQuotaDefaults{}, [&](TaskCompletion<QuotaDefaultsView> completed) {
+        initial = std::get<Result<QuotaDefaultsView>>(completed.outcome).value();
+    });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(get));
+    BOOST_REQUIRE(drive(f.loop, [&] { return initial.has_value(); }));
+    const SetQuotaDefaults same{ initial->tag, initial->value };
+    // 占住唯一 worker，不打开数据库事务。此后接纳的八个任务都留在队列中。
+    auto block = f.metadata.submitOperation([&](auto&) -> Result<void> {
+        std::unique_lock<std::mutex> lock(f.gate.mutex);
+        ++f.gate.calls;
+        if (!f.gate.cv.wait_for(lock, std::chrono::seconds(3), [&] { return f.gate.released; })) return ErrorCode::InternalError;
+        return {};
+    }, [](auto result) { BOOST_CHECK(std::get<Result<void>>(result.outcome)); });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(block));
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.metadata.snapshot().running; }));
+    unsigned cancelled = 0, completed = 0;
+    auto queued = executor.submit(ctx, GetQuotaDefaults{}, [&](auto result) {
+        BOOST_CHECK(std::holds_alternative<CancelledBeforeStart>(result.outcome));
+        ++cancelled;
+    });
+    auto& handle = std::get<AcceptedTask>(queued).handle;
+    BOOST_CHECK(handle->cancelBeforeStart() == CancelBeforeStartResult::Cancelled);
+    auto submit = [&] {
+        return executor.submit(ctx, GetInstanceTransferLimits{}, [&](auto result) {
+            f.loop.assertInLoopThread();
+            auto& value = std::get<Result<InstanceTransferLimits>>(result.outcome);
+            BOOST_CHECK(value && value.value().defaultUploads().value() == 13);
+            ++completed;
+        });
+    };
+    for (int i = 0; i < 7; ++i) BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submit()));
+    BOOST_CHECK(std::get<SubmitError>(submit()) == SubmitError::QueueFull);
+    executor.requestStop();
+    auto denied = executor.submit(ctx, same, [](auto) { BOOST_FAIL("stopped write callback"); });
+    BOOST_CHECK(std::get<SubmitError>(denied) == SubmitError::Stopping);
+
+    BOOST_CHECK(std::get<SubmitError>(submit()) == SubmitError::Stopping);
+    BOOST_CHECK_EQUAL(completed + cancelled, 0U);
+    f.gate.release();
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.metadata.snapshot().outstanding == 0; }));
+    BOOST_CHECK_EQUAL(cancelled, 1U);
+    BOOST_CHECK_EQUAL(completed, 7U);
+}
+
+BOOST_AUTO_TEST_CASE(admin_resource_unknown_write_forces_fresh_read_without_replay) {
+    Fixture f;
+    f.start();
+    const auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    AdminResourceExecutor executor(f.loop, f.metadata, InstanceTransferLimits::from({}, {}).value());
+    auto run = [&](auto cmd) {
+        std::optional<Result<QuotaDefaultsView>> reply;
+        auto task = executor.submit(ctx, cmd, [&](auto result) {
+            reply = std::get<Result<QuotaDefaultsView>>(result.outcome);
+        });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
+        BOOST_CHECK(!reply);
+        BOOST_REQUIRE(drive(f.loop, [&] { return reply.has_value(); }));
+        return *reply;
+    };
+    auto initial = run(GetQuotaDefaults{}).value();
+    auto reopens = std::make_shared<std::atomic<unsigned>>(0);
+    auto install = f.metadata.submitOperation([reopens](MetadataWorkerResources& r) -> Result<void> {
+        r.metadata = std::make_unique<testing::UnknownStore>(std::move(r.metadata));
+        r.reopenTransfer = [open = std::move(r.reopenTransfer), reopens] {
+            ++*reopens;
+            return open();
+        };
+        return {};
+    }, [](auto result) { BOOST_REQUIRE(std::get<Result<void>>(result.outcome)); });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(install));
+    // 同值仍提交读过条件的事务，不向生产格式写候选审计事件。
+    auto unknown = run(SetQuotaDefaults{ initial.tag, initial.value });
+    BOOST_REQUIRE(!unknown);
+    BOOST_CHECK(unknown.error().code == ErrorCode::CommitOutcomeUnknown);
+    auto latest = run(GetQuotaDefaults{});
+    BOOST_REQUIRE(latest);
+    BOOST_CHECK(latest.value().tag == initial.tag);
+    BOOST_CHECK_EQUAL(reopens->load(), 1U);
+    executor.requestStop();
 }

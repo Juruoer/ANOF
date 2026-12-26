@@ -1,10 +1,13 @@
 #pragma once
 
 #include <anof/application/identity/AccountCommands.h>
+#include <anof/application/ports/AdminResourceDispatcher.h>
 #include <anof/transport/http/IdentityRequest.h>
 
 namespace anof::http {
 // 仅检查标签语法；保留完整绑定，不与路由或当前用户比较。
+Parsed<QuotaDefaultsTag> parseQuotaDefaultsCondition(const muduox::net::HttpHeaders& headers);
+Parsed<SetQuotaDefaults> parseQuotaDefaultsJson(std::string_view body, QuotaDefaultsTag expected);
 Parsed<AccountCondition> parseAccountTag(std::string_view);
 Parsed<AccountCondition> parseAccountCondition(const muduox::net::HttpHeaders& headers);
 Parsed<GetUserCommand> parseGetUser(std::string_view id);

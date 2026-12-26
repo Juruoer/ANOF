@@ -62,7 +62,7 @@ CompletionPump 合并多次通知，通常只保留一个待执行的 `queueInLo
 
 启动顺序如下：
 
-1. `prepareInstance` 取得排他锁、读取和校验配置、执行实例维护检查。
+1. [prepareContentInstance](InstanceInitialization.cc) 取得排他锁并读取配置。`protectInstance` 核对实例内容绑定，加密实例还要加载外部密钥。维护检查通过后，租约和内容保护对象随准备结果交给服务。
 2. InstanceServer 创建元数据、密码和磁盘资源，完成上传恢复、已有 DELETING 对象的处理和最终对账。
 3. 使用 muduox `DeferredListen` 构造服务器，在 owner loop 调用 `tryStart()`。
 4. 监听成功后报告 ready 和实际端口。端口配置为 0 时返回系统分配的端口。
@@ -84,6 +84,8 @@ MetadataExecutor 停止时将尚未运行的任务标为取消，正在运行的
 使用基础 AnofRuntime 时，调用者还需在实际 HTTP 启动后调用 `markHttpStarted()`，在真实停止回调中调用 `markHttpStopped()`。这两个方法只接收通知，不独立核实服务器状态。HTTP 和元数据先后结束均可，两个条件都满足才报告最终停止。
 
 ## 身份与密码任务
+
+[AdminResourceExecutor](AdminResourceExecutor.h) 使用同一条元数据队列校验管理员会话。注册默认额度从数据库读取，替换时带版本条件。实例传输限制取自本次启动的配置快照，查询不会重读配置文件。
 
 [InstanceIdentity](InstanceIdentity.cc) 在元数据线程读取实例 ID 与密钥标识，关闭读快照后通过实例锁加载邀请密钥。绑定不符时启动失败。密钥由工作线程持有，先于服务器释放实例锁销毁。只传数据库路径的离线工厂无法签发或回看邀请。
 
@@ -111,15 +113,25 @@ MetadataExecutor 停止时将尚未运行的任务标为取消，正在运行的
 
 [TransferRateBucket](TransferRateBucket.h) 在每个方向同时检查实例和账户的字节额度。有限速的桶从零开始，最多积累一秒的额度且不超过 64 KiB。共享实例额度时先在可运行的账户间轮转，再在同账户内轮转。获得额度后，调用方在同一轮按实际接受的字节结算。额度不足时注册一次唤醒，取消会撤销等待。在线策略写入使用同一 metadata 队列，完成回调依次回到 owner loop，先更新活动流再通知请求方。调低并发数只影响对应方向的新请求。
 
+### PATCH 的确认点
+
 PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 feed 完成后才可继续，`finish` 只接受已收齐声明长度的流。除等待本地字节额度外，120 秒没有实际进展会取消生产，但仍等待已运行任务结束。
 
-哈希校验同时最多一条，逐块读取，其余 VERIFYING 记录等待扫描调度。通道 0 处理 PATCH 和文件维护，通道 1 处理哈希。未知 PATCH 提交需重开 Store 读取偏移，已经确认的数据不能截断；发布未知则结合持久意图、文件位置、长度和摘要判断，无法确认的上传冻结到重启恢复。
+传输缓冲最多 64 KiB，加密存储每块 32 KiB。一次 PATCH 可以从半块开始，也可以在半块结束。假如数据库指向尾槽 A，续写后仍不足一块，先将新尾块写入 B 并同步。此时崩溃，恢复仍以 A 为准。只有确认事务将块版本、偏移和有效槽一起提交后，B 才成为恢复依据。
+
+[UploadExecutor](UploadExecutor.cc) 收到成功回执后，安排原通道用原句柄调用 `finishPatch`，清理旧槽并同步目录。清理失败会冻结该上传，已提交的偏移仍然有效。提交结果未知时先重开存储确认检查点，不能直接删除任一尾槽。详见[内容端口契约](../application/ports/CONTRACTS.md#内容保护与分块写入)。
+
+### 校验和巡检
+
+哈希校验同时最多一条，逐块读取，其余 VERIFYING 记录等待扫描调度。通道 0 处理 PATCH 和文件维护，通道 1 处理哈希。发布结果未知则结合持久意图、文件位置、长度和摘要判断，无法确认的上传冻结到重启恢复。
 
 每 60 秒分别扫描一页活动上传和待清理上传，默认每页 64 条。两条游标独立推进，到末尾后从头重访。两页共用有界投递窗口。到期历史单独清理，默认每批 100 条。账户禁用在事务中写取消标志和新的 generation，提交后通知促使协调器读取它；重新启用账户不会复活上传。
 
 ### 下载的读取资格
 
 下载先取得元数据授权，再通过 [BlobAccessRegistry](BlobAccessRegistry.h) 取得共享读资格，重新检查权限和内容关联，最后打开文件核对类型与长度。HEAD 不占流名额，但同样受命令和磁盘队列限制，且必须关闭文件后才返回；GET 返回下载流。
+
+下载范围按原文定位。即使只读取加密块中的一个字节，文件线程也要取得对应版本并认证整块，再交付请求范围内的数据。认证失败时不得交付该块，响应已开始时的处理见[内容加密与传输](../transport/http/STREAMS.md#内容加密与传输)。存储布局见[内容格式与随机读取](../infrastructure/storage/local/CONTRACTS.md#内容格式与随机读取)。
 
 每次 `pull` 最多返回一个 64 KiB 块。HTTP writer 接纳多少字节，就通过 `consumed` 确认多少；上一块没有全部确认前不能继续 pull。零字节不刷新无进展期限。`blobPinned()` 只供观察，内容删除仍要取得注册表的排他资格。
 
@@ -132,7 +144,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 | 状态 | 恢复行为 |
 | --- | --- |
 | CREATING | 补齐安全的空暂存文件 |
-| OPEN | 截断未确认尾部，文件短于确认前缀时拒绝启动 |
+| OPEN | 按持久检查点保留已确认前缀和有效尾槽，清理未确认部分。缺少已确认数据时拒绝启动 |
 | VERIFYING | 重新排队校验 |
 | READY | 核对摘要，保留目标，等待明确完成请求 |
 | COMMITTING | 核对源/目标位置与完整摘要，继续发布并补目录同步 |
@@ -152,7 +164,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 ## 离线装配与诊断
 
-[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置；schema/format 均为 11。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
+[InstanceInitialization](InstanceInitialization.h) 装配初始化所需文件、数据库和密码资源，不创建 HTTP 或 EventLoop。预算、额度和节点账本同事务引导，磁盘余量写入配置。数据库和实例标记共享[格式定义](../domain/instance/InstanceFormat.h)。文件发布完成前保留 pending。`finish` 验证已有引导后完成发布，不重设密码或创建身份。
 
 [InstancePasswordPolicy](InstancePasswordPolicy.h) 统一新建与验证策略：Argon2id v19，65536 KiB、2 次迭代、parallelism=1；验证上限相同。测试使用的小参数不能改变生产装配策略。
 

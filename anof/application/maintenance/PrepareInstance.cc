@@ -5,8 +5,26 @@
 
 namespace anof {
 
+Result<void> validateContentConfiguration(const ContentConfiguration& c, const std::filesystem::path& root) {
+    if (c.format == ContentFormat::Plain) {
+        if (!c.keyFile.empty()) return ErrorCode::InvalidArgument;
+        return {};
+    }
+    const auto& path = c.keyFile;
+    const auto& raw = path.native();
+    if (c.format != ContentFormat::XChaCha20Poly1305V1 || !path.is_absolute() || !path.has_filename() ||
+        raw.size() >= 4096 || raw != path.lexically_normal().native() || raw.find("//") != std::string::npos)
+        return ErrorCode::InvalidArgument;
+    for (unsigned char ch : raw) if (ch < 32 || ch == 127) return ErrorCode::InvalidArgument;
+    if (!root.empty()) {
+        auto relative = path.lexically_relative(root.lexically_normal());
+        if (relative.empty() || *relative.begin() != "..") return ErrorCode::InvalidArgument;
+    }
+    return {};
+}
+
 Result<void> validateInstanceConfiguration(const InstanceConfiguration& configuration) {
-    if (configuration.uploads.time.idle.value() > configuration.uploads.time.lifetime.value())
+    if (!validateContentConfiguration(configuration.content) || !configuration.uploads.time.valid())
         return ErrorCode::InvalidArgument;
     if (!isTrustedLoopbackProxy(configuration.listenAddress) ||
         configuration.metadataQueue == 0 || configuration.metadataQueue > 256 ||
@@ -39,6 +57,9 @@ Result<PreparedInstance> prepareInstance(const std::filesystem::path& root, Inst
         if (!loaded) return loaded.error();
         auto valid = validateInstanceConfiguration(loaded.value());
         if (!valid) return valid.error();
+        if (!validateContentConfiguration(loaded.value().content, lease->root()) ||
+            loaded.value().content.format != ContentFormat::Plain)
+            return ErrorCode::IntegrityError;
         auto verified = maintenance.verify(*lease);
         if (!verified) return verified.error();
         return PreparedInstance{ std::move(lease), std::move(loaded).value() };

@@ -34,7 +34,9 @@ Result<std::unique_ptr<SqliteConnection>> SqliteConnection::open(
     if (filename.empty() || filename == ":memory:" || filename.find('\0') != filename.npos ||
         options.busyTimeoutMs < 0 || options.busyTimeoutMs > 5000) return ErrorCode::InvalidArgument;
     sqlite3* handle = nullptr;
-    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_PRIVATECACHE |
+    const bool readOnly = mode == SqliteOpenMode::BackupRead || mode == SqliteOpenMode::OnlineRead;
+    const int flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_PRIVATECACHE |
+                      (mode == SqliteOpenMode::OnlineRead ? SQLITE_OPEN_NOFOLLOW : 0) |
                       (mode == SqliteOpenMode::Create ? SQLITE_OPEN_CREATE : 0);
     const int code = sqlite3_open_v2(filename.c_str(), &handle, flags, nullptr);
     if (code != SQLITE_OK) {
@@ -66,8 +68,8 @@ Result<void> SqliteConnection::configure(SqliteOptions options, SqliteOpenMode m
     if (code != SQLITE_OK) return recordError(code, SqliteOperation::Configure);
     auto functions = registerSqliteFunctions(handle_);
     if (!functions) return functions.error();
-    maintenanceCopy_ = mode == SqliteOpenMode::MaintenanceCopy;
-    auto configured = execute((mode == SqliteOpenMode::Inspect || maintenanceCopy_)
+    maintenanceCopy_ = mode == SqliteOpenMode::MaintenanceCopy || mode == SqliteOpenMode::BackupRead;
+    auto configured = execute((mode == SqliteOpenMode::Inspect || mode == SqliteOpenMode::OnlineRead || maintenanceCopy_)
         ? "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
         : "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     if (!configured) return configured.error();

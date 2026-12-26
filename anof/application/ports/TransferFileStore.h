@@ -67,7 +67,16 @@ struct InventoryEntry {
 struct InventoryCursor {
     std::string opaque;
 };
-class TransferFileStore {
+class TransferUtilities {
+public:
+    virtual ~TransferUtilities() = default;
+    virtual FileResult<OwnedTransferHash> beginHash() = 0;
+    // 每次只消费一个块；调度器负责顺序完整扫描，不在内部阻塞扫描整个文件。
+    virtual FileStatus updateHash(TransferHashState&, const TransferBlock&) = 0;
+    virtual FileResult<Sha256> finishHash(OwnedTransferHash) = 0;
+    virtual FileResult<DiskCapacity> capacity() = 0;
+};
+class TransferFileStore : public TransferUtilities {
 public:
     virtual ~TransferFileStore() = default;
     // exclusive/no-follow；成功表示文件和父目录已同步。UnknownEffect 后先复核证据。
@@ -90,12 +99,7 @@ public:
     virtual FileStatus syncPublication(UploadId, BlobId) = 0;
     // 已不存在也同步父目录；成功后 metadata 才能确认清理、释放 R。
     virtual FileStatus removeAndSync(const TransferFileKey&) = 0;
-    virtual FileResult<OwnedTransferHash> beginHash() = 0;
-    // 每次只消费一个块；调度器负责顺序完整扫描，不在内部阻塞扫描整个文件。
-    virtual FileStatus updateHash(TransferHashState&, const TransferBlock&) = 0;
-    virtual FileResult<Sha256> finishHash(OwnedTransferHash) = 0;
     virtual FileResult<Page<InventoryEntry, InventoryCursor>> inventory(InventoryArea, PageSize,
                                                                         std::optional<InventoryCursor>) = 0;
-    virtual FileResult<DiskCapacity> capacity() = 0;
 };
 }  // namespace anof

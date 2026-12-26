@@ -26,7 +26,7 @@ Result<UtcTime> addDays(UtcTime start, UploadDays days) {
 }  // namespace
 
 Result<UploadDeadline> makeUploadDeadline(UtcTime created, const UploadLifetimePolicy& policy) {
-    if (policy.idle.value() > policy.lifetime.value()) return ErrorCode::InvalidArgument;
+    if (!policy.valid()) return ErrorCode::InvalidArgument;
     auto absolute = addDays(created, policy.lifetime);
     if (!absolute) return absolute.error();
     return UploadDeadline{policy.idle, absolute.value()};

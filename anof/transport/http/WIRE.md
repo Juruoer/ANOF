@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出健康检查、单项操作和原有集合查询，另见[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -243,11 +243,55 @@ INVALID_ARGUMENT。实例重启会更换签名密钥，旧游标需要重新从�
 上传普通列表排除隐藏记录；按 ID 或 client_upload_id 核对仍可返回保留中的隐藏记录。client_upload_id 模式拒绝 cursor、sort_by
 和 sort_order，允许有效 limit，响应仍为 items 数组和 null next_cursor。查询由只读 Browse 端口完成，不负责上传过期、取消、发布或清理。
 
+## 管理员资源
+
+以下操作只允许管理员使用，均拒绝查询参数。GET 不接受正文，也不返回 304。沿用[凭据与同源保护](SECURITY.md)，不改变会话 Cookie。
+
+| 方法与路径 | 200 响应 |
+| --- | --- |
+| `GET /api/v1/admin/quota-defaults` | 新成员的两组注册额度和强 ETag |
+| `PUT /api/v1/admin/quota-defaults` | 本次操作确认的完整额度和强 ETag |
+| `GET /api/v1/admin/transfer-limits` | 启动时加载的 13 个 JSON 整数，无 ETag |
+
+### 注册默认配额
+
+更新前先 GET，将返回的标签连同双引号放入唯一的 `If-Match`。PUT 正文一次提交两组完整值。下例给新成员的私有空间分配 10 GiB 和 10000 个节点，将该成员对公共空间的贡献额度设为 0 字节、1 个节点。
+
+```json
+{"private":{"bytes":"10737418240","nodes":"10000"},"contribution":{"bytes":"0","nodes":"1"}}
+```
+
+字节与节点均使用无前导零的十进制字符串，上限为 9223372036854775807。字节可为 0，表示没有可用字节。默认配额的节点至少为 1，私有空间的根目录占一个节点。更新只影响后续注册，已有成员额度、公共空间总额和实例内容预算保持不变。
+
+条件格式为 `"qd.<instance_id>.<revision>"`，实例 ID 使用小写非 nil UUID，版本为正整数。缺失返回 428，弱标签、列表、通配符和其他格式错误返回 400。应用先授权，再比较实例和版本。条件匹配且值相同则保留原标签。实际变更会推进版本并返回新标签。离线修改用户数上限也会推进同一个设置版本。
+
+- 返回 412 `PRECONDITION_FAILED` 时，重新 GET 并核对两组额度。即使提交值与当前值相同，过期标签也会失败。
+- 返回 500 `COMMIT_OUTCOME_UNKNOWN` 时，写入可能已生效。先重新读取核对，HTTP 不自动重放。
+- 配额写入存储不足返回 507 `STORAGE_FULL`，上传路径的同名错误返回 503。
+
+### 实例传输限制
+
+传输限制包括上传和下载的实例总速率、实例并发、账户默认并发，以及[四项登记上限和三项期限](#上传登记容量)。总速率以 KiB/s 为单位，0 表示不限。账户默认并发保留配置值，即使高于实例上限也不裁剪。字段见 [OpenAPI](../../../api/openapi.yaml) 的 `InstanceTransferLimits`。修改配置文件后需重启服务才会更新此快照。查询本人当前登记用量请使用 `upload-capacity`，查询或调整账户默认速率见[传输策略](#传输策略)。
+
 ## 上传与存储
 
 创建上传要求 client_upload_id、space_id、parent_id、name、length，可选 sha256。length 是 0～1 TiB 的规范十进制字符串，sha256 为
 64 位小写十六进制；ID 要求非 nil、规范小写 UUID。完成请求必须为 `{}`，或同时给出 parent_id 和 name。创建／重放的 201、200、202 由
 dispatcher 的 disposition 决定；只有新建 201 设置上传 Location。完成操作的 202 表示已接纳校验／发布流程，不能据此认定文件已发布。
+
+### 上传重名时如何继续
+
+服务先核对保留中的创建键。新登记通过空间权限和目标路径检查后，应用按名称字节精确匹配同一目录内的活动文件和目录，再检查登记限额、磁盘余量和配额。回收站条目和未发布的上传不占名。
+
+| 发生阶段与错误 | 客户端处理 |
+| --- | --- |
+| 登记返回 409 `NAME_CONFLICT` | 未创建任务或预留额度，响应无 Location 和上传 ID。可改名或换目录重新登记。 |
+| 登记返回 409 `UPLOAD_KEY_CONFLICT` | 同一个 `client_upload_id` 已绑定不同的原始参数。先按键核对原任务。 |
+| 完成返回 409 `NAME_CONFLICT`，或受理后任务的 `last_error` 为 `NAME_CONFLICT` | 登记未锁定名称。查询原任务，确认处于 `READY` 后向 `POST /api/v1/uploads/{upload_id}/complete` 同时提交同一空间内的 `parent_id` 和 `name`，无需重传。 |
+
+登记超时或提交结果未知时，先用 `GET /api/v1/uploads?client_upload_id=…` 查证。仍保留的隐藏记录也能按键查找。重试规则见[上传登记容量](#上传登记容量)。
+
+### 上传表示与续传
 
 上传 JSON 固定输出可空字段。offset 不超过 length，终态有 terminal_at，COMPLETED 有
 result_node_id，READY／COMMITTING／COMPLETED 有 actual_sha256。result_deleted_at 只允许在 COMPLETED 非空且不早于
@@ -269,6 +313,10 @@ PATCH 正文是原始字节，大小 **1 字节～8 MiB**，要求唯一 Content
 Transfer-Encoding、trailer、multipart 和 CL/TE 歧义。成功必须等 finish 确认后才返回 204 与确认偏移，输入被 HTTP
 消费不代表已持久化。数据块与取消过程见[上传生命周期](STREAMS.md#上传如何暂停输入)。
 
+### 实例内容预算
+
+明文和加密实例都按原文件字节解释 `length`、`Upload-Offset`、SHA-256 和下载 Range。空间与贡献额度按原文计量。`GET /api/v1/admin/storage` 返回的 `retained_bytes` 在加密实例中还计入文件封装和块版本索引，`reserved_bytes` 还为可能的尾块改写预留空间。不能用这两个数推算续传偏移或磁盘剩余空间。计算规则见 [contentCharge](../../domain/transfer/Content.cc)。
+
 Storage PUT 要求 content_budget_bytes 规范十进制字符串及唯一强标签 `"storage-<instance_id>-<revision>"`
 ；合法异实例绑定交应用授权后判断。GET／PUT 表示含预算、retained／reserved、磁盘采样，以及以下十进制字符串：
 
@@ -283,7 +331,7 @@ free_bytes、safety_margin_bytes、sampled_at 全为 null。storage ETag 取预�
 
 GET／HEAD 内容入口拒绝 query 和正文，只复制 If-Match、If-None-Match、Range、If-Range，合计最多 100 个字段、65536 字节值。请求先提交
 `OpenDownloadCommand`，由应用／runtime 完成授权和文件类型／长度检查，成功后才计算条件；未授权者不能借条件响应探测摘要或长度。HEAD
-的 metadataOnly=true，返回描述且不带读取流。
+的 metadataOnly=true，返回描述且不带读取流。加密实例的 ETag 同样基于原文 SHA-256，Range 和 Content-Range 使用原文偏移。HEAD 成功不保证全部文件内容可读，见[内容加密与传输](STREAMS.md#内容加密与传输)。
 
 [DownloadResponse](DownloadResponse.cc) 使用 muduox 的条件和 Range 接口。ETag 为强标签 `"sha256-<小写摘要>"`；没有
 Last-Modified，日期条件不据此生效。先普通条件再 Range：
@@ -311,7 +359,7 @@ filename 固定为 download；filename* 按原名 UTF-8 字节百分号编码。
 | 来源／登录名速率限制                                       | 429 RATE_LIMITED，包括同步拒绝和已接纳任务的业务错误                     |
 | 队列满、停止接纳、可重试冲突                               | 503 TEMPORARILY_UNAVAILABLE                                              |
 | 查询工作量限制                                             | 503 QUERY_LIMIT_EXCEEDED                                                 |
-| 默认逻辑额度不足／管理员额度 PUT 下调不合法                | 403 QUOTA_EXCEEDED／409 QUOTA_EXCEEDED                                   |
+| 逻辑额度不足／已有空间或贡献额度下调至占用量以下                | 403 QUOTA_EXCEEDED／409 QUOTA_EXCEEDED                                   |
 | 上传、storage 及下载路径的磁盘不足／默认元数据写入磁盘不足 | 503 STORAGE_FULL／507 STORAGE_FULL                                       |
 | 下载 open 或复制的内容完整性错误                           | 500 INTEGRITY_ERROR；其他操作的通用 IntegrityError 为 500 INTERNAL_ERROR |
 | 提交结果未知                                               | 500 COMMIT_OUTCOME_UNKNOWN；写入可能已提交，不自动重试                   |
@@ -397,6 +445,6 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 
 例如，账户有一条正在上传的任务和一条已取消并隐藏的历史，快照返回 `"active_count":"1"` 和 `"record_count":"2"`。即使管理员重启时将账户记录上限降为 1，已有任务仍可续传、完成或取消。
 
-创建回执丢失时，使用相同的 `client_upload_id` 和原始参数重试。服务先核对已有记录，再决定是否需要新登记。记录仍在时，满额也可返回原任务，参数冲突返回 409 `UPLOAD_KEY_CONFLICT`。历史清除后该键可能创建新任务。
+重试创建时使用相同的 `client_upload_id` 和原始参数。记录仍在时，满额也可返回原任务。历史清除后该键可能创建新任务。两类 409 的处理见[上传重名时如何继续](#上传重名时如何继续)。
 
 `upload_idle_timeout_days` 和 `upload_max_lifetime_days` 默认分别为 7、30 天，登记时固定，按最近有效进度与最长寿命中较早的期限到期。`upload_history_retention_days` 默认 7 天，进入终态时确定最早清除时间。快照展示当前配置，已有任务以自身的 `expires_at` 为准。达到最早清除时间后，服务还需确认临时文件已清理、物理预留已释放，才可删除历史。

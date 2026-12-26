@@ -1,5 +1,7 @@
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
-#include <anof/infrastructure/storage/local/internal/FileOperations.h>
+#include <anof/infrastructure/storage/local/internal/ContentIO.h>
+#include <anof/infrastructure/system/internal/BoundedFileRead.h>
+#include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -121,14 +123,16 @@ struct Hash final : TransferHashState {
     explicit Hash(std::shared_ptr<State> s) : owner(std::move(s)) { crypto_hash_sha256_init(&state); }
     ~Hash() override { sodium_memzero(&state, sizeof(state)); }
 };
-class Store final : public TransferFileStore {
+class Store final : public detail::ContentIO {
     std::shared_ptr<State> state_;
-    FileResult<Path> path(const TransferFileKey& key, bool createShard = false) {
+    FileResult<Path> path(const TransferFileKey& key, bool createShard = false, TailSlot slot = TailSlot::None) {
         if (!state_->valid()) return E::Integrity;
         if (const auto* t = std::get_if<TemporaryFile>(&key)) {
             Fd fd(fcntl(state_->uploads.get(), F_DUPFD_CLOEXEC, 0));
             if (fd.get() < 0) return error();
-            return Path{ std::move(fd), t->id.toString() + ".part", {} };
+            return Path{ std::move(fd), t->id.toString() + ".part" + (slot == TailSlot::A ? ".a" : slot == TailSlot::B ? ".b"
+                                                                                                                       : ""),
+                         {} };
         }
         auto name = std::get<ObjectFile>(key).id.toString();
         auto shard = name.substr(0, 2);
@@ -153,19 +157,39 @@ class Store final : public TransferFileStore {
 public:
     explicit Store(std::shared_ptr<State> s) : state_(std::move(s)) {}
     FileResult<OwnedTransferFile> create(UploadId id) override {
-        auto p = path(TemporaryFile{ id });
+        auto result = createPart(id, TailSlot::None);
+        if (auto* e = std::get_if<E>(&result)) return *e;
+        if (syncData(*std::get<OwnedTransferFile>(result)).index() || syncUploads().index()) return E::UnknownEffect;
+        return result;
+    }
+    FileStatus removeOldTail(TransferFileHandle& old, UploadId id, TailSlot slot) override {
+        auto* f = handle(old);
+        if (!f || (slot != TailSlot::A && slot != TailSlot::B) || !f->path.shard.empty() ||
+            f->path.name != id.toString() + (slot == TailSlot::A ? ".part.a" : ".part.b"))
+            return E::Integrity;
+        if (state_->ops->remove(f->path.parent.get(), f->path.name.c_str())) return E::UnknownEffect;
+        return syncUploads();
+    }
+    FileStatus syncUploads() override {
+        if (!state_->valid() || !syncFd(*state_->ops, state_->uploads.get()) || !state_->valid()) return E::UnknownEffect;
+        return std::monostate{};
+    }
+    FileResult<OwnedTransferFile> createPart(UploadId id, TailSlot slot) override {
+        auto p = path(TemporaryFile{ id }, false, slot);
         if (auto* e = std::get_if<E>(&p)) return *e;
         auto value = std::move(std::get<Path>(p));
         Fd fd(openat(value.parent.get(), value.name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
         if (fd.get() < 0) return error();
         auto h = std::make_unique<Handle>(state_, std::move(fd), std::move(value), true);
         if (!h->valid()) return E::Integrity;
-        if (!syncFd(*state_->ops, h->fd.get(), true) || !syncFd(*state_->ops, h->path.parent.get())) return E::UnknownEffect;
         return OwnedTransferFile(std::move(h));
     }
     FileResult<OwnedTransferFile> open(const TransferFileKey& key, bool writable) override {
+        return openPart(key, writable, TailSlot::None);
+    }
+    FileResult<OwnedTransferFile> openPart(const TransferFileKey& key, bool writable, TailSlot slot) override {
         if (writable && std::holds_alternative<ObjectFile>(key)) return E::Integrity;
-        auto p = path(key);
+        auto p = path(key, false, slot);
         if (auto* e = std::get_if<E>(&p)) return *e;
         auto value = std::move(std::get<Path>(p));
         struct stat original{};
@@ -192,11 +216,14 @@ public:
     }
     FileStatus write(TransferFileHandle& h, UploadOffset offset, const TransferBlock& block) override {
         if (!bounds(offset, block.size)) return E::Integrity;
+        return store(h, offset.value(), block.bytes.data(), block.size);
+    }
+    FileStatus store(TransferFileHandle& h, std::int64_t offset, const unsigned char* input, std::size_t count) override {
         auto* f = handle(h, true);
         if (!f) return E::Integrity;
         std::size_t done = 0;
-        while (done < block.size) {
-            auto n = state_->ops->write(f->fd.get(), block.bytes.data() + done, block.size - done, static_cast<off_t>(offset.value()) + static_cast<off_t>(done));
+        while (done < count) {
+            auto n = state_->ops->write(f->fd.get(), input + done, count - done, static_cast<off_t>(offset) + static_cast<off_t>(done));
             if (n < 0) {
                 if (errno == EINTR) continue;
                 return error();
@@ -209,11 +236,16 @@ public:
     FileStatus read(TransferFileHandle& h, UploadOffset offset, std::size_t count, TransferBlock& block) override {
         block.size = 0;
         if (!bounds(offset, count)) return E::Integrity;
+        auto result = load(h, offset.value(), block.bytes.data(), count);
+        if (std::holds_alternative<std::monostate>(result)) block.size = count;
+        return result;
+    }
+    FileStatus load(TransferFileHandle& h, std::int64_t offset, unsigned char* output, std::size_t count) override {
         auto* f = handle(h);
         if (!f) return E::Integrity;
         std::size_t done = 0;
         while (done < count) {
-            auto n = state_->ops->read(f->fd.get(), block.bytes.data() + done, count - done, static_cast<off_t>(offset.value()) + static_cast<off_t>(done));
+            auto n = state_->ops->read(f->fd.get(), output + done, count - done, static_cast<off_t>(offset) + static_cast<off_t>(done));
             if (n < 0) {
                 if (errno == EINTR) continue;
                 return error();
@@ -222,7 +254,6 @@ public:
             done += static_cast<std::size_t>(n);
         }
         if (!f->valid()) return E::Integrity;
-        block.size = count;
         return std::monostate{};
     }
     FileStatus syncData(TransferFileHandle& h) override {
@@ -233,7 +264,7 @@ public:
     }
     FileStatus truncateAndSync(TransferFileHandle& h, UploadOffset offset) override {
         auto* f = handle(h, true);
-        if (!f || !bounds(offset, 0)) return E::Integrity;
+        if (!f || offset.value() > std::numeric_limits<off_t>::max()) return E::Integrity;
         struct stat s{};
         if (fstat(f->fd.get(), &s) || offset.value() > s.st_size) return E::Integrity;
         int result;
@@ -286,14 +317,15 @@ public:
         if (!target->valid() || !absent()) return E::UnknownEffect;
         return std::monostate{};
     }
-    FileStatus removeAndSync(const TransferFileKey& key) override {
-        auto p = path(key);
+    FileStatus removeAndSync(const TransferFileKey& key) override { return removePart(key, TailSlot::None); }
+    FileStatus removePart(const TransferFileKey& key, TailSlot slot) override {
+        auto p = path(key, false, slot);
         if (auto* e = std::get_if<E>(&p)) {
             if (*e != E::NotFound || !std::holds_alternative<ObjectFile>(key)) return *e;
             return syncFd(*state_->ops, state_->objects.get()) && state_->valid() ? FileStatus(std::monostate{}) : FileStatus(E::UnknownEffect);
         }
         auto& value = std::get<Path>(p);
-        auto file = open(key, false);
+        auto file = openPart(key, false, slot);
         if (auto* e = std::get_if<E>(&file)) {
             if (*e != E::NotFound) return *e;
         } else {
@@ -434,6 +466,13 @@ FileResult<std::unique_ptr<TransferFileStore>> detail::openLocalTransferFileStor
     }
 }
 FileResult<std::unique_ptr<TransferFileStore>> openLocalTransferFileStore(const std::filesystem::path& root) {
+    auto dirs = system::detail::openInstanceDirectories(root);
+    if (!dirs) return E::Integrity;
+    // 无绑定入口只接受裸文件夹具，实例必须走持锁工厂。
+    for (auto name : { "instance.json", "metadata.sqlite3", "initialization.pending" }) {
+        struct stat st{};
+        if (!::fstatat(dirs.value().anofFd.get(), name, &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return E::Integrity;
+    }
     return detail::openLocalTransferFileStore(root, std::make_shared<detail::FileOperations>());
 }
 }  // namespace anof::infrastructure::storage

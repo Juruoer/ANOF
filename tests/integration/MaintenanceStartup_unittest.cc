@@ -11,22 +11,19 @@ using namespace anof::runtime;
 using namespace anof::testing::drive;
 namespace {
 Result<void> recover(Fixture& f) {
-    std::atomic<bool> cancelled{ false };
-    MaintenanceContext call{ OperationId::parse(take(f.resources.transferIds->uploadId()).toString()).value(), cancelled };
-    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
-    auto lease = access->acquireExisting(call, f.root);
-    BOOST_REQUIRE(lease);
+    auto prepared = prepareContentInstance(f.root);
+    if (!prepared) return prepared.error();
+    auto instance = std::move(prepared).value();
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop };
     DiskExecutor disk{ loop };
     UploadExecutor uploads{ loop, metadata, disk, DiskSafetyPolicy{ ByteCount{}, SafetyPercent{} } };
     bool m = false, d = false;
-    BOOST_REQUIRE(metadata.start([&] { return makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3"); },
+    BOOST_REQUIRE(metadata.start([&] { return makeInstanceMetadataResources(*instance.lease, *instance.protection); },
                                  [&](auto r) {BOOST_REQUIRE(r);m=true; }));
     BOOST_REQUIRE(disk.start([&]() -> Result<std::unique_ptr<TransferFileStore>> {
-        auto opened=infrastructure::storage::openLocalTransferFileStore(f.root);
-        if (auto* value=std::get_if<std::unique_ptr<TransferFileStore>>(&opened)) return std::move(*value);
-        return ErrorCode::IntegrityError; }, [&](auto r) {BOOST_REQUIRE(r);d=true; }, {}));
+        return makeInstanceTransferFiles(*instance.lease, *instance.protection);
+    }, [&](auto r) {BOOST_REQUIRE(r);d=true; }, {}));
     BOOST_REQUIRE(test::waitFor(loop, [&] { return m && d; }));
     std::optional<Result<void>> result;
     uploads.recover([&](auto r) { result = std::move(r); });
@@ -52,10 +49,11 @@ std::filesystem::path object(Fixture& f, BlobId id) {
 MaintenanceFileObservation observe(Fixture& f, BlobId id) {
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ OperationId::parse(take(f.resources.transferIds->uploadId()).toString()).value(), cancelled };
-    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
+    auto protection = plainProtection(f.root);
+    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess(*protection));
     auto lease = access->acquireExisting(call, f.root);
     BOOST_REQUIRE(lease);
-    auto files = take(infrastructure::storage::makeLocalMaintenanceFileStore());
+    auto files = take(infrastructure::storage::makeLocalMaintenanceFileStore(*protection));
     auto found = files->observe(call, *lease.value(), id, InspectionMode::Full);
     BOOST_REQUIRE(found && found.value());
     return *found.value();
@@ -72,13 +70,14 @@ QuarantineId quarantine(Fixture& f, bool finish) {
     auto observed = observe(f, blob);
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ OperationId::parse(nonce).value(), cancelled };
-    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
+    auto protection = plainProtection(f.root);
+    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess(*protection));
     auto lease = access->acquireExisting(call, f.root);
     BOOST_REQUIRE(lease);
     auto repair = take(infrastructure::sqlite::makeSqliteMetadataRepair());
     auto session = repair->open(call, *lease.value());
     BOOST_REQUIRE(session);
-    auto files = take(infrastructure::storage::makeLocalMaintenanceFileStore());
+    auto files = take(infrastructure::storage::makeLocalMaintenanceFileStore(*protection));
     const auto time = f.resources.clock->now();
     auto instance = [&] {auto r=take(f.store().beginDriveRead());return take(r->settings().get())->instanceId; }();
     auto digest = Sha256::parse(std::string(64, 'b')).value();
@@ -137,6 +136,8 @@ BOOST_AUTO_TEST_CASE(known_length_and_hash_damage_require_unchanged_file_evidenc
             BOOST_REQUIRE(recover(f));
             auto storage = take(f.uploads().storage(*f.admin));
             BOOST_CHECK_EQUAL(storage.gc.unavailableBytes.value(), observed.evidence.size.value());
+            BOOST_REQUIRE(std::filesystem::remove(object(f, *u.pendingBlobId)));
+            rejected(f);
             write(object(f, *u.pendingBlobId), "changed");
             rejected(f);
         }

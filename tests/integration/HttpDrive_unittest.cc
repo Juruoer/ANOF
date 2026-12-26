@@ -1,5 +1,7 @@
 #define BOOST_TEST_MODULE HttpDriveIntegration
+#include <anof/application/drive/MaintenanceService.h>
 #include <tests/integration/DownloadFixture.h>
+#include <tests/integration/ContentRuntimeFixture.h>
 namespace {
 std::string url(const Json& n) { return "/api/v1/nodes/" + n.at("id").get<std::string>(); }
 std::string trashUrl(const Json& n) { return "/api/v1/trash/" + n.at("id").get<std::string>(); }
@@ -39,64 +41,99 @@ std::string wrongKind(const Json& n, bool trash = false) {
 }
 }  // namespace
 BOOST_AUTO_TEST_CASE(real_file_management_preserves_content_accounting_and_deleted_history) {
-    Fixture f;
-    f.start();
-    auto token = f.login();
-    auto s = space(f, token);
-    auto upload = publish(f, token);
-    auto uploadUrl = "/api/v1/uploads/" + upload["id"].get<std::string>();
-    BOOST_CHECK(upload.at("result_deleted_at").is_null());
-    auto n = f.call("GET", "/api/v1/nodes/" + node(upload).toString(), 200, nullptr, token);
-    auto directory = mkdir(f, token, s, "destination");
-    auto unchanged = f.call("PATCH", url(n), 200, { { "name", n["name"] } }, token, match(n));
-    BOOST_CHECK(unchanged["etag"] == n["etag"]);
-    auto moved = f.call("PATCH", url(n), 200, { { "name", "renamed" }, { "parent_id", directory["id"] } }, token, match(n));
-    BOOST_CHECK(moved["id"] == n["id"]);
-    code(f.call("PATCH", url(n), 412, { { "name", "stale" } }, token, match(n)), "PRECONDITION_FAILED");
-    auto wire = f.exchange(request("POST", url(moved) + "/copy", { { "space_id", s["id"] }, { "parent_id", s["root_node_id"] }, { "name", "copy" } }, token, match(moved)));
-    BOOST_REQUIRE_MESSAGE(wire.find("HTTP/1.1 201 ") == 0, wire);
-    auto copy = Json::parse(rawBody(wire));
-    BOOST_CHECK(wire.find("location: " + url(copy) + "\r\n") != std::string::npos);
-    content(f, token, moved, 200);
-    content(f, token, copy, 200);
-    auto storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
-    BOOST_CHECK_EQUAL(storage["retained_bytes"].get<std::string>(), "3");
-    BOOST_CHECK_EQUAL(storage["used_nodes"].get<std::string>(), "5");
-    BOOST_CHECK_EQUAL(storage["reserved_nodes"].get<std::string>(), "0");
-    BOOST_CHECK_EQUAL(storage["node_limit"].get<std::string>(), "100000");
-    directory = nodeView(f, token, directory);
-    auto t = f.call("DELETE", url(directory), 200, nullptr, token, match(directory));
-    BOOST_CHECK_EQUAL(t["node_count"].get<std::string>(), "2");
-    content(f, token, moved, 404);
-    BOOST_CHECK(f.call("GET", uploadUrl, 200, nullptr, token)["result_deleted_at"].is_null());
-    f.call("GET", trashUrl(t), 200, nullptr, token);
-    auto restored = f.call("POST", trashUrl(t) + "/restore", 200, Json::object(), token, match(t));
-    content(f, token, moved, 200);
-    t = f.call("DELETE", url(restored), 200, nullptr, token, match(restored));
-    f.call("DELETE", trashUrl(t), 204, nullptr, token, match(t));
-    auto history = f.call("GET", uploadUrl, 200, nullptr, token);
-    BOOST_CHECK(!history["result_deleted_at"].is_null());
-    BOOST_CHECK(history["result_node_id"] == upload["result_node_id"]);
-    auto replay = f.call("POST", uploadUrl + "/complete", 200, Json::object(), token);
-    BOOST_CHECK(replay["result_deleted_at"] == history["result_deleted_at"]);
-    storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
-    BOOST_CHECK_EQUAL(storage["pending_gc_objects"].get<std::string>(), "0");
-    content(f, token, copy, 200);
-    auto last = f.call("DELETE", url(copy), 200, nullptr, token, match(copy));
-    f.call("DELETE", trashUrl(last), 204, nullptr, token, match(last));
-    storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
-    BOOST_CHECK_EQUAL(storage["pending_gc_bytes"].get<std::string>(), "3");
-    BOOST_CHECK_EQUAL(storage["pending_gc_objects"].get<std::string>(), "1");
-    BOOST_CHECK_EQUAL(storage["deleting_objects"].get<std::string>(), "0");
-    BOOST_CHECK_EQUAL(storage["deleting_bytes"].get<std::string>(), "0");
-    BOOST_CHECK_EQUAL(storage["retained_bytes"].get<std::string>(), "3");
-    BOOST_CHECK_EQUAL(storage["used_nodes"].get<std::string>(), "2");
-    f.locked();
-    f.stop();
-    f.start();
-    BOOST_CHECK(f.call("GET", uploadUrl, 200, nullptr, token)["result_deleted_at"] == history["result_deleted_at"]);
-    f.call("GET", trashUrl(last), 404, nullptr, token);
-    BOOST_CHECK_EQUAL(f.call("GET", "/api/v1/admin/storage", 200, nullptr, token)["pending_gc_bytes"].get<std::string>(), "3");
+    for (bool encrypted : { false, true }) {
+        ContentFixture f(encrypted);
+        // 三字节原文，密文含头、一个块的记录开销、封口和一条版本。
+        const auto expectedCharge = encrypted ? "243" : "3";
+        f.start();
+        auto token = f.login();
+        auto s = space(f, token);
+        auto upload = publish(f, token);
+        auto uploadUrl = "/api/v1/uploads/" + upload["id"].get<std::string>();
+        BOOST_CHECK(upload.at("result_deleted_at").is_null());
+        auto n = f.call("GET", "/api/v1/nodes/" + node(upload).toString(), 200, nullptr, token);
+        auto directory = mkdir(f, token, s, "destination");
+        auto unchanged = f.call("PATCH", url(n), 200, { { "name", n["name"] } }, token, match(n));
+        BOOST_CHECK(unchanged["etag"] == n["etag"]);
+        auto moved = f.call("PATCH", url(n), 200, { { "name", "renamed" }, { "parent_id", directory["id"] } }, token, match(n));
+        BOOST_CHECK(moved["id"] == n["id"]);
+        code(f.call("PATCH", url(n), 412, { { "name", "stale" } }, token, match(n)), "PRECONDITION_FAILED");
+        auto wire = f.exchange(request("POST", url(moved) + "/copy", { { "space_id", s["id"] }, { "parent_id", s["root_node_id"] }, { "name", "copy" } }, token, match(moved)));
+        BOOST_REQUIRE_MESSAGE(wire.find("HTTP/1.1 201 ") == 0, wire);
+        auto copy = Json::parse(rawBody(wire));
+        BOOST_CHECK(wire.find("location: " + url(copy) + "\r\n") != std::string::npos);
+        content(f, token, moved, 200);
+        content(f, token, copy, 200);
+        auto storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+        BOOST_CHECK_EQUAL(storage["retained_bytes"].get<std::string>(), expectedCharge);
+        BOOST_CHECK_EQUAL(storage["used_nodes"].get<std::string>(), "5");
+        BOOST_CHECK_EQUAL(storage["reserved_nodes"].get<std::string>(), "0");
+        BOOST_CHECK_EQUAL(storage["node_limit"].get<std::string>(), "100000");
+        directory = nodeView(f, token, directory);
+        auto t = f.call("DELETE", url(directory), 200, nullptr, token, match(directory));
+        BOOST_CHECK_EQUAL(t["node_count"].get<std::string>(), "2");
+        content(f, token, moved, 404);
+        BOOST_CHECK(f.call("GET", uploadUrl, 200, nullptr, token)["result_deleted_at"].is_null());
+        f.call("GET", trashUrl(t), 200, nullptr, token);
+        auto restored = f.call("POST", trashUrl(t) + "/restore", 200, Json::object(), token, match(t));
+        content(f, token, moved, 200);
+        t = f.call("DELETE", url(restored), 200, nullptr, token, match(restored));
+        f.call("DELETE", trashUrl(t), 204, nullptr, token, match(t));
+        auto history = f.call("GET", uploadUrl, 200, nullptr, token);
+        BOOST_CHECK(!history["result_deleted_at"].is_null());
+        BOOST_CHECK(history["result_node_id"] == upload["result_node_id"]);
+        auto replay = f.call("POST", uploadUrl + "/complete", 200, Json::object(), token);
+        BOOST_CHECK(replay["result_deleted_at"] == history["result_deleted_at"]);
+        storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+        BOOST_CHECK_EQUAL(storage["pending_gc_objects"].get<std::string>(), "0");
+        content(f, token, copy, 200);
+        auto last = f.call("DELETE", url(copy), 200, nullptr, token, match(copy));
+        f.call("DELETE", trashUrl(last), 204, nullptr, token, match(last));
+        storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+        BOOST_CHECK_EQUAL(storage["pending_gc_bytes"].get<std::string>(), expectedCharge);
+        BOOST_CHECK_EQUAL(storage["pending_gc_objects"].get<std::string>(), "1");
+        BOOST_CHECK_EQUAL(storage["deleting_objects"].get<std::string>(), "0");
+        BOOST_CHECK_EQUAL(storage["deleting_bytes"].get<std::string>(), "0");
+        BOOST_CHECK_EQUAL(storage["retained_bytes"].get<std::string>(), expectedCharge);
+        BOOST_CHECK_EQUAL(storage["used_nodes"].get<std::string>(), "2");
+        f.locked();
+        f.stop();
+        f.start();
+        BOOST_CHECK(f.call("GET", uploadUrl, 200, nullptr, token)["result_deleted_at"] == history["result_deleted_at"]);
+        f.call("GET", trashUrl(last), 404, nullptr, token);
+        BOOST_CHECK_EQUAL(f.call("GET", "/api/v1/admin/storage", 200, nullptr, token)["pending_gc_bytes"].get<std::string>(), expectedCharge);
+        f.stop();
+
+        // 在宽限期后提交 DELETING，模拟物理删除前进程退出。启动恢复必须完成删除和计量。
+        std::filesystem::path object;
+        {
+            auto held = prepareContentInstance(f.root);
+            BOOST_REQUIRE(held);
+            auto resources = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
+            BOOST_REQUIRE(resources);
+            auto& store = dynamic_cast<DriveMetadataStore&>(*resources.value().metadata);
+            const auto due = resources.value().clock->now() + std::chrono::seconds(kBlobGraceSeconds + 60);
+            f.controlledUtc = std::make_shared<std::atomic<std::int64_t>>(due.time_since_epoch().count());
+            ControlledClock clock(f.controlledUtc);
+            auto read = store.beginDriveRead();
+            BOOST_REQUIRE(read);
+            auto candidates = read.value()->blobLifecycle().gcCandidates(due, PageSize::from(2).value(), {});
+            BOOST_REQUIRE(candidates);
+            BOOST_REQUIRE_EQUAL(candidates.value().items.size(), 1U);
+            const auto& blob = candidates.value().items.front();
+            object = f.root / ".anof" / blob.content.storageKey();
+            read.value().reset();
+            MaintenanceService service(store, clock);
+            BOOST_REQUIRE(service.mark(blob.content.id, blob.revision,
+                                       RequestId::parse("535c4334-42ee-47c7-aa41-4682e46ec547").value()));
+        }
+        BOOST_REQUIRE(std::filesystem::is_regular_file(object));
+        f.start();
+        BOOST_CHECK(!std::filesystem::exists(object));
+        storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, f.login());
+        for (const auto* field : { "pending_gc_objects", "deleting_objects", "pending_gc_bytes", "deleting_bytes", "retained_bytes" })
+            BOOST_CHECK_EQUAL(storage.at(field).get<std::string>(), "0");
+    }
 }
 BOOST_AUTO_TEST_CASE(restore_recreates_missing_parent_using_the_original_path) {
     Fixture f;

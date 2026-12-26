@@ -4,7 +4,7 @@
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/ports/AccountDeletionStore.h>
-#include <anof/application/transfer/UploadService.h>
+#include <tests/integration/PlainUploadFixture.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <tests/integration/InitializedInstance.h>
@@ -388,7 +388,7 @@ BOOST_AUTO_TEST_CASE(disable_and_reenable_cannot_resurrect_uploads) {
     auto mc = f.context(member);
     auto& r = *f.resources;
     auto& store = dynamic_cast<TransferMetadataStore&>(*r.metadata);
-    UploadService uploads(store, *r.clock, *r.transferIds, *r.nodeIds);
+    anof::testing::PlainUploadFixture uploads(store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
     auto read = store.beginTransferRead();
     BOOST_REQUIRE(read);
     auto space = read.value()->spaces().findPrivate(user.value().id);
@@ -420,7 +420,7 @@ BOOST_AUTO_TEST_CASE(upload_query_expiry_retains_physical_budget_until_cleanup) 
     auto ctx = f.context(admin);
     auto& r = *f.resources;
     auto& store = dynamic_cast<TransferMetadataStore&>(*r.metadata);
-    UploadService uploads(store, *r.clock, *r.transferIds, *r.nodeIds);
+    anof::testing::PlainUploadFixture uploads(store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
     auto read = store.beginTransferRead();
     BOOST_REQUIRE(read);
     auto spaces = read.value()->spaces().listAccessible(admin.user.id);
@@ -455,7 +455,7 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_upload_progress_and_cancel) {
     auto ctx = f.context(admin);
     auto& r = *f.resources;
     auto& store = dynamic_cast<TransferMetadataStore&>(*r.metadata);
-    UploadService uploads(store, *r.clock, *r.transferIds, *r.nodeIds);
+    anof::testing::PlainUploadFixture uploads(store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
     auto read = store.beginTransferRead();
     BOOST_REQUIRE(read);
     auto space = read.value()->spaces().findPrivate(admin.user.id);
@@ -538,7 +538,7 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_verification_and_publication_termi
             auto ctx = f.context(admin);
             auto& r = *f.resources;
             auto& store = dynamic_cast<TransferMetadataStore&>(*r.metadata);
-            UploadService uploads(store, *r.clock, *r.transferIds, *r.nodeIds);
+            anof::testing::PlainUploadFixture uploads(store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
             auto read = store.beginTransferRead();
             BOOST_REQUIRE(read);
             auto space = read.value()->spaces().findPrivate(admin.user.id);

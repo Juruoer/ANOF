@@ -11,6 +11,10 @@
 #include <boost/test/unit_test.hpp>
 
 namespace anof::infrastructure::sqlite::testing {
+inline std::string bootstrapFormat() {
+    return "{\"instance_id\":\"12345678-1234-4234-8234-123456789abc\",\"format_version\":" +
+           std::to_string(kContentInstanceFormat) + ",\"content_format\":0,\"key_id\":null}";
+}
 inline constexpr PasswordHashLimits bootstrapBudget{ 8192, 1, 1 };
 template <typename T>
 T bootstrapId(unsigned n) {
@@ -28,11 +32,7 @@ inline BootstrapSeed copyBootstrapSeed(const BootstrapSeed& seed) {
              seed.publicSpaceId, seed.privateSpaceId, seed.publicRootId, seed.privateRootId,
              seed.quotas, seed.maxUsers, seed.requestId, seed.createdAt };
 }
-// 既有维护回归只需当前已引导库；真正的文件+数据库初始化由 Bootstrap 专项覆盖。
-inline void createBootstrappedTestDatabase(const std::filesystem::path& path) {
-    BOOST_REQUIRE(createSqliteDatabase(path));
-    auto db = openSqliteDatabase(path);
-    BOOST_REQUIRE(db);
+inline void seedBootstrappedTestDatabase(const std::filesystem::path& path, SqliteConnection& db) {
     auto seed = bootstrapSeed();
     auto directory = system::detail::openInstanceRoot(path.parent_path());
     BOOST_REQUIRE(directory);
@@ -44,11 +44,11 @@ inline void createBootstrappedTestDatabase(const std::filesystem::path& path) {
     BOOST_REQUIRE_EQUAL(::write(file.get(), random.data(), random.size()), 32);
     auto protection = system::detail::loadInviteKey(parent, seed.identity.instanceId);
     BOOST_REQUIRE(protection);
-    BOOST_REQUIRE(detail::bindInviteKey(*db.value(), protection.value()->keyId()));
+    BOOST_REQUIRE(detail::bindInviteKey(db, protection.value()->keyId()));
     auto nodes = initialNodeAccounting(seed);
     BOOST_REQUIRE(nodes);
     bool active = false;
-    SqliteMetadataTransaction tx(*db.value(), active, bootstrapBudget);
+    SqliteMetadataTransaction tx(db, active, bootstrapBudget);
     BOOST_REQUIRE(tx.begin());
     BOOST_REQUIRE(tx.users().insert({ { seed.adminUserId, seed.adminLogin, seed.adminDisplayName, UserRole::Administrator, true,
                                         AuthEpoch{}, Revision{}, seed.createdAt, seed.createdAt },
@@ -56,6 +56,7 @@ inline void createBootstrappedTestDatabase(const std::filesystem::path& path) {
                                       PasswordVersion{} }));
     BOOST_REQUIRE(tx.settings().insertBootstrap({ seed.identity.instanceId, seed.identity.operationId, seed.createdAt, seed.maxUsers,
                                                   seed.quotas.privateSpace, seed.quotas.contribution, Revision{} }));
+    BOOST_REQUIRE(tx.insertContentBinding(seed.identity.content));
     const QuotaSnapshot quota{ { seed.quotas.privateSpace, { ByteCount{}, NodeCount::from(1).value() }, { ByteCount{}, NodeCount{} } }, Revision{} };
     for (auto space : { Space{ seed.publicSpaceId, SpaceKind::Public, std::nullopt, seed.publicRootId }, Space{ seed.privateSpaceId, SpaceKind::Private, seed.adminUserId, seed.privateRootId } }) {
         BOOST_REQUIRE(tx.spaces().insert(space));
@@ -64,8 +65,16 @@ inline void createBootstrappedTestDatabase(const std::filesystem::path& path) {
     }
     BOOST_REQUIRE(tx.quotas().insert(PublicContributionQuota{ seed.publicSpaceId, seed.adminUserId }, quota));
     BOOST_REQUIRE(tx.identityAudit().append({ seed.requestId, seed.createdAt, InstanceInitialized{ seed.adminUserId, seed.identity.instanceId } }));
-    BOOST_REQUIRE(db.value()->execute("INSERT INTO storage_accounting VALUES(1,1024,0,0,1)"));
-    BOOST_REQUIRE(db.value()->execute("INSERT INTO node_accounting VALUES(1," + std::to_string(nodes.value().used.value()) + ",0,1)"));
+    BOOST_REQUIRE(db.execute("INSERT INTO storage_accounting VALUES(1,1024,0,0,1)"));
+    BOOST_REQUIRE(db.execute("INSERT INTO node_accounting VALUES(1," + std::to_string(nodes.value().used.value()) + ",0,1)"));
     BOOST_REQUIRE(tx.commit());
+}
+
+// 既有维护回归只需当前已引导库；真正的文件+数据库初始化由 Bootstrap 专项覆盖。
+inline void createBootstrappedTestDatabase(const std::filesystem::path& path) {
+    BOOST_REQUIRE(createSqliteDatabase(path));
+    auto db = openSqliteDatabase(path);
+    BOOST_REQUIRE(db);
+    seedBootstrappedTestDatabase(path, *db.value());
 }
 }  // namespace anof::infrastructure::sqlite::testing

@@ -31,6 +31,10 @@ Result<void> SqliteIdentityAuditRepository::append(const IdentityEvent& event) {
         } else if constexpr (std::is_same_v<T, AdministratorPasswordReset>) {
             action = "administrator_password_reset";
             subject = value.subject.toString();
+        } else if constexpr (std::is_same_v<T, QuotaDefaultsChanged>) {
+            action = "quota_defaults_changed";
+            actor = value.actor.toString();
+            instance = value.instance.toString();
         } else if constexpr (std::is_same_v<T, QuotaChanged>) {
             action = "quota_changed";
             actor = value.actor.toString();

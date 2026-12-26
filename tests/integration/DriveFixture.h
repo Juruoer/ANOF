@@ -3,7 +3,7 @@
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/drive/DriveService.h>
 #include <anof/application/identity/IdentityService.h>
-#include <anof/application/transfer/UploadService.h>
+#include <tests/integration/PlainUploadFixture.h>
 #include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/InstanceIdentity.h>
@@ -51,7 +51,7 @@ struct Fixture {
     BrowseService browse() { return { dynamic_cast<BrowseMetadataStore&>(store()), *resources.clock, *resources.nodeIds }; }
     DriveService service() { return { store(), *resources.clock, *resources.nodeIds, *resources.driveIds }; }
     IdentityService identity() { return { *resources.metadata, *resources.clock, *resources.identity->ids, *resources.identity->issuer, *resources.identity->invites, resources.identity->protection.get() }; }
-    UploadService uploads() { return { store(), *resources.clock, *resources.transferIds, *resources.nodeIds }; }
+    PlainUploadFixture uploads() { return { store(), *resources.clock, *resources.transferIds, *resources.nodeIds, *resources.contentIds }; }
     RequestContext login(const std::string& name) {
         auto s = identity();
         LoginCommand command{ LoginName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };

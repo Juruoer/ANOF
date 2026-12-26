@@ -1,6 +1,7 @@
 #pragma once
 
 #include <anof/application/maintenance/PrepareInstance.h>
+#include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/AnofRuntime.h>
 #include <anof/runtime/AuditRetentionExecutor.h>
 #include <anof/runtime/DriveExecutor.h>
@@ -48,6 +49,7 @@ public:
     ManagementBatchDispatcher& managementBatchDispatcher();
     AccountDeletionDispatcher& accountDeletionDispatcher();
     TransferDispatcher& transferDispatcher();
+    AdminResourceDispatcher& adminResourceDispatcher() { return adminResources_; }
     TransferCapacityDispatcher& transferCapacityDispatcher() { return uploads_; }
     TransferPolicyDispatcher& transferPolicyDispatcher() { return uploads_; }
     DriveBatchDispatcher& driveBatchDispatcher();
@@ -76,6 +78,7 @@ private:
     IdentityExecutor identity_;
     DriveExecutor drive_;
     BrowseExecutor browse_;
+    AdminResourceExecutor adminResources_;
     DiskExecutor disk_;
     UploadExecutor uploads_;
     MaintenanceExecutor maintenance_;

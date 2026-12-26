@@ -1,13 +1,12 @@
 #include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInviteRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteListingReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceStateReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeAccountingRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteQuotaRepository.h>
@@ -15,10 +14,12 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteSettingsRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSpaceRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTrashRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTreeRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 namespace anof::infrastructure::sqlite {
 namespace {
 // 组合复用查询；对外动态类型只实现 Reader，不能向下转型为 Repository。
@@ -70,6 +71,9 @@ class NodeView final : public NodeReader {
 public:
     NodeView(SqliteTransactionContext& context) : implementation_(context) {}
     Result<DirectoryPath> findActiveDirectoryPath(SpaceId space, NodeId parent) override { return implementation_.findActiveDirectoryPath(space, parent); }
+    Result<bool> activeNameExists(SpaceId space, NodeId parent, const std::string& name) override {
+        return implementation_.activeNameExists(space, parent, name);
+    }
     Result<std::optional<NodeDetails>> find(NodeId id) override { return implementation_.find(id); }
     Result<Page<NodeDetails, ChildPosition>> listChildren(SpaceId space, NodeId parent, PageSize size, std::optional<ChildPosition> after) override { return implementation_.listChildren(space, parent, size, std::move(after)); }
 
@@ -187,8 +191,14 @@ public:
     Result<Page<AccountDeletionTask, UserId>> unfinished(PageSize s, std::optional<UserId> p) override { return impl_.unfinished(s,p); }
     Result<Page<Upload, UploadId>> transferResponsibilities(UserId u, PageSize s, std::optional<UploadId> p) override { return impl_.transferResponsibilities(u,s,p); }
 };
-class Snapshot final : public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader {
+class Snapshot final : public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader, public ContentReader {
 public:
+    Result<ContentBinding> contentBinding() override { return detail::ContentRows(context_).contentBinding(); }
+    Result<ContentCheckpoint> checkpoint(UploadId id) override { return detail::ContentRows(context_).checkpoint(id); }
+    Result<ContentCheckpoint> checkpoint(BlobId id) override { return detail::ContentRows(context_).checkpoint(id); }
+    Result<VersionWindow> versions(ContentId id, VersionRange range) override { return detail::ContentRows(context_).versions(id, range); }
+    Result<ByteCount> unwrittenPhysicalBytes() override { return detail::ContentRows(context_).unwrittenPhysicalBytes(); }
+
     Snapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits)
         : context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_), listings_(context_, limits), history_(context_), paths_(context_), deletions_(context_) {}
     Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override { return policies_.downloadLimit(id); }

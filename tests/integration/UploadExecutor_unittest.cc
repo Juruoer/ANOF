@@ -1,16 +1,17 @@
 #define BOOST_TEST_MODULE UploadExecutorIntegration
+#include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/identity/AccountDeletionCleanup.h>
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/identity/IdentityService.h>
-#include <anof/application/transfer/UploadService.h>
+#include <tests/integration/PlainUploadFixture.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
-#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
+#include <tests/integration/FaultFixtureFiles.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <sys/wait.h>
-#include <tests/integration/InviteSetup.h>
+#include <tests/integration/DriveFixture.h>
 #include <tests/integration/TransferFaultStore.h>
 #include <tests/support/EventLoopWait.h>
 #include <unistd.h>
@@ -30,6 +31,7 @@ struct Fixture {
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop };
     DiskExecutor disk{ loop };
+    std::optional<PreparedInstance> instance;
     UploadExecutor uploads;
     std::optional<RequestContext> context;
     std::optional<Space> space;
@@ -68,10 +70,13 @@ struct Fixture {
             space = *found.value();
         }
         if (seed) seed(*this);
+        auto opened = prepareContentInstance(root);
+        BOOST_REQUIRE(opened);
+        instance.emplace(std::move(opened).value());
         bool m = false, d = false;
         BOOST_REQUIRE(metadata.start(
             [this, fault]() -> Result<MetadataWorkerResources> {
-                auto r = makeInstanceMetadataResources(root / ".anof/metadata.sqlite3");
+                auto r = makeInstanceMetadataResources(*instance->lease, *instance->protection);
                 if (!r) return r.error();
                 if (fault) {
                     auto* typed = dynamic_cast<TransferMetadataStore*>(r.value().metadata.get());
@@ -88,9 +93,7 @@ struct Fixture {
             }));
         BOOST_REQUIRE(disk.start(
             [this]() -> Result<std::unique_ptr<TransferFileStore>> {
-                auto opened = infrastructure::storage::openLocalTransferFileStore(root);
-                if (auto* value = std::get_if<std::unique_ptr<TransferFileStore>>(&opened)) return std::move(*value);
-                return ErrorCode::IntegrityError;
+                return makeInstanceTransferFiles(*instance->lease, *instance->protection);
             },
             [&](auto r) {
                 BOOST_REQUIRE(r);
@@ -111,6 +114,7 @@ struct Fixture {
         metadata.requestStop();
         if (!test::waitFor(loop, [this] { return metadata.snapshot().state == MetadataExecutorState::Stopped; }))
             std::terminate();
+        instance.reset();
         std::error_code ec;
         std::filesystem::remove_all(root, ec);
     }
@@ -217,7 +221,7 @@ Upload seedUpload(Fixture& f, UploadState desired, bool object = false, bool sho
     auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(resources);
     auto& r = resources.value();
-    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+    anof::testing::PlainUploadFixture service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
     auto finish = [&](const Upload& value) {
         if (boundary) boundary(service, value);
         return value;
@@ -228,7 +232,7 @@ Upload seedUpload(Fixture& f, UploadState desired, bool object = false, bool sho
     BOOST_REQUIRE(created);
     auto u = created.value().upload;
     if (desired == UploadState::Creating) return finish(u);
-    auto fileStore = infrastructure::storage::openLocalTransferFileStore(f.root);
+    auto fileStore = anof::testing::faultFixtureFiles(f.root);
     BOOST_REQUIRE(std::holds_alternative<std::unique_ptr<TransferFileStore>>(fileStore));
     auto& fs = *std::get<std::unique_ptr<TransferFileStore>>(fileStore);
     auto file = fs.create(u.id);
@@ -458,17 +462,18 @@ BOOST_AUTO_TEST_CASE(stop_during_queued_patch_preparation_cannot_create_a_live_s
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return completed && stopped && f.disk.snapshot().stopped; }));
 }
 BOOST_AUTO_TEST_CASE(recovery_rejects_accounting_mismatch_without_resetting_budget) {
-    Fixture f(
-        [](auto& fixture) {
-            auto r = makeInstanceMetadataResources(fixture.root / ".anof/metadata.sqlite3");
-            BOOST_REQUIRE(r);
-            auto& store = dynamic_cast<TransferMetadataStore&>(*r.value().metadata);
-            auto tx = store.beginTransferWrite();
-            BOOST_REQUIRE(tx);
-            BOOST_REQUIRE(tx.value()->storage().reserve(ByteCount::from(3).value()));
-            BOOST_REQUIRE(tx.value()->commit());
-        },
-        false);
+    anof::testing::drive::Fixture f;
+    {
+        auto tx = f.store().beginTransferWrite();
+        BOOST_REQUIRE(tx);
+        BOOST_REQUIRE(tx.value()->storage().reserve(ByteCount::from(3).value()));
+        BOOST_REQUIRE(tx.value()->commit());
+    }
+    f.resources = {};
+    auto opened = prepareContentInstance(f.root);
+    BOOST_REQUIRE(!opened);
+    BOOST_CHECK(opened.error().code == ErrorCode::IntegrityError);
+    BOOST_REQUIRE(anof::testing::acquireTestLease(f.root));
     auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(r);
     auto& store = dynamic_cast<TransferMetadataStore&>(*r.value().metadata);
@@ -523,7 +528,7 @@ BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double
                                            auto cancelled = service.cancel(*fixture.context, upload.id);
                                            BOOST_REQUIRE(cancelled);
                                            if (boundary != Boundary::Cancelled) {
-                                               auto opened = infrastructure::storage::openLocalTransferFileStore(fixture.root);
+                                               auto opened = anof::testing::faultFixtureFiles(fixture.root);
                                                BOOST_REQUIRE(std::holds_alternative<std::unique_ptr<TransferFileStore>>(opened));
                                                auto& files = *std::get<std::unique_ptr<TransferFileStore>>(opened);
                                                BOOST_REQUIRE(std::holds_alternative<std::monostate>(
@@ -553,7 +558,7 @@ BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double
                 BOOST_REQUIRE(resources);
                 auto& r = resources.value();
                 UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock,
-                                      *r.transferIds, *r.nodeIds);
+                                      *r.transferIds, *r.nodeIds, *r.contentIds);
                 auto replay = service.findReplay(*fixture.context, fixture.command());
                 BOOST_REQUIRE(replay && replay.value());
                 before = *replay.value();
@@ -643,7 +648,8 @@ enum class Candidate { Moved, Corrupt, RemovedBeforeConfirmation };
 UserProfile enterNewMember(Fixture& seed, MetadataWorkerResources& r, const char* name, const char* password,
                            AuthenticationSource source) {
     IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites, nullptr);
-    auto invite = anof::testing::issueTestInvite(seed.root, *seed.context);
+    auto invite = seed.instance ? anof::testing::issueTestInvite(*seed.instance->lease, *seed.context)
+                                : anof::testing::issueTestInvite(seed.root, *seed.context);
     BOOST_REQUIRE(invite);
     RegisterCommand registration{LoginName::parse(name).value(), DisplayName::parse("Member").value(),
         PasswordInput::parse(password).value(), InviteTokenText::parse(invite.value().token.view()).value(), source};
@@ -686,7 +692,7 @@ void recoverDeletingMember(Candidate candidate) {
         target = member.id;
         pending = seedUpload(seed, UploadState::Committing, !corruptCandidate);
         if (corruptCandidate) {
-            auto fs = infrastructure::storage::openLocalTransferFileStore(seed.root);
+            auto fs = anof::testing::faultFixtureFiles(seed.root);
             auto& files = *std::get<std::unique_ptr<TransferFileStore>>(fs);
             auto opened = files.open(TemporaryFile{pending->id}, true);
             BOOST_REQUIRE(std::holds_alternative<OwnedTransferFile>(opened));
@@ -701,7 +707,7 @@ void recoverDeletingMember(Candidate candidate) {
         }
 
         if (candidate == Candidate::Moved) {
-            UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+            UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
             for (char digit : std::string("12")) {
                 auto cmd = seed.command();
                 auto key = cmd.clientUploadId.toString();
@@ -720,7 +726,7 @@ void recoverDeletingMember(Candidate candidate) {
         BOOST_REQUIRE(accounts.completeDeletion(*seed.context, cmd, prepared.value(), true));
         if (candidate == Candidate::RemovedBeforeConfirmation) {
             auto& store = dynamic_cast<AccountDeletionStore&>(*r.metadata);
-            UploadService service(store, *r.clock, *r.transferIds, *r.nodeIds);
+            UploadService service(store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
             auto current = service.read(pending->id);
             BOOST_REQUIRE(current && current.value().cancelRequested);
             auto marked = service.markObject(pending->id, current.value().generation);
@@ -728,7 +734,7 @@ void recoverDeletingMember(Candidate candidate) {
             auto terminal = service.terminate(pending->id, marked.value().generation, UploadState::Cancelled,
                                               TransferFailure::UserDisabled, request());
             BOOST_REQUIRE(terminal && terminal.value().cleanupPending);
-            auto fs = infrastructure::storage::openLocalTransferFileStore(seed.root);
+            auto fs = anof::testing::faultFixtureFiles(seed.root);
             auto& files = *std::get<std::unique_ptr<TransferFileStore>>(fs);
             BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.removeAndSync(ObjectFile{*pending->pendingBlobId})));
             auto readTask = store.beginDeletionRead();
@@ -774,7 +780,7 @@ void recoverDeletingMember(Candidate candidate) {
     auto upload = read.value()->uploads().find(pending->id);
     BOOST_REQUIRE(upload && upload.value());
     BOOST_CHECK(!upload.value()->resultNodeId);
-    auto fs = infrastructure::storage::openLocalTransferFileStore(f.root);
+    auto fs = anof::testing::faultFixtureFiles(f.root);
     auto object = std::get<std::unique_ptr<TransferFileStore>>(std::move(fs))->open(ObjectFile{*pending->pendingBlobId}, false);
     if (corruptCandidate) {
         BOOST_CHECK(upload.value()->state == UploadState::Committing);
@@ -978,7 +984,7 @@ BOOST_AUTO_TEST_CASE(full_history_prunes_once_before_registration_and_preserves_
     options.time.retention = UploadDays::from(1).value();
     options.capacity.recordsUser = UploadRecordLimit::from(2).value();
     options.pruneBatch = PageSize::from(1).value();
-    UploadService original(store, clock, *r.transferIds, *r.nodeIds, {}, options);
+    UploadService original(store, clock, *r.transferIds, *r.nodeIds, *r.contentIds, {}, options);
     auto create = [&](UploadService& service, char key) {
         auto cmd = f.command();
         auto text = cmd.clientUploadId.toString();
@@ -992,7 +998,7 @@ BOOST_AUTO_TEST_CASE(full_history_prunes_once_before_registration_and_preserves_
     BOOST_REQUIRE(replay && !replay.value().inserted);
     options.time.idle = UploadDays::from(1).value();
     options.capacity.recordsUser = UploadRecordLimit::from(1).value();
-    UploadService reduced(store, clock, *r.transferIds, *r.nodeIds, {}, options);
+    UploadService reduced(store, clock, *r.transferIds, *r.nodeIds, *r.contentIds, {}, options);
     for (auto* row : { &first.value().upload, &second.value().upload }) {
         auto terminal = reduced.cancel(*f.context, row->id);
         BOOST_REQUIRE(terminal && terminal.value().forgetAfter);
@@ -1021,7 +1027,7 @@ BOOST_AUTO_TEST_CASE(full_history_prunes_once_before_registration_and_preserves_
     BOOST_CHECK_EQUAL(snapshot.value().recordCount, 0U);
     auto fresh = r.reopenTransfer();
     BOOST_REQUIRE(fresh);
-    UploadService reconciled(*fresh.value(), clock, *r.transferIds, *r.nodeIds, {}, options);
+    UploadService reconciled(*fresh.value(), clock, *r.transferIds, *r.nodeIds, *r.contentIds, {}, options);
     auto admitted = create(reconciled, '3');
     BOOST_REQUIRE(admitted && admitted.value().inserted);
     BOOST_CHECK(admitted.value().upload.expiresAt == clock.time + std::chrono::hours(24));
@@ -1083,7 +1089,7 @@ BOOST_AUTO_TEST_CASE(recovery_with_lower_limits_preserves_existing_uploads_acros
         auto resources = makeInstanceMetadataResources(seed.root / ".anof/metadata.sqlite3");
         BOOST_REQUIRE(resources);
         auto& r = resources.value();
-        UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+        UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
         for (char i : std::string("123")) {
             auto cmd = seed.command();
             auto key = cmd.clientUploadId.toString();
@@ -1150,7 +1156,7 @@ BOOST_AUTO_TEST_CASE(cleanup_window_retries_full_disk_queue_and_revisits_remaini
     auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(resources);
     auto& r = resources.value();
-    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
     auto reserved = [&] {
         auto storage = service.storage(*f.context);
         return storage ? storage.value().accounting.reserved.value() : -1;
@@ -1195,7 +1201,7 @@ BOOST_AUTO_TEST_CASE(frozen_upload_does_not_block_later_cleanup_pages) {
     auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(resources);
     auto& r = resources.value();
-    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds);
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds);
     auto pending = service.cancel(*f.context, later.value().upload.id);
     BOOST_REQUIRE(pending);
     for (int i = 0; i < 3; ++i) {
@@ -1230,13 +1236,13 @@ BOOST_AUTO_TEST_CASE(paused_pages_do_not_starve_expiry_or_verification) {
     BOOST_REQUIRE(resources);
     auto& r = resources.value();
     options.time.idle = UploadDays::from(1).value();
-    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds,
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds,
                           {}, options);
     auto third = service.create(*f.context, f.command(), ByteCount::from(1048576).value(), {});
     BOOST_REQUIRE(third);
     const auto& expiring = third.value().upload;
     {
-        auto store = infrastructure::storage::openLocalTransferFileStore(f.root);
+        auto store = anof::testing::faultFixtureFiles(f.root);
         auto& files = *std::get<std::unique_ptr<TransferFileStore>>(store);
         auto handle = files.create(expiring.id);
         BOOST_REQUIRE(std::holds_alternative<OwnedTransferFile>(handle));
@@ -1272,4 +1278,153 @@ BOOST_AUTO_TEST_CASE(paused_pages_do_not_starve_expiry_or_verification) {
     auto storage = f.run<StorageView>(GetStorageCommand{});
     BOOST_REQUIRE(storage);
     BOOST_CHECK_EQUAL(storage.value().accounting.reserved.value(), 6);
+}
+
+namespace {
+NodeId occupyTarget(Fixture& f) {
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    CreateDirectory create(*r.metadata, *r.clock, *r.nodeIds);
+    auto result = create.execute(*f.context, { f.space->id, f.space->rootNodeId, "payload" });
+    BOOST_REQUIRE(result);
+    return result.value().directory.id;
+}
+
+CreateUploadCommand anotherKey(CreateUploadCommand cmd) {
+    cmd.clientUploadId = OperationId::parse("23456789-1234-4234-8234-123456789abd").value();
+    return cmd;
+}
+
+UploadView waitForPublication(Fixture& f, UploadId id, UploadState state) {
+    for (unsigned i = 0; i < 100; ++i) {
+        auto view = f.run<UploadView>(GetUploadCommand{ id });
+        BOOST_REQUIRE(view);
+        if (view.value().state == state && (state != UploadState::Ready || view.value().lastError)) return view.value();
+    }
+    BOOST_FAIL("missing publication result");
+    return f.run<UploadView>(GetUploadCommand{ id }).value();
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(registration_rejects_occupied_directory_before_id_disk_and_capacity_checks) {
+    UploadSettings options;
+    options.capacity.activeUser = UserActiveLimit::from(1).value();
+    Fixture f({}, true, nullptr, {}, options);
+    auto folder = occupyTarget(f);
+    auto cmd = f.command();
+    auto rejected = f.run<UploadCreated>(cmd);
+    BOOST_REQUIRE(!rejected);
+    BOOST_CHECK(rejected.error().code == ErrorCode::NameConflict);
+    BOOST_CHECK(std::filesystem::is_empty(f.root / ".anof/uploads"));
+    auto counts = f.run<UploadCapacityView>(GetMyUploadCapacity{});
+    BOOST_REQUIRE(counts);
+    BOOST_CHECK_EQUAL(counts.value().activeCount, 0U);
+    BOOST_CHECK_EQUAL(counts.value().recordCount, 0U);
+    BOOST_CHECK_EQUAL(f.run<StorageView>(GetStorageCommand{}).value().accounting.reserved.value(), 0);
+    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    BOOST_REQUIRE(resources);
+    auto& r = resources.value();
+    struct RejectIds : TransferIdGenerator {
+        Result<UploadId> uploadId() override { return ErrorCode::InternalError; }
+        Result<BlobId> blobId() override { return ErrorCode::InternalError; }
+    } ids;
+    UploadService service(dynamic_cast<TransferMetadataStore&>(*r.metadata), *r.clock, ids, *r.nodeIds, *r.contentIds);
+    auto noDisk = service.create(*f.context, cmd, ByteCount{}, ByteCount{});
+    BOOST_REQUIRE(!noDisk);
+    BOOST_CHECK(noDisk.error().code == ErrorCode::NameConflict);
+
+    auto moved = cmd;
+    moved.parameters.target.parentId = folder;
+    auto created = f.run<UploadCreated>(moved);
+    BOOST_REQUIRE(created);
+    auto changed = f.run<UploadCreated>(cmd);
+    BOOST_REQUIRE(!changed);
+    BOOST_CHECK(changed.error().code == ErrorCode::UploadKeyConflict);
+    auto full = f.run<UploadCreated>(anotherKey(cmd));
+    BOOST_REQUIRE(!full);
+    BOOST_CHECK(full.error().code == ErrorCode::NameConflict);
+    BOOST_CHECK_EQUAL(f.run<UploadCapacityView>(GetMyUploadCapacity{}).value().recordCount, 1U);
+    BOOST_CHECK_EQUAL(f.run<StorageView>(GetStorageCommand{}).value().accounting.reserved.value(), 3);
+
+    enterNewMember(f, r, "outsider", "fixture-password-only", AuthenticationSource::ipv4({ 127, 0, 0, 4 }));
+    auto hidden = f.run<UploadCreated>(cmd);
+    BOOST_REQUIRE(!hidden);
+    BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
+}
+
+BOOST_AUTO_TEST_CASE(same_name_registrations_do_not_reserve_the_name_and_published_file_blocks_new_keys) {
+    Fixture f;
+    auto cmd = f.command(0);
+    auto first = f.run<UploadCreated>(cmd);
+    auto second = f.run<UploadCreated>(anotherKey(cmd));
+    BOOST_REQUIRE(first && second);
+    auto a = first.value().upload.id;
+    auto b = second.value().upload.id;
+    BOOST_REQUIRE(a != b);
+    BOOST_REQUIRE(f.run<UploadCompletionAccepted>(CompleteUploadCommand{ a, {} }));
+    auto winner = waitForPublication(f, a, UploadState::Completed);
+    BOOST_REQUIRE(winner.resultNodeId);
+    auto fresh = cmd;
+    fresh.clientUploadId = OperationId::parse("23456789-1234-4234-8234-123456789abe").value();
+    auto conflict = f.run<UploadCreated>(fresh);
+    BOOST_REQUIRE(!conflict);
+    BOOST_CHECK(conflict.error().code == ErrorCode::NameConflict);
+    auto replay = f.run<UploadCreated>(cmd);
+    BOOST_REQUIRE(replay);
+    BOOST_CHECK(replay.value().upload.id == a);
+    BOOST_REQUIRE(f.run<UploadCompletionAccepted>(CompleteUploadCommand{ b, {} }));
+    auto ready = waitForPublication(f, b, UploadState::Ready);
+    BOOST_CHECK(ready.lastError == TransferFailure::NameConflict);
+    BOOST_REQUIRE(f.run<UploadCompletionAccepted>(CompleteUploadCommand{ b, UploadTarget{ f.space->rootNodeId, "next" } }));
+    auto other = waitForPublication(f, b, UploadState::Completed);
+    BOOST_CHECK(other.resultNodeId && other.resultNodeId != winner.resultNodeId);
+    auto retried = f.run<UploadCreated>(anotherKey(cmd));
+    BOOST_REQUIRE(retried);
+    BOOST_CHECK(retried.value().upload.id == b);
+    BOOST_CHECK_EQUAL(retried.value().upload.target.name, "next");
+    BOOST_CHECK(retried.value().upload.presentation.originalTarget == cmd.parameters.target);
+}
+
+BOOST_AUTO_TEST_CASE(occupied_after_publication_intent_keeps_moved_bytes_for_retarget_or_cancel) {
+    for (bool cancel : { false, true }) {
+        std::optional<Upload> seeded;
+        std::optional<NodeId> directory;
+        Fixture f([&](Fixture& fixture) {
+            seeded = seedUpload(fixture, UploadState::Committing, true);
+            directory = occupyTarget(fixture);
+        });
+        auto ready = waitForPublication(f, seeded->id, UploadState::Ready);
+        BOOST_CHECK(ready.lastError == TransferFailure::NameConflict);
+        BOOST_CHECK_EQUAL(ready.offset.value(), 3);
+        BOOST_CHECK(ready.actualSha256 == seeded->actualSha256);
+        auto before = f.run<StorageView>(GetStorageCommand{});
+        BOOST_REQUIRE(before);
+        BOOST_CHECK_EQUAL(before.value().accounting.reserved.value(), 3);
+        BOOST_CHECK_EQUAL(before.value().accounting.retained.value(), 0);
+        if (cancel) {
+            BOOST_REQUIRE(f.run<void>(CancelUploadCommand{ seeded->id }));
+        } else {
+            BOOST_REQUIRE(f.run<UploadCompletionAccepted>(CompleteUploadCommand{ seeded->id, UploadTarget{ *directory, "recovered" } }));
+            auto completed = waitForPublication(f, seeded->id, UploadState::Completed);
+            BOOST_CHECK(completed.actualSha256 == seeded->actualSha256);
+            BOOST_CHECK(completed.target.parentId == *directory);
+        }
+        bool released = false;
+        for (unsigned i = 0; i < 100 && !released; ++i) {
+            auto storage = f.run<StorageView>(GetStorageCommand{});
+            BOOST_REQUIRE(storage);
+            released = storage.value().accounting.reserved.value() == 0;
+            if (released) BOOST_CHECK_EQUAL(storage.value().accounting.retained.value(), cancel ? 0 : 3);
+        }
+        BOOST_REQUIRE(released);
+        auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+        BOOST_REQUIRE(resources);
+        auto snapshot = resources.value().metadata->beginRead();
+        BOOST_REQUIRE(snapshot);
+        auto original = snapshot.value()->nodes().find(*directory);
+        BOOST_REQUIRE(original && original.value());
+        BOOST_CHECK(std::holds_alternative<DirectoryContent>(original.value()->content));
+        BOOST_CHECK_EQUAL(original.value()->metadata.name, "payload");
+    }
 }

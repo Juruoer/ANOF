@@ -50,8 +50,12 @@ struct QuotaChanged {
     UserId actor;
     QuotaScope scope;
 };
+struct QuotaDefaultsChanged {
+    UserId actor;
+    InstanceId instance;
+};
 using IdentityAction = std::variant<InstanceInitialized, InviteCreated, InviteRevoked, UserRegistered,
-                                    SessionCreated, SessionRevoked, PasswordChanged, UserEnabled, UserDisabled, DisplayNameChanged, QuotaChanged, AdministratorPasswordReset>;
+                                    SessionCreated, SessionRevoked, PasswordChanged, UserEnabled, UserDisabled, DisplayNameChanged, QuotaChanged, QuotaDefaultsChanged, AdministratorPasswordReset>;
 // 行为 variant 强制所需归属字段；不接收任意 action 字符串、JSON 或秘密。
 struct IdentityEvent {
     RequestId requestId;

@@ -1,4 +1,9 @@
+#include <anof/infrastructure/storage/local/LocalContentFileStore.h>
+#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
+#include <anof/application/transfer/ContentTransfer.h>
 #include <anof/runtime/InstanceIdentity.h>
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
 #include <anof/application/identity/InviteBinding.h>
 #include <anof/infrastructure/system/LinuxInviteKeyStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
@@ -13,12 +18,21 @@
 #include <anof/infrastructure/system/SystemClock.h>
 
 namespace anof::runtime {
+static Result<MetadataWorkerResources> resourcesFor(
+    std::function<Result<std::unique_ptr<TransferMetadataStore>>()> reopen, std::unique_ptr<AuditRetention> retention);
 Result<MetadataWorkerResources> makeInstanceMetadataResources(const std::filesystem::path& database) {
     auto reopen = [database]() -> Result<std::unique_ptr<TransferMetadataStore>> {
         auto store = infrastructure::sqlite::openSqliteDeletionListingStore(database, {instancePasswordPolicy().verification, {}});
         if (!store) return store.error();
         return std::unique_ptr<TransferMetadataStore>(std::move(store).value());
     };
+    auto retention = infrastructure::sqlite::openSqliteAuditRetention(database);
+    if (!retention) return retention.error();
+    return resourcesFor(std::move(reopen), std::move(retention).value());
+}
+static Result<MetadataWorkerResources> resourcesFor(
+    std::function<Result<std::unique_ptr<TransferMetadataStore>>()> reopen, std::unique_ptr<AuditRetention> retention) {
+    if (!retention) return ErrorCode::InternalError;
     auto store = reopen();
     if (!store) return store.error();
     auto clock = infrastructure::system::makeSystemClock();
@@ -35,15 +49,16 @@ Result<MetadataWorkerResources> makeInstanceMetadataResources(const std::filesys
     if (!transfers) return transfers.error();
     auto driveIds = infrastructure::crypto::makeSodiumDriveIdGenerator();
     if (!driveIds) return driveIds.error();
-    auto retention = infrastructure::sqlite::openSqliteAuditRetention(database);
-    if (!retention) return retention.error();
-    return MetadataWorkerResources{std::move(store).value(), std::move(clock).value(), std::move(nodes).value(),
+    auto contentIds = infrastructure::crypto::makeSodiumContentIdGenerator();
+    if (!contentIds) return contentIds.error();
+    MetadataWorkerResources resources{std::move(store).value(), std::move(clock).value(), std::move(nodes).value(),
         std::make_unique<IdentityMetadataResources>(IdentityMetadataResources{
             std::move(ids).value(), std::move(issuer).value(), std::move(invites).value()}),
-        std::move(transfers).value(), std::move(reopen), std::move(driveIds).value(), std::move(retention).value()};
+        std::move(transfers).value(), std::move(reopen), std::move(driveIds).value(), std::move(retention)};
+    resources.contentIds = std::move(contentIds).value();
+    return resources;
 }
-Result<MetadataWorkerResources> makeInstanceMetadataResources(const InstanceLease& lease) {
-    auto resources = makeInstanceMetadataResources(lease.root() / ".anof" / "metadata.sqlite3");
+static Result<MetadataWorkerResources> bindInvites(const InstanceLease& lease, Result<MetadataWorkerResources> resources) {
     if (!resources) return resources.error();
     auto read = resources.value().metadata->beginRead();
     if (!read) return read.error();
@@ -59,6 +74,35 @@ Result<MetadataWorkerResources> makeInstanceMetadataResources(const InstanceLeas
     if (!key.value() || !binding.value().matches(*key.value())) return ErrorCode::IntegrityError;
     resources.value().identity->protection = std::move(key).value();
     return std::move(resources).value();
+}
+
+Result<MetadataWorkerResources> makeInstanceMetadataResources(const InstanceLease& lease) {
+    return bindInvites(lease, makeInstanceMetadataResources(lease.root() / ".anof" / "metadata.sqlite3"));
+}
+Result<MetadataWorkerResources> makeInstanceMetadataResources(
+    const InstanceLease& lease, const ContentProtection& keys) {
+    auto retention = infrastructure::sqlite::openSqliteAuditRetention(lease, keys);
+    if (!retention) return retention.error();
+    auto reopen = [&lease, &keys]() -> Result<std::unique_ptr<TransferMetadataStore>> {
+        auto store = infrastructure::sqlite::openSqliteContentStore(lease, keys, { instancePasswordPolicy().verification, {} });
+        if (!store) return store.error();
+        return std::unique_ptr<TransferMetadataStore>(std::move(store).value());
+    };
+    return bindInvites(lease, resourcesFor(std::move(reopen), std::move(retention).value()));
+}
+
+Result<std::unique_ptr<TransferFileStore>> makeInstanceTransferFiles(const InstanceLease& lease, const ContentProtection& keys) {
+    auto factory = infrastructure::storage::makeLocalContentFileFactory();
+    if (!factory) return factory.error();
+    auto files = factory.value()->open(lease, keys);
+    auto* store = std::get_if<std::unique_ptr<ContentFileStore>>(&files);
+    if (!store || !*store) return ErrorCode::IntegrityError;
+    auto index = infrastructure::sqlite::openSqliteContentIndex(lease, keys);
+    if (!index) return index.error();
+    auto utilities = infrastructure::storage::openLocalTransferUtilities(lease, keys);
+    if (!utilities) return utilities.error();
+    return std::unique_ptr<TransferFileStore>(new ContentTransfer(
+        std::move(*store), std::move(index).value(), std::move(utilities).value()));
 }
 
 Result<PasswordWorkerResources> makeInstancePasswordResources() {

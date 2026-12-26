@@ -1,3 +1,4 @@
+#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
@@ -87,6 +88,8 @@ Result<void> SqliteTestDriveBackend::reset(const anof::testing::DriveSeed& seed)
         r = seedTransferUpload(ctx, u);
         if (!r) return r.error();
     }
+    auto owners = c.value()->execute(plainUploadOwners);
+    if (!owners) return owners.error();
     auto consistent = detail::query(ctx, "SELECT NOT EXISTS(SELECT 1 FROM blobs b WHERE (b.state=0 AND ((b.unreferenced_at IS NULL)<>EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))) OR (b.state=1 AND (EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id) OR EXISTS(SELECT 1 FROM uploads u WHERE u.pending_blob_id=b.id AND (u.state IN (3,4) OR u.cleanup_pending=1)))))");
     if (!consistent) return consistent.error();
     auto row = consistent.value()->step();

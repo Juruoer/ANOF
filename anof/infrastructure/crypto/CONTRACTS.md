@@ -41,6 +41,16 @@ SessionDigest 与 InviteDigest 是不同类型。相同原始字节的数学摘�
 
 解密认证或摘要复核失败返回 `IntegrityError`。成功时由调用方接管可移动的 `SecretToken`，适配器清零临时明文。持有密钥和数据库的人仍有能力恢复可见邀请码。
 
+## 内容密钥与身份
+
+[makeSodiumContentKeyStore](SodiumContentKeyStore.cc) 的 `load` 接收内容配置、禁入根目录列表和可选的预期绑定。新建实例可以省略预期绑定。明文模式同样返回非空 `ContentProtection`，其绑定不带密钥标识。已有加密实例必须匹配原标识，校验失败时不能退回明文。
+
+外部主密钥是恰好 32 字节的二进制随机值，不接受全零，也不解码十六进制或 Base64。密钥文件须由服务账户持有，单链接，权限 0400 或 0600。逐级打开目录时禁止跟随符号链接，祖先只允许 root 或服务账户持有，组及其他用户不能写入。密钥路径没有共享临时目录例外，不能放在实例、维护工作目录或本次备份、恢复目标内。读取后重开核对设备号、inode、长度和 ctime。
+
+`key_id` 是 ASCII 串 `ANOF-CONTENT-KEY-V1`（无末尾 NUL）与原始密钥依次拼接的 SHA-256。核对预期摘要使用恒定时间比较。数据库和标记仅保存绑定，配置记录路径。密钥缓冲区由[保护对象](internal/ContentProtection.h)持有并在销毁时清零。备份不含主密钥，丢失后不能凭标识恢复内容。
+
+[makeSodiumContentIdGenerator](SodiumContentKeyStore.h) 为每次新登记生成独立 `ContentId`。发布只改变上传与 Blob 的归属关系，目录复制共享已有 Blob，均保留原内容身份。[真实实例测试](../persistence/sqlite/tests/SqliteContent_unittest.cc)覆盖明文和加密、错钥、重启及备份恢复。
+
 ## 请求 ID 与随机实体 ID
 
 [RequestIdentity](SodiumRequestIdentity.cc) 在构造时取得 32 字节随机启动种子，只在对象内保存并在析构时清零。生产工厂不接受固定种子，不持久化或记录种子。实例复用同一个 provider，不按请求重新创建。

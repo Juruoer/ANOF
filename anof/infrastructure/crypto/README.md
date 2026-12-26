@@ -18,6 +18,7 @@ crypto 使用 libsodium 实现应用需要的密码哈希、随机凭据、摘�
 | 同一服务实例内的请求关联 ID | [makeSodiumRequestIdentity](SodiumRequestIdentity.h) |
 | 节点、账户和实例等随机 ID | [NodeIdGenerator](SodiumNodeIdGenerator.h)、[IdentityIdGenerator](SodiumIdentityIdGenerator.h) |
 | Upload/Blob、Trash 及维护实体随机 ID | [Transfer/Drive/Maintenance 工厂](SodiumTransferIdGenerator.h) |
+| 内容密钥加载与独立 ContentId | [SodiumContentKeyStore](SodiumContentKeyStore.h) · [密钥和内容身份](CONTRACTS.md#内容密钥与身份) |
 | 维护计划编码的 SHA-256 | [SodiumMaintenanceDigest](SodiumMaintenanceDigest.h) |
 
 密码策略区分“生成新密码哈希的参数”和“接受既有编码的上限”。它必须与 SQLite 的密码编码读取预算一致，不能把适配器硬上限当作生产工作参数。参数范围、token 编码、请求 ID 派生和秘密清理见[密码学适配契约](CONTRACTS.md)。
@@ -26,7 +27,9 @@ crypto 使用 libsodium 实现应用需要的密码哈希、随机凭据、摘�
 
 工厂在启动阶段完成 libsodium 初始化，可能等待系统随机源；不要在同步请求 selector 中反复构造。Session codec 不含请求状态，摘要方法只处理固定大小输入。RequestIdentity 为每个实例创建一次并复用，销毁前等待使用者退出。
 
-密码和随机签发工作在 worker 或离线流程执行。适配器不创建线程、队列或内存调度器；这些资源策略由 [runtime](../../runtime/README.md) 管理。摘要成功只说明输入编码合法，不表示 Session 未到期或未撤销。请求 ID 用于关联日志，不能用于授权或作为业务幂等键。
+内容保护对象由持锁实例持有，文件线程只借用。crypto 负责加载外部主密钥、核对绑定和生成内容 ID，[本地内容适配器](../storage/local/CONTRACTS.md#内容格式与随机读取)负责数据密钥封装、分块认证和封口。邀请密钥与内容密钥各自独立。
+
+密码和随机签发在 worker 或离线流程执行。摘要成功只说明输入编码合法，不表示 Session 未到期或未撤销。请求 ID 用于关联日志，不能用于授权或作为业务幂等键。
 
 ## 修改时检查什么
 

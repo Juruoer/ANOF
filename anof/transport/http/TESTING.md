@@ -92,6 +92,23 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 | 提交未知与执行预算 | 用受控提交结果、授权变化和时钟推进检查执行器何时停止，以及哪些项已经生效。[身份执行器测试](../../../tests/integration/IdentityExecutor_unittest.cc)、[文件执行器测试](../../../tests/integration/DriveExecutor_unittest.cc) |
 | 批量注销回执丢失 | 独立服务进程中丢弃响应正文，按原 ID 查询，重启后核对同一受理时间和唯一完成记录。[部署测试](../../../tests/deployment/account_deletion.py) |
 
+## 管理员资源与上传冲突
+
+[浏览器安全测试](tests/BrowserSecurity_unittest.cc) 中的 `adminQuota*`、`adminResource*` 和 `adminTransferLimits*` 通过回环 HTTP 请求检查凭据、条件、两组配额边界、传输限制字段、拒绝投递和迟到完成。调度器由夹具控制，可独立模拟队列拒绝、提交未知和重复回调。
+
+[上传处理器测试](tests/UploadHandlers_unittest.cc) 的 `registrationConflictsNeverAdvertiseAnUpload` 区分登记同名和创建键冲突，并检查响应不带 Location 或上传 ID。`uploadMutationPresentationFailurePreservesUnknownOutcome` 同时覆盖登记和完成阶段的错误回执。
+
+### 真实实例的资源与内容测试
+
+| 需要验证的行为 | CTest 目标与用例 |
+| --- | --- |
+| 管理员权限、条件更新、启动配置和重启后生效 | [anof_http_identity_integration_unittest](../../../tests/integration/HttpIdentity_unittest.cc) 的 `resource_routes_enforce_admin_and_use_loaded_configuration_until_restart` |
+| 明文和加密实例的登记重名、创建键冲突、重启后改投目标 | [anof_http_upload_integration_unittest](../../../tests/integration/HttpUpload_unittest.cc) 的 `registration_conflicts_and_ready_retarget_survive_restart` |
+| 非对齐续传、预算计量、跨块 Range、损坏块与可读范围 | 同一上传集成目标的 `content_protocol_keeps_logical_offsets_and_authenticates_ranges` |
+| PATCH 提交结果未知时，按实际已提交的偏移继续上传 | 同一上传集成目标的 `encrypted_unknown_patch_preserves_only_the_authoritative_tail` |
+
+这两个集成目标在[集成测试目录](../../../tests/integration/CMakeLists.txt)注册。只运行 HTTP 模块单元测试时不会执行它们。
+
 ## 传输策略、流额度与节点复制
 
 [浏览器安全测试](tests/BrowserSecurity_unittest.cc) 通过实际策略路由检查两种凭据、CSRF、强条件、继承与显式零、重复字段、数值边界和未知提交。双连接用例让 Cookie 和 Bearer 的准备结果共享一份可控字节余额，检查取消与迟到 feed 不影响另一条连接。

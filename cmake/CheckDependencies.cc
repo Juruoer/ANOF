@@ -1,7 +1,15 @@
 #include <apps/anof/RuntimeDependencies.h>
 #include <sqlite3.h>
 #include <cstdio>
+#include <sodium.h>
 int main() {
+    static_assert(crypto_aead_xchacha20poly1305_ietf_KEYBYTES == 32 &&
+                  crypto_aead_xchacha20poly1305_ietf_NPUBBYTES == 24 &&
+                  crypto_aead_xchacha20poly1305_ietf_ABYTES == 16);
+    if (sodium_init() < 0 || crypto_aead_xchacha20poly1305_ietf_keybytes() != 32 ||
+        crypto_aead_xchacha20poly1305_ietf_npubbytes() != 24 || crypto_aead_xchacha20poly1305_ietf_abytes() != 16)
+        return 1;
+    std::printf("libsodium runtime=%s\n", sodium_version_string());
     std::printf("SQLite headers=%s runtime=%s\n", SQLITE_VERSION, sqlite3_libversion());
     if (SQLITE_VERSION_NUMBER != sqlite3_libversion_number()) {
         std::fputs("SQLite header/library version mismatch\n", stderr);

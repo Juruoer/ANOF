@@ -20,7 +20,7 @@ Result<std::filesystem::path> normalizedRoot(const std::filesystem::path& root) 
     return result;
 }
 bool sameIdentity(const InitializationIdentity& a, const InitializationIdentity& b) {
-    return a.instanceId == b.instanceId && a.operationId == b.operationId;
+    return a.instanceId == b.instanceId && a.operationId == b.operationId && a.content == b.content;
 }
 }
 InitResult<InitReceipt> InitializeInstance::execute(TransferInitOptions input, PasswordInput password, RequestId requestId) {
@@ -31,6 +31,17 @@ InitResult<InitReceipt> InitializeInstance::execute(TransferInitOptions input, P
         if (!root || !validateInstanceConfiguration(options.configuration) ||
             !validateInitialQuotas(options.quotas) || password.view().empty()) return InitFailure{ InitError::InvalidInput, stage };
         options.absoluteRoot = std::move(root).value();
+        if (!validateContentConfiguration(options.configuration.content, options.absoluteRoot))
+            return InitFailure{ InitError::InvalidInput, stage };
+        ContentBinding binding;
+        {
+            auto loaded = keys_.load(options.configuration.content, { options.absoluteRoot }, {});
+            auto* keys = std::get_if<std::unique_ptr<ContentProtection>>(&loaded);
+            if (!keys || !*keys) return InitFailure{ InitError::InvalidInput, stage };
+            binding = (*keys)->binding();
+            if (!binding.valid() || binding.format != options.configuration.content.format)
+                return InitFailure{ InitError::IntegrityError, stage };
+        }
         stage = InitStage::HashPassword;
         // 哈希和所有 ID 生成都在创建目录与获取数据库事务前完成。
         auto encoded = passwords_.hash(password);
@@ -45,7 +56,7 @@ InitResult<InitReceipt> InitializeInstance::execute(TransferInitOptions input, P
         auto privateRoot = ids_.nextNode();
         if (!instance || !operation || !user || !publicSpace || !privateSpace || !publicRoot || !privateRoot)
             return InitFailure{ InitError::InternalError, stage };
-        BootstrapSeed seed{ { instance.value(), operation.value() }, user.value(), std::move(options.adminLogin),
+        BootstrapSeed seed{ { instance.value(), operation.value(), binding }, user.value(), std::move(options.adminLogin),
             std::move(options.adminDisplayName), std::move(encoded).value(), publicSpace.value(), privateSpace.value(),
             publicRoot.value(), privateRoot.value(), options.quotas, options.maxUsers, requestId, clock_.now() };
         if (!validateBootstrapSeed(seed)) return InitFailure{ InitError::IntegrityError, stage };

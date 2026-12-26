@@ -7,9 +7,9 @@ system 为实例提供 Linux 排他锁、初始化文件协议、离线捕获和
 | 入口 | 用途 |
 |---|---|
 | [makeLinuxInstanceLockProvider](LinuxInstanceLock.h) | 普通启动时获取已有实例的锁，返回独占 InstanceLease |
-| [makeLinuxInstanceInitializer](LinuxInstanceInitializer.h) | 在空根目录创建初始化文件，并持有 InitializationLease |
+| [makeLinuxContentInitializer](LinuxInstanceInitializer.h) | 带配置时创建实例并校验内容密钥，无参数时重开 pending 续作 |
 | [makeLinuxInviteKeyStore](LinuxInviteKeyStore.h) | 在持锁实例上加载邀请保护对象，管理初始化与恢复时的新密钥 |
-| [makeLinuxOfflineInstanceAccess](LinuxOfflineInstanceAccess.h) | 非阻塞获取既有锁、捕获检查副本、获取新目标 |
+| [makeLinuxOfflineInstanceAccess](LinuxOfflineInstanceAccess.h) | 借用内容保护对象，获取既有锁、捕获检查副本、准备新目标 |
 | [makeSystemClock](SystemClock.h) | 将系统墙上时间转换为应用使用的 UTC 微秒值 |
 
 工厂位于 `anof::infrastructure::system`，普通工厂返回 `Result`，初始化工厂返回带阶段信息的 `InitResult`。对象由调用方独占。文件工厂的构造不获取锁或创建实例，实际操作在对应方法中同步执行，应放在启动、离线流程或适当的 worker 上。
@@ -24,7 +24,9 @@ system 为实例提供 Linux 排他锁、初始化文件协议、离线捕获和
 
 ## 离线获取和捕获
 
-`acquireExisting` 只打开已有 `.anof/instance.lock`，非阻塞取锁；不要求数据库健康，不补建源文件，也不写锁内容。持锁后，`captureInspection` 将数据库、WAL/journal、配置和格式文件复制到实例外的私有临时目录，前后核对文件身份、大小、时间及目录成员。源 SQLite 不会被打开。捕获前后核对邀请密钥标识，保护对象只在捕获对象的寿命内驻留内存。密钥文件不进入检查副本。缺少有效密钥时检查结果不完整。SHM 作为原始证据保存为 `.raw` 文件，不让 SQLite 把它当作恢复依据；同时存在 WAL 和 journal 等不支持组合会得到不完整结果。
+[离线命令](../../runtime/InstanceMaintenance.cc)先持有源实例锁，按配置和格式标记加载内容保护对象。`makeLinuxOfflineInstanceAccess(keys)` 借用它，明文也要传入。无保护对象的入口拒绝取锁、捕获和准备目标。`acquireExisting` 只打开已有锁，不补建文件。
+
+`captureInspection` 将数据库、WAL/journal、配置和格式文件复制到实例外的私有临时目录，前后核对文件身份、大小、时间及目录成员。捕获不打开源 SQLite。SHM 保存为原始证据，不作为恢复依据。捕获前校验配置、工作目录与密钥路径，前后复验邀请密钥标识，缺少有效保护对象时拒绝捕获。两类密钥文件均不复制，捕获对象在内存中持有验证邀请所需的保护对象。
 
 捕获的 `configurationFingerprint` 单独绑定配置和格式文件原始字节，用于修复重入时识别配置变化。目录清单通过小批次扫描保持内存上限；这可能重复遍历大目录，不能视为恒定耗时。检查 Reader 必须先于 capture 销毁，capture 再先于实例 lease 销毁。成功返回的 capture 拥有临时副本并在析构时清理；失败后残留的现场不靠再次操作源目录来修复。
 

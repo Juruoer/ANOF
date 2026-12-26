@@ -1,5 +1,6 @@
 #define BOOST_TEST_MODULE HttpUploadIntegration
 #include <tests/integration/HttpInstanceFixture.h>
+#include <tests/integration/ContentRuntimeFixture.h>
 
 #include <fstream>
 
@@ -85,20 +86,24 @@ BOOST_AUTO_TEST_CASE(upload_http_publishes_real_bytes_accounting_and_survives_re
     BOOST_CHECK_EQUAL(after["quota"]["used"]["bytes"].get<std::string>(), "100000");
     BOOST_CHECK_EQUAL(after["quota"]["used"]["nodes"].get<std::string>(), "2");
     f.stop();
-    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
-    BOOST_REQUIRE(resources);
-    auto& store = dynamic_cast<TransferMetadataStore&>(*resources.value().metadata);
-    auto read = store.beginTransferRead();
-    BOOST_REQUIRE(read);
-    auto blob = read.value()->blobs().findByNode(NodeId::parse(completed["result_node_id"].get<std::string>()).value());
-    BOOST_REQUIRE(blob && blob.value());
-    BOOST_CHECK_EQUAL(blob.value()->sha256.toString(), completed["actual_sha256"].get<std::string>());
-    std::ifstream file(f.root / ".anof" / blob.value()->storageKey(), std::ios::binary);
-    std::string actual((std::istreambuf_iterator<char>(file)), {});
-    BOOST_CHECK(actual == bytes);
-    BOOST_CHECK(!std::filesystem::exists(temporary(f, upload)));
-    read.value().reset();
-    resources.value().metadata.reset();
+    {
+        auto held = prepareContentInstance(f.root);
+        BOOST_REQUIRE(held);
+        auto resources = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
+        BOOST_REQUIRE(resources);
+        auto& store = dynamic_cast<TransferMetadataStore&>(*resources.value().metadata);
+        auto read = store.beginTransferRead();
+        BOOST_REQUIRE(read);
+        auto blob = read.value()->blobs().findByNode(NodeId::parse(completed["result_node_id"].get<std::string>()).value());
+        BOOST_REQUIRE(blob && blob.value());
+        BOOST_CHECK_EQUAL(blob.value()->sha256.toString(), completed["actual_sha256"].get<std::string>());
+        std::ifstream file(f.root / ".anof" / blob.value()->storageKey(), std::ios::binary);
+        std::string actual((std::istreambuf_iterator<char>(file)), {});
+        BOOST_CHECK(actual == bytes);
+        BOOST_CHECK(!std::filesystem::exists(temporary(f, upload)));
+        read.value().reset();
+        resources.value().metadata.reset();
+    }
     f.start();
     BOOST_CHECK(f.call("GET", path(upload), 200, nullptr, token)["state"] == "COMPLETED");
 }
@@ -275,4 +280,204 @@ BOOST_AUTO_TEST_CASE(upload_http_rechecks_revoked_session_before_offset_commit) 
     const auto completed = awaitState(f, upload, token, "COMPLETED");
     BOOST_CHECK_EQUAL(completed["actual_sha256"].get<std::string>(),
                       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+static void checkRegistrationConflict(bool encrypted) {
+    ContentFixture f(encrypted);
+    {
+        const auto config = f.root / ".anof/config.toml";
+        std::ifstream input(config);
+        std::string text((std::istreambuf_iterator<char>(input)), {});
+        const std::string key = "max_active_uploads_per_user = ";
+        auto pos = text.find(key);
+        BOOST_REQUIRE(pos != std::string::npos);
+        pos += key.size();
+        text.replace(pos, text.find('\n', pos) - pos, "2");
+        std::ofstream output(config);
+        output << text;
+        output.close();
+        BOOST_REQUIRE(output);
+    }
+    f.start();
+    auto token = f.login();
+    auto space = privateSpace(f, token);
+    f.call("POST", "/api/v1/nodes", 201, { { "space_id", space["id"] }, { "parent_id", space["root_node_id"] }, { "name", "folder" } }, token);
+    const std::string uploads = "/api/v1/uploads";
+    auto conflict = [&](const Json& cmd, const std::string& code) {
+        auto wire = f.exchange(request("POST", uploads, cmd, token));
+        status(wire, 409);
+        BOOST_CHECK(wire.find("\r\nlocation:") == std::string::npos);
+        auto body = payload(wire);
+        BOOST_CHECK(body.at("error").at("code") == code);
+        BOOST_CHECK(!body.contains("id"));
+        BOOST_CHECK(body.at("error").at("details").empty());
+    };
+    conflict(creation(space, 1, 3, "folder"), "NAME_CONFLICT");
+    BOOST_CHECK(std::filesystem::is_empty(f.root / ".anof/uploads"));
+    BOOST_CHECK(f.call("GET", uploads, 200, nullptr, token)["items"].empty());
+    BOOST_CHECK(f.call("GET", "/api/v1/admin/storage", 200, nullptr, token)["reserved_bytes"] == "0");
+    auto first = f.call("POST", uploads, 201, creation(space, 1, 3), token);
+    auto second = f.call("POST", uploads, 201, creation(space, 2, 3), token);
+    conflict(creation(space, 1, 3, "folder"), "UPLOAD_KEY_CONFLICT");
+    conflict(creation(space, 3, 3, "folder"), "NAME_CONFLICT");
+    f.call("POST", uploads, 429, creation(space, 3, 3, "free"), token);
+    auto invite = f.call("POST", "/api/v1/admin/invites", 201, Json::object(), token);
+    f.call("POST", "/api/v1/auth/register", 201, registration("outsider", invite["token"]));
+    f.call("POST", uploads, 404, creation(space, 3, 3, "folder"), f.login("outsider"));
+    status(f.exchange(patchHead(first, token, 0, 3) + "one"), 204);
+    status(f.exchange(patchHead(second, token, 0, 3) + "two"), 204);
+    f.call("POST", path(first) + "/complete", 202, Json::object(), token);
+    auto winner = awaitState(f, first, token, "COMPLETED");
+    conflict(creation(space, 3, 3), "NAME_CONFLICT");
+    BOOST_CHECK(f.call("POST", uploads, 200, creation(space, 1, 3), token)["id"] == first["id"]);
+    f.call("POST", path(second) + "/complete", 202, Json::object(), token);
+    // READY 也可能只是后台准备发布之前的中间状态。
+    Json state;
+    for (unsigned i = 0; i < 200; ++i) {
+        state = f.call("GET", path(second), 200, nullptr, token);
+        if (state.at("last_error") == "NAME_CONFLICT") break;
+    }
+    BOOST_REQUIRE(state.at("state") == "READY" && state.at("last_error") == "NAME_CONFLICT");
+    f.stop();
+    f.start();
+    auto ready = f.call("GET", path(second), 200, nullptr, token);
+    BOOST_CHECK(ready.at("offset") == "3" && ready.at("last_error") == "NAME_CONFLICT");
+    f.call("POST", path(second) + "/complete", 202, { { "parent_id", space["root_node_id"] }, { "name", "other" } }, token);
+    auto other = awaitState(f, second, token, "COMPLETED");
+    BOOST_CHECK(other.at("result_node_id") != winner.at("result_node_id"));
+    BOOST_CHECK(other.at("actual_sha256") == ready.at("actual_sha256"));
+    BOOST_CHECK(other.at("actual_sha256") != winner.at("actual_sha256"));
+    auto accounting = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+    BOOST_CHECK(accounting.at("reserved_bytes") == "0");
+    BOOST_CHECK(accounting.at("retained_bytes") == (encrypted ? "486" : "6"));
+}
+
+BOOST_AUTO_TEST_CASE(registration_conflicts_and_ready_retarget_survive_restart) {
+    for (bool encrypted : { false, true }) {
+        BOOST_TEST_CONTEXT("encrypted=" << encrypted) { checkRegistrationConflict(encrypted); }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(content_protocol_keeps_logical_offsets_and_authenticates_ranges) {
+    for (bool encrypted : { false, true }) {
+        BOOST_TEST_CONTEXT("encrypted=" << encrypted) {
+            ContentFixture f(encrypted);
+            f.start();
+            const auto token = f.login();
+            const auto space = privateSpace(f, token);
+            const std::string defaults = "/api/v1/admin/quota-defaults";
+            const auto response = f.exchange(request("GET", defaults, nullptr, token));
+            const auto start = response.find("etag: \"qd.");
+            BOOST_REQUIRE(start != std::string::npos);
+            const auto tag = response.substr(start + 6, response.find("\r\n", start) - start - 6);
+            auto changed = f.call("GET", defaults, 200, nullptr, token);
+            changed["private"]["bytes"] = "0";
+            BOOST_CHECK(f.call("PUT", defaults, 200, changed, token, "If-Match: " + tag + "\r\n") == changed);
+            f.call("PUT", defaults, 412, changed, token, "If-Match: " + tag + "\r\n");
+            std::string data(100001, 'p');
+            data[32768] = 'q';
+            const auto input = creation(space, 74, data.size());
+            const auto upload = f.call("POST", "/api/v1/uploads", 201, input, token);
+            const auto cost = contentCharge(encrypted ? ContentFormat::XChaCha20Poly1305V1 : ContentFormat::Plain,
+                                            FileLength::from(100001).value()).value();
+            auto storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+            BOOST_CHECK(storage["reserved_bytes"] == std::to_string(cost.reservation.value()));
+            const auto part = f.root / ".anof/uploads" / (upload["id"].get<std::string>() + ".part");
+            status(f.exchange(patchHead(upload, token, 0, 7) + data.substr(0, 7)), 204);
+            status(f.exchange(patchHead(upload, token, 7, 12) + data.substr(7, 12)), 204);
+            BOOST_CHECK_EQUAL(std::filesystem::exists(part.string() + ".a") +
+                              std::filesystem::exists(part.string() + ".b"), encrypted ? 1 : 0);
+            f.stop();
+            if (encrypted) {
+                f.writeKey('z');
+                BOOST_CHECK(!prepareContentInstance(f.root));
+                f.writeKey('k');
+            }
+            std::ofstream(part, std::ios::app) << "unconfirmed";
+            f.start();
+            BOOST_CHECK(f.call("GET", defaults, 200, nullptr, token) == changed);
+            BOOST_CHECK(f.call("GET", path(upload), 200, nullptr, token)["offset"] == "19");
+            status(f.exchange(patchHead(upload, token, 19, data.size() - 19) + data.substr(19)), 204);
+            f.call("POST", path(upload) + "/complete", 202, Json::object(), token);
+            auto done = awaitState(f, upload, token, "COMPLETED");
+            const auto url = "/api/v1/nodes/" + done["result_node_id"].get<std::string>() + "/content";
+            f.stop();
+            f.start();
+            storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+            BOOST_CHECK(storage["retained_bytes"] == std::to_string(cost.retained.value()));
+            BOOST_CHECK(storage["reserved_bytes"] == "0");
+            f.call("POST", "/api/v1/uploads", 409, creation(space, 75, 1), token);
+            auto head = f.exchange(request("HEAD", url, nullptr, token));
+            status(head, 200);
+            BOOST_CHECK(head.find("Content-Length: 100001\r\n") != std::string::npos);
+            auto wire = f.exchange(request("GET", url, nullptr, token, "Range: bytes=32767-32769\r\n"));
+            status(wire, 206);
+            BOOST_CHECK(wire.substr(wire.find("\r\n\r\n") + 4) == "pqp");
+            wire = f.exchange(request("GET", url, nullptr, token));
+            status(wire, 200);
+            BOOST_CHECK(wire.substr(wire.find("\r\n\r\n") + 4) == data);
+            status(f.exchange(request("GET", url, nullptr, token, "Range: bytes=100001-\r\n")), 416);
+            status(f.exchange(request("GET", url, nullptr, token, "If-None-Match: *\r\n")), 304);
+            auto cancelled = f.call("POST", "/api/v1/uploads", 201, creation(space, 76, 32769, "cancel"), token);
+            status(f.exchange(patchHead(cancelled, token, 0, 1) + "x"), 204);
+            f.call("DELETE", path(cancelled), 204, nullptr, token);
+            f.stop();
+            f.start();
+            storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
+            BOOST_CHECK(storage["reserved_bytes"] == "0");
+            std::filesystem::path object;
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(f.root / ".anof/objects")) {
+                if (!entry.is_regular_file()) continue;
+                BOOST_REQUIRE(object.empty());
+                object = entry.path();
+            }
+            BOOST_REQUIRE(!object.empty());
+            BOOST_CHECK_EQUAL(std::filesystem::file_size(object), static_cast<std::uintmax_t>(cost.file.value()));
+            if (encrypted) {
+                std::fstream file(object, std::ios::binary | std::ios::in | std::ios::out);
+                const auto pos = kContentHeaderBytes + kContentVersionBytes;
+                file.seekg(pos);
+                const auto byte = file.get();
+                BOOST_REQUIRE(byte != EOF);
+                file.seekp(pos);
+                file.put(static_cast<char>(byte ^ 1));
+                file.close();
+                BOOST_REQUIRE(file);
+                status(f.exchange(request("HEAD", url, nullptr, token)), 200);
+                status(f.exchange(request("GET", url, nullptr, token, "Range: bytes=32768-32769\r\n")), 206);
+                auto broken = f.exchange(request("GET", url, nullptr, token, "Range: bytes=0-15\r\n"));
+                BOOST_CHECK(broken.find(std::string(16, 'p')) == std::string::npos);
+                BOOST_CHECK(broken.find("HTTP/1.1 500 ") == 0 || broken.find("HTTP/1.1 206 ") == 0);
+                if (broken.find("HTTP/1.1 206 ") == 0) BOOST_CHECK(broken.substr(broken.find("\r\n\r\n") + 4).empty());
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(encrypted_unknown_patch_preserves_only_the_authoritative_tail) {
+    for (bool committed : { false, true }) {
+        ContentFixture f(true);
+        f.start({}, false, true);
+        const auto token = f.login();
+        const auto upload = f.call("POST", "/api/v1/uploads", 201, creation(privateSpace(f, token), 91, 6), token);
+        status(f.exchange(patchHead(upload, token, 0, 1) + "a"), 204);
+        f.transferFault.afterCommit = committed;
+        f.transferFault.armed = true;
+        auto result = f.exchange(patchHead(upload, token, 1, 2) + "bc");
+        status(result, 500);
+        BOOST_CHECK(payload(result)["error"]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+        BOOST_CHECK_EQUAL(f.transferFault.calls.load(), 1);
+        auto offset = committed ? 3U : 1U;
+        BOOST_CHECK(f.call("GET", path(upload), 200, nullptr, token)["offset"] == std::to_string(offset));
+        const auto part = f.root / ".anof/uploads" / (upload["id"].get<std::string>() + ".part");
+        BOOST_CHECK_EQUAL(std::filesystem::exists(part.string() + ".a"), !committed);
+        BOOST_CHECK_EQUAL(std::filesystem::exists(part.string() + ".b"), committed);
+        status(f.exchange(patchHead(upload, token, offset, 6 - offset) + std::string("abcdef").substr(offset)), 204);
+        f.call("POST", path(upload) + "/complete", 202, Json::object(), token);
+        auto done = awaitState(f, upload, token, "COMPLETED");
+        auto wire = f.exchange(request("GET", "/api/v1/nodes/" + done["result_node_id"].get<std::string>() +
+                                       "/content", nullptr, token));
+        status(wire, 200);
+        BOOST_CHECK(wire.substr(wire.find("\r\n\r\n") + 4) == "abcdef");
+    }
 }

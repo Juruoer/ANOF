@@ -1,5 +1,6 @@
 #include <anof/application/drive/MaintenanceService.h>
 #include <anof/application/drive/PurgeTree.h>
+#include <anof/application/ports/ContentStore.h>
 namespace anof {
 Result<void> MaintenanceService::expire(TrashCondition c, RequestId request) {
     auto opened = store_.beginDriveWrite();
@@ -33,9 +34,15 @@ Result<void> MaintenanceService::finalize(BlobId id, Revision revision, RequestI
     if (!row) return row.error();
     if (!row.value()) return ErrorCode::NotFound;
     if (row.value()->state != BlobState::Deleting || row.value()->revision != revision) return ErrorCode::Conflict;
+    if (row.value()->content.contentId) {
+        auto* content = dynamic_cast<ContentRepository*>(&tx);
+        if (!content) return ErrorCode::InternalError;
+        auto cleared = content->releaseContent(id);
+        if (!cleared) return cleared;
+    }
     auto erased = tx.blobs().eraseDeleting(id, revision);
     if (!erased) return erased;
-    auto released = tx.storage().releaseRetained(ByteCount::from(row.value()->content.size.value()).value());
+    auto released = tx.storage().releaseRetained(row.value()->chargedBytes);
     if (!released) return released;
     auto audit = tx.driveAudit().append({ request, clock_.now(), MaintenanceActor{}, GcFinished{ id } });
     if (!audit) return audit;

@@ -1,5 +1,6 @@
 #define BOOST_TEST_MODULE HttpIdentityIntegration
 #include <tests/integration/HttpInstanceFixture.h>
+#include <fstream>
 BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_restart) {
     Fixture f;
     f.start();
@@ -70,7 +71,9 @@ BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
     Fixture f;
     {
         // 使用真实用例建立32个已提交会话，避免以慢速/压力循环绕开在线限流。
-        auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+        auto held = prepareContentInstance(f.root);
+        BOOST_REQUIRE(held);
+        auto r = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
         auto p = makeInstancePasswordResources();
         BOOST_REQUIRE(r && p);
         IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids, *r.value().identity->issuer, *r.value().identity->invites, nullptr);
@@ -120,17 +123,19 @@ BOOST_AUTO_TEST_CASE(http_cleanup_waits_for_password_exit_and_keeps_real_lease) 
     f.locked();
     BOOST_CHECK(client.bytes.find("access_token") == std::string::npos);
     f.server.reset();
-    auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
-    BOOST_REQUIRE(resources);
-    auto read = resources.value().metadata->beginRead();
-    BOOST_REQUIRE(read);
-    auto user = read.value()->users().findPassword(LoginName::parse("administrator").value());
-    BOOST_REQUIRE(user && user.value());
-    auto count = read.value()->sessions().countActive(user.value()->userId, resources.value().clock->now());
-    BOOST_REQUIRE(count);
-    BOOST_CHECK_EQUAL(count.value().value(), 0);
-    read.value().reset();
-    resources.value().metadata.reset();
+    {
+        auto held = prepareContentInstance(f.root);
+        BOOST_REQUIRE(held);
+        auto resources = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
+        BOOST_REQUIRE(resources);
+        auto read = resources.value().metadata->beginRead();
+        BOOST_REQUIRE(read);
+        auto user = read.value()->users().findPassword(LoginName::parse("administrator").value());
+        BOOST_REQUIRE(user && user.value());
+        auto count = read.value()->sessions().countActive(user.value()->userId, resources.value().clock->now());
+        BOOST_REQUIRE(count);
+        BOOST_CHECK_EQUAL(count.value().value(), 0);
+    }
     auto locks = system::makeLinuxInstanceLockProvider();
     BOOST_REQUIRE(locks);
     BOOST_REQUIRE(locks.value()->acquire(f.root));
@@ -143,7 +148,9 @@ BOOST_AUTO_TEST_CASE(committed_login_with_unknown_confirmation_returns_no_token_
     BOOST_CHECK_EQUAL(result["error"]["code"].get<std::string>(), "COMMIT_OUTCOME_UNKNOWN");
     BOOST_CHECK(!result.contains("access_token"));
     f.stop();
-    auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    auto held = prepareContentInstance(f.root);
+    BOOST_REQUIRE(held);
+    auto r = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
     BOOST_REQUIRE(r);
     auto read = r.value().metadata->beginRead();
     BOOST_REQUIRE(read);
@@ -232,7 +239,9 @@ BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives
     Fixture f;
     UtcTime created;
     {
-        auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+        auto held = prepareContentInstance(f.root);
+        BOOST_REQUIRE(held);
+        auto resources = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
         BOOST_REQUIRE(resources);
         auto tx = resources.value().metadata->beginRead();
         BOOST_REQUIRE(tx);
@@ -396,4 +405,61 @@ BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_repl
     BOOST_CHECK(reply.at("items").at(1).at("outcome") == "NOT_EXECUTED");
     f.call("POST", base + "/" + first + "/reveal", 404, Json::object(), admin);
     f.call("POST", base + "/" + second + "/reveal", 200, Json::object(), admin);
+}
+
+BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_until_restart) {
+    const std::string defaults = "/api/v1/admin/quota-defaults";
+    const std::string limits = "/api/v1/admin/transfer-limits";
+    TransferPolicySettings policy;
+    policy.instanceMax = TransferCount::from(3).value();
+    policy.defaultUploads = TransferCount::from(9).value();
+    policy.totalRates.download = TransferRate::from(345).value();
+    Fixture f(1048576, false, "127.0.0.1", 32, policy);
+    f.start();
+    auto admin = f.login();
+    auto invite = f.call("POST", "/api/v1/admin/invites", 201, Json::object(), admin);
+    f.call("POST", "/api/v1/auth/register", 201, registration("reader", invite["token"]));
+    auto member = f.login("reader");
+    for (const auto& route : { defaults, limits }) {
+        BOOST_CHECK(f.call("GET", route, 401)["error"]["code"] == "UNAUTHENTICATED");
+        BOOST_CHECK(f.call("GET", route, 403, nullptr, member)["error"]["code"] == "FORBIDDEN");
+    }
+    const auto response = f.exchange(request("GET", defaults, nullptr, admin));
+    BOOST_REQUIRE(response.find("HTTP/1.1 200 ") == 0);
+    const auto start = response.find("etag: \"qd.");
+    BOOST_REQUIRE(start != std::string::npos);
+    const auto tag = response.substr(start + 6, response.find("\r\n", start) - start - 6);
+    auto body = f.call("GET", defaults, 200, nullptr, admin);
+    const Json quota{ { "bytes", "1099511627776" }, { "nodes", "100" } };
+    BOOST_CHECK(body.at("private") == quota && body.at("contribution") == quota);
+    auto changed = body;
+    changed["private"]["bytes"] = "0";
+    BOOST_CHECK(f.call("PUT", defaults, 428, changed, admin)["error"]["code"] == "PRECONDITION_REQUIRED");
+    BOOST_CHECK(f.call("PUT", defaults, 200, changed, admin, "If-Match: " + tag + "\r\n") == changed);
+    f.call("PUT", defaults, 412, body, admin, "If-Match: " + tag + "\r\n");
+    BOOST_CHECK(f.call("GET", defaults, 200, nullptr, admin) == changed);
+    auto before = f.call("GET", limits, 200, nullptr, admin);
+    BOOST_REQUIRE_EQUAL(before.size(), 13U);
+    BOOST_CHECK(before.at("max_concurrent_uploads_total") == 3);
+    BOOST_CHECK(before.at("default_concurrent_uploads") == 9);
+    BOOST_CHECK(before.at("max_download_rate_kib_s_total") == 345);
+    const auto path = f.root / ".anof/config.toml";
+    {
+        std::ifstream input(path);
+        std::string config((std::istreambuf_iterator<char>(input)), {});
+        const std::string old = "max_concurrent_uploads_total = 3";
+        auto pos = config.find(old);
+        BOOST_REQUIRE(pos != std::string::npos);
+        config.replace(pos, old.size(), "max_concurrent_uploads_total = 7");
+        std::ofstream output(path);
+        output << config;
+        output.close();
+        BOOST_REQUIRE(output);
+    }
+    BOOST_CHECK(f.call("GET", limits, 200, nullptr, admin) == before);
+    f.stop();
+    f.start();
+    before["max_concurrent_uploads_total"] = 7;
+    BOOST_CHECK(f.call("GET", limits, 200, nullptr, admin) == before);
+    BOOST_CHECK(f.call("GET", defaults, 200, nullptr, admin) == changed);
 }

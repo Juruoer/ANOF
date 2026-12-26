@@ -1,14 +1,10 @@
 #include <anof/runtime/internal/ShutdownTrace.h>
-#include <anof/runtime/InstancePasswordPolicy.h>
+#include <anof/runtime/InstanceInitialization.h>
 #include <apps/anof/Serve.h>
 #include <anof/runtime/LogSink.h>
 #include <muduox/base/Logging.h>
 #include <atomic>
 #include <apps/anof/ShutdownSignals.h>
-#include <anof/application/maintenance/PrepareInstance.h>
-#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
-#include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/runtime/InstanceServer.h>
 #include <muduox/net/EventLoop.h>
 
@@ -55,11 +51,7 @@ int serve(const std::filesystem::path& root) {
     auto signals = std::move(signalFactory).value();
     runtime::LogSink logs;
     LibraryLogging libraryLogging(logs);
-    auto locks = infrastructure::system::makeLinuxInstanceLockProvider();
-    auto configuration = infrastructure::config::makeTomlInstanceConfigurationLoader();
-    auto maintenance = infrastructure::sqlite::makeSqliteInstanceMaintenance({ runtime::instancePasswordPolicy().verification, {} });
-    if (!locks || !configuration || !maintenance) return failure("adapters", ErrorCode::InternalError, 4);
-    auto prepared = prepareInstance(root, *locks.value(), *configuration.value(), *maintenance.value());
+    auto prepared = runtime::prepareContentInstance(root);
     if (!prepared) return failure("prepare", prepared.error().code, 3);
     auto pendingSignal = signals->poll();
     if (!pendingSignal) return failure("signals", pendingSignal.error().code, 5);

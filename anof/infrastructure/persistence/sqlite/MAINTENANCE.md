@@ -4,17 +4,17 @@
 
 ## 离线调整用户数上限
 
-[SqliteOfflineUserLimit](SqliteOfflineUserLimit.cc) 借用已持锁实例的 lease，复用启动时的实例和数据库校验。上限保存在 `instance_settings.max_users`，初始化默认 10，范围 1～10000。读取时在同一快照取得上限和占用数。在册管理员和停用账户占用名额，注销中和已注销账户不占用名额。
+[makeSqliteOfflineUserLimit(keys, options)](SqliteOfflineUserLimit.h) 借用保护对象，明文和加密实例使用同一入口。每次查询或修改都用传入的 lease [核对实例、数据库、内容绑定、账目和邀请密钥](SqliteInstanceFiles.cc)，随后在同一连接上开始用户上限事务。错钥时不写设置或审计。`instance_settings.max_users` 初始化默认 10，范围 1～10000。读取时在同一快照取得上限和占用数。在册管理员和停用账户占用名额，注销中和已注销账户不占用名额。
 
 设置时在写事务内重新统计占用。低于占用数返回 `UserLimitBelowOccupancy`，等于当前上限时返回 `changed=false`。实际变更按旧 revision 条件更新，推进版本，并在同一事务向 `user_limit_audit_events` 写入操作 ID、`local_operator`、新旧上限和时间。提交结果未知时，重新打开实例核对持久状态。
 
 ## 检查捕获副本
 
-[SqliteMetadataInspection](SqliteMetadataInspection.h) 只接受离线捕获副本。它允许 SQLite 在副本中恢复日志，然后进入 query-only 快照，检查结构、完整性、外键、树归属和账本。源文件捕获及寿命规则见 [system](../../system/README.md#离线获取和捕获)。
+[SqliteMetadataInspection](SqliteMetadataInspection.h) 只接受[离线捕获副本](../../system/README.md#离线获取和捕获)，允许 SQLite 在副本中恢复日志，再进入 query-only 快照。除结构、外键、树归属和账本外，还核对内容绑定、上传与 Blob 的归属、确认偏移、封口和版本页。文件检查通过该 Reader 读取同一副本的内容证据，区分[快速与完整检查](../../storage/local/CONTRACTS.md#离线维护文件)。
 
 打开 Reader 前核对格式和数据库实例身份，identity 返回自有缓存，不因 getter 调用顺序重复增加 finding。上传历史按主键顺序分批核验，每批最多 200 条，续页从上一批末尾 ID 之后开始。完整检查允许随时取消，合法上传记录总数没有上限。对象、隔离条目和维护运行也按 ID 分页；坏行、错误格式或预算耗尽产生 findings/incomplete，不能当作健康结果。
 
-`repairInvariant` 计算计划外数据的确定性摘要，只归一化计划允许变化的行和字段，保留账户、额度上限、节点身份和配置关联。默认遍历全部参与摘要的行。若为摘要配置 SQLite 指令数或耗时预算，耗尽时返回 `CheckIncomplete`，只有完整遍历成功才会给出摘要。上传发布的父 revision 按已完成上传数归一化，防止把计划自身的正常发布误判为外部修改。
+[修复摘要](internal/RepairInvariant.cc)核对格式 2 计划和检查时的内容绑定，只归一化计划允许变化的行和字段。上传发布的父 revision 按已完成上传数归一化，防止把计划自身的正常发布误判为外部修改。默认遍历全部参与摘要的行。配置的指令或时间预算耗尽时返回 `CheckIncomplete`，只有完整遍历后才给出摘要。
 
 [邀请证据校验](internal/InviteEvidence.cc) 在私有副本上核对密钥标识和实例身份，每页最多 64 条，结束读事务后逐条认证可见密文并复核摘要。隐藏行只核对持久状态和时间。检查入口对快速和完整检查执行同样的认证。错误会使报告不完整并阻止生成修复摘要。原始副本中的数据库和 WAL 仍可能含有加密记录，密钥留在持锁源实例。修复摘要包含绑定和邀请字段，修复会话打开时重新核验源实例。
 
@@ -36,15 +36,15 @@ Reader 的扫描一旦被中断，调用者必须重新打开 Reader。事务内
 
 ## 导出、规范化与恢复准备
 
-[SqliteMetadataSnapshot](SqliteMetadataSnapshot.cc) 使用显式密码编码预算。导出前先验证源实例的邀请绑定与记录，防止后续清除邀请时掩盖损坏。通过后用 SQLite Backup API 导出到目标 staging，每次复制 128 页。导出失败或取消后可能已有暂存文件，调用者需保留现场并检查目标状态，不能假定文件不存在。
+[SqliteMetadataSnapshot](SqliteMetadataSnapshot.cc) 借用内容保护对象并使用显式密码编码预算。导出前验证源实例的内容绑定、邀请绑定与记录，防止规范化掩盖损坏。随后用 SQLite Backup API 导出到目标 staging，每次复制 128 页。导出失败或取消后保留现场，不能假定文件不存在。
 
-规范化只修改副本。开启安全删除，清除 Session、邀请、邀请密钥绑定、上传、无节点引用 Blob、隔离及维护运行记录，保留在册账户的密码编码、活动树、回收站和历史审计，再重算账本。注销任务和历史身份也随副本保留。副本保留最大用户数、实例在线速率默认、账户速率与上传和下载并发覆盖、对应 revision 及策略审计。恢复后，继承 TOML 的字段从恢复时显式提供的配置取值。[配置恢复](../../config/README.md#初始化和恢复写入)
+规范化只修改副本。验证内容归属后，删除上传和无节点引用 Blob 对应的内容行，级联清除其版本页。开启安全删除，清除会话、邀请、邀请密钥绑定、上传及其隐藏记录、无引用 Blob、隔离及维护运行记录，再重算账本。保留活动树、回收站、被引用 Blob 的内容身份与版本、账户及密码编码、注销任务、历史身份与审计。默认配额、用户上限、在线传输策略及版本随数据库保留。继承 TOML 的字段取自[恢复配置](../../config/README.md#初始化和恢复写入)。
 
 恢复清理中的账户时，应用读取原任务的阶段，按副本中剩余的责任继续处理。详见[注销任务的格式与恢复](ACCOUNT-DELETION.md#格式与恢复)。UNAVAILABLE 对象、被节点引用的非 AVAILABLE 对象或未完成维护运行阻止规范化，不会通过备份掩盖异常。
 
 规范化提交后用 `VACUUM` 重建副本，清除空闲页残留。验证副本时复核 schema、已引导状态、账本和应清空的记录。随后截断 checkpoint、转为 DELETE 模式、关闭数据库，确认无伴随文件并同步后计算摘要。此时 `invites` 与 `invite_key` 均为空，目录中不能有 `invite.key` 或 `invite.key.pending`。这种副本不能作为普通实例直接启动。
 
-`prepareRestore` 再次验证副本，核对数据库中的实例 ID。[密钥仓储](../../system/README.md#邀请密钥的创建与加载) 要求暂存目标已持有匹配的来源清单。新密钥持久化后，SQLite 切换到 WAL，在写事务中插入新绑定。提交后重新加载密钥并复验绑定，截断 checkpoint、关闭数据库后才标记准备完成。密钥持久化后的任一步骤失败都会使目标失效，报告 `MaintenanceOutcome::Unknown`，保留现场，不在同一目标上重试。完整顺序见[备份与恢复发布](../../storage/local/CONTRACTS.md#备份与恢复发布)。
+`prepareRestore` 再次验证副本，核对实例 ID、格式 2 清单中的数据库大小与摘要，以及原内容密钥绑定。[邀请密钥仓储](../../system/README.md#邀请密钥的创建与加载)要求暂存目标持有匹配的 `restoreManifest`。新邀请密钥持久化后，SQLite 切换到 WAL，在写事务中插入新的邀请绑定。提交后重新加载并复验，截断 checkpoint、关闭数据库后才标记准备完成。密钥持久化后发生失败须保留现场，不能在同一目标上重试。完整顺序见[备份与恢复发布](../../storage/local/CONTRACTS.md#备份与恢复发布)。
 
 [注销恢复测试](tests/SqliteAccountDeletion_unittest.cc) 使用规范化副本和已核验清单检查三个处理中阶段及已完成状态。恢复的任务从副本中的阶段继续，不修改源实例。
 
@@ -54,4 +54,4 @@ Reader 的扫描一旦被中断，调用者必须重新打开 Reader。事务内
 
 完成的维护运行按 90 天规则清理；仍有未验证动作、隔离、异常对象或上传责任的运行，不会仅因年龄到期被删除。保留清理不替代修复确认，也不能用来绕过启动阻断。
 
-[维护专项测试](tests/SqliteMaintenance_unittest.cc)覆盖真实小型数据库、副本、取消借用寿命、失败事务、未知提交和文件故障。测试入口见 [README](README.md#修改时检查什么)，有限故障注入不构成物理断电耐久性证明。
+[维护专项测试](tests/SqliteMaintenance_unittest.cc)覆盖真实数据库、副本、取消、失败事务、未知提交和文件故障。[内容专项](tests/SqliteContent_unittest.cc)覆盖两种内容模式下的用户上限读写与错钥拒绝、尾槽证据、认证失败和独立目录恢复。

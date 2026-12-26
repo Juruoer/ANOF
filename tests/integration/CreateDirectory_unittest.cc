@@ -101,6 +101,9 @@ public:
     Result<DirectoryPath> findActiveDirectoryPath(SpaceId space, NodeId parent) override {
         return inner_->nodes().findActiveDirectoryPath(space, parent);
     }
+    Result<bool> activeNameExists(SpaceId space, NodeId parent, const std::string& name) override {
+        return inner_->nodes().activeNameExists(space, parent, name);
+    }
     Result<DirectorySnapshot> insertDirectory(const NewDirectory& directory) override {
         auto result = inner_->nodes().insertDirectory(directory);
         if (result && control_.fault == Fault::Insert) return ErrorCode::InternalError;

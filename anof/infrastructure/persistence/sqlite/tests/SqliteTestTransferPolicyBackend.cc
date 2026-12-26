@@ -1,3 +1,5 @@
+#include "PlainProtection.h"
+#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteOfflineUserLimit.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
@@ -179,7 +181,8 @@ void addSharedFiles(Backend& b, DirectoryCopyPlan& plan, DriveMetadataStore& sto
     auto blob = bootstrapId<BlobId>(1);
     auto size = take(ByteCount::from(3));
     auto at = b.actor().observedAt;
-    BOOST_REQUIRE(tx->blobs().insert({{blob, take(FileLength::from(3)), take(Sha256::parse(std::string(64, 'a')))}, BlobState::Available, at, at, {}, {}, {}, size, {}}));
+    BOOST_REQUIRE(tx->blobs().insert({{blob, take(FileLength::from(3)), take(Sha256::parse(std::string(64, 'a'))), ContentFormat::Plain, bootstrapId<ContentId>(1)}, BlobState::Available, at, at, {}, {}, {}, size, {}}));
+    BOOST_REQUIRE_EQUAL(sqlite3_exec(b.active, plainBlobOwners, nullptr, nullptr, nullptr), SQLITE_OK);
     BOOST_REQUIRE(tx->storage().reserve(size));
     BOOST_REQUIRE(tx->storage().publishReservation(size));
     for (unsigned n : {1U, 2U}) {
@@ -440,7 +443,8 @@ BOOST_AUTO_TEST_CASE(offline_limit_requires_matching_instance_and_owned_lease) {
     Backend b;
     const std::atomic<bool> cancelled{false};
     MaintenanceContext call{bootstrapId<OperationId>(13), cancelled};
-    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
+    auto protection = anof::infrastructure::sqlite::testing::plainProtection(b.fixture.root);
+    auto access = take(infrastructure::system::makeLinuxOfflineInstanceAccess(*protection));
     auto lease = access->acquireExisting(call, b.fixture.root);
     BOOST_REQUIRE(lease);
     auto writer = take(makeSqliteOfflineUserLimit({bootstrapBudget, {}}));

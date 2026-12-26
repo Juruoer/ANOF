@@ -1,3 +1,6 @@
+#include <anof/application/ports/ContentMaintenance.h>
+#include "PlainProtection.h"
+#include "PlainContentFixture.h"
 #define BOOST_TEST_MODULE SqliteMaintenance
 #include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
@@ -36,6 +39,7 @@ struct Fixture {
     std::filesystem::path base, root, work;
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ id<OperationId>(9), cancelled };
+    std::unique_ptr<ContentProtection> protection;
     std::unique_ptr<InstanceLease> lease;
     std::unique_ptr<OfflineInstanceAccess> access;
     std::unique_ptr<MaintenanceFileStore> files;
@@ -51,8 +55,9 @@ struct Fixture {
         config.developmentHttp = true;
         write(root / ".anof/config.toml", config::detail::serializeConfiguration(config).value());
         createBootstrappedTestDatabase(root / ".anof/metadata.sqlite3");
-        access = std::move(system::makeLinuxOfflineInstanceAccess()).value();
-        files = std::move(storage::makeLocalMaintenanceFileStore()).value();
+        protection = anof::infrastructure::sqlite::testing::plainProtection(root);
+        access = std::move(system::makeLinuxOfflineInstanceAccess(*protection)).value();
+        files = std::move(storage::makeLocalMaintenanceFileStore(*protection)).value();
         auto locked = access->acquireExisting(call, root);
         BOOST_REQUIRE(locked);
         lease = std::move(locked).value();
@@ -87,6 +92,14 @@ void checkBackupContext(Fixture&, const std::filesystem::path&);
 }  // namespace
 BOOST_AUTO_TEST_CASE(existing_lock_is_noncreating_and_capture_preserves_wal_source) {
     Fixture f;
+    auto unbound = system::makeLinuxOfflineInstanceAccess();
+    BOOST_REQUIRE(unbound);
+    auto denied = unbound.value()->acquireExisting(f.call, f.root);
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == MaintenanceError::UnsupportedFormat);
+    BOOST_CHECK(!unbound.value()->captureInspection(f.call, *f.lease, f.work));
+    BOOST_CHECK(!unbound.value()->acquireDestination(f.call, f.root, f.base / "unbound"));
+    BOOST_CHECK(!std::filesystem::exists(f.base / "unbound"));
     auto busy = f.access->acquireExisting(f.call, f.root);
     BOOST_REQUIRE(!busy);
     BOOST_CHECK(busy.error().code == MaintenanceError::Busy);
@@ -223,10 +236,9 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
     BOOST_REQUIRE(destination);
     auto stage = destination.value()->staging();
     auto file = stage / "metadata.sqlite3";
-    // 源库已关闭并完成 checkpoint。隔离验证 schema 11 副本，生产导出另受实例格式门禁约束。
-    BOOST_REQUIRE(std::filesystem::copy_file(f.root / ".anof/metadata.sqlite3", file));
-    auto snapshot = makeSqliteMetadataSnapshot(bootstrapBudget);
+    auto snapshot = makeSqliteMetadataSnapshot(*f.protection, bootstrapBudget);
     BOOST_REQUIRE(snapshot);
+    BOOST_REQUIRE(snapshot.value()->exportConsistent(f.call, *f.lease, *destination.value()));
     BOOST_CHECK(!snapshot.value()->verifyBackup(f.call, *destination.value()));
     BOOST_REQUIRE(snapshot.value()->normalizeBackup(f.call, *destination.value()));
     auto verified = snapshot.value()->verifyBackup(f.call, *destination.value());
@@ -246,7 +258,7 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
     // 只模拟已经核验的来源清单，测试空副本上新密钥的创建及不可重复性。
-    dest.value()->restoreManifest = BackupManifest{1, "sqlite", "test", kSqliteSchemaVersion, kSqliteSchemaVersion,
+    dest.value()->restoreManifest = BackupManifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat,
         id<BackupId>(15), seed.identity.instanceId, now(), verified.value(), verified.value(), index.value(), {}};
     auto keys = system::makeLinuxInviteKeyStore();
     BOOST_REQUIRE(keys);
@@ -300,7 +312,7 @@ BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) 
     Fixture f;
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "backup");
     BOOST_REQUIRE(destination);
-    auto snapshot = makeSqliteMetadataSnapshot(bootstrapBudget);
+    auto snapshot = makeSqliteMetadataSnapshot(*f.protection, bootstrapBudget);
     BOOST_REQUIRE(snapshot);
     BOOST_REQUIRE(snapshot.value()->exportConsistent(f.call, *f.lease, *destination.value()));
     auto excluded = snapshot.value()->normalizeBackup(f.call, *destination.value());
@@ -313,7 +325,7 @@ BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) 
     BOOST_REQUIRE(configuration);
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
-    BackupManifest manifest{ 1, "sqlite", "test", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
+    BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     BOOST_REQUIRE(f.files->publish(f.call, *destination.value()));
     auto opened = f.files->openBackup(f.call, f.base / "backup");
@@ -336,7 +348,7 @@ BOOST_AUTO_TEST_CASE(unavailable_charge_evidence_and_rollback_remain_after_reope
     BOOST_REQUIRE(original && original.value());
     {
         auto db = f.db();
-        BOOST_REQUIRE(db->execute("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" + blob.toString() + "',4,x'" + original.value()->sha256->toString() + "',0,1000,1000,1,1000,4);UPDATE storage_accounting SET retained_bytes=4,content_budget_bytes=4,revision=2"));
+        BOOST_REQUIRE(db->execute(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" + blob.toString() + "',0,'" + blob.toString() + "',4,x'" + original.value()->sha256->toString() + "',0,1000,1000,1,1000,4);UPDATE storage_accounting SET retained_bytes=4,content_budget_bytes=4,revision=2")));
     }
     f.write(f.root / ".anof/objects/12" / blob.toString(), "longer!");
     auto grown = f.files->observe(f.call, *f.lease, blob, InspectionMode::Quick);
@@ -559,7 +571,7 @@ void checkObjectsSyncFailure(Fixture& f, MetadataSnapshot& snapshot, Maintenance
     BOOST_REQUIRE(snapshot.prepareRestore(call, *destination.value(), backup.manifest().instance));
     auto io = std::make_shared<ObjectsSyncFailure>();
     io->objects = destination.value()->staging() / "objects";
-    auto files = storage::detail::makeLocalMaintenanceFileStore(io);
+    auto files = storage::detail::makeLocalMaintenanceFileStore(io, f.protection.get());
     BOOST_REQUIRE(files);
     auto sealed = files.value()->sealRestoredInstance(call, *destination.value(), backup.manifest().instance);
     BOOST_REQUIRE(!sealed);
@@ -648,11 +660,11 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     f.write(f.root / ".anof/objects/12" / blob.toString(), "test");
     auto file = f.files->observe(f.call, *f.lease, blob, InspectionMode::Full);
     BOOST_REQUIRE(file && file.value());
-    Blob content{ blob, FileLength::from(4).value(), *file.value()->sha256 };
+    Blob content{ blob, FileLength::from(4).value(), *file.value()->sha256, ContentFormat::Plain, id<ContentId>(8) };
     {
         auto db = f.db();
         const auto owner = seed.adminUserId.toString(), space = seed.privateSpaceId.toString(), parent = seed.privateRootId.toString(), trash = id<TrashId>(9).toString();
-        BOOST_REQUIRE(db->execute("BEGIN;INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" + blob.toString() + "',4,x'" + content.sha256.toString() + "',0,123,123,1,NULL,4);"
+        BOOST_REQUIRE(db->execute("BEGIN;INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" + blob.toString() + "',0,'" + blob.toString() + "',4,x'" + content.sha256.toString() + "',0,123,123,1,NULL,4);"
                                                                                                                                                                                                                    "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trash_entry_id,trashed,created_at,updated_at) VALUES('" +
                                   id<NodeId>(10).toString() + "','" + space + "','" + parent + "','active',1,'" + owner + "','" + blob.toString() + "',1,NULL,0,123,123),('" + id<NodeId>(11).toString() + "','" + space + "',NULL,'trashed',1,'" + owner + "','" + blob.toString() + "',1,'" + trash + "',1,123,123);"
                                                                                                                                                                                                                                                                                                         "INSERT INTO trash_entries VALUES('" +
@@ -662,19 +674,22 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
                                           "INSERT INTO sessions VALUES(zeroblob(32),'" +
                                   owner + "',0,999999999,0,123,'cookie');"
                                           "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline) VALUES('" +
-                                  id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" + parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,604800000123,0,0,7,2592000000123);COMMIT"));
+                                  id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" + parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,604800000123,0,0,7,2592000000123);" + plainBlobOwners + plainUploadOwners + "COMMIT"));
     }
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "shared-backup");
     BOOST_REQUIRE(destination);
-    auto snapshot = makeSqliteMetadataSnapshot(bootstrapBudget);
+    auto snapshot = makeSqliteMetadataSnapshot(*f.protection, bootstrapBudget);
     BOOST_REQUIRE(snapshot);
     BOOST_REQUIRE(snapshot.value()->exportConsistent(f.call, *f.lease, *destination.value()));
     auto excluded = snapshot.value()->normalizeBackup(f.call, *destination.value());
     BOOST_REQUIRE(excluded);
     auto database = snapshot.value()->verifyBackup(f.call, *destination.value());
     BOOST_REQUIRE(database);
-    BOOST_REQUIRE(f.files->copyObject(f.call, *f.lease, *destination.value(), content, file.value()->evidence));
-    BOOST_REQUIRE(f.files->appendObjectIndex(f.call, *destination.value(), { content }));
+    auto& disk = dynamic_cast<ContentMaintenance&>(*f.files);
+    ContentCheckpoint point{ { *content.contentId, content.format, content.size }, UploadOffset::from(4).value(), TailSlot::None, content.sha256 };
+    auto entry = disk.copyContent(f.call, *f.lease, *destination.value(), content, point, file.value()->evidence);
+    BOOST_REQUIRE(entry);
+    BOOST_REQUIRE(disk.appendContentIndex(f.call, *destination.value(), { entry.value() }));
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
     BOOST_CHECK_EQUAL(index.value().count.value(), 1);
@@ -682,7 +697,7 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     config.developmentHttp = true;
     auto configuration = f.files->writeConfiguration(f.call, *destination.value(), config);
     BOOST_REQUIRE(configuration);
-    BackupManifest manifest{ 1, "sqlite", "test", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(15), seed.identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
+    BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), seed.identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value(), {}, ByteCount::from(4).value(), {} };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     BOOST_REQUIRE(f.files->publish(f.call, *destination.value()));
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM sessions"), 1);
@@ -735,9 +750,11 @@ BOOST_AUTO_TEST_CASE(corrupt_rows_and_format_are_incomplete_findings_not_healthy
     BOOST_CHECK(!reader.value()->accounting(f.call));
     reader.value().reset();
     capture.value().reset();
-    f.write(f.root / ".anof/instance.json", "{}");
     auto second = f.access->captureInspection(f.call, *f.lease, f.work);
     BOOST_REQUIRE(second);
+    f.write(second.value()->root() / "instance.json", "{}");
+    f.write(f.root / ".anof/instance.json", "{}");
+    BOOST_CHECK(!f.access->captureInspection(f.call, *f.lease, f.work));
     reader = inspection.value()->open(f.call, *second.value());
     BOOST_REQUIRE(reader);
     summary = reader.value()->summary(f.call);
@@ -787,7 +804,7 @@ BOOST_AUTO_TEST_CASE(publication_unknown_retains_target_and_raw_preservation_is_
     Fixture f;
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "backup-unknown");
     BOOST_REQUIRE(destination);
-    auto snapshot = makeSqliteMetadataSnapshot(bootstrapBudget);
+    auto snapshot = makeSqliteMetadataSnapshot(*f.protection, bootstrapBudget);
     BOOST_REQUIRE(snapshot.value()->exportConsistent(f.call, *f.lease, *destination.value()));
     auto exclusions = snapshot.value()->normalizeBackup(f.call, *destination.value());
     BOOST_REQUIRE(exclusions);
@@ -799,7 +816,7 @@ BOOST_AUTO_TEST_CASE(publication_unknown_retains_target_and_raw_preservation_is_
     BOOST_REQUIRE(configuration);
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
-    BackupManifest manifest{ 1, "sqlite", "test", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), exclusions.value() };
+    BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), exclusions.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     auto io = std::make_shared<FaultIo>();
     auto files = storage::detail::makeLocalMaintenanceFileStore(io);
@@ -884,7 +901,7 @@ BOOST_AUTO_TEST_CASE(restored_blob_requires_full_hash_and_keeps_original_identit
     BOOST_REQUIRE(observed && observed.value());
     {
         auto db = f.db();
-        BOOST_REQUIRE(db->execute("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes,unavailable_reason) VALUES('" + blob.toString() + "',4,x'" + observed.value()->sha256->toString() + "',2,123,123,2,4,0);UPDATE storage_accounting SET retained_bytes=4"));
+        BOOST_REQUIRE(db->execute(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes,unavailable_reason) VALUES('" + blob.toString() + "',0,'" + blob.toString() + "',4,x'" + observed.value()->sha256->toString() + "',2,123,123,2,4,0);UPDATE storage_accounting SET retained_bytes=4")));
     }
     auto repair = makeSqliteMetadataRepair();
     auto session = repair.value()->open(f.call, *f.lease);
@@ -1265,7 +1282,7 @@ BOOST_AUTO_TEST_CASE(inventory_lifetime_entry_rejection_and_interrupted_cursor_r
 namespace {
 void checkBackupContext(Fixture& f, const std::filesystem::path& path) {
     auto io = std::make_shared<CancelIo>();
-    auto files = storage::detail::makeLocalMaintenanceFileStore(io);
+    auto files = storage::detail::makeLocalMaintenanceFileStore(io, f.protection.get());
     auto backup = withTemporaryContext(f.call.operationId, [&](const auto& call) { return files.value()->openBackup(call, path); });
     BOOST_REQUIRE(backup);
     std::atomic<bool> flag{ true };
@@ -1314,9 +1331,9 @@ BOOST_AUTO_TEST_CASE(reader_interrupted_scan_requires_reopen_without_healthy_sum
     {
         auto db = f.db();
         BOOST_REQUIRE(db->execute(
-            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<256) "
-            "INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) "
-            "SELECT printf('12000000-0000-0000-0000-%012d',x),0,zeroblob(32),0,123,123,1,123,0 FROM n"));
+            plainBlobs("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<256) "
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) "
+            "SELECT printf('12000000-0000-0000-0000-%012d',x),0,printf('12000000-0000-0000-0000-%012d',x),0,zeroblob(32),0,123,123,1,123,0 FROM n")));
     }
     auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
     BOOST_REQUIRE(capture);
@@ -1423,7 +1440,7 @@ BOOST_AUTO_TEST_CASE(repair_digest_exhaustion_is_incomplete_and_full_digest_cove
     Fixture f;
     seedUploadHistory(f, 205);
     const MaintenancePlan plan{id<MaintenancePlanId>(10), bootstrapSeed().identity.instanceId,
-        InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, kMaintenancePlanFormat,
+        kContentSchemaVersion, kContentInstanceFormat, kContentPlanFormat,
         {digest(),digest()}, InspectionMode::Full, {}, {}};
     auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
     BOOST_REQUIRE(capture);
@@ -1495,7 +1512,7 @@ BOOST_AUTO_TEST_CASE(late_cancel_does_not_hide_unknown_commit_or_published_direc
         io->flag = &flag;
         io->onRename = true;
         io->failSync = failSync;
-        auto files = storage::detail::makeLocalMaintenanceFileStore(io);
+        auto files = storage::detail::makeLocalMaintenanceFileStore(io, f.protection.get());
         auto result = files.value()->preserveOriginal(call, *f.lease, *dest.value(), capture.value()->fingerprint());
         BOOST_CHECK(io->triggered);
         BOOST_CHECK(std::filesystem::exists(dest.value()->target() / "COMPLETE"));

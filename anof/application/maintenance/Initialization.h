@@ -74,6 +74,7 @@ private:
 struct InitializationIdentity {
     InstanceId instanceId;
     OperationId operationId;
+    ContentBinding content{};
     static constexpr std::int64_t schemaVersion = kInstanceSchemaVersion;
     static constexpr std::int64_t formatVersion = kInstanceFormatVersion;
 };

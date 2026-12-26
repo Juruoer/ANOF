@@ -35,26 +35,33 @@ Result<void> validateTrashEntry(const TrashEntry& entry) {
 }
 bool trashExpired(const TrashEntry& entry, UtcTime now) noexcept { return now >= entry.expiresAt; }
 Result<void> validateUnavailableEvidence(const UnavailableEvidence& e, const Blob& b) {
+    auto charge = contentCharge(b.format, b.size);
+    if (!charge || (b.format != ContentFormat::Plain && !b.contentId)) return ErrorCode::IntegrityError;
     if (e.reason == UnavailableReason::Missing)
         return !e.file && !e.sha256 ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
     if (!e.file) return ErrorCode::IntegrityError;
     if (e.reason == UnavailableReason::Length)
-        return e.file->size.value() != b.size.value() && !e.sha256 ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
+        return e.file->size != charge.value().file && !e.sha256 ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
     if (e.reason == UnavailableReason::Hash)
-        return e.file->size.value() == b.size.value() && e.sha256 && *e.sha256 != b.sha256
+        return e.file->size == charge.value().file && e.sha256 && *e.sha256 != b.sha256
             ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
     return ErrorCode::IntegrityError;
 }
 Result<ByteCount> unavailableCharge(const Blob& b, const UnavailableEvidence& e) {
     if (!validateUnavailableEvidence(e, b)) return ErrorCode::IntegrityError;
-    return ByteCount::from(std::max(b.size.value(), e.file ? e.file->size.value() : 0));
+    const auto charge = contentCharge(b.format, b.size).value();
+    return charge.index.add(std::max(charge.file.value(), e.file ? e.file->size.value() : 0));
 }
 Result<void> validateBlobRecord(const BlobRecord& b) {
     if (b.state == BlobState::Unavailable) {
         if (!b.unavailable || b.deleteStartedAt) return ErrorCode::IntegrityError;
         auto charge = unavailableCharge(b.content, *b.unavailable);
         if (!charge || b.chargedBytes != charge.value()) return ErrorCode::IntegrityError;
-    } else if (b.unavailable || b.chargedBytes.value() != b.content.size.value()) return ErrorCode::IntegrityError;
+    } else {
+        auto charge = contentCharge(b.content.format, b.content.size);
+        if (!charge || b.unavailable || b.chargedBytes != charge.value().retained ||
+            (b.content.format != ContentFormat::Plain && !b.content.contentId)) return ErrorCode::IntegrityError;
+    }
     if (b.updatedAt < b.createdAt || (b.unreferencedAt && (*b.unreferencedAt < b.createdAt ||
         *b.unreferencedAt > b.updatedAt || !blobGcDeadline(*b.unreferencedAt)))) return ErrorCode::IntegrityError;
     if (b.state == BlobState::Available) {

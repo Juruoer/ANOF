@@ -18,7 +18,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-constexpr const char* kFormat = R"({"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":11})";
+const std::string kFormat = testing::bootstrapFormat();
 
 template <typename T>
 void errorIs(const Result<T>& result, ErrorCode code) {
@@ -110,18 +110,27 @@ BOOST_AUTO_TEST_CASE(format_is_strict_and_precedes_database_open) {
     Instance instance;
     const std::string id = R"("12345678-1234-4234-8234-123456789abc")";
     const std::string prefix = "{\"instance_id\":" + id + ",\"format_version\":";
-    for (const char* value : { "0", "1", "5", "6", "7", "8", "9", "10", "12", "-1", "true", "2.0", "2e0", "\"2\"", "null", "[]", "{}", "18446744073709551616" }) {
-        instance.write("instance.json", prefix + value + "}");
+    const auto version = std::to_string(kContentInstanceFormat);
+    const std::string binding = ",\"content_format\":0,\"key_id\":null}";
+    for (std::int64_t value = 0; value <= kContentInstanceFormat + 1; ++value) {
+        if (value == kContentInstanceFormat) continue;
+        instance.write("instance.json", prefix + std::to_string(value) + binding);
         errorIs(instance.verify(), ErrorCode::IntegrityError);
     }
+    for (const char* value : { "-1", "true", "2.0", "2e0", "\"2\"", "null", "[]", "{}", "18446744073709551616" }) {
+        instance.write("instance.json", prefix + value + binding);
+        errorIs(instance.verify(), ErrorCode::IntegrityError);
+    }
+    const auto suffix = ",\"format_version\":" + version + binding;
     for (const auto& text : {
              std::string(""), std::string("[]"), std::string("{}"),
-             prefix + "11,\"format_version\":11}", prefix + "11,\"instance_id\":" + id + "}",
-             prefix + "11,\"unknown\":0}", std::string(kFormat) + "{}", std::string("\xef\xbb\xbf") + kFormat,
-             std::string(R"({"instance_id":"00000000-0000-0000-0000-000000000000","format_version":11})"),
-             std::string(R"({"instance_id":"12345678-1234-4234-8234-123456789ABC","format_version":11})"),
-             std::string(R"({"instance_id":true,"format_version":11})"),
-             std::string(R"({"instance_id":{},"format_version":11})"),
+             prefix + "11}", prefix + version + "}", prefix + version + suffix,
+             prefix + version + ",\"content_format\":1,\"key_id\":null}", prefix + version + ",\"instance_id\":" + id + binding,
+             prefix + version + ",\"unknown\":0" + binding, kFormat + "{}", std::string("\xef\xbb\xbf") + kFormat,
+             R"({"instance_id":"00000000-0000-0000-0000-000000000000")" + suffix,
+             R"({"instance_id":"12345678-1234-4234-8234-123456789ABC")" + suffix,
+             R"({"instance_id":true)" + suffix,
+             R"({"instance_id":{})" + suffix,
              std::string("{\"instance_id\":\"\xff\",\"format_version\":1}"),
              std::string(R"({"instance_id":"12345678-1234-4234-8234-123456789abc"})") }) {
         instance.write("instance.json", text);

@@ -25,7 +25,7 @@ try_run(anof_dependency_run anof_dependency_compile
     SOURCES "${PROJECT_SOURCE_DIR}/cmake/CheckDependencies.cc" "${PROJECT_SOURCE_DIR}/apps/anof/RuntimeDependencies.cc"
     NO_CACHE
     CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${PROJECT_SOURCE_DIR};${PROJECT_BINARY_DIR}/generated"
-    LINK_LIBRARIES SQLite::SQLite3
+    LINK_LIBRARIES SQLite::SQLite3 PkgConfig::Sodium
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
     COMPILE_OUTPUT_VARIABLE anof_dependency_build_log
     RUN_OUTPUT_VARIABLE anof_dependency_run_log)

@@ -1,12 +1,15 @@
-#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceRead.h>
 #include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
 #include <anof/infrastructure/storage/local/internal/BackupEncoding.h>
+#include <anof/infrastructure/storage/local/internal/ContentVerification.h>
 #include <anof/infrastructure/storage/local/internal/MaintenanceFileTesting.h>
+#include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -102,6 +105,14 @@ public:
     Backup(const MaintenanceContext& c, std::filesystem::path p, OwnedFd fd, BackupManifest m, std::shared_ptr<safe::Io> input) : operation(c.operationId), path(std::move(p)), root(std::move(fd)), value(std::move(m)), io(std::move(input)) {}
     const BackupManifest& manifest() const noexcept override { return value; }
     MaintenanceResult<Page<Blob, BlobId>> objects(const MaintenanceContext& call, PageSize size, std::optional<BlobId> after) override {
+        auto entries = pageOfContent(call, size, after);
+        if (!entries) return entries.error();
+        Page<Blob, BlobId> page;
+        for (const auto& entry : entries.value().items) page.items.push_back(entry.blob);
+        page.next = entries.value().next;
+        return page;
+    }
+    MaintenanceResult<Page<BackupContent, BlobId>> pageOfContent(const MaintenanceContext& call, PageSize size, std::optional<BlobId> after) {
         auto valid = validateMaintenanceCall(call, operation, MaintenanceStage::Verify);
         if (!valid) return valid.error();
         auto fd = fs::openPrivateFile(root.get(), "objects.jsonl", false);
@@ -111,7 +122,7 @@ public:
         if (!indexDigest || indexDigest.value().size != value.objects.file.size || indexDigest.value().sha256 != value.objects.file.sha256 || ::lseek(fd.value().get(), 0, SEEK_SET) < 0)
             return safe::failure(call, MaintenanceStage::Verify, MaintenanceError::IntegrityError);
         Lines lines{ fd.value().get() };
-        Page<Blob, BlobId> page;
+        Page<BackupContent, BlobId> page;
         for (;;) {
             if (call.cancelled.load()) return safe::failure(call, MaintenanceStage::Verify, MaintenanceError::Cancelled);
             auto line = lines.next();
@@ -119,18 +130,73 @@ public:
             if (!line.value()) return page;
             auto json = codec::parseStrict(*line.value(), kBackupObjectLineBytes);
             if (!json) return safe::failure(call, MaintenanceStage::Verify, MaintenanceError::IntegrityError);
-            auto b = codec::object(json.value());
+            auto b = codec::entry(json.value(), value);
             if (!b) return safe::failure(call, MaintenanceStage::Verify, MaintenanceError::IntegrityError);
-            if (after && !(after.value() < b.value().id)) continue;
+            if (after && !(after.value() < b.value().blob.id)) continue;
             if (page.items.size() == static_cast<std::size_t>(size.value())) {
-                page.next = page.items.back().id;
+                page.next = page.items.back().blob.id;
                 return page;
             }
             page.items.push_back(b.value());
         }
     }
 };
-class Files final : public MaintenanceFileStore {
+class Files final : public MaintenanceFileStore, public ContentMaintenance {
+    const ContentProtection* keys_ = nullptr;
+    ContentReader* capture_ = nullptr;
+    bool matches(const BackupManifest& m) const {
+        return keys_ && validateContentManifest(m) && m.content == keys_->binding();
+    }
+    bool validConfiguration(const InstanceConfiguration& cfg, const MaintenanceDestination& d) {
+        if (!keys_) return true;
+        auto store = crypto::makeSodiumContentKeyStore();
+        return store && !std::holds_alternative<ContentError>(store.value()->load(cfg.content, { d.target(), d.staging() }, keys_->binding()));
+    }
+    MaintenanceResult<ContentObservation> inspectContent(const MaintenanceContext& c, const InstanceLease& lease, const TransferFileKey& key, const ContentCheckpoint& point, InspectionMode mode) override {
+        if (!keys_) return bad(c);
+        auto result = detail::checkContent(c, lease, *keys_, key, point, mode, nullptr, nullptr, capture_);
+        if (!result) return bad(c, MaintenanceStage::Inspect);
+        return result.value();
+    }
+    MaintenanceResult<BackupContent> copyContent(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceDestination& d, const Blob& b, const ContentCheckpoint& point, const FileEvidence& before) override {
+        auto dest = safe::destination(d);
+        if (!dest || dest.value()->sealed || dest.value()->failed || point.content.id != b.contentId || b.format != point.content.format ||
+            b.size != point.content.length || point.seal != b.sha256) return bad(c);
+        auto check = inspectContent(c, lease, ObjectFile{ b.id }, point, InspectionMode::Full);
+        if (!check || !safe::same(check.value().main, before)) return bad(c);
+        auto src = safe::locate(lease, b.id);
+        if (!src) return bad(c);
+        auto input = fs::openPrivateFile(src.value().parent.get(), src.value().name.c_str(), false);
+        if (!input) return bad(c);
+        auto evidence = safe::evidence(input.value().get());
+        if (!evidence || !safe::same(evidence.value(), before)) return bad(c);
+        auto target = objectLocation(dest.value()->stage.get(), b, true);
+        if (!target) return bad(c);
+        auto out = create(target.value().parent.get(), target.value().name.c_str());
+        if (!out) return failed(c, out.error(), MaintenanceStage::Copy);
+        auto digest = safe::hashCopy(c, input.value().get(), out.value().get(), io_.get());
+        auto after = safe::evidence(input.value().get());
+        if (!digest || !after || !safe::same(after.value(), before) || io_->sync(out.value().get()) || io_->sync(target.value().parent.get())) {
+            dest.value()->failed = true;
+            return failed(c, digest ? Error{ ErrorCode::InternalError } : digest.error(), MaintenanceStage::Copy);
+        }
+        return BackupContent{ b, digest.value() };
+    }
+    MaintenanceResult<void> appendContentIndex(const MaintenanceContext& c, const MaintenanceDestination& d, const std::vector<BackupContent>& page) override {
+        if (!keys_ || page.size() > 200) return bad(c);
+        std::vector<Blob> blobs;
+        ContentIndexValidator validator(keys_->binding());
+        for (const auto& entry : page) {
+            if (!validator.append(entry)) return bad(c);
+            blobs.push_back(entry.blob);
+        }
+        return appendIndex(c, d, blobs, &page);
+    }
+    MaintenanceResult<Page<BackupContent, BlobId>> contentPage(const MaintenanceContext& c, MaintenanceBackupSource& source, PageSize size, std::optional<BlobId> after) override {
+        auto* backup = dynamic_cast<Backup*>(&source);
+        if (!keys_ || !backup || !matches(backup->value)) return bad(c);
+        return backup->pageOfContent(c, size, after);
+    }
     std::shared_ptr<safe::Io> io_;
     MaintenanceFailure bad(const MaintenanceContext& c, MaintenanceStage s = MaintenanceStage::Verify) { return safe::failure(c, s, c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError); }
     MaintenanceFailure failed(const MaintenanceContext& c, const Error& e, MaintenanceStage stage) {
@@ -141,7 +207,22 @@ class Files final : public MaintenanceFileStore {
     }
 
 public:
-    explicit Files(std::shared_ptr<safe::Io> io = std::make_shared<safe::Io>()) : io_(std::move(io)) {}
+    bool validSlot(const MaintenanceContext& call, const InstanceLease& lease, UploadId id, char slot) {
+        if (!keys_ || keys_->binding().format == ContentFormat::Plain) return false;
+        Result<ContentCheckpoint> point = ErrorCode::IntegrityError;
+        if (capture_)
+            point = capture_->checkpoint(id);
+        else {
+            auto db = sqlite::detail::OfflineContent::open(lease.root() / ".anof", keys_->binding());
+            if (!db) return false;
+            point = db.value()->checkpoint(TemporaryFile{ id });
+        }
+        if (!point) return false;
+        auto observed = inspectContent(call, lease, TemporaryFile{ id }, point.value(), InspectionMode::Quick);
+        return observed && (slot == 'a' ? observed.value().slotA : observed.value().slotB).has_value();
+    }
+    explicit Files(const ContentProtection& keys, ContentReader* capture) : keys_(&keys), capture_(capture), io_(std::make_shared<safe::Io>()) {}
+    explicit Files(std::shared_ptr<safe::Io> io = std::make_shared<safe::Io>(), const ContentProtection* keys = nullptr) : keys_(keys), io_(std::move(io)) {}
     MaintenanceResult<std::optional<MaintenanceFileObservation>> observe(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceFileKey& key, InspectionMode mode) override {
         if (c.cancelled.load()) return safe::failure(c, MaintenanceStage::Inspect, MaintenanceError::Cancelled);
         auto location = safe::locate(lease, key);
@@ -173,6 +254,12 @@ public:
         return std::optional<MaintenanceFileObservation>{ { key, before.value(), hash } };
     }
     MaintenanceResult<MaintenanceActionEvidence> verifyAction(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceEvidenceBinding& binding, const MaintenanceAction& action) override {
+        if (auto* t = std::get_if<TruncateUnconfirmedTail>(&action.payload); t && keys_) {
+            if (!t->checkpoint || !t->versionDigest || t->checkpoint->seal || !contentLayout(*t->checkpoint) ||
+                t->confirmed != t->checkpoint->confirmed || action.expectedPostcondition != sqlite::detail::tailPostcondition(*t)) return bad(c);
+            auto checked = detail::checkContent(c, lease, *keys_, TemporaryFile{ t->id }, *t->checkpoint, InspectionMode::Full, t, &binding);
+            if (!checked) return checked.error().code == ErrorCode::CommitOutcomeUnknown ? failed(c, checked.error(), MaintenanceStage::Verify) : bad(c);
+        }
         auto result = verifyActionImpl(c, lease, binding, action);
         if (!result) {
             auto failure = result.error();
@@ -193,8 +280,21 @@ public:
             if (upload.value().pendingBlobId) keys.push_back(*upload.value().pendingBlobId);
         }
         MaintenanceActionEvidence out{ binding, MaintenanceEvidenceQuality::Durable, {}, action.expectedPostcondition };
+        std::optional<ContentCheckpoint> checkpoint;
         for (const auto& key : keys) {
             auto observed = observe(c, lease, key, mode);
+            if (keys_ && observed && observed.value() && mode == InspectionMode::Full &&
+                (std::holds_alternative<ResumeUpload>(action.payload) || std::holds_alternative<VerifyRestoredBlob>(action.payload) ||
+                 (keys_->binding().format != ContentFormat::Plain && std::holds_alternative<MarkBlobUnavailable>(action.payload)))) {
+                auto db = sqlite::detail::OfflineContent::open(lease.root() / ".anof", keys_->binding());
+                if (!db) return bad(c);
+                TransferFileKey resource = std::holds_alternative<UploadId>(key) ? TransferFileKey{ TemporaryFile{ std::get<UploadId>(key) } } : TransferFileKey{ ObjectFile{ std::get<BlobId>(key) } };
+                auto p = db.value()->checkpoint(resource);
+                if (!p) return bad(c);
+                auto proof = detail::checkContent(c, lease, *keys_, resource, p.value(), mode);
+                if (!proof || !safe::same(proof.value().main, observed.value()->evidence)) return bad(c);
+                checkpoint = p.value();
+            }
             if (!observed) return observed.error();
             if (synchronize) {
                 auto loc = safe::locate(lease, key);
@@ -211,18 +311,20 @@ public:
             auto fresh = observe(c, lease, key, mode);
             if (!fresh || bool(fresh.value()) != bool(observed.value()) ||
                 (fresh.value() && (!safe::same(fresh.value()->evidence, observed.value()->evidence) || fresh.value()->sha256 != observed.value()->sha256))) return bad(c);
+            if (checkpoint && observed.value()) observed.value()->sha256 = checkpoint->seal;
             out.files.push_back({ key, observed.value() ? std::optional<FileEvidence>{ observed.value()->evidence } : std::optional<FileEvidence>{}, observed.value() ? observed.value()->sha256 : std::optional<Sha256>{} });
         }
         if (!validateMaintenanceEvidence(binding, action, out)) return bad(c);
         if (const auto* resume = std::get_if<ResumeUpload>(&action.payload)) {
             auto upload = sqlite::readMaintenanceUpload(lease, resume->id);
-            if (!upload || !sqlite::validateMaintenanceUploadFacts(upload.value(), *resume, out)) return bad(c);
+            if (!upload || !sqlite::validateMaintenanceUploadFacts(upload.value(), *resume, out, checkpoint ? &*checkpoint : nullptr)) return bad(c);
         }
         return out;
     }
     MaintenanceResult<void> copyObject(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceDestination& d, const Blob& b, const FileEvidence& before) override {
         auto dest = safe::destination(d);
         if (!dest) return bad(c);
+        if (keys_) return bad(c);
         auto src = safe::locate(lease, b.id);
         if (!src) return bad(c);
         auto in = fs::openPrivateFile(src.value().parent.get(), src.value().name.c_str(), false);
@@ -237,6 +339,11 @@ public:
     }
     MaintenanceResult<FileEvidence> quarantine(const MaintenanceContext& c, const InstanceLease& lease, const QuarantineEntry& q) override {
         if (!validateQuarantineEntry(q) || q.state != QuarantineState::Prepared) return bad(c);
+        if (keys_) {
+            if (capture_ || !fs::validateInstanceLease(lease)) return bad(c);
+            auto db = sqlite::detail::OfflineContent::open(lease.root() / ".anof", keys_->binding());
+            if (!db || !db.value()->quarantineIntent(q)) return bad(c);
+        }
         auto key = std::visit([](const auto& id) -> MaintenanceFileKey { return id; }, q.source);
         auto source = observe(c, lease, key, InspectionMode::Full);
         auto target = observe(c, lease, q.id, InspectionMode::Full);
@@ -257,6 +364,13 @@ public:
         return final.value()->evidence;
     }
     MaintenanceResult<void> truncateTail(const MaintenanceContext& c, const InstanceLease& lease, const TruncateUnconfirmedTail& p) override {
+        if (keys_) {
+            if (capture_ || !p.checkpoint) return bad(c);
+            auto result = detail::checkContent(c, lease, *keys_, TemporaryFile{ p.id }, *p.checkpoint, InspectionMode::Full, &p);
+            if (!result) return result.error().code == ErrorCode::CommitOutcomeUnknown ? failed(c, result.error(), MaintenanceStage::Recover) : bad(c);
+            return {};
+        }
+        if (p.checkpoint || p.versionDigest || p.slotA || p.slotB) return bad(c);
         auto loc = safe::locate(lease, p.id);
         if (!loc) return bad(c);
         auto fd = fs::openPrivateFile(loc.value().parent.get(), loc.value().name.c_str(), true);
@@ -271,6 +385,7 @@ public:
     MaintenanceResult<BackupFileDigest> writeConfiguration(const MaintenanceContext& c, const MaintenanceDestination& d, const InstanceConfiguration& value) override {
         auto dest = safe::destination(d);
         if (!dest) return bad(c);
+        if (!validConfiguration(value, d)) return bad(c);
         auto text = config::detail::serializeConfiguration(value);
         if (!text) return bad(c);
         auto saved = textFile(dest.value()->stage.get(), "config.toml", text.value(), io_.get());
@@ -282,6 +397,12 @@ public:
         return hash.value();
     }
     MaintenanceResult<void> appendObjectIndex(const MaintenanceContext& c, const MaintenanceDestination& d, const std::vector<Blob>& page) override {
+        if (keys_ && !page.empty()) return bad(c);
+        return appendIndex(c, d, page, nullptr);
+    }
+    MaintenanceResult<void> appendIndex(const MaintenanceContext& c, const MaintenanceDestination& d, const std::vector<Blob>& page, const std::vector<BackupContent>* entries) {
+        if (c.cancelled.load()) return bad(c);
+        std::size_t i = 0;
         auto dest = safe::destination(d);
         if (!dest || page.size() > 200 || dest.value()->finishedIndex || dest.value()->failed) return bad(c);
         auto next = dest.value()->index;
@@ -290,7 +411,7 @@ public:
         std::string text;
         for (const auto& b : page) {
             if (!next.append(b)) return bad(c);
-            text += codec::encode(b).dump() + "\n";
+            text += (entries ? codec::encode(entries->at(i++)) : codec::encode(b)).dump() + "\n";
             count = count.add(1).value();
             auto sum = bytes.add(b.size.value());
             if (!sum) return bad(c);
@@ -349,7 +470,7 @@ MaintenanceResult<std::unique_ptr<MaintenanceBackupSource>> Files::openBackup(co
     auto json = codec::parseStrict(text.value(), kBackupManifestBytes);
     if (!json) return bad(c);
     auto manifest = codec::manifest(json.value());
-    if (!manifest) return bad(c);
+    if (!manifest || !matches(manifest.value())) return bad(c);
     std::array<unsigned char, 32> hash{};
     crypto_hash_sha256(hash.data(), reinterpret_cast<const unsigned char*>(text.value().data()), text.value().size());
     if (complete.value() != Sha256(hash).toString() + "\n") return bad(c);
@@ -359,12 +480,29 @@ MaintenanceResult<std::unique_ptr<MaintenanceBackupSource>> Files::openBackup(co
         auto digest = safe::hashCopy(c, file.value().get(), -1, io_.get());
         if (!digest || digest.value().size != pair.second.size || digest.value().sha256 != pair.second.sha256) return bad(c);
     }
+    if (keys_) {
+        auto configText = read("config.toml", 65536);
+        if (!configText) return bad(c);
+        auto cfg = config::detail::parseConfiguration(configText.value(), true, true);
+        if (!cfg || cfg.value().content.format != keys_->binding().format) return bad(c);
+    }
     auto objectsDirectory = safe::directory(root.value().rootFd.get(), "objects");
     if (!objectsDirectory) return bad(c);
     auto index = fs::openPrivateFile(root.value().rootFd.get(), "objects.jsonl", false);
     if (!index) return bad(c);
     Lines lines{ index.value().get() };
+    const auto& manifestValue = manifest.value();
+    const auto& folder = path;
+    constexpr bool restored = false;
+    if (!matches(manifestValue)) return bad(c);
     BackupIndexValidator validator;
+    ContentIndexValidator contentIndex(manifestValue.content);
+    std::unique_ptr<sqlite::detail::OfflineContent> rows;
+    if (keys_) {
+        auto opened = sqlite::detail::OfflineContent::open(folder, keys_->binding(), &manifestValue, restored);
+        if (!opened) return bad(c);
+        rows = std::move(opened).value();
+    }
     std::size_t expected = 0;
     for (;;) {
         auto line = lines.next();
@@ -372,16 +510,21 @@ MaintenanceResult<std::unique_ptr<MaintenanceBackupSource>> Files::openBackup(co
         if (!line.value()) break;
         auto parsed = codec::parseStrict(*line.value(), kBackupObjectLineBytes);
         if (!parsed) return bad(c);
-        auto blob = codec::object(parsed.value());
+        auto entry = codec::entry(parsed.value(), manifestValue);
+        if (!entry || (keys_ && !contentIndex.append(entry.value()))) return bad(c);
+        Result<Blob> blob = entry.value().blob;
         if (!blob || !validator.append(blob.value())) return bad(c);
         auto loc = objectLocation(root.value().rootFd.get(), blob.value(), false);
         if (!loc) return bad(c);
         auto file = fs::openPrivateFile(loc.value().parent.get(), loc.value().name.c_str(), false);
         if (!file) return bad(c);
         auto digest = safe::hashCopy(c, file.value().get(), -1, io_.get());
-        if (!digest || digest.value().size.value() != blob.value().size.value() || digest.value().sha256 != blob.value().sha256) return bad(c);
+        if (!digest || digest.value().size != entry.value().stored.size || digest.value().sha256 != entry.value().stored.sha256) return bad(c);
+        if (keys_ && !detail::verifyStoredContent(c, file.value().get(), entry.value(), *keys_, *rows)) return bad(c);
         ++expected;
     }
+    rows.reset();
+    if (keys_ && !contentIndex.finish(manifestValue)) return bad(c);
     if (!validator.finish(manifest.value().objects)) return bad(c);
     auto actual = scanFiles(root.value().rootFd.get(), { "metadata.sqlite3", "config.toml", "manifest.json", "objects.jsonl", "COMPLETE" });
     if (!actual || actual.value() != expected) return bad(c);
@@ -389,7 +532,7 @@ MaintenanceResult<std::unique_ptr<MaintenanceBackupSource>> Files::openBackup(co
 }
 MaintenanceResult<void> Files::sealBackup(const MaintenanceContext& c, const MaintenanceDestination& d, const BackupManifest& manifest) {
     auto dest = safe::destination(d);
-    if (!dest || !validateBackupManifest(manifest) || dest.value()->sealed) return bad(c);
+    if (!dest || !matches(manifest) || dest.value()->sealed) return bad(c);
     auto index = finishObjectIndex(c, d);
     if (!index) return index.error();
     if (index.value().file.sha256 != manifest.objects.file.sha256 || index.value().file.size != manifest.objects.file.size || index.value().count != manifest.objects.count || index.value().totalBytes != manifest.objects.totalBytes) return bad(c);
@@ -412,7 +555,7 @@ MaintenanceResult<void> Files::sealBackup(const MaintenanceContext& c, const Mai
 MaintenanceResult<void> Files::copyBackup(const MaintenanceContext& c, MaintenanceBackupSource& source, const MaintenanceDestination& d) {
     auto* backup = dynamic_cast<Backup*>(&source);
     auto dest = safe::destination(d);
-    if (!backup || !dest) return bad(c);
+    if (!backup || !dest || !matches(backup->value)) return bad(c);
     auto valid = validateMaintenanceCall(c, backup->operation, MaintenanceStage::Verify);
     if (!valid) return valid.error();
     auto db = fs::openPrivateFile(backup->root.get(), "metadata.sqlite3", false);
@@ -422,14 +565,15 @@ MaintenanceResult<void> Files::copyBackup(const MaintenanceContext& c, Maintenan
         if (!copied) return failed(c, copied.error(), MaintenanceStage::Copy);
         std::optional<BlobId> after;
         do {
-            auto page = backup->objects(c, PageSize::from(200).value(), after);
+            auto page = backup->pageOfContent(c, PageSize::from(200).value(), after);
             if (!page) return page.error();
-            for (const auto& b : page.value().items) {
+            for (const auto& entry : page.value().items) {
+                const auto& b = entry.blob;
                 auto from = objectLocation(backup->root.get(), b, false), to = objectLocation(dest.value()->stage.get(), b, true);
                 if (!from || !to) return bad(c);
                 auto input = fs::openPrivateFile(from.value().parent.get(), from.value().name.c_str(), false);
                 if (!input) return bad(c);
-                auto r = copy(c, input.value().get(), to.value().parent.get(), to.value().name.c_str(), { ByteCount::from(b.size.value()).value(), b.sha256 }, io_.get());
+                auto r = copy(c, input.value().get(), to.value().parent.get(), to.value().name.c_str(), entry.stored, io_.get());
                 if (!r) return failed(c, r.error(), MaintenanceStage::Copy);
             }
             after = page.value().next;
@@ -459,23 +603,39 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
     const auto& expected = dest.value()->restoreManifest->objects;
     if (!indexHash || indexHash.value().size != expected.file.size || indexHash.value().sha256 != expected.file.sha256 || ::lseek(index.value().get(), 0, SEEK_SET) < 0) return bad(c);
     Lines lines{ index.value().get() };
+    const auto& manifestValue = *dest.value()->restoreManifest;
+    const auto& folder = d.staging();
+    constexpr bool restored = true;
+    if (!matches(manifestValue)) return bad(c);
     BackupIndexValidator validator;
+    ContentIndexValidator contentIndex(manifestValue.content);
+    std::unique_ptr<sqlite::detail::OfflineContent> rows;
+    if (keys_) {
+        auto opened = sqlite::detail::OfflineContent::open(folder, keys_->binding(), &manifestValue, restored);
+        if (!opened) return bad(c);
+        rows = std::move(opened).value();
+    }
     for (;;) {
         auto line = lines.next();
         if (!line) return bad(c);
         if (!line.value()) break;
         auto json = codec::parseStrict(*line.value(), kBackupObjectLineBytes);
         if (!json) return bad(c);
-        auto blob = codec::object(json.value());
+        auto entry = codec::entry(json.value(), manifestValue);
+        if (!entry || (keys_ && !contentIndex.append(entry.value()))) return bad(c);
+        Result<Blob> blob = entry.value().blob;
         if (!blob || !validator.append(blob.value())) return bad(c);
         auto loc = objectLocation(dest.value()->stage.get(), blob.value(), false);
         if (!loc) return bad(c);
         auto file = fs::openPrivateFile(loc.value().parent.get(), loc.value().name.c_str(), false);
         if (!file) return bad(c);
         auto hash = safe::hashCopy(c, file.value().get(), -1, io_.get());
-        if (!hash || hash.value().sha256 != blob.value().sha256 || hash.value().size.value() != blob.value().size.value()) return bad(c);
+        if (!hash || hash.value().sha256 != entry.value().stored.sha256 || hash.value().size != entry.value().stored.size) return bad(c);
+        if (keys_ && !detail::verifyStoredContent(c, file.value().get(), entry.value(), *keys_, *rows)) return bad(c);
         if (io_->sync(file.value().get()) || io_->sync(loc.value().parent.get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     }
+    rows.reset();
+    if (keys_ && !contentIndex.finish(manifestValue)) return bad(c);
     if (!validator.finish(expected)) return bad(c);
     auto key = fs::loadInviteKey(dest.value()->stage.get(), id);
     if (!key || !dest.value()->restoreKey || key.value()->keyId().bytes != dest.value()->restoreKey->bytes) return bad(c);
@@ -484,7 +644,9 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
     auto config = fs::openPrivateFile(dest.value()->stage.get(), "config.toml", false);
     if (!config) return bad(c);
     auto text = fs::readBoundedFile(config.value().get(), 65536, ErrorCode::IntegrityError);
-    if (!text || !config::detail::parseConfiguration(text.value(), true)) return bad(c);
+    if (!text) return bad(c);
+    auto configuration = config::detail::parseConfiguration(text.value(), true, keys_ != nullptr);
+    if (!configuration || !validConfiguration(configuration.value(), d)) return bad(c);
     auto metadata = fs::openPrivateFile(dest.value()->stage.get(), "metadata.sqlite3", false);
     if (!metadata) return bad(c);
     if (io_->sync(metadata.value().get()) || io_->sync(config.value().get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
@@ -501,9 +663,15 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
         auto sub = safe::directory(anof.value().get(), name, true);
         if (!sub || io_->sync(sub.value().get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     }
-    for (auto pair : { std::pair<const char*, std::string>{ "instance.json", fs::formatText({ id, c.operationId }) }, { "restore-operation", c.operationId.toString() + "\n" }, { "instance.lock", "" } }) {
+    for (auto pair : { std::pair<const char*, std::string>{ "instance.json", fs::formatText({ id, c.operationId, manifestValue.content }) }, { "restore-operation", c.operationId.toString() + "\n" }, { "instance.lock", "" } }) {
         auto r = textFile(anof.value().get(), pair.first, pair.second, io_.get());
         if (!r) return bad(c);
+    }
+    if (keys_) {
+        auto locks = system::makeLinuxInstanceLockProvider();
+        if (!locks || !dest.value()->restoreLimits) return bad(c);
+        auto lease = locks.value()->acquire(d.staging());
+        if (!lease || !sqlite::openSqliteContentStore(*lease.value(), *keys_, { *dest.value()->restoreLimits, {} })) return bad(c);
     }
     if (io_->sync(anof.value().get()) || io_->sync(dest.value()->stage.get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     dest.value()->sealed = true;
@@ -527,7 +695,8 @@ MaintenanceResult<void> Files::publish(const MaintenanceContext& c, const Mainte
 MaintenanceResult<void> Files::preserveOriginal(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceDestination& d, const MaintenanceFingerprint& fingerprint) {
     auto dest = safe::destination(d);
     if (!dest) return bad(c);
-    auto access = system::makeLinuxOfflineInstanceAccess();
+    if (!keys_) return bad(c, MaintenanceStage::PreserveOriginal);
+    auto access = system::makeLinuxOfflineInstanceAccess(*keys_);
     if (!access) return bad(c);
     auto capture = access.value()->captureInspection(c, lease, d.staging());
     if (!capture) return capture.error();
@@ -632,6 +801,7 @@ class Inventory final : public MaintenanceInventory {
     const InstanceLease& lease_;
     InspectionMode mode_;
     Files files_;
+    const ContentProtection* keys_;
     int area_ = 0;
     OwnedFd areaFd_, prefixFd_;
     std::unique_ptr<DIR, DirCloser> entries_, prefixes_;
@@ -654,7 +824,7 @@ class Inventory final : public MaintenanceInventory {
     }
 
 public:
-    Inventory(const MaintenanceContext& c, const InstanceLease& lease, InspectionMode mode, std::shared_ptr<safe::Io> io) : operation_(c.operationId), lease_(lease), mode_(mode), files_(std::move(io)) {}
+    Inventory(const MaintenanceContext& c, const InstanceLease& lease, InspectionMode mode, const Files& files, const ContentProtection* keys) : operation_(c.operationId), lease_(lease), mode_(mode), files_(files), keys_(keys) {}
     MaintenanceResult<std::vector<InventoryItem>> next(const MaintenanceContext& call, PageSize size) override {
         auto valid = validateMaintenanceCall(call, operation_, MaintenanceStage::Inspect);
         if (!valid) return valid.error();
@@ -713,6 +883,10 @@ public:
                 auto id = BlobId::parse(name);
                 if (id && name.substr(0, 2) == prefix_) key = id.value();
             } else if (area_ == 1) {
+                if (keys_ && name.size() == 43 && (name.substr(36) == ".part.a" || name.substr(36) == ".part.b")) {
+                    auto upload = UploadId::parse(name.substr(0, 36));
+                    if (upload && upload.value().toString() == name.substr(0, 36) && files_.validSlot(call, lease_, upload.value(), name.back())) continue;
+                }
                 if (name.size() == 41 && name.substr(36) == ".part") {
                     auto id = UploadId::parse(name.substr(0, 36));
                     if (id) key = id.value();
@@ -740,12 +914,24 @@ MaintenanceResult<std::unique_ptr<MaintenanceInventory>> Files::inventory(const 
     auto valid = validateMaintenanceCall(c, c.operationId, MaintenanceStage::Inspect);
     if (!valid) return valid.error();
     if (!fs::validateInstanceLease(lease)) return safe::failure(c, MaintenanceStage::Inspect, MaintenanceError::UnsafePath);
-    return std::unique_ptr<MaintenanceInventory>(new Inventory(c, lease, mode, io_));
+    return std::unique_ptr<MaintenanceInventory>(new Inventory(c, lease, mode, *this, keys_));
 }
 }  // namespace
-Result<std::unique_ptr<MaintenanceFileStore>> detail::makeLocalMaintenanceFileStore(std::shared_ptr<system::maintenance::Io> io) {
+Result<Sha256> contentTailPostcondition(const TruncateUnconfirmedTail& t) {
+    if (!t.checkpoint || !t.versionDigest || t.checkpoint->seal || t.checkpoint->confirmed != t.confirmed || !contentLayout(*t.checkpoint))
+        return ErrorCode::InvalidArgument;
+    return sqlite::detail::tailPostcondition(t);
+}
+Result<std::unique_ptr<MaintenanceFileStore>> detail::makeLocalMaintenanceFileStore(std::shared_ptr<system::maintenance::Io> io, const ContentProtection* keys) {
     if (!io) return ErrorCode::InvalidArgument;
-    return std::unique_ptr<MaintenanceFileStore>(new Files(std::move(io)));
+    return std::unique_ptr<MaintenanceFileStore>(new Files(std::move(io), keys));
+}
+Result<std::unique_ptr<MaintenanceFileStore>> makeLocalMaintenanceFileStore(const ContentProtection& keys, ContentReader* capture) {
+    if (capture) {
+        auto binding = capture->contentBinding();
+        if (!binding || !(binding.value() == keys.binding())) return ErrorCode::IntegrityError;
+    }
+    return std::unique_ptr<MaintenanceFileStore>(new Files(keys, capture));
 }
 Result<std::unique_ptr<MaintenanceFileStore>> makeLocalMaintenanceFileStore() { return std::unique_ptr<MaintenanceFileStore>(new Files); }
 }  // namespace anof::infrastructure::storage

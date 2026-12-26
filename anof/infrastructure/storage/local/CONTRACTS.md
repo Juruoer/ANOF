@@ -1,6 +1,6 @@
 # 本地文件契约
 
-文件适配器以持有的目录描述符访问实例，不接受任意业务路径。以内容发布为例，调用者先提交数据库意图，适配器同步上传数据、以不覆盖 rename 发布并同步目录，调用者再提交数据库结果。每一步都有独立的失败现场，只有重新核验磁盘事实才能决定后续动作。
+[LocalContentFileStore](LocalContentFileStore.cc) 用持锁目录和内容保护对象打开文件。数据库决定哪一段数据已经确认，文件适配器证明这些字节是否仍然可读。上传、发布和恢复都按 `ContentId` 核对内容，不能根据路径或文件长度推断提交结果。
 
 ## 安全打开与分块 I/O
 
@@ -10,19 +10,42 @@ Store 打开已有 uploads、objects 和 quarantine，按类型化 UploadId/Blob
 
 `stat` 和 inventory 返回受检 FileEvidence，包括设备、inode、长度、mtime/ctime 纳秒。大小相同不等于文件身份相同，快速枚举不计算全文件哈希。inventory 分页返回未知普通文件的无类型化键证据，不自动删除；不安全条目返回完整性错误。capacity 使用 statvfs，并检查容量乘法溢出。
 
+## 内容格式与随机读取
+
+明文格式 0 直接存储原始字节，不写加密头、尾槽、封口记录或块版本。加密格式 1 为每份内容随机生成独立的 32 字节数据密钥，用[外部主密钥](../../crypto/CONTRACTS.md#内容密钥与身份)封装。内容加密保护文件正文，SQLite 中的文件名、长度和摘要仍是元数据。
+
+| 位置 | 格式 1 的内容 |
+|---|---|
+| 主文件头 | 104 字节，包含格式前缀、ContentId、声明原文长度和封装的数据密钥 |
+| 主文件数据 | 每块最多 32 KiB 原文，完整块依次追加，到达声明长度时最后一块可以较短 |
+| `.part.a`、`.part.b` | 尚未到达声明长度的未满块暂存于其中一槽，另一个槽用于下一次改写 |
+| 主文件封口 | 72 字节，认证后的原文 SHA-256。空文件也有文件头和封口 |
+
+记录使用 XChaCha20-Poly1305-IETF，每次写入使用新生成的 24 字节 nonce，后接等长密文和 16 字节标签。[附加认证数据](../../../domain/transfer/ContentEncoding.h)绑定内容前缀、记录用途、序号和原文长度。SQLite 另存已提交的块 nonce 作为版本，防止把同一位置的旧记录当成当前块。
+
+`openContent` 绑定当前磁盘线程和确认点。读取先按[范围计算](../../../domain/transfer/Content.cc)取得所需版本窗口，再对相交块逐块核对版本和认证标签，返回请求的原文字节。64 KiB 的非对齐范围最多涉及三块。认证失败不能交付本次读取的部分明文。随机读取只验证所需块，不能据此宣称已校验全部内容。
+
+## 确认一次 PATCH
+
+1. 以 Append 打开临时文件。有旧尾块时传入其已确认版本，认证后续写。未满块写到非活动槽，不覆盖仍由数据库引用的旧槽。`syncPatch` 同步候选数据及目录，返回代次、偏移、尾槽和变更版本。
+2. 元数据线程在[同一事务](../../persistence/sqlite/CONTRACTS.md#内容确认点与只读索引)中确认候选和上传进度。磁盘线程保留原 Append 句柄及上传独占资格。一个 PATCH 最多 8 MiB，非对齐时最多改变 257 个版本。
+3. 明确提交成功后，在原线程、原句柄调用一次 [finishCommittedPatch](../../../application/ports/ContentPatchCleanup.h)。核对回执、版本增量和同步后的文件身份，确认旧槽不再被引用后删除并同步目录。失败也消耗本次清理机会。关闭句柄本身不删除旧槽。
+
+提交失败、结果未知、原句柄丢失或清理中断时，关闭旧句柄，重读持久确认点。提交未知必须通过新连接确认。以 Recover 重开后分窗核验全部已确认前缀，`reconcileAndSync` 才能截断未确认后缀、清理非活动槽并同步目录。不能回退已提交的偏移。证据矛盾时保留现场，阻止继续追加或发布。
+
 ## 发布、删除与未知效果
 
 独占创建后同步文件和父目录，截断后同步数据。发布使用 `renameat2` 的 NOREPLACE 语义，先同步数据，再同步源、目标及对象分片的父目录；不覆盖目标，也不退化为复制。删除后同步父目录，即使文件已经不存在也要完成目录同步。
 
-错误区分 NotFound、AlreadyExists、NoSpace、Transient、Integrity 与 UnknownEffect。部分写入、rename 或 unlink 已发生后遇到错误，可能留下已改变的文件系统；UnknownEffect 不表示回滚。调用者应保留发布意图并读取新证据，不能直接重复元数据扣账。
+`ContentError` 区分路径与容量错误、绑定不匹配、密钥封装错误、认证失败和完整性错误。写入、rename 或 unlink 已发生后同步失败可能返回 `UnknownEffect`。调用者须保留持久意图，重新核对文件证据，不能重复扣账。
 
-`syncPublication(upload, blob)` 用于源已消失、目标已存在时补齐同步。调用者先依据持久意图验证完整长度和 SHA-256，并在同步及随后提交期间保持独占资格。适配器检查源缺失、目标安全和目录身份，依次同步对象数据、分片、uploads、objects，再次复核身份和源缺失。它不创建、移动、覆盖或删除文件。
+完成上传时，Verify 句柄顺序核验全部原文，`sealAndSync` 复核摘要并同步封口。数据库确认 READY，之后记录 COMMITTING 意图。`publishContent` 从 uploads 无覆盖发布到 objects。若恢复时源已消失、目标存在，先验证目标完整性，再用 `syncPublishedContent` 补齐同步。该方法检查源和尾槽缺失、目标安全及目录身份，不创建、移动或覆盖内容。
 
-源仍存在、目标缺失或条目不安全时返回 Integrity；同步不确定返回 UnknownEffect。只有重新核验证据后才能重试。补齐同步成功仍不代表数据库发布事务已经完成。
+源和目标同时存在或同时缺失时拒绝自动发布。文件同步成功后仍须在数据库事务中确认发布。取消或失败任务须删除属于该内容的临时文件和尾槽，或核实已移至对象目录的内容并清理，随后才能释放物理预留。
 
 ## 离线维护文件
 
-维护方法以本次 `MaintenanceContext` 进行观察、复制、截断和隔离，使用 64 KiB 缓冲区处理内容及 SHA-256。对象分片确认缺失时 observe 可返回不存在，但仍须先确认 objects 父目录安全。
+[维护适配器](LocalMaintenanceFileStore.cc)借用内容保护对象。检查捕获副本时使用对应 Reader 的确认点与版本，不另开源库。快速检查核实文件布局和可用的头、封口及活动尾槽证据。完整检查分窗读取全部已确认字节，核对块版本和认证结果，有封口时复核原文摘要。检查前后比较主文件和两个槽的物证。修复未确认尾部还要复核计划记录的确认点、版本摘要及文件身份。
 
 隔离前由调用者提交 PREPARED 意图；适配器执行不覆盖 rename，并同步两端目录。`verifyAction` 重新观察相关位置，核对事实并完成必要的文件和目录同步，才返回绑定动作 revision 的 Durable 收据。HELD 元数据使用 rename 后的新证据，数据库推进规则见 [SQLite 维护](../../persistence/sqlite/MAINTENANCE.md#修复意图文件收据与提交)。
 
@@ -32,14 +55,14 @@ Backup 和 Inventory 只保存创建时 operationId 的值，不保留上下文�
 
 ## 备份与恢复发布
 
-产品备份的 manifest 与 JSONL 索引使用有界严格解析，要求唯一递增 ID 和完整文件集合。共享 Blob 只复制一次；COMPLETE 保存 manifest 原始字节的摘要。验证同时检查对象摘要和额外文件，不能仅以完成标记存在认定备份有效。
+[格式 2 清单与 JSONL 索引](internal/BackupEncoding.cc)记录实例内容绑定、对象身份、原文长度与摘要、实际存储长度与摘要，并区分物理文件和版本字节总量。每个被引用的 Blob 只复制一次，按 ID 严格递增。加密对象原样复制，验证时还要借助副本中的版本页认证内容。`COMPLETE` 保存清单原始字节摘要，不能替代对数据库、配置、对象和文件集合的验证。
 
 原始保全制品使用独立的 `raw-manifest.json`，记录源 metadata/inventory 摘要和文件清单。`verifyOriginal` 核对受限 JSON、完成标记、逐文件哈希及精确平面目录集合，不打开副本 SQLite。原始保全与规范化产品备份是不同格式，`openBackup` 不接受前者。
 
-[恢复用例](../../../application/maintenance/Backup.cc) 在[新目标的同级暂存目录](../../system/README.md#离线获取和捕获)中准备实例。产品备份不包含 `invite.key`，恢复沿用来源实例 ID，但使用独立的新密钥。
+[恢复用例](../../../application/maintenance/Backup.cc)在[新目标同级的暂存目录](../../system/README.md#离线获取和捕获)准备实例。产品备份不含内容主密钥或 `invite.key`。恢复保留实例 ID、内容身份和内容密钥绑定。加密备份必须提供原内容密钥，邀请密钥则重新生成。
 
 1. `openBackup` 打开备份，`copyBackup` 复制并核对数据库、对象和索引。全部复制成功后，文件适配器将来源清单保存到目标的 `restoreManifest`。单独复制数据库文件不能代替这一步。
-2. 调用者通过 `writeConfiguration` 写入[显式提供的配置](../../config/README.md#初始化和恢复写入)，再调用 SQLite 的 [prepareRestore](../../persistence/sqlite/MAINTENANCE.md#导出规范化与恢复准备) 创建并绑定新密钥。
-3. `sealRestoredInstance` 核对清单、数据库准备结果、对象和密钥标识，将密钥、数据库、配置和对象目录移入新实例的 `.anof`。封存成功后才能调用 `publish`。
+2. `writeConfiguration` 写入[显式提供的配置](../../config/README.md#初始化和恢复写入)。[prepareRestore](../../persistence/sqlite/MAINTENANCE.md#导出规范化与恢复准备) 校验来源清单与内容绑定，创建并绑定新邀请密钥。
+3. `sealRestoredInstance` 核对数据库、对象与密钥标识，将文件移入暂存实例的 `.anof`，写出格式标记并持锁验证能重新打开内容 Store。封存成功后才能调用 `publish`。
 
 封存按文件、分片、objects、.anof、staging 的子到父顺序同步；空对象恢复也必须同步 objects。必要同步失败不能将目标标为 sealed 或 publishable，发生文件变化后保留 Unknown 和 staging。发布以不覆盖 rename 完成，再同步目标父目录。失败 staging 和已发布但同步未知的目标都留给调用者复核，不自动删除或覆盖重试。

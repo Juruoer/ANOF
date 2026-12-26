@@ -1,5 +1,6 @@
 #pragma once
 #include <anof/domain/instance/InstanceFormat.h>
+#include <anof/domain/transfer/Content.h>
 
 #include <anof/core/Clock.h>
 #include <anof/core/Id.h>
@@ -15,7 +16,8 @@ using MaintenancePlanId = Id<struct MaintenancePlanIdTag>;
 using MaintenanceActionId = Id<struct MaintenanceActionIdTag>;
 using QuarantineId = Id<struct QuarantineIdTag>;
 using BackupId = Id<struct BackupIdTag>;
-inline constexpr int kMaintenancePlanFormat = 1, kMaintenanceReportFormat = 1, kBackupFormat = 1;
+inline constexpr int kMaintenancePlanFormat = kContentPlanFormat, kMaintenanceReportFormat = kContentReportFormat,
+                     kBackupFormat = kContentBackupFormat;
 inline constexpr std::size_t kMaintenanceBlockBytes = 65536, kMaintenanceFindingBytes = 4096,
                              kMaintenanceFindingLimit = 10000, kMaintenanceReportBytes = 48 * 1024 * 1024,
                              kMaintenanceActionLimit = 10000, kMaintenancePlanBytes = 16 * 1024 * 1024,
@@ -72,6 +74,7 @@ struct MaintenanceReport {
     ByteCount info, warnings, errors;
     bool complete = true;
     bool detailsTruncated = false;
+    ContentBinding content{};
     MaintenanceReportStatus status() const noexcept;
 };
 // 原始数据库/sidecar/config/format摘要与有序文件证据摘要分别绑定；绝非SQL文本。
@@ -87,6 +90,9 @@ struct TruncateUnconfirmedTail {
     UploadGeneration generation;
     UploadOffset confirmed;
     FileEvidence before;
+    std::optional<ContentCheckpoint> checkpoint{};
+    std::optional<Sha256> versionDigest{};
+    std::optional<FileEvidence> slotA{}, slotB{};
 };
 struct ResumeUpload {
     UploadId id;
@@ -134,6 +140,7 @@ struct MaintenancePlan {
     // 排除计划允许变化的行/文件后的现场摘要，用于重入检测无关修改。
     std::optional<MaintenanceFingerprint> continuation = {};
 };
+Result<void> validateContentPlan(const MaintenancePlan&);
 Result<void> validateMaintenancePlan(const MaintenancePlan&);
 enum class MaintenanceActionState { Prepared,
                                     Applied,
@@ -224,7 +231,10 @@ struct BackupManifest {
     BackupFileDigest database, configuration;
     BackupObjectIndex objects;
     BackupExclusions exclusions;
+    ContentBinding content{};
+    ByteCount physicalBytes{}, versionBytes{};
 };
+Result<void> validateContentManifest(const BackupManifest&);
 Result<void> validateBackupManifest(const BackupManifest&);
 // 分页索引验证持有常量内存；调用方还必须校验编码、字节摘要及最终文件集合。
 class BackupIndexValidator {

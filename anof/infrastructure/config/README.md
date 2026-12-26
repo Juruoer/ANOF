@@ -1,8 +1,8 @@
 # 实例配置
 
-配置适配器把实例的 `config.toml` 读成自有的 `InstanceConfiguration`。启动时，`prepareInstance` 已经取得实例锁，再调用 loader 读取监听、队列、磁盘余量和浏览器安全配置；通过公共校验后，才进入数据库维护。配置读取失败不会触碰数据库。
+配置适配器把 `config.toml` 读成自有的 `InstanceConfiguration`。[普通启动](../../runtime/InstanceInitialization.cc)先取得实例锁，加载配置，再核对内容模式、实例标记、数据库绑定和密钥。配置解析失败不会打开数据库。
 
-入口 [makeTomlInstanceConfigurationLoader](TomlInstanceConfiguration.h) 只构造对象，不读取文件。`load(lease)` 借用活动 Linux lease 的 `.anof` 目录描述符，读取固定的 `config.toml`；返回后不保留 lease、文件描述符或 TOML 节点。调用者始终持有锁，具体路径和权限规则见[实例启动契约](../InstanceStartupContract.md#路径和权限)。
+[makeTomlContentConfigurationLoader](TomlInstanceConfiguration.h) 只构造对象。`load(lease)` 借用活动 Linux lease 的 `.anof` 目录描述符，读取固定的 `config.toml`。返回后不保留 lease、文件描述符或 TOML 节点。路径和权限规则见[实例启动契约](../InstanceStartupContract.md#路径和权限)。
 
 ## 文件内容和模式
 
@@ -39,9 +39,12 @@ upload_history_prune_batch_size = 100
 max_concurrent_downloads_total = 5
 max_upload_rate_kib_s_total = 0
 max_download_rate_kib_s_total = 0
+
+[content]
+mode = "plain"
 ```
 
-解析器只接纳这 30 个顶层键。默认值来自公共 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终模式与资源校验由 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc) 完成，适配器不维护另一套默认值。
+完整配置有 31 个顶层键，包括 `content` 表。该表放在末尾，避免把其他顶层字段误写进表内。默认值来自 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终校验见 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc)。
 
 | 字段 | 接纳条件 |
 |---|---|
@@ -67,9 +70,23 @@ max_download_rate_kib_s_total = 0
 
 上传和下载分别接纳，默认全实例可同时处理 5 条 PATCH 和 5 条下载正文流。账户每个方向默认并发 2，在线覆盖和默认值均受对应方向的实例上限约束。账户速率按账户覆盖、实例在线默认、TOML 默认依次取值。每个方向还要满足 TOML 的实例总速率，账户不限速时仍受实例限速约束。[策略解析](../../domain/transfer/TransferPolicySettings.h) · [在线策略](../persistence/sqlite/CONTRACTS.md#传输策略与目录复制)
 
+管理员查询实例传输限制时，读取的是[服务启动时](../../runtime/InstanceServer.cc)从配置生成的[只读快照](../../domain/transfer/InstanceTransferLimits.h)。快照包含实例总速率和并发上限、账户默认并发、上传登记与记录上限及期限。账户默认并发保留配置原值，即使它高于实例上限。快照不包含账户速率、在线覆盖、实时计数或巡检参数。
+
 HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
-普通加载可以省略具有默认值的字段，但最终组合必须合法。最小开发配置为 `development_http = true`；空文件会采用 HTTPS 模式的默认值，因缺少 origin 和代理而失败。内容预算属于 SQLite 设置，`content_budget_bytes` 不是 TOML 键，也不会根据测试机器磁盘大小自动调整余量。
+启动用的 loader 要求 `[content]`，其余带默认值的字段可以省略。持锁核对数据库绑定、初始化续作和恢复都要求完整配置，部署时应保留初始化写出的全部字段。内容预算存于 SQLite，`content_budget_bytes` 不是 TOML 键。
+
+### 内容模式
+
+明文表中只允许 `mode = "plain"`。加密实例使用下面的配置片段，`key_file` 指向实例外的[内容主密钥](../crypto/CONTRACTS.md#内容密钥与身份)。
+
+```toml
+[content]
+mode = "xchacha20poly1305-v1"
+key_file = "/etc/anof/keys/content.key"
+```
+
+加密模式必须且只能提供 `mode` 和 `key_file`。密钥路径须为规范绝对路径，少于 4096 字节，不含重复分隔符或控制字符。解析器检查字段及路径形状，打开密钥和核对标识由密钥仓储完成。改写 TOML 不能转换已有实例的内容模式或更换密钥。
 
 ## 读取和错误处理
 
@@ -85,13 +102,13 @@ toml++ 负责语法、UTF-8、重复定义与整数溢出检查。适配器按�
 | 类型、权限、所有权、硬链接或打开前后文件身份不符 | `IntegrityError` |
 | 分配失败、未分类的读取故障 | `InternalError` |
 
-错误只包含稳定分类，不传播 parser 的原始诊断或配置内容。直接调用 loader 失败后锁仍由调用者持有；通过 `prepareInstance` 调用时，由外层准备流程释放失败路径的 lease。
+错误只包含稳定分类，不传播 parser 的原始诊断或配置内容。直接调用 loader 失败后锁仍由调用者持有，启动失败时由外层准备流程释放 lease。
 
 ## 初始化和恢复写入
 
-内部 [ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出全部 30 个键，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布；重新打开 pending 时必须有完整的 30 键配置，不能以默认值补齐半成品。
+[ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出完整配置，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布，重开 pending 不能以默认值补齐半成品。
 
-恢复使用 [loadExplicitInstanceConfiguration](TomlInstanceConfiguration.h) 读取调用者提供的独立文件。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则；仍限制 64 KiB，并要求提供全部 30 个键。恢复不会从备份静默继承监听地址、origin 或代理。文件创建和同步由 system/存储适配器负责，config 本身不持有数据库或执行发布。
+恢复使用 [loadExplicitContentConfiguration](TomlInstanceConfiguration.h) 读取独立配置。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则，仍限制 64 KiB。恢复不继承备份中的监听地址、origin 或代理。内容模式须与备份一致，加密实例可以指定新的密钥文件路径，但文件必须包含原密钥。
 
 ## 修改时检查什么
 

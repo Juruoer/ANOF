@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 11);
+static_assert(kSqliteSchemaVersion == 12 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}
@@ -34,7 +34,7 @@ Result<std::int64_t> scalar(SqliteConnection& connection, std::string_view sql) 
     return statement.value()->integer(0);
 }
 
-Result<void> verifyDefinition(SqliteConnection& connection, const char* ddl) {
+Result<void> verifyDefinition(SqliteConnection& connection) {
     // 参考库只执行编译进程序的 DDL，绝不执行数据库记录的 definition。
     sqlite3* raw = nullptr;
     const int code = sqlite3_open_v2(":memory:", &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr);
@@ -42,7 +42,7 @@ Result<void> verifyDefinition(SqliteConnection& connection, const char* ddl) {
     if (code != SQLITE_OK) return sqliteError(code, SqliteOperation::Open);
     auto functions = registerSqliteFunctions(raw);
     if (!functions) return functions.error();
-    int result = sqlite3_exec(raw, ddl, nullptr, nullptr, nullptr);
+    int result = sqlite3_exec(raw, kSchemaSql, nullptr, nullptr, nullptr);
     if (result != SQLITE_OK) return sqliteError(result, SqliteOperation::Step);
     sqlite3_stmt* query = nullptr;
     result = sqlite3_prepare_v2(raw, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name", -1, &query, nullptr);
@@ -73,25 +73,25 @@ Result<void> verifyDefinition(SqliteConnection& connection, const char* ddl) {
     return {};
 }
 
-Result<void> verifyInside(SqliteConnection& connection, const char* ddl = kSchemaSql, std::int64_t expectedVersion = kSqliteSchemaVersion) {
+Result<void> verifyInside(SqliteConnection& connection) {
     auto marker = scalar(connection, "PRAGMA user_version");
     if (!marker) return marker.error();
-    if (marker.value() != expectedVersion) return ErrorCode::IntegrityError;
+    if (marker.value() != kSqliteSchemaVersion) return ErrorCode::IntegrityError;
     auto exists = scalar(connection, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='schema_info'");
     if (!exists) return exists.error();
     if (exists.value() != 1) return ErrorCode::IntegrityError;
-    auto definition = verifyDefinition(connection, ddl);
+    auto definition = verifyDefinition(connection);
     if (!definition) return definition.error();
     auto record = SqliteStatement::prepare(connection, "SELECT version, definition=?1 FROM schema_info WHERE singleton=1");
     if (!record) return record.error();
-    auto bound = record.value()->bindText(1, ddl);
+    auto bound = record.value()->bindText(1, kSchemaSql);
     if (!bound) return bound.error();
     auto row = record.value()->step();
     if (!row) return row.error();
     if (!row.value()) return ErrorCode::IntegrityError;
     auto version = record.value()->integer(0);
     auto matches = record.value()->integer(1);
-    if (!version || !matches || version.value() != expectedVersion || matches.value() != 1) return ErrorCode::IntegrityError;
+    if (!version || !matches || version.value() != kSqliteSchemaVersion || matches.value() != 1) return ErrorCode::IntegrityError;
     auto policyOwners = scalar(connection,
         "SELECT NOT EXISTS(SELECT 1 FROM transfer_policy p JOIN users u ON p.user_id=u.id WHERE u.lifecycle<>0) "
         "AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events e JOIN users u ON e.actor_id=u.id WHERE u.role<>1)");
@@ -142,14 +142,14 @@ Result<std::unique_ptr<SqliteConnection>> openSqliteDatabase(const std::filesyst
     return std::move(connection).value();
 }
 
-static Result<void> createSchema(SqliteConnection& connection, const char* ddl, std::int64_t version) {
+Result<void> createSqliteSchema(SqliteConnection& connection) {
     auto begun = connection.beginWrite();
     if (!begun) return begun.error();
     RollbackGuard guard(connection);
     auto objects = scalar(connection, "SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'");
     if (!objects) return objects.error();
     if (objects.value() != 0) {
-        auto verified = verifyInside(connection, ddl, version);
+        auto verified = verifyInside(connection);
         if (!verified) return verified.error();
         auto evidence = verifySqliteBrowseEvidence(connection);
         if (!evidence) return evidence.error();
@@ -160,14 +160,14 @@ static Result<void> createSchema(SqliteConnection& connection, const char* ddl, 
     auto marker = scalar(connection, "PRAGMA user_version");
     if (!marker) return marker.error();
     if (marker.value() != 0) return ErrorCode::IntegrityError;
-    auto created = connection.execute(ddl);
+    auto created = connection.execute(kSchemaSql);
     if (!created) return created.error();
     {
         auto record = SqliteStatement::prepare(connection, "INSERT INTO schema_info VALUES(1,?1,?2,?3)");
         if (!record) return record.error();
-        auto bound = record.value()->bindInt64(1, version);
+        auto bound = record.value()->bindInt64(1, kSqliteSchemaVersion);
         if (!bound) return bound.error();
-        bound = record.value()->bindText(2, ddl);
+        bound = record.value()->bindText(2, kSchemaSql);
         if (!bound) return bound.error();
         const auto now = std::chrono::floor<std::chrono::microseconds>(std::chrono::system_clock::now());
         bound = record.value()->bindInt64(3, now.time_since_epoch().count());
@@ -176,12 +176,11 @@ static Result<void> createSchema(SqliteConnection& connection, const char* ddl, 
         if (!row) return row.error();
         if (row.value()) return ErrorCode::IntegrityError;
     }
-    auto verified = verifyInside(connection, ddl, version);
+    auto verified = verifyInside(connection);
     if (!verified) return verified.error();
     return connection.commit();
 }
 
-Result<void> createSqliteSchema(SqliteConnection& c) { return createSchema(c, kSchemaSql, kSqliteSchemaVersion); }
 Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
     auto invalid = scalar(c,
                           "SELECT EXISTS(SELECT 1 FROM upload_history_visibility v LEFT JOIN uploads u ON u.id=v.upload_id "

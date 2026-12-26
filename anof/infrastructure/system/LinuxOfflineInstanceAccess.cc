@@ -1,5 +1,6 @@
-#include <anof/infrastructure/system/internal/InviteKeys.h>
+#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -101,7 +102,12 @@ Result<Sha256> inventoryFingerprint(const MaintenanceContext& c, int root) {
     return Sha256(bytes);
 }
 class Access final : public OfflineInstanceAccess {
+    const ContentProtection* keys_;
+
+public:
+    explicit Access(const ContentProtection* keys = nullptr) : keys_(keys) {}
     MaintenanceResult<std::unique_ptr<InstanceLease>> acquireExisting(const MaintenanceContext& c, const std::filesystem::path& root) override {
+        if (!keys_) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::UnsupportedFormat);
         if (c.cancelled.load()) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::Cancelled);
         auto dirs = detail::openInstanceDirectories(root);
         if (!dirs) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::UnsafePath);
@@ -110,6 +116,7 @@ class Access final : public OfflineInstanceAccess {
         return std::move(lease).value();
     }
     MaintenanceResult<std::unique_ptr<InspectionCapture>> captureInspection(const MaintenanceContext& c, const InstanceLease& lease, const std::filesystem::path& requestedWork) override {
+        if (!keys_) return failure(c, MaintenanceStage::Capture, MaintenanceError::UnsupportedFormat);
         const auto work = requestedWork.empty() ? std::filesystem::temp_directory_path() : requestedWork;
         auto valid = detail::validateInstanceLease(lease);
         if (!valid) return failure(c, MaintenanceStage::Capture, MaintenanceError::UnsafePath);
@@ -117,8 +124,12 @@ class Access final : public OfflineInstanceAccess {
         auto parent = detail::openControlledDirectory(work);
         if (!parent) return failure(c, MaintenanceStage::Capture, MaintenanceError::UnsafePath);
         auto input = detail::instanceDirectory(lease).value();
-        auto protection = detail::instanceProtection(lease);
-        // 允许读取损坏格式的诊断信息。缺少保护对象的捕获不能用于修复。
+        auto protection = detail::instanceProtection(lease, keys_);
+        auto loader = config::makeTomlContentConfigurationLoader();
+        if (!loader || !protection) return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
+        auto cfg = loader.value()->load(lease);
+        if (!cfg || cfg.value().content.format != keys_->binding().format || !validateContentConfiguration(cfg.value().content, work))
+            return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
         auto before = inventoryFingerprint(c, input);
         if (!before) return failure(c, MaintenanceStage::Capture, MaintenanceError::CheckIncomplete);
         std::string pattern = "/proc/self/fd/" + std::to_string(parent.value().rootFd.get()) + "/inspection-" + c.operationId.toString() + "-XXXXXX";
@@ -170,14 +181,15 @@ class Access final : public OfflineInstanceAccess {
         crypto_hash_sha256_final(&hash, bytes.data());
         std::array<std::uint8_t, 32> configHash{};
         crypto_hash_sha256_final(&configuration, configHash.data());
-        auto checked = detail::instanceProtection(lease);
-        if (bool(checked) != bool(protection) || (checked && checked.value()->keyId().bytes != protection.value()->keyId().bytes))
+        auto checked = detail::instanceProtection(lease, keys_);
+        if (!checked || checked.value()->keyId().bytes != protection.value()->keyId().bytes)
             return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
         auto capture = std::make_unique<Capture>(path, MaintenanceFingerprint{Sha256(bytes), before.value()}, Sha256(configHash), std::move(output).value());
-        if (protection) capture->protection = std::move(protection).value();
+        capture->protection = std::move(protection).value();
         return std::unique_ptr<InspectionCapture>(std::move(capture));
     }
     MaintenanceResult<std::unique_ptr<MaintenanceDestination>> acquireDestination(const MaintenanceContext& c, const std::filesystem::path& source, const std::filesystem::path& target) override {
+        if (!keys_) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::UnsupportedFormat);
         if (c.cancelled.load()) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::Cancelled);
         if (!source.is_absolute() || !target.is_absolute() || target.filename().empty() || target.filename() == "." || target.filename() == ".." || overlap(source, target)) return failure(c, MaintenanceStage::AcquireLocks, MaintenanceError::UnsafePath);
         auto checkedSource = detail::openInstanceRoot(source);
@@ -217,5 +229,6 @@ const InviteProtection* detail::capturedProtection(const InspectionCapture& capt
     auto* local = dynamic_cast<const Capture*>(&capture);
     return local ? local->protection.get() : nullptr;
 }
+Result<std::unique_ptr<OfflineInstanceAccess>> makeLinuxOfflineInstanceAccess(const ContentProtection& keys) { return std::unique_ptr<OfflineInstanceAccess>(new Access(&keys)); }
 Result<std::unique_ptr<OfflineInstanceAccess>> makeLinuxOfflineInstanceAccess() { return std::unique_ptr<OfflineInstanceAccess>(new Access); }
 }  // namespace anof::infrastructure::system

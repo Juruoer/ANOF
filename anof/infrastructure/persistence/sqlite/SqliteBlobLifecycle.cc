@@ -4,7 +4,7 @@
 #include <charconv>
 namespace anof::infrastructure::sqlite {
 namespace {
-constexpr const char* columns = "id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes,unavailable_reason,observed_size,observed_sha256,observed_device,observed_inode,observed_mtime_ns,observed_ctime_ns";
+constexpr const char* columns = "id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes,unavailable_reason,observed_size,observed_sha256,observed_device,observed_inode,observed_mtime_ns,observed_ctime_ns,content_id,content_format";
 Result<BlobRecord> decode(SqliteStatement& s) {
     auto id = readId<BlobId>(s, 0);
     auto size = readQuantity<FileLength>(s, 1);
@@ -57,6 +57,13 @@ Result<BlobRecord> decode(SqliteStatement& s) {
         }
         b.unavailable = evidence;
     }
+    {
+        auto cid = readId<ContentId>(s, 17);
+        auto format = s.integer(18);
+        if (!cid || !format || format.value() < 0 || format.value() > 1) return ErrorCode::IntegrityError;
+        b.content.contentId = cid.value();
+        b.content.format = static_cast<ContentFormat>(format.value());
+    }
     if (!validateBlobRecord(b)) return ErrorCode::IntegrityError;
     return b;
 }
@@ -67,8 +74,13 @@ Result<void> save(SqliteTransactionContext& c, const BlobRecord& before, const B
 }  // namespace
 Result<void> SqliteBlobRepository::insert(const BlobRecord& b) {
     if (!validateBlobRecord(b) || b.state != BlobState::Available || b.revision.value() != 1 || b.unreferencedAt) return context_.fail(ErrorCode::IntegrityError);
-    return detail::one(context_, detail::write(context_, "INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes) VALUES(?1,?2,?3,0,?4,?5,1,?6,NULL,?2)",
-                                               { b.content.id.toString(), b.content.size.value(), detail::BlobParameter{ b.content.sha256.bytes().data(), 32 }, b.createdAt.time_since_epoch().count(), b.updatedAt.time_since_epoch().count(), b.unreferencedAt ? detail::Parameter(b.unreferencedAt->time_since_epoch().count()) : detail::Parameter(nullptr) }));
+    if (!b.content.contentId) return context_.fail(ErrorCode::IntegrityError);
+    return detail::one(context_, detail::write(context_,
+                                               "INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes,content_id,content_format) "
+                                               "VALUES(?1,?2,?3,0,?4,?5,1,?6,?7,?8)",
+                                               { b.content.id.toString(), b.content.size.value(), detail::BlobParameter{ b.content.sha256.bytes().data(), 32 },
+                                                 b.createdAt.time_since_epoch().count(), b.updatedAt.time_since_epoch().count(), b.chargedBytes.value(),
+                                                 b.content.contentId->toString(), static_cast<std::int64_t>(b.content.format) }));
 }
 Result<std::optional<BlobRecord>> SqliteBlobRepository::record(BlobId id) {
     auto q = detail::query(context_, "SELECT " + std::string(columns) + " FROM blobs WHERE id=?1", { id.toString() });
@@ -175,7 +187,7 @@ Result<Page<BlobRecord, BlobId>> SqliteBlobRepository::deleting(PageSize size, s
     }
 }
 Result<GcStatistics> SqliteBlobRepository::gcStatistics() {
-    auto q = detail::query(context_, "SELECT coalesce(sum(size),0),count(*),coalesce(sum(CASE WHEN state=1 THEN size ELSE 0 END),0),coalesce(sum(state=1),0) FROM blobs WHERE state IN (0,1) AND unreferenced_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=blobs.id) AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.pending_blob_id=blobs.id AND (u.state IN (3,4) OR u.cleanup_pending=1))");
+    auto q = detail::query(context_, "SELECT coalesce(sum(charged_bytes),0),count(*),coalesce(sum(CASE WHEN state=1 THEN charged_bytes ELSE 0 END),0),coalesce(sum(state=1),0) FROM blobs WHERE state IN (0,1) AND unreferenced_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=blobs.id) AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.pending_blob_id=blobs.id AND (u.state IN (3,4) OR u.cleanup_pending=1))");
     if (!q) return q.error();
     auto r = q.value()->step();
     if (!r || !r.value()) return context_.fail(ErrorCode::IntegrityError);

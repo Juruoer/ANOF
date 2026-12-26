@@ -6,6 +6,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
 namespace anof::infrastructure::sqlite {
 namespace {
+const std::string blobSelect = "SELECT id,size,sha256,storage_key,state,content_id,content_format FROM blobs ";
 Result<Blob> blob(SqliteStatement& s) {
     auto id = readId<BlobId>(s, 0);
     auto size = readQuantity<FileLength>(s, 1);
@@ -16,6 +17,13 @@ Result<Blob> blob(SqliteStatement& s) {
     std::array<std::uint8_t, 32> bytes{};
     std::copy(digest.value().begin(), digest.value().end(), bytes.begin());
     Blob b{ id.value(), size.value(), Sha256(bytes) };
+    {
+        auto cid = readId<ContentId>(s, 5);
+        auto format = s.integer(6);
+        if (!cid || !format || format.value() < 0 || format.value() > 1) return ErrorCode::IntegrityError;
+        b.contentId = cid.value();
+        b.format = static_cast<ContentFormat>(format.value());
+    }
     if (b.storageKey() != key.value()) return ErrorCode::IntegrityError;
     return b;
 }
@@ -33,7 +41,7 @@ Result<void> saveStorage(SqliteTransactionContext& c, const StorageSnapshot& bef
 }
 }  // namespace
 Result<std::optional<Blob>> SqliteBlobRepository::find(BlobId id) {
-    auto q = detail::query(context_, "SELECT id,size,sha256,storage_key,state FROM blobs WHERE id=?1", { id.toString() });
+    auto q = detail::query(context_, blobSelect + "WHERE id=?1", { id.toString() });
     if (!q) return q.error();
     auto r = q.value()->step();
     if (!r) return context_.fail(r.error());
@@ -79,7 +87,7 @@ Result<std::optional<BlobId>> SqliteBlobRepository::candidateForUpload(UploadId 
 Result<bool> SqliteBlobRepository::hasNodeReference(BlobId id) { return exists(context_, "SELECT 1 FROM nodes WHERE blob_id=?1 LIMIT 1", id); }
 Result<bool> SqliteBlobRepository::hasUploadReference(BlobId id) { return exists(context_, "SELECT 1 FROM uploads WHERE pending_blob_id=?1 AND (state IN (3,4) OR cleanup_pending=1) LIMIT 1", id); }
 Result<Page<Blob, BlobId>> SqliteBlobRepository::list(PageSize size, std::optional<BlobId> after) {
-    auto q = detail::query(context_, "SELECT id,size,sha256,storage_key,state FROM blobs WHERE (?1 IS NULL OR id>?1) ORDER BY id LIMIT ?2",
+    auto q = detail::query(context_, blobSelect + "WHERE (?1 IS NULL OR id>?1) ORDER BY id LIMIT ?2",
                            { after ? detail::Parameter(after->toString()) : detail::Parameter(nullptr), size.value() + 1 });
     if (!q) return q.error();
     Page<Blob, BlobId> page;

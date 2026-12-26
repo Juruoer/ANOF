@@ -97,10 +97,13 @@ public:
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
         : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+            BOOST_ERROR("Identity routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, policy.resources, cursors, formalConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         auto accept = [this](auto ctx, auto cmd, auto completion) {
             return dispatcher.accept(ctx, std::move(cmd), std::move(completion));
         };
+        policy.resources.getQuotaDefaults = accept;
+        policy.resources.setQuotaDefaults = accept;
+        policy.resources.getInstanceTransferLimits = accept;
         policy.getUploadConcurrency = accept;
         policy.setUploadConcurrency = accept;
         policy.getRateDefaults = accept;
@@ -1422,4 +1425,222 @@ BOOST_AUTO_TEST_CASE(hideBatchCancellationNotifiesRunningCommand) {
     f.until([&] { return f.dispatcher.deliveries == 1; });
     BOOST_CHECK_EQUAL(f.finished.size(), 1u);
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+}
+
+namespace {
+using DefaultsRead = Fake::TypedJob<GetQuotaDefaults, QuotaDefaultsView>;
+using DefaultsWrite = Fake::TypedJob<SetQuotaDefaults, QuotaDefaultsView>;
+using LimitsRead = Fake::TypedJob<GetInstanceTransferLimits, InstanceTransferLimits>;
+const std::string quotaPath = "/api/v1/admin/quota-defaults";
+const std::string limitsPath = "/api/v1/admin/transfer-limits";
+const std::string defaultsBody = R"({"private":{"bytes":"0","nodes":"1"},"contribution":{"bytes":"9223372036854775807","nodes":"9223372036854775807"}})";
+const std::string qd = "\"qd." + instanceId.toString() + ".7\"";
+const std::string matchDefaults = "If-Match: \t" + qd + " \t\r\n";
+QuotaDefaultsView defaultsView(std::int64_t revision) {
+    return { { instanceId, Revision::from(revision).value() },
+             QuotaDefaults::from({ ByteCount{}, NodeCount::from(1).value() },
+                                 { ByteCount::from(INT64_MAX).value(), NodeCount::from(INT64_MAX).value() }).value() };
+}
+void resourceError(const std::string& wire, const char* expected, const char* code) {
+    status(wire, expected);
+    cleared(wire, false);
+    BOOST_CHECK(wire.find("etag:") == std::string::npos);
+    BOOST_CHECK(wire.find("cache-control: no-store\r\n") != std::string::npos);
+    BOOST_CHECK(wire.find("test-token") == std::string::npos);
+    BOOST_CHECK(wire.find(instanceId.toString()) == std::string::npos);
+    const auto error = body(wire).at("error");
+    BOOST_CHECK(error.at("code") == code);
+    BOOST_CHECK(error.at("details") == Json::object());
+    BOOST_CHECK(wire.find("x-request-id: " + error.at("request_id").get<std::string>() + "\r\n") != std::string::npos);
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(adminQuotaDefaultsUseTheReturnedSnapshot) {
+    Fixture f;
+    for (const auto& headers : { auth, cookie + same }) {
+        auto wire = f.success<DefaultsRead>(request("GET", quotaPath, headers + "If-None-Match: " + qd + "\r\n"), defaultsView(7));
+        status(wire, "200 OK");
+        BOOST_CHECK(body(wire) == Json::parse(defaultsBody));
+        BOOST_CHECK(wire.find("etag: " + qd + "\r\n") != std::string::npos);
+        BOOST_CHECK(f.finished.back().route == quotaPath);
+        cleared(wire, false);
+        auto data = defaultsBody;
+        data.resize(kMaxJsonBytes, ' ');
+        const auto index = f.dispatcher.jobs.size();
+        Client client(f.server.listenAddress());
+        client.send(request("PUT", quotaPath, headers + matchDefaults, data));
+        f.until([&] { return f.dispatcher.jobs.size() > index; });
+        auto job = f.job<DefaultsWrite>(index);
+        BOOST_CHECK(job->command->expected == defaultsView(7).tag);
+        BOOST_CHECK(job->command->value == defaultsView(7).value);
+        BOOST_CHECK(job->context.credential.mode == (headers == auth ? CredentialMode::Bearer : CredentialMode::Cookie));
+        const auto revision = headers == auth ? 8 : 7;
+        job->result.emplace(defaultsView(revision));
+        f.dispatcher.release(job);
+        f.until([&] { client.read(); return client.eof; });
+        status(client.bytes, "200 OK");
+        BOOST_CHECK(body(client.bytes) == Json::parse(defaultsBody));
+        BOOST_CHECK(client.bytes.find("etag: \"qd." + instanceId.toString() + "." + std::to_string(revision) + "\"\r\n") != std::string::npos);
+        BOOST_CHECK(client.bytes.find("cache-control: no-store\r\n") != std::string::npos);
+        cleared(client.bytes, false);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(adminTransferLimitsOnlyExposeThirteenIntegers) {
+    Fixture f;
+    TransferPolicySettings config;
+    config.totalRates = { TransferRate{}, TransferRate::from(1048576).value() };
+    config.instanceMax = TransferCount::from(1).value();
+    config.instanceDownloads = TransferCount::from(2).value();
+    config.defaultUploads = TransferCount::from(16).value();
+    config.downloadsPerUser = TransferCount::from(15).value();
+    UploadSettings uploads;
+    uploads.capacity = { UserActiveLimit::from(100000).value(), InstanceActiveLimit{}, UploadRecordLimit::from(123).value(), UploadRecordLimit::from(2147483647).value() };
+    uploads.time = { UploadDays::from(3).value(), UploadDays::from(3650).value(), UploadDays::from(9).value() };
+    const auto limits = InstanceTransferLimits::from(config, uploads).value();
+    const Json expected = {
+        { "max_upload_rate_kib_s_total", 0 }, { "max_download_rate_kib_s_total", 1048576 },
+        { "max_concurrent_uploads_total", 1 }, { "max_concurrent_downloads_total", 2 },
+        { "default_concurrent_uploads", 16 }, { "default_concurrent_downloads", 15 },
+        { "max_active_uploads_per_user", 100000 }, { "max_active_uploads_total", 0 },
+        { "max_upload_records_per_user", 123 }, { "max_upload_records_total", 2147483647 },
+        { "upload_idle_timeout_days", 3 }, { "upload_max_lifetime_days", 3650 }, { "upload_history_retention_days", 9 }
+    };
+    for (const auto& headers : { auth, cookie }) {
+        auto wire = f.success<LimitsRead>(request("GET", limitsPath, headers), limits);
+        status(wire, "200 OK");
+        const auto json = body(wire);
+        BOOST_CHECK(json == expected);
+        for (const auto& field : json) BOOST_CHECK(field.is_number_integer());
+        BOOST_CHECK(wire.find("etag:") == std::string::npos);
+        BOOST_CHECK(wire.find("cache-control: no-store\r\n") != std::string::npos);
+        BOOST_CHECK(f.finished.back().route == limitsPath);
+        cleared(wire, false);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(adminResourcesRejectInvalidRequestsBeforeDispatch) {
+    Fixture f;
+    for (const auto& path : { quotaPath, limitsPath }) {
+        status(f.exchange(request("GET", path, "")), "401 Unauthorized");
+        status(f.exchange(request("GET", path, auth + cookie)), "400 Bad Request");
+        status(f.exchange(request("GET", path, cookie + "Origin: https://evil.example\r\n")), "403 Forbidden");
+        status(f.exchange(request("GET", path, auth + "X-Forwarded-Proto: https\r\n")), "400 Bad Request");
+        status(f.exchange(request("GET", path + "?key=secret")), "400 Bad Request");
+        status(f.exchange(request("GET", path, auth, "{}")), "413 Content Too Large");
+        auto badHost = request("GET", path);
+        badHost.replace(badHost.find("drive.example"), 13, "evil.example");
+        status(f.exchange(badHost), "403 Forbidden");
+    }
+    status(f.exchange(request("PUT", limitsPath, auth, "{}")), "405 Method Not Allowed");
+    status(f.exchange(request("POST", quotaPath, auth, "{}")), "405 Method Not Allowed");
+    for (const auto& headers : { cookie, auth + "X-ANOF-Request: 1\r\n", cookie + "Origin: https://drive.example\r\n" })
+        status(f.exchange(request("PUT", quotaPath, headers + matchDefaults, defaultsBody)), "403 Forbidden");
+    status(f.exchange(request("PUT", quotaPath + "?x=1", auth + "Content-Encoding: gzip\r\n", "{}")), "400 Bad Request");
+    status(f.exchange(request("PUT", quotaPath, auth + "Content-Encoding: gzip\r\n", "{}")), "415 Unsupported Media Type");
+    status(f.exchange(request("PUT", quotaPath, auth, "{}")), "428 Precondition Required");
+    status(f.exchange(request("PUT", quotaPath, auth + matchDefaults + matchDefaults, defaultsBody)), "400 Bad Request");
+    for (const auto& tag : std::vector<std::string>{ "*", "W/" + qd, qd + ", " + qd, qd.substr(1, qd.size() - 2), "\"rd." + instanceId.toString() + ".7\"",
+            "\"qd.00000000-0000-0000-0000-000000000000.1\"", "\"qd.A0000000-0000-4000-8000-000000000001.1\"",
+            "\"qd." + instanceId.toString() + ".0\"", "\"qd." + instanceId.toString() + ".07\"", "\"qd." + instanceId.toString() + ".9223372036854775808\"" })
+        status(f.exchange(request("PUT", quotaPath, auth + "If-Match: " + tag + "\r\n", defaultsBody)), "400 Bad Request");
+    auto put = [&](const std::string& data) { return f.exchange(request("PUT", quotaPath, auth + matchDefaults, data)); };
+    status(put(std::string(kMaxJsonBytes + 1, ' ')), "413 Content Too Large");
+    for (auto invalid : { "0", "false", "null", "[]", "\"-1\"", "\"+1\"", "\" 1\"", "\"01\"", "\"1.0\"", "\"1e1\"", "\"9223372036854775808\"", "\"\\ud800\"" }) {
+        auto data = defaultsBody;
+        data.replace(data.find("\"0\""), 3, invalid);
+        status(put(data), "400 Bad Request");
+    }
+    for (auto invalid : { "{}", R"({"private":{"bytes":"0","nodes":"1"}})", R"({"private":{},"contribution":{"bytes":"0","nodes":"1"}})" })
+        status(put(invalid), "400 Bad Request");
+    for (auto field : { "private", "contribution" }) {
+        auto data = Json::parse(defaultsBody);
+        data[field]["nodes"] = "0";
+        status(put(data.dump()), "400 Bad Request");
+    }
+    for (auto prefix : { R"("extra":{},)", R"("priv\u0061te":{"bytes":"2","nodes":"1"},)" })
+        status(put("{" + std::string(prefix) + defaultsBody.substr(1)), "400 Bad Request");
+    auto duplicate = defaultsBody;
+    duplicate.insert(duplicate.find("\"bytes\""), R"("byt\u0065s":"2",)");
+    status(put(duplicate), "400 Bad Request");
+    status(put(defaultsBody + "{}"), "400 Bad Request");
+    status(f.exchange(request("PUT", quotaPath, auth + cookie + same + matchDefaults, defaultsBody)), "400 Bad Request");
+    status(f.exchange(request("PUT", quotaPath, auth + "Content-Type: text/plain\r\n" + matchDefaults)), "415 Unsupported Media Type");
+    status(put(defaultsBody + '\0'), "400 Bad Request");
+    f.ready = false;
+    resourceError(f.exchange(request("GET", limitsPath)), "503 Service Unavailable", "TEMPORARILY_UNAVAILABLE");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+BOOST_AUTO_TEST_CASE(adminResourceFailuresNeverExposeTheCurrentTagOrRetry) {
+    Fixture f;
+    const auto foreign = "If-Match: \"qd." + uid.toString() + ".9223372036854775807\"\r\n";
+    const auto input = request("PUT", quotaPath, cookie + same + foreign, defaultsBody);
+    resourceError(f.success<DefaultsRead>(request("GET", quotaPath), ErrorCode::Forbidden), "403 Forbidden", "FORBIDDEN");
+    resourceError(f.success<LimitsRead>(request("GET", limitsPath), ErrorCode::Forbidden), "403 Forbidden", "FORBIDDEN");
+    for (auto [error, expected, code] : std::vector<std::tuple<ErrorCode, const char*, const char*>>{
+             { ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" },
+             { ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
+             { ErrorCode::PreconditionFailed, "412 Precondition Failed", "PRECONDITION_FAILED" },
+             { ErrorCode::StorageFull, "507 Insufficient Storage", "STORAGE_FULL" },
+             { ErrorCode::Retryable, "503 Service Unavailable", "TEMPORARILY_UNAVAILABLE" },
+             { ErrorCode::IntegrityError, "500 Internal Server Error", "INTERNAL_ERROR" },
+             { ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error", "COMMIT_OUTCOME_UNKNOWN" } }) {
+        const auto before = f.dispatcher.submissions;
+        resourceError(f.success<DefaultsWrite>(input, error), expected, code);
+        BOOST_CHECK_EQUAL(f.dispatcher.submissions, before + 1);
+    }
+    for (auto error : { SubmitError::Stopping, SubmitError::QueueFull, SubmitError::InternalError }) {
+        f.dispatcher.rejection = error;
+        if (error == SubmitError::InternalError)
+            resourceError(f.exchange(input), "500 Internal Server Error", "INTERNAL_ERROR");
+        else
+            resourceError(f.exchange(input), "503 Service Unavailable", "TEMPORARILY_UNAVAILABLE");
+    }
+    BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), f.dispatcher.deliveries);
+}
+
+BOOST_AUTO_TEST_CASE(adminQuotaCancellationAndDuplicateCompletionAreTerminal) {
+    Fixture f;
+    Client client(f.server.listenAddress());
+    client.send(request("PUT", quotaPath, auth + matchDefaults, defaultsBody));
+    f.until([&] { return !f.dispatcher.jobs.empty(); });
+    auto job = f.job<DefaultsWrite>();
+    auto duplicate = job->completion;
+    job->cancelled = true;
+    f.dispatcher.release(job);
+    f.loop.queueInLoop([duplicate, id = job->id] { duplicate({ id, Result<QuotaDefaultsView>(defaultsView(8)) }); });
+    f.until([&] { client.read(); return client.eof; });
+    resourceError(client.bytes, "503 Service Unavailable", "TEMPORARILY_UNAVAILABLE");
+    BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+    BOOST_CHECK_EQUAL(f.dispatcher.deliveries, 1u);
+}
+
+BOOST_AUTO_TEST_CASE(adminQuotaLateCommitRetiresOnce) {
+    enum class End { Timeout, Disconnect, Shutdown };
+    for (auto end : { End::Timeout, End::Disconnect, End::Shutdown }) {
+        Fixture f({ 1, 1, 0.12 });
+        Client client(f.server.listenAddress());
+        client.send(request("PUT", quotaPath, auth + matchDefaults, defaultsBody));
+        f.until([&] { return !f.dispatcher.jobs.empty(); });
+        auto job = f.job<DefaultsWrite>();
+        BOOST_REQUIRE(f.dispatcher.startFinal(job));
+        if (end == End::Disconnect) {
+            linger reset{ 1, 0 };
+            BOOST_REQUIRE_EQUAL(::setsockopt(client.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+            ::close(client.fd);
+            client.fd = -1;
+        }
+        if (end == End::Shutdown) f.server.stop(0, [&] { f.stopped = true; });
+        f.until([&] { return !f.finished.empty(); });
+        if (end == End::Timeout) BOOST_CHECK(f.finished.back().reason == HttpCancelReason::ResponseTimeout);
+        if (end != End::Disconnect) f.until([&] { client.read(); return client.eof; });
+        job->result.emplace(defaultsView(8));
+        f.dispatcher.release(job);
+        f.until([&] { return f.dispatcher.deliveries == 1; });
+        BOOST_CHECK(!job->result && !job->command && !job->cancelled);
+        BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+        BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+        BOOST_CHECK(client.bytes.find("etag:") == std::string::npos);
+    }
 }

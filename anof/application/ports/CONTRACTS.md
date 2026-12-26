@@ -17,6 +17,14 @@
 - `QuotaRepository` 以 expected revision 修改额度；下调不得低于 used+reserved，否则 `QuotaExceeded`。实际额度或占用变更递增 revision，溢出整体失败。根插入、空间、初始额度由同一事务完成；根初始 revision 为 1。
 - `SettingsRepository::insertBootstrap` 仅用于首次引导。目录审计和身份审计分开访问，身份事件使用封闭 variant，不接受任意 action/JSON，不包含密码、token 或摘要。
 
+### 默认配额与实例限制
+
+[AdminResourceDispatcher](AdminResourceDispatcher.h) 将管理员请求分为读取注册默认配额、替换默认配额和读取实例传输限制。三项请求都携带会话上下文。传输限制是启动配置的[只读快照](../../domain/transfer/InstanceTransferLimits.h)，其中的默认并发保留配置原值，不能用某个账户实际获准的并发数代替。
+
+[SettingsRepository](InstanceSettingsRepository.h) 的 `replaceQuotaDefaults` 只接受两组完整额度。设置版本与用户数上限共用，所以即使额度数值相同，也要先匹配实例和版本。返回的 `current` 是事务中的值。仅当 `changed` 为真时，调用方在同一事务追加 `QuotaDefaultsChanged`。现有成员的额度由 `QuotaRepository` 单独管理。
+
+[NodeReader](NodeRepository.h) 的 `activeNameExists` 要求调用方已在同一快照检查空间权限和父路径。它按名称字节精确查找同一目录的活动文件和目录。回收站条目和未发布上传不占名。查询错误不能按空闲处理，查到空闲也不会锁定名称。
+
 ## 注销任务
 
 [AccountDeletionStore](AccountDeletionStore.h) 在同一事务中提供会话、账户、上传与注销任务仓储。受理时冻结活动上传、撤销会话、创建唯一任务并写入审计。普通资料查询从此查不到目标；管理员按旧用户 ID 读取任务快照。同一登录名只在最终清理事务提交后释放。
@@ -61,7 +69,7 @@
 
 `create` 只接纳新 .anof，持久化 pending；配置、格式发布和 pending 清理各自报告结果。发布不覆盖已有标记；匹配的已发布标记允许验证 no-op。`createCurrent` 只接受不存在的数据库；`verifyComplete` 只核实当前版本已提交的引导与身份，不补数据或重设密码。维护连接在返回前关闭。
 
-[Initialization.h](../maintenance/Initialization.h) 定义 schema/format 版本 11、类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
+[Initialization.h](../maintenance/Initialization.h) 使用 [InstanceFormat.h](../../domain/instance/InstanceFormat.h) 的实例版本，定义类型化输入及独立 `InitResult`。数据库提交未知与文件发布未知是不同错误。`validateBootstrapSeed` 检查空间/根 ID 不冲突、密码编码未被移动清空及三组根节点额度；不代替文件状态、数据库不变量或持久化校验。维护端口自身不编排用例；[InitializeInstance / FinishInitialization](../maintenance/InitializeInstance.h) 提供对应应用编排。前者额外接收可信入口生成的 RequestId，后者只接收 root，不重新生成身份。
 
 ## 端口检查与账户条件
 
@@ -81,11 +89,22 @@
 
 [TransferDispatcher.h](TransferDispatcher.h) 定义创建、查询、完成、取消、PATCH、下载和预算命令，DTO 位于 [TransferCommands.h](../transfer/TransferCommands.h)。PATCH 偏移冲突有独立类型，只在授权后返回当前 offset。feed/pull 接纳后转移唯一缓冲并恰一次延后回调，拒绝时缓冲仍归调用者；finish 成功代表数据同步及元数据确认完成。流取消/析构不等于磁盘或事务结束，协调器必须保留资格直至工作退休。下载流返回前须取得 Blob 读取资格并完成文件检查。`UploadDispatcher` 单独提供上传与 storage 能力，`TransferDispatcher` 继承它并增加下载操作；不要求上传实现提供下载占位方法。[UploadExecutor](../../runtime/UploadExecutor.h) 已实现完整传输端口和监听前恢复。OpenDownloadCommand.metadataOnly 用于 HEAD，完成文件检查及关闭后返回空 stream；GET 返回可 pull 的流。下载块须通过 consumed 报告 writer 实际接纳字节，再读取下一块；setCancellationCallback 用于传播禁用/无进展/停止取消。本地文件适配提供基础操作及 syncPublication。
 
-[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。初始化与具体适配统一使用 schema/format 11，版本一致性静态检查拒绝混合格式。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
+[TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
 
 `anof_contract_headers_check` 独立编译上述公开头文件。共享真实后端用例见 [TestTransferBackend.h](../../../tests/persistence_contract/TestTransferBackend.h) 与 [TransferContract_unittest.cc](../../../tests/persistence_contract/TransferContract_unittest.cc)：创建回滚、同事务提交、旧 generation 拒绝及清理计量原子性。`anof_transfer_contract_cases` 只编译案例；真实 SQLite 工厂把这些案例接到实际数据库；完整初始化和恢复由独立集成测试验证。
 
 `TransferFileStore::syncPublication` 用于 rename 已成功后的恢复同步：要求源不存在、目标安全，补同步数据与全部相关目录，不改变文件位置；调用方先核实持久化意图和完整摘要。 `syncData` 不能替代目录同步。
+
+### 内容保护与分块写入
+
+[ContentStore.h](ContentStore.h) 将实例保护、元数据和文件读写分开。`protectInstance` 在持锁期间核对实例绑定，返回的对象同时持有租约和内容保护对象。上层通过绑定识别格式，无需取得密钥字节。
+
+- `ContentReader` 在快照中读取检查点和块版本。`ContentRepository` 与上传仓储共用写事务。登记、确认 PATCH、确认封口、移交给 Blob 和最终释放分别调用 `registerContent`、`confirmPatch`、`confirmSeal`、`publishContent` 和 `releaseContent`。
+- [ContentTransfer](../transfer/ContentTransfer.h) 向执行器提供 `TransferFileStore` 接口。文件线程通过 `ContentFileFactory` 打开自己的存储适配器，按需从 `ContentIndex` 获取相应范围的版本。文件句柄留在打开它的线程上。
+
+`syncPatch` 只保证候选数据已同步。确认事务还要同时保存块版本、有效尾槽和上传进度。只有明确提交成功，才能用更新后的 generation 构造 `CommittedContentPatch`，在同一次独占操作中由原线程、原追加句柄调用一次 `finishCommittedPatch`。
+
+[ContentPatchCleanup.h](ContentPatchCleanup.h) 要求清理前复核提交回执与文件事实。关闭句柄或析构不会删除旧尾槽。提交结果未知时重开存储核对持久状态，不能拿重开的句柄补用旧回执。清理失败也不能回退已提交的偏移，见 [runtime 的处理](../../runtime/DESIGN.md#patch-的确认点)。
 
 ## 文件管理与生命周期端口
 
@@ -101,6 +120,7 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 
 - [OfflineInstanceAccess.h](OfflineInstanceAccess.h)：既有实例 lease、外部检查副本、目标锁和本运行 staging。检查不打开源数据库；副本及 reader 必须先于 lease 销毁。
 - [MetadataInspection.h](MetadataInspection.h)：损坏容忍的分页 finding、对象、隔离和账本事实；损坏行不强制构造正常模型，未完成检查不能证明可修账。
+- [ContentMaintenance.h](ContentMaintenance.h) 的 `inspectContent` 按检查点取证，`copyContent` 复制已核对的对象并返回存储摘要。恢复时按页读取索引，以 `ContentIndexValidator` 校验清单。
 - [MetadataSnapshot.h](MetadataSnapshot.h)：一致导出、仅副本清理、关闭并验证备份数据库及恢复副本准备；不是 SQL 执行入口。
 - [MetadataRepair.h](MetadataRepair.h)：运行/动作证据、异常 Blob、隔离与账本写事务。相关审计同事务；禁止跨文件操作持有事务；提交未知必须关闭后重新取证。动作推进接收完整 MaintenanceActionEvidence，包含实例/计划/run/action/revision 绑定及有界文件事实；文件适配器在事务外重新取证和同步，数据库在事务内核对状态及元数据后置条件，不能只比较摘要。
 - [MaintenanceFileStore.h](MaintenanceFileStore.h)：有界文件枚举/观察/复制、隔离、不覆盖发布及备份清单读写；服务器文件键由受检 ID 推导。

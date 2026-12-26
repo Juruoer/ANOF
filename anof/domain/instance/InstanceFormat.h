@@ -2,7 +2,10 @@
 #include <cstdint>
 
 namespace anof {
+// 实例标记、SQLite 和内容存储使用同一版格式。
+inline constexpr std::int64_t kContentSchemaVersion = 12, kContentInstanceFormat = 12;
+inline constexpr int kContentBackupFormat = 2, kContentPlanFormat = 2, kContentReportFormat = 2;
 // 当前数据契约；初始化、维护计划和备份清单共享，不表示支持旧版本迁移。
-inline constexpr std::int64_t kInstanceSchemaVersion = 11;
-inline constexpr std::int64_t kInstanceFormatVersion = 11;
+inline constexpr std::int64_t kInstanceSchemaVersion = kContentSchemaVersion;
+inline constexpr std::int64_t kInstanceFormatVersion = kContentInstanceFormat;
 }  // namespace anof

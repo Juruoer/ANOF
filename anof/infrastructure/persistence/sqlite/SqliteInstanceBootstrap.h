@@ -13,6 +13,7 @@ struct SqliteBootstrapOptions {
     SqliteOptions connection;
 };
 
+InitResult<std::unique_ptr<InstanceBootstrap>> makeSqliteContentBootstrap(const SqliteBootstrapOptions& options);
 // 工厂不建库。无效选项为 InvalidInput/Validate。
 InitResult<std::unique_ptr<InstanceBootstrap>> makeSqliteInstanceBootstrap(const SqliteBootstrapOptions& options);
 

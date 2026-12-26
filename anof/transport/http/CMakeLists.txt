@@ -1,4 +1,5 @@
 add_library(anof_http STATIC
+        internal/AdminResourceHandler.cc
         internal/TransferPolicyHandler.cc
         internal/BatchHandler.cc
         BrowseProtocol.cc

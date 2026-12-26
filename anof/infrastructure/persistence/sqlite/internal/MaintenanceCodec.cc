@@ -60,6 +60,17 @@ Json encode(const MaintenanceActionPayload& p) {
             j.push_back(v.generation.value());
             j.push_back(v.confirmed.value());
             j.push_back(encode(v.before));
+            if (v.checkpoint) {
+                const auto& point = *v.checkpoint;
+                if (!v.versionDigest || point.seal || point.confirmed != v.confirmed || !contentLayout(point)) throw std::invalid_argument("invalid checkpoint");
+                j.push_back(point.content.id.toString());
+                j.push_back(static_cast<int>(point.content.format));
+                j.push_back(point.content.length.value());
+                j.push_back(static_cast<int>(point.slot));
+                j.push_back(v.versionDigest->toString());
+                j.push_back(v.slotA ? encode(*v.slotA) : Json(nullptr));
+                j.push_back(v.slotB ? encode(*v.slotB) : Json(nullptr));
+            }
         } else if constexpr (std::is_same_v<T, ResumeUpload>) {
             j.push_back(v.id.toString());
             j.push_back(v.generation.value());
@@ -91,8 +102,17 @@ MaintenanceActionPayload payload(const Json& j) {
     switch (j.at(0).get<int>()) {
     case 0:
         return RecomputeAccounting{ hash(j.at(1)) };
-    case 1:
-        return TruncateUnconfirmedTail{ id<UploadId>(j.at(1)), quantity<UploadGeneration>(j.at(2)), quantity<UploadOffset>(j.at(3)), fileEvidence(j.at(4)) };
+    case 1: {
+        TruncateUnconfirmedTail t{ id<UploadId>(j.at(1)), quantity<UploadGeneration>(j.at(2)), quantity<UploadOffset>(j.at(3)), fileEvidence(j.at(4)) };
+        if (j.size() == 5) return t;
+        if (j.size() != 12 || !j.at(6).is_number_integer() || !j.at(8).is_number_integer() || j.at(6) < 0 || j.at(6) > 1 || j.at(8) < 0 || j.at(8) > 2) throw std::invalid_argument("invalid checkpoint");
+        t.checkpoint = ContentCheckpoint{ { id<ContentId>(j.at(5)), static_cast<ContentFormat>(j.at(6).get<int>()), quantity<FileLength>(j.at(7)) }, t.confirmed, static_cast<TailSlot>(j.at(8).get<int>()) };
+        if (!contentLayout(*t.checkpoint)) throw std::invalid_argument("invalid layout");
+        t.versionDigest = hash(j.at(9));
+        if (!j.at(10).is_null()) t.slotA = fileEvidence(j.at(10));
+        if (!j.at(11).is_null()) t.slotB = fileEvidence(j.at(11));
+        return t;
+    }
     case 2:
         return ResumeUpload{ id<UploadId>(j.at(1)), quantity<UploadGeneration>(j.at(2)), hash(j.at(3)) };
     case 3:

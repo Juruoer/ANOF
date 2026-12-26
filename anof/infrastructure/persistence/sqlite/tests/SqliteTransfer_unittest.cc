@@ -1,3 +1,5 @@
+#include "PlainContentFixture.h"
+#include "PlainUploadFixture.h"
 #define BOOST_TEST_MODULE SqliteTransfer
 #include <anof/infrastructure/persistence/sqlite/SqliteConnection.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
@@ -58,7 +60,13 @@ Upload advance(Upload u, UploadState state) {
     u.state = state;
     return u;
 }
-void replace(TransferTransaction& tx, const Upload& before, const Upload& after) { BOOST_REQUIRE(tx.uploads().replace(before.id, { before.state, before.generation, before.durableOffset }, after)); }
+void replace(TransferTransaction& tx, const Upload& before, const Upload& after) {
+    auto& content = dynamic_cast<ContentRepository&>(tx);
+    if (before.durableOffset != after.durableOffset)
+        BOOST_REQUIRE(content.confirmPatch(before.id, { before.generation, before.durableOffset, after.durableOffset, TailSlot::None, { plainId(before), 0, {} } }));
+    if (before.cleanupPending && !after.cleanupPending) BOOST_REQUIRE(content.releaseContent(before.id, before.generation));
+    BOOST_REQUIRE(tx.uploads().replace(before.id, { before.state, before.generation, before.durableOffset }, after));
+}
 }  // namespace
 BOOST_AUTO_TEST_CASE(base_and_transfer_share_transaction_and_snapshot_lifetimes) {
     Fixture f;
@@ -69,6 +77,7 @@ BOOST_AUTO_TEST_CASE(base_and_transfer_share_transaction_and_snapshot_lifetimes)
     errorIs(f.store->beginTransferRead(), ErrorCode::InvalidArgument);
     errorIs(other->beginTransferWrite(), ErrorCode::Retryable);
     BOOST_REQUIRE(tx->uploads().insert(upload()));
+    BOOST_REQUIRE(registerPlain(*tx, upload()));
     auto snapshot = take(other->beginTransferRead());
     BOOST_CHECK(!take(snapshot->uploads().find(id<UploadId>())));
     BOOST_CHECK(dynamic_cast<UploadRepository*>(&snapshot->uploads()) == nullptr);
@@ -83,7 +92,9 @@ namespace {
 Result<void> registerUpload(TransferTransaction& tx, const Upload& u) {
     const UploadCapacityLimits limits{UserActiveLimit::from(32).value(), InstanceActiveLimit::from(64).value(),
                                      UploadRecordLimit::from(512).value(), UploadRecordLimit::from(4096).value()};
-    return dynamic_cast<UploadCapacityRepository&>(tx.uploads()).insertWithLimits(u, limits);
+    auto result = dynamic_cast<UploadCapacityRepository&>(tx.uploads()).insertWithLimits(u, limits);
+    if (!result) return result.error();
+    return registerPlain(tx, u);
 }
 }
 BOOST_AUTO_TEST_CASE(capacity_uniqueness_and_bounded_seek) {
@@ -254,6 +265,7 @@ BOOST_AUTO_TEST_CASE(registration_deadline_survives_reopen_and_caps_progress_exp
     u.expiresAt = take(uploadExpiry(now, now, *u.deadline));
     auto tx = f.write();
     BOOST_REQUIRE(dynamic_cast<UploadCapacityRepository&>(tx->uploads()).insertWithLimits(u, {}));
+    BOOST_REQUIRE(registerPlain(*tx, u));
     auto open = advance(u, UploadState::Open);
     replace(*tx, u, open);
     BOOST_REQUIRE(tx->commit());
@@ -303,6 +315,7 @@ BOOST_AUTO_TEST_CASE(active_cursor_survives_state_change_and_bulk_cancellation) 
     for (unsigned i = 1; i <= 128; ++i) {
         auto u = upload(i);
         BOOST_REQUIRE(repo.insertWithLimits(u, {}));
+        BOOST_REQUIRE(registerPlain(*tx, u));
     }
     auto first = take(tx->uploads().scan(UploadScan::Active, now, PageSize{}, {}));
     BOOST_REQUIRE(first.next);
@@ -415,7 +428,7 @@ BOOST_AUTO_TEST_CASE(publication_moves_reservations_and_exposes_immutable_blob_m
     Fixture f;
     const QuotaScope space = SpaceQuota{ id<SpaceId>() };
     const QuotaScope contribution = PublicContributionQuota{ id<SpaceId>(), id<UserId>() };
-    Blob blob{ id<BlobId>(), FileLength::from(16).value(), Sha256({}) };
+    Blob blob{ id<BlobId>(), FileLength::from(16).value(), Sha256({}), ContentFormat::Plain, id<ContentId>(2) };
     {
         auto tx = f.write();
         for (const auto& scope : { space, contribution }) BOOST_REQUIRE(tx->quotas().reserve(scope, amount(16, 1)));
@@ -423,8 +436,12 @@ BOOST_AUTO_TEST_CASE(publication_moves_reservations_and_exposes_immutable_blob_m
         BOOST_REQUIRE(tx->commit());
     }
     {
-        auto tx = f.write();
+        auto raw = f.raw();
+        bool active = false;
+        auto tx = std::make_unique<SqliteMetadataTransaction>(*raw, active, PasswordHashLimits{ 8192, 1, 1 });
+        BOOST_REQUIRE(tx->begin());
         BOOST_REQUIRE(tx->blobs().insert({ blob, BlobState::Available, now, now, {}, {}, {}, ByteCount::from(blob.size.value()).value(), {} }));
+        BOOST_REQUIRE(raw->execute(plainBlobOwners));
         BOOST_REQUIRE(tx->storage().publishReservation(bytes(16)));
         for (const auto& scope : { space, contribution }) BOOST_REQUIRE(tx->quotas().commitReservation(scope, amount(16, 1)));
         auto node = take(tx->nodes().insertFile({ { id<NodeId>(2), id<SpaceId>(), id<NodeId>(), "file", id<UserId>(), now }, blob.id }));
@@ -489,9 +506,10 @@ BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_reservation_and_file_publication) 
     BOOST_REQUIRE(raw->execute("CREATE TRIGGER fail_transfer_audit BEFORE INSERT ON transfer_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"));
     tx = f.write();
     BOOST_REQUIRE(tx->uploads().insert(upload()));
+    BOOST_REQUIRE(registerPlain(*tx, upload()));
     BOOST_REQUIRE(tx->storage().reserve(bytes(16)));
     BOOST_REQUIRE(tx->quotas().reserve(SpaceQuota{ id<SpaceId>() }, amount(16, 1)));
-    Blob blob{ id<BlobId>(), FileLength::from(16).value(), Sha256({}) };
+    Blob blob{ id<BlobId>(), FileLength::from(16).value(), Sha256({}), ContentFormat::Plain, id<ContentId>(2) };
     BOOST_REQUIRE(tx->blobs().insert({ blob, BlobState::Available, now, now, {}, {}, {}, ByteCount::from(blob.size.value()).value(), {} }));
     BOOST_REQUIRE(tx->nodes().insertFile({ { id<NodeId>(2), id<SpaceId>(), id<NodeId>(), "file", id<UserId>(), now }, blob.id }));
     BOOST_REQUIRE(tx->nodes().advanceRevision(id<NodeId>(), Revision{}, now));
@@ -544,6 +562,7 @@ BOOST_AUTO_TEST_CASE(unknown_commit_never_permits_inverse_writes_and_fresh_store
         SqliteMetadataTransaction tx(*raw, active, { 8192, 1, 1 });
         BOOST_REQUIRE(tx.begin());
         BOOST_REQUIRE(tx.uploads().insert(upload()));
+        BOOST_REQUIRE(registerPlain(tx, upload()));
         BOOST_REQUIRE(tx.storage().reserve(bytes(16)));
         BOOST_REQUIRE(tx.quotas().reserve(SpaceQuota{ id<SpaceId>() }, amount(16, 1)));
         BOOST_REQUIRE(tx.transferAudit().append({ TransferEventKind::Create, id<RequestId>(), id<UserId>(), id<UploadId>(), now, {} }));

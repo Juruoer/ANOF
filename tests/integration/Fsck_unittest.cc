@@ -11,7 +11,7 @@
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/runtime/OfflineRecovery.h>
 #include <sys/stat.h>
-#include <tests/integration/DriveFixture.h>
+#include <tests/integration/MaintenanceStateFixture.h>
 
 #include <fstream>
 using namespace anof;
@@ -24,15 +24,16 @@ T must(MaintenanceResult<T> result) {
 }
 struct Setup {
     Fixture f;
+    std::unique_ptr<ContentProtection> keys = plainProtection(f.root);
     std::filesystem::path work;
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ OperationId::parse("12345678-1234-4234-8234-123456789abc").value(), cancelled };
-    std::unique_ptr<OfflineInstanceAccess> access = take(infrastructure::system::makeLinuxOfflineInstanceAccess());
-    std::unique_ptr<MetadataInspection> inspection = take(infrastructure::sqlite::makeSqliteMetadataInspection());
-    std::unique_ptr<MetadataRepair> repair = take(infrastructure::sqlite::makeSqliteMetadataRepair());
-    std::unique_ptr<MaintenanceFileStore> files = take(infrastructure::storage::makeLocalMaintenanceFileStore());
+    std::unique_ptr<OfflineInstanceAccess> access = take(infrastructure::system::makeLinuxOfflineInstanceAccess(*keys));
+    std::unique_ptr<MetadataInspection> inspection = take(infrastructure::sqlite::makeSqliteMetadataInspection(*keys));
+    std::unique_ptr<MetadataRepair> repair = take(infrastructure::sqlite::makeSqliteMetadataRepair(*keys));
+    std::unique_ptr<MaintenanceFileStore> files = take(infrastructure::storage::makeLocalMaintenanceFileStore(*keys));
     std::unique_ptr<MaintenanceIdGenerator> ids = take(infrastructure::crypto::makeSodiumMaintenanceIdGenerator());
-    std::unique_ptr<MaintenanceRecovery> recovery = runtime::makeOfflineMaintenanceRecovery();
+    std::unique_ptr<MaintenanceRecovery> recovery = runtime::makeOfflineMaintenanceRecovery(*keys);
     infrastructure::crypto::SodiumMaintenanceDigest digest;
     Setup() {
         char name[] = "/tmp/anof-fsck-work-XXXXXX";
@@ -44,7 +45,7 @@ struct Setup {
         std::error_code ec;
         std::filesystem::remove_all(work, ec);
     }
-    FsckService service() { return { *access, *inspection, *files, *repair, *recovery, digest, *ids, *f.resources.clock }; }
+    FsckService service() { return { *access, *inspection, *files, *repair, *recovery, digest, *ids, *f.resources.clock, runtime::makeInspectionTools(*keys) }; }
     FsckResult inspect(bool plan = false, InspectionMode mode = InspectionMode::Quick) { return must(service().inspect(call, { f.root, work, mode, plan })); }
     MaintenancePlan plan(InspectionMode mode = InspectionMode::Quick) {
         auto r = inspect(true, mode);
@@ -163,7 +164,8 @@ BOOST_AUTO_TEST_CASE(quick_skips_hash_full_detects_and_repaired_run_rejects_unre
 
 namespace {
 struct LostRecoveryResult final : MaintenanceRecovery {
-    std::unique_ptr<MaintenanceRecovery> delegate = runtime::makeOfflineMaintenanceRecovery();
+    explicit LostRecoveryResult(const ContentProtection& keys) : delegate(runtime::makeOfflineMaintenanceRecovery(keys)) {}
+    std::unique_ptr<MaintenanceRecovery> delegate;
     bool lose = true;
     MaintenanceResult<void> resume(const MaintenanceContext& c, const InstanceLease& l, const ResumeUpload& p) override {
         auto r = delegate->resume(c, l, p);
@@ -196,7 +198,7 @@ Upload verifying(Setup& s) {
 BOOST_AUTO_TEST_CASE(creating_upload_unknown_file_result_reopens_same_run_without_double_effects) {
     Setup s;
     auto u = created(s, "creating");
-    s.recovery = std::make_unique<LostRecoveryResult>();
+    s.recovery = std::make_unique<LostRecoveryResult>(*s.keys);
     auto p = s.plan();
     BOOST_REQUIRE_EQUAL(p.actions.size(), 1);
     auto failed = s.apply(p);
@@ -269,7 +271,7 @@ BOOST_AUTO_TEST_CASE(reentry_refuses_damaged_original_backup_and_changed_configu
         Setup s;
         auto u = created(s, "creating");
         (void)u;
-        s.recovery = std::make_unique<LostRecoveryResult>();
+        s.recovery = std::make_unique<LostRecoveryResult>(*s.keys);
         auto p = s.plan();
         BOOST_REQUIRE(!s.apply(p));
         s.write(s.work / "original/COMPLETE", "broken");
@@ -279,7 +281,7 @@ BOOST_AUTO_TEST_CASE(reentry_refuses_damaged_original_backup_and_changed_configu
         Setup s;
         auto u = created(s, "creating");
         (void)u;
-        s.recovery = std::make_unique<LostRecoveryResult>();
+        s.recovery = std::make_unique<LostRecoveryResult>(*s.keys);
         auto p = s.plan();
         BOOST_REQUIRE(!s.apply(p));
         std::ofstream out(s.f.root / ".anof/config.toml", std::ios::app);

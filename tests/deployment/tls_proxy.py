@@ -51,19 +51,25 @@ def require(ok, label):
         raise RuntimeError(label)  # 不打印响应、密码或Cookie。
 
 
-def initialize(executable, root, nodes=100):
+def initialize(executable, root, nodes=100, key_file=None):
+    args = [executable, "init", "--root", str(root), "--admin-login", "administrator",
+            "--admin-display-name", "Administrator", "--development-http",
+            "--content-budget-bytes", "1048576", "--disk-safety-min-bytes", "0",
+            "--disk-safety-percent", "0"]
+    if key_file:
+        args.extend(["--content-key-file", str(key_file)])
+    for name in ("private", "public", "contribution"):
+        args += [f"--{name}-bytes", "1048576", f"--{name}-nodes", str(nodes)]
+    terminal_password(args)
+
+
+def terminal_password(args):
     master, slave = pty.openpty()
 
     def terminal():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    args = [executable, "init", "--root", str(root), "--admin-login", "administrator",
-            "--admin-display-name", "Administrator", "--development-http",
-            "--content-budget-bytes", "1048576", "--disk-safety-min-bytes", "0",
-            "--disk-safety-percent", "0"]
-    for name in ("private", "public", "contribution"):
-        args += [f"--{name}-bytes", "1048576", f"--{name}-nodes", str(nodes)]
     proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, preexec_fn=terminal)
     os.close(slave)
     captured = b""
@@ -71,12 +77,12 @@ def initialize(executable, root, nodes=100):
         for prompt in (b"Administrator password: ", b"Confirm password: "):
             deadline = time.monotonic() + 10
             while prompt not in captured:
-                require(time.monotonic() < deadline, "initialization terminal deadline")
+                require(time.monotonic() < deadline, "password terminal deadline")
                 if select.select([master], [], [], 0.05)[0]:
                     captured += os.read(master, 4096)
-                    require(len(captured) < 16384, "initialization output limit")
+                    require(len(captured) < 16384, "password terminal output limit")
             os.write(master, (PASSWORD + "\n").encode())
-        require(proc.wait(timeout=10) == 0, "initialization failed")
+        require(proc.wait(timeout=10) == 0, "password command failed")
         require(PASSWORD.encode() not in captured, "terminal secret echoed")
     finally:
         if proc.poll() is None:

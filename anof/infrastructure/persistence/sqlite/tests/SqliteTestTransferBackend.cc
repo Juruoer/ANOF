@@ -1,3 +1,4 @@
+#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
@@ -43,6 +44,8 @@ Result<void> SqliteTestTransferBackend::reset(const anof::testing::TransferSeed&
         auto inserted = seedTransferUpload(context, upload);
         if (!inserted) return inserted.error();
     }
+    auto owners = c.value()->execute(plainUploadOwners);
+    if (!owners) return owners.error();
     auto ledger = c.value()->execute("UPDATE node_accounting SET reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)");
     if (!ledger) return ledger.error();
     return context.commit();

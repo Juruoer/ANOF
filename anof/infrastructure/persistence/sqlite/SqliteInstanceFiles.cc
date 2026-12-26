@@ -1,15 +1,24 @@
-#include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
-#include <anof/infrastructure/system/internal/InitializationFiles.h>
-#include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteSettingsRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
+#include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
+#include <anof/infrastructure/system/internal/BoundedFileRead.h>
+#include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
 #include <array>
 #include <cerrno>
 #include <cstring>
+
 namespace anof::infrastructure::sqlite::detail {
 namespace files = system::detail;
 namespace {
@@ -62,7 +71,6 @@ Result<void> walHeader(int fd) {
     return {};
 }
 
-
 InitResult<std::string> read(int directory, const char* name, std::size_t limit) {
     auto fd = files::openPrivateFile(directory, name, false);
     if (!fd) return maintenanceFailure(fd.error().code, InitStage::Verify);
@@ -109,27 +117,31 @@ InitResult<void> verifyInitializationFiles(const InstanceLease& lease, const Ini
     if (!pending) return pending.error();
     auto parsed = files::parsePending(pending.value(), InitStage::Verify);
     if (!parsed) return parsed.error();
-    if (parsed.value().instanceId != identity.instanceId || parsed.value().operationId != identity.operationId)
+    if (!(parsed.value().content == identity.content) || parsed.value().instanceId != identity.instanceId || parsed.value().operationId != identity.operationId)
         return InitFailure{ InitError::IntegrityError, InitStage::Verify };
     auto config = read(directory, "config.toml", 65536);
     if (!config) return config.error();
-    auto valid = config::detail::parseConfiguration(config.value(), true);
+    auto valid = config::detail::parseConfiguration(config.value(), true, true);
     if (!valid) return maintenanceFailure(valid.error().code, InitStage::Verify);
+    {
+        auto keys = crypto::makeSodiumContentKeyStore();
+        if (!keys || std::holds_alternative<ContentError>(keys.value()->load(valid.value().content, { lease.root() }, identity.content)))
+            return InitFailure{ InitError::IntegrityError, InitStage::Verify };
+    }
     struct stat marker{};
     if (::fstatat(directory, "instance.json", &marker, AT_SYMLINK_NOFOLLOW) == 0) {
         if (creating) return InitFailure{ InitError::AlreadyExists, InitStage::Verify };
         auto text = read(directory, "instance.json", 4096);
         if (!text) return text.error();
-        auto format = files::parseFormat(text.value(), InitStage::Verify);
+        ContentBinding binding;
+        auto format = files::parseFormat(text.value(), InitStage::Verify, &binding);
         if (!format) return format.error();
-        if (format.value() != identity.instanceId) return InitFailure{ InitError::IntegrityError, InitStage::Verify };
+        if (format.value() != identity.instanceId || !(binding == identity.content)) return InitFailure{ InitError::IntegrityError, InitStage::Verify };
     } else if (errno != ENOENT) return files::initializationErrno(errno, InitStage::Verify);
     return {};
 }
 InitResult<std::unique_ptr<InstanceDatabase>> openInstanceDatabase(const InstanceLease& lease, SqliteOptions options, bool create) {
     const auto stage = create ? InitStage::CreateDatabase : InitStage::Verify;
-    if (InitializationIdentity::schemaVersion != kSqliteSchemaVersion || InitializationIdentity::formatVersion != kSqliteSchemaVersion)
-        return InitFailure{ InitError::UnsupportedFormat, stage };
     auto safe = files::validateInstanceLease(lease);
     if (!safe) return maintenanceFailure(safe.error().code, stage);
     const int directory = files::instanceDirectory(lease).value();
@@ -199,3 +211,112 @@ InitResult<void> InstanceDatabase::close(const InstanceLease& lease, bool synchr
     return {};
 }
 }
+
+namespace anof::infrastructure::sqlite {
+namespace {
+// 运行期可能已有其他元数据连接。只用 fstatat 复验主库，避免关闭额外的 fd 释放进程锁。
+Result<std::unique_ptr<SqliteConnection>> openBoundDatabase(const InstanceLease& lease, SqliteOptions options, SqliteOpenMode mode) {
+    auto directory = system::detail::instanceDirectory(lease);
+    if (!directory || !system::detail::validateInstanceLease(lease)) return ErrorCode::IntegrityError;
+    int dir = directory.value();
+    struct stat before{}, after{};
+    if (::fstatat(dir, "metadata.sqlite3", &before, AT_SYMLINK_NOFOLLOW) || !detail::privateStatus(before) || !detail::sidecars(dir))
+        return ErrorCode::IntegrityError;
+    auto connection = SqliteConnection::open(lease.root() / ".anof/metadata.sqlite3", options, mode);
+    if (!connection) return connection.error();
+    if (::fstatat(dir, "metadata.sqlite3", &after, AT_SYMLINK_NOFOLLOW) || !detail::privateStatus(after) || !detail::sidecars(dir) ||
+        before.st_dev != after.st_dev || before.st_ino != after.st_ino || !system::detail::validateInstanceLease(lease)) return ErrorCode::IntegrityError;
+    return connection;
+}
+struct InstanceMarker {
+    InstanceId id;
+    ContentBinding binding;
+};
+ContentResult<InstanceMarker> readMarker(const InstanceLease& lease) {
+    if (!system::detail::validateInstanceLease(lease)) return ContentError::Integrity;
+    const auto dir = system::detail::instanceDirectory(lease).value();
+    struct stat pending{};
+    if (!::fstatat(dir, "initialization.pending", &pending, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+        return ContentError::Integrity;
+    auto marker = detail::read(dir, "instance.json", 4096);
+    auto text = detail::read(dir, "config.toml", 65536);
+    if (!marker || !text) return ContentError::Integrity;
+    ContentBinding binding;
+    auto id = system::detail::parseFormat(marker.value(), InitStage::Verify, &binding);
+    if (!id) return ContentError::UnsupportedFormat;
+    auto cfg = config::detail::parseConfiguration(text.value(), true, true);
+    if (!cfg || cfg.value().content.format != binding.format) return ContentError::BindingMismatch;
+    return InstanceMarker{ id.value(), binding };
+}
+ContentResult<ContentBinding> verifyBinding(SqliteConnection& db, const InstanceMarker& marker) {
+    bool active = false;
+    SqliteTransactionContext ctx(db, active);
+    if (!ctx.beginRead()) return ContentError::Transient;
+    auto version = detail::query(ctx, "SELECT version,(SELECT user_version FROM pragma_user_version) FROM schema_info WHERE singleton=1");
+    if (!version) return ContentError::Integrity;
+    auto row = version.value()->step();
+    if (!row || !row.value()) return ContentError::Integrity;
+    for (int i : { 0, 1 }) {
+        auto number = version.value()->integer(i);
+        if (!number || number.value() != kSqliteSchemaVersion) return ContentError::UnsupportedFormat;
+    }
+    auto stored = detail::ContentRows(ctx).contentBinding();
+    auto settings = SqliteSettingsRepository(ctx).get();
+    if (!stored || !settings || !settings.value() || settings.value()->instanceId != marker.id ||
+        !(marker.binding == stored.value())) return ContentError::BindingMismatch;
+    return marker.binding;
+}
+class BindingReader final : public ContentBindingReader {
+public:
+    ContentResult<ContentBinding> readBinding(const InstanceLease& lease) override {
+        auto marker = readMarker(lease);
+        if (auto* error = std::get_if<ContentError>(&marker)) return *error;
+        auto db = openBoundDatabase(lease, {}, SqliteOpenMode::OnlineRead);
+        if (!db) return ContentError::Integrity;
+        return verifyBinding(*db.value(), std::get<InstanceMarker>(marker));
+    }
+};
+}  // namespace
+bool detail::matchesContent(const InstanceLease& lease, const ContentProtection& keys) {
+    auto stored = BindingReader{}.readBinding(lease);
+    return std::holds_alternative<ContentBinding>(stored) && std::get<ContentBinding>(stored) == keys.binding();
+}
+Result<std::unique_ptr<ContentBindingReader>> makeSqliteContentBindingReader() {
+    return std::unique_ptr<ContentBindingReader>(new BindingReader);
+}
+Result<std::unique_ptr<SqliteConnection>> detail::openContentConnection(
+    const InstanceLease& lease, const ContentProtection& keys, SqliteOptions options, SqliteOpenMode mode) {
+    auto marker = readMarker(lease);
+    auto* identity = std::get_if<InstanceMarker>(&marker);
+    if (!identity || !(identity->binding == keys.binding())) return ErrorCode::IntegrityError;
+    auto db = openBoundDatabase(lease, options, mode);
+    if (!db) return db.error();
+    auto verified = verifySqliteSchema(*db.value());
+    if (!verified) return verified.error();
+    auto binding = verifyBinding(*db.value(), *identity);
+    if (auto* error = std::get_if<ContentError>(&binding))
+        return *error == ContentError::Transient ? ErrorCode::Retryable : ErrorCode::IntegrityError;
+    return std::move(db).value();
+}
+Result<std::unique_ptr<SqliteConnection>> detail::openVerifiedContentConnection(
+    const InstanceLease& lease, const ContentProtection& keys, const SqliteMaintenanceOptions& options) {
+    if (!detail::validPasswordLimits(options.passwordHashLimits)) return ErrorCode::InvalidArgument;
+    auto db = detail::openContentConnection(lease, keys, options.connection, SqliteOpenMode::Inspect);
+    if (!db) return db.error();
+    auto valid = detail::verifyInitialized(*db.value(), options.passwordHashLimits);
+    if (!valid || !(valid.value().identity.content == keys.binding())) return ErrorCode::IntegrityError;
+    {
+        bool active = false;
+        SqliteTransactionContext ctx(*db.value(), active);
+        if (!ctx.beginRead() || !maintenance::verifyRecordedAccounting(ctx)) return ErrorCode::IntegrityError;
+    }
+    auto invite = system::detail::loadInviteKey(system::detail::instanceDirectory(lease).value(), valid.value().identity.instanceId);
+    if (!invite || !detail::verifyInvites(*db.value(), *invite.value())) return ErrorCode::IntegrityError;
+    return std::move(db).value();
+}
+Result<std::unique_ptr<DeletionListingStore>> openSqliteContentStore(const InstanceLease& lease, const ContentProtection& keys, SqliteMetadataOptions options) {
+    auto db = detail::openVerifiedContentConnection(lease, keys, { options.passwordHashLimits, options.connection });
+    if (!db) return db.error();
+    return std::unique_ptr<DeletionListingStore>(new detail::MetadataStoreImpl(std::move(db).value(), options.passwordHashLimits));
+}
+}  // namespace anof::infrastructure::sqlite

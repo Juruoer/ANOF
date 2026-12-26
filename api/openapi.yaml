@@ -2,11 +2,79 @@ openapi: 3.1.0
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: ANOF HTTP API
-  version: 0.2.5
-  description: 个人与家庭云盘 HTTP 接口。浏览器通过同源 HTTPS 入口访问服务。
+  license:
+    name: BSD 3-Clause License
+    identifier: BSD-3-Clause
+  version: 0.3.0
+  description: |-
+    使用邀请码注册，登录后从空间列表获取根目录 ID，即可浏览、上传和下载文件。浏览器请通过同源 HTTPS 入口访问服务。
+
+    **会话**　访问受保护的接口时只使用一种凭据，选择 `Authorization: Bearer <token>` 或 `__Host-anof_session` Cookie。混用凭据或重复提交身份字段会返回 400。Cookie 写请求需要同源 `Origin` 和 `X-ANOF-Request: 1`。
+
+    **请求**　JSON 正文使用 `application/json`，可指定 `charset=utf-8`。只接受一个 UTF-8 对象。解码后重复的键、未知字段、类型错误、非法 Unicode 和额外的 JSON 值都会被拒绝。需要 `If-Match` 时，原样传回对应资源的 ETag，包括双引号。
+
+    **分页**　使用游标翻页时，请保留原查询条件。未知或重复参数、无效游标会返回 400 `INVALID_ARGUMENT`。排序查询超出预算时返回 503 `QUERY_LIMIT_EXCEEDED`。
+
+    **批量操作**　每次提交 1～100 个不同目标，不带查询参数或请求级 `If-Match`。除邀请操作外，每项都要提供 `if_match`。请求与回执各限 64 KiB。按输入顺序检查每项的 `outcome`，区分成功、拒绝、结果未知和未执行。
+
+    **错误处理**　根据 HTTP 状态和 `error.code` 判断原因。发生断连或收到 `COMMIT_OUTCOME_UNKNOWN` 时，先查询资源状态，不要直接重放写请求。代理和协议层错误可能没有 JSON 正文。
+tags:
+  - name: Health
+    x-displayName: 服务状态
+    description: 探针无需登录。存活检查用于判断进程能否响应，就绪检查用于判断实例能否接收业务请求。
+  - name: Identity
+    x-displayName: 身份认证
+    description: 用邀请码注册后再登录。登录时选择 Bearer 或 Cookie，同一账户的两种会话合计最多 32 个。
+  - name: Profile
+    x-displayName: 个人账户
+    description: 管理自己的显示名、密码和账户。修改密码会使已有会话失效，注销会永久删除账户。
+  - name: Spaces
+    x-displayName: 存储空间
+    description: 从空间列表获取根节点 ID，再按目录浏览文件。用户只能访问自己的私有空间和公共空间。
+  - name: Drive
+    x-displayName: 文件与目录
+    description: 文件和目录共用节点 ID 和名称规则。管理员也不能通过管理权限访问其他成员的私有文件。
+  - name: Trash
+    x-displayName: 回收站
+    description: 移入回收站的目录以整棵子树为单位恢复或永久删除。操作时使用回收站条目 ID。
+  - name: Uploads
+    x-displayName: 文件上传
+    description: 先登记上传，再从服务端确认的偏移量分段写入，最后提交校验和发布请求。保留上传 ID，便于断线后继续。
+  - name: Downloads
+    x-displayName: 文件下载
+    description: 下载和续传使用内容 ETag。节点信息中的 ETag 用于元数据操作，两者不能互换。
+  - name: TransferPolicies
+    x-displayName: 传输策略
+    description: 上传和下载分别计数，同一账户的所有会话共享名额和带宽。普通用户可查看自己的策略，管理员还可以调整默认速率和指定账户的设置。
+  - name: Users
+    x-displayName: 用户管理
+    description: 管理员可以查看成员资料和调整登录权限。禁用后可以重新启用，永久注销则无法撤回。
+  - name: UserDeletions
+    x-displayName: 用户注销
+    description: 管理员可代办注销并跟踪清理进度。任务永久关联原用户 ID，即使登录名被重新使用，也要用原 ID 查询。
+  - name: Invites
+    x-displayName: 邀请管理
+    description: 管理员可以创建、查看和撤销邀请。撤销会停止注册，隐藏会让所有管理员都无法再查看原码。
+  - name: Quotas
+    x-displayName: 账户配额
+    description: 管理员可以调整空间额度和成员在公共空间的贡献额度。调整额度不会授予文件访问权限。
+  - name: Storage
+    x-displayName: 实例存储
+    description: 管理员可以查看全实例的存储用量和磁盘采样结果，调整内容预算。
+x-tagGroups:
+  - name: 系统
+    tags: [Health]
+  - name: 身份与账户
+    tags: [Identity, Profile]
+  - name: 文件管理
+    tags: [Spaces, Drive, Trash]
+  - name: 文件传输
+    tags: [Uploads, Downloads, TransferPolicies]
+  - name: 管理员
+    tags: [Users, UserDeletions, Invites, Quotas, Storage]
 servers:
 - url: /
-  description: 正式同源HTTPS入口；后端受控loopback。显式本机HTTP仅Bearer开发。
+  description: 使用部署站点的同源入口。显式启用的本机 HTTP 开发模式只支持 Bearer。
 security:
 - BearerSession: []
 - CookieSession: []
@@ -14,8 +82,10 @@ paths:
   /api/v1/users/me/upload-concurrency:
     get:
       operationId: getMyUploadConcurrency
-      summary: 读取本人上传并发策略
-      description: 不接受查询参数。同一账户的所有会话共享有效上传名额。
+      tags: [TransferPolicies]
+      summary: 查看自己的上传并发限制
+      description: |-
+        读取默认值、账户覆盖值和实例上限。`effective` 是所有设备合计可用的上传并发上限。不接受查询参数。
       responses:
         '200':
           description: 当前有效策略。
@@ -50,8 +120,10 @@ paths:
   /api/v1/admin/users/{user_id}/upload-concurrency:
     get:
       operationId: getUserUploadConcurrency
-      summary: 读取指定账户上传并发策略
-      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效上传名额。
+      tags: [TransferPolicies]
+      summary: 查看成员的上传并发限制
+      description: |-
+        仅限管理员，已禁用的账户也可操作。修改前请保存此方向的 ETag。不接受查询参数。
       parameters:
       - name: user_id
         in: path
@@ -93,8 +165,10 @@ paths:
           $ref: '#/components/responses/M2M2NotFound'
     put:
       operationId: setUserUploadConcurrency
-      summary: 设置指定账户上传并发策略
-      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效上传名额。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      tags: [TransferPolicies]
+      summary: 设置成员的上传并发限制
+      description: |-
+        仅限管理员，已禁用的账户也可操作。替换该账户的上传并发设置。将读取时的 ETag 作为 `If-Match` 提交。用 `null` 恢复继承。条件匹配且值未改变时保留原版本。提交结果不明时重新查询。不接受查询参数。
       requestBody:
         required: true
         content:
@@ -163,8 +237,10 @@ paths:
   /api/v1/users/me/download-concurrency:
     get:
       operationId: getMyDownloadConcurrency
-      summary: 读取本人下载并发策略
-      description: 不接受查询参数。同一账户的所有会话共享有效下载名额。
+      tags: [TransferPolicies]
+      summary: 查看自己的下载并发限制
+      description: |-
+        读取默认值、账户覆盖值和实例上限。`effective` 是所有设备合计可用的下载并发上限。不接受查询参数。
       responses:
         '200':
           description: 当前有效策略。
@@ -199,8 +275,10 @@ paths:
   /api/v1/admin/users/{user_id}/download-concurrency:
     get:
       operationId: getUserDownloadConcurrency
-      summary: 读取指定账户下载并发策略
-      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效下载名额。
+      tags: [TransferPolicies]
+      summary: 查看成员的下载并发限制
+      description: |-
+        仅限管理员，已禁用的账户也可操作。修改前请保存此方向的 ETag。不接受查询参数。
       parameters:
       - name: user_id
         in: path
@@ -242,8 +320,10 @@ paths:
           $ref: '#/components/responses/M2M2NotFound'
     put:
       operationId: setUserDownloadConcurrency
-      summary: 设置指定账户下载并发策略
-      description: 不接受查询参数。管理员可访问已禁用账户。同一账户的所有会话共享有效下载名额。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      tags: [TransferPolicies]
+      summary: 设置成员的下载并发限制
+      description: |-
+        仅限管理员，已禁用的账户也可操作。替换该账户的下载并发设置。将读取时的 ETag 作为 `If-Match` 提交。用 `null` 恢复继承。条件匹配且值未改变时保留原版本。提交结果不明时重新查询。不接受查询参数。
       requestBody:
         required: true
         content:
@@ -312,8 +392,10 @@ paths:
   /api/v1/users/me/upload-capacity:
     get:
       operationId: getMyUploadCapacity
-      summary: 读取本人上传登记容量
-      description: 不接受查询参数。同一快照返回本人活动数、记录总数、四项配置上限与当前三项默认期限。计数为十进制字符串，限额 0 表示该层不限。
+      tags: [TransferPolicies]
+      summary: 查看上传登记用量和保留期限
+      description: |-
+        一次读取当前账户的活动上传数、记录总数、四项登记上限和三项默认期限。计数为十进制字符串，上限为 0 表示该项不限。登记名额与传输并发名额分别计算。不接受查询参数。
       responses:
         '200':
           description: 当前登记容量。
@@ -343,8 +425,10 @@ paths:
   /api/v1/users/me/transfer-rates:
     get:
       operationId: getMyTransferRates
-      summary: 读取本人传输速率
-      description: 不接受查询参数。两个方向分别继承，0 表示账户这一层不限速，单位 KiB/s。实例方向总带宽独立生效。
+      tags: [TransferPolicies]
+      summary: 查看自己的传输速率限制
+      description: |-
+        上下行分别继承，单位为 KiB/s。0 表示账户层不限速，实例总带宽限制仍然生效。不接受查询参数。
       responses:
         '200':
           description: 当前有效策略。
@@ -376,11 +460,183 @@ paths:
           $ref: '#/components/responses/M2M2Unavailable'
         default:
           $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/admin/quota-defaults:
+    get:
+      operationId: getQuotaDefaults
+      tags: [Quotas]
+      x-anof-response-timeout-seconds: 30
+      summary: 查看新账户默认配额
+      description: |-
+        仅管理员可用。不接受查询参数或正文。返回新成员注册时取得的私有空间额度和个人公共贡献额度。保存 ETag 供修改时使用。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      responses:
+        '200':
+          description: 当前两组默认配额及其强标签。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/QuotaDefaultsTag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotaDefaults'
+              example:
+                private: {bytes: '10737418240', nodes: '10000'}
+                contribution: {bytes: '1073741824', nodes: '1000'}
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '413':
+          description: GET 不允许正文。声明非零 Content-Length 时，HTTP 层可直接拒绝请求，响应可能没有 JSON 错误体。
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+    put:
+      operationId: setQuotaDefaults
+      tags: [Quotas]
+      x-anof-response-timeout-seconds: 30
+      x-anof-body-timeout-seconds: 15
+      summary: 修改新账户默认配额
+      description: |-
+        仅管理员可用。不接受查询参数。一次提交两组完整额度，只影响之后注册的成员，不修改已有额度、公共空间总额或内容预算。同值也检查条件，匹配时保留原版本。缺少条件返回 428，格式错误返回 400，实例或版本不匹配返回 412。提交结果不明时请重新读取并核对。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      - name: If-Match
+        in: header
+        required: true
+        description: 仅接受最近读取的单个默认配额强标签，保留双引号。不接受弱标签、列表或通配符。
+        schema:
+          $ref: '#/components/schemas/QuotaDefaultsTag'
+      x-anof-max-body-bytes: 65536
+      x-anof-max-json-depth: 32
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuotaDefaults'
+            example:
+              private: {bytes: '10737418240', nodes: '10000'}
+              contribution: {bytes: '1073741824', nodes: '1000'}
+      responses:
+        '200':
+          description: 当前两组默认配额及其强标签。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+            ETag:
+              required: true
+              schema:
+                $ref: '#/components/schemas/QuotaDefaultsTag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotaDefaults'
+              example:
+                private: {bytes: '10737418240', nodes: '10000'}
+                contribution: {bytes: '1073741824', nodes: '1000'}
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '408':
+          $ref: '#/components/responses/M2RequestTimeout'
+        '412':
+          $ref: '#/components/responses/M2AccountPreconditionFailed'
+        '413':
+          $ref: '#/components/responses/M2M2TooLarge'
+        '415':
+          $ref: '#/components/responses/M2M2UnsupportedMedia'
+        '428':
+          $ref: '#/components/responses/M2AccountPreconditionRequired'
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        '507':
+          $ref: '#/components/responses/M2M2StorageFull'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/admin/transfer-limits:
+    get:
+      operationId: getInstanceTransferLimits
+      tags: [TransferPolicies]
+      x-anof-response-timeout-seconds: 30
+      summary: 查看实例传输限制
+      description: |-
+        仅管理员可用。不接受查询参数或正文。返回运行中的配置值，编辑 TOML 后需重启才能反映更改。登记和历史上限与正文并发分开计算。账户默认速率请查询 `/admin/transfer-rate-defaults`。
+      parameters:
+      - $ref: '#/components/parameters/M5Origin'
+      responses:
+        '200':
+          description: 当前进程已加载的传输限制。
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InstanceTransferLimits'
+              example:
+                max_upload_rate_kib_s_total: 0
+                max_download_rate_kib_s_total: 0
+                max_concurrent_uploads_total: 5
+                max_concurrent_downloads_total: 5
+                default_concurrent_uploads: 2
+                default_concurrent_downloads: 2
+                max_active_uploads_per_user: 128
+                max_active_uploads_total: 0
+                max_upload_records_per_user: 0
+                max_upload_records_total: 0
+                upload_idle_timeout_days: 7
+                upload_max_lifetime_days: 30
+                upload_history_retention_days: 7
+        '400':
+          $ref: '#/components/responses/M2M2BadRequest'
+        '401':
+          $ref: '#/components/responses/M2M2Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ManagementAccessForbidden'
+        '405':
+          $ref: '#/components/responses/M2MethodNotAllowed'
+        '413':
+          description: GET 不允许正文。声明非零 Content-Length 时，HTTP 层可直接拒绝请求，响应可能没有 JSON 错误体。
+        '500':
+          $ref: '#/components/responses/M2M2Internal'
+        '503':
+          $ref: '#/components/responses/M2M2Unavailable'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
   /api/v1/admin/transfer-rate-defaults:
     get:
       operationId: getTransferRateDefaults
-      summary: 读取实例传输速率默认值
-      description: 不接受查询参数。两个方向分别继承，0 表示账户这一层不限速，单位 KiB/s。实例方向总带宽独立生效。
+      tags: [TransferPolicies]
+      summary: 查看默认传输速率
+      description: |-
+        仅管理员可用。上下行分别继承，单位为 KiB/s。0 表示账户层不限速，实例总带宽限制仍然生效。不接受查询参数。
       responses:
         '200':
           description: 当前有效策略。
@@ -414,8 +670,10 @@ paths:
           $ref: '#/components/responses/M2ProtocolError'
     put:
       operationId: setTransferRateDefaults
-      summary: 设置实例传输速率默认值
-      description: 不接受查询参数。两个方向分别继承，0 表示账户这一层不限速，单位 KiB/s。实例方向总带宽独立生效。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      tags: [TransferPolicies]
+      summary: 设置默认传输速率
+      description: |-
+        仅管理员可用。同时提交两个方向的默认值。只修改一个方向时，另一项传入上次读取的覆盖值。上下行分别继承，单位为 KiB/s。0 表示账户层不限速，实例总带宽限制仍然生效。将读取时的 ETag 作为 `If-Match` 提交。用 `null` 恢复继承。条件匹配且值未改变时保留原版本。提交结果不明时重新查询。不接受查询参数。
       requestBody:
         required: true
         content:
@@ -477,8 +735,10 @@ paths:
   /api/v1/admin/users/{user_id}/transfer-rates:
     get:
       operationId: getUserTransferRates
-      summary: 读取指定账户传输速率
-      description: 不接受查询参数。管理员可访问已禁用账户。两个方向分别继承，0 表示不限速，单位 KiB/s。
+      tags: [TransferPolicies]
+      summary: 查看成员的传输速率限制
+      description: |-
+        仅限管理员，已禁用的账户也可操作。上下行分别继承，单位为 KiB/s。0 表示账户层不限速，实例总带宽限制仍然生效。不接受查询参数。
       parameters:
       - name: user_id
         in: path
@@ -520,8 +780,10 @@ paths:
           $ref: '#/components/responses/M2M2NotFound'
     put:
       operationId: setUserTransferRates
-      summary: 设置指定账户传输速率
-      description: 不接受查询参数。管理员可访问已禁用账户。两个方向分别继承，0 表示不限速，单位 KiB/s。完整替换覆盖值，null 恢复继承。先检查条件，相同值保留版本；提交未知时重新 GET。
+      tags: [TransferPolicies]
+      summary: 设置成员的传输速率限制
+      description: |-
+        仅限管理员，已禁用的账户也可操作。同时提交两个方向的设置。只修改一个方向时，另一项传入上次读取的覆盖值。上下行分别继承，单位为 KiB/s。0 表示账户层不限速，实例总带宽限制仍然生效。将读取时的 ETag 作为 `If-Match` 提交。用 `null` 恢复继承。条件匹配且值未改变时保留原版本。提交结果不明时重新查询。不接受查询参数。
       requestBody:
         required: true
         content:
@@ -590,10 +852,13 @@ paths:
   /api/v1/admin/user-deletions:
     get:
       operationId: listUserDeletions
+      tags: [UserDeletions]
       x-anof-implementation-status: implemented
-      summary: 管理员分页查看已受理的注销任务
-      description: 本人及代办任务永久按原用户 ID 留存。未完成时按 ID 读取尚存登录名，完成后固定 null。固定 accepted_at 降序、user_id 升序，无跨请求快照。签名游标绑定本集合、实例、操作者、筛选和页大小；未知、重复参数或失效游标返回
-        400。列表缺席不能用于核实写入。响应正文上限 128 KiB。
+      summary: 列出注销任务
+      description: |-
+        包括成员本人提交和管理员代办的任务。按受理时间降序、原用户 ID 升序排列。清理完成后 `login_name` 为 `null`。响应正文最多 128 KiB。
+
+        更改状态筛选或页大小后请从首页重新查询。各页独立读取，单页缺少某条记录不能证明注销未受理。
       parameters:
       - name: state
         in: query
@@ -616,7 +881,7 @@ paths:
           $ref: '#/components/schemas/BrowseCursor'
       responses:
         '200':
-          description: 成功。
+          description: 返回一页注销任务和下一页游标。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -654,9 +919,11 @@ paths:
   /api/v1/admin/user-deletions/batch:
     post:
       operationId: deleteUsersBatch
+      tags: [UserDeletions]
       x-anof-implementation-status: implemented
-      summary: 管理员批量注销普通成员
-      description: 管理员密码只验证一次并计入现有限流。每项目标提交前复核密码快照，已禁用目标可受理。成功返回初始快照，按原 ID 查询任务核对。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量注销成员
+      description: |-
+        管理员密码只验证一次并计入限流，每项提交前都会复核密码版本。已禁用的成员也可注销。逐项提交，收到 200 后仍需逐项检查 `outcome`。成功项返回受理时的状态，请按原用户 ID 查询后续进度。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -677,7 +944,7 @@ paths:
                   $ref: '#/components/schemas/BatchUserTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -735,7 +1002,7 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                 - $ref: '#/components/schemas/M2M2ForbiddenBody'
                 - $ref: '#/components/schemas/M5SecurityError'
               example:
@@ -763,9 +1030,11 @@ paths:
   /api/v1/admin/users/batch/disable:
     post:
       operationId: disableUsersBatch
+      tags: [Users]
       x-anof-implementation-status: implemented
-      summary: 管理员批量禁用普通成员
-      description: 逐项按资料条件禁用并撤销会话；读取原用户资料核对。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量禁用成员
+      description: |-
+        按各账户的版本条件分别禁用并撤销会话。逐项提交，收到 200 后仍需逐项检查 `outcome`。结果不明时按原用户 ID 查询账户状态。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -783,7 +1052,7 @@ paths:
                   $ref: '#/components/schemas/BatchUserTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -816,9 +1085,11 @@ paths:
   /api/v1/admin/invites/batch/revoke:
     post:
       operationId: revokeInvitesBatch
+      tags: [Invites]
       x-anof-implementation-status: implemented
-      summary: 管理员批量撤销邀请
-      description: 未隐藏且已撤销为成功，未知或已隐藏 ID 为 NOT_FOUND。在管理员邀请列表按原 ID 核对撤销时间。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量撤销邀请
+      description: |-
+        逐项提交，收到 200 后仍需逐项检查 `outcome`。已撤销且尚未隐藏的邀请视为成功，未知或已隐藏的邀请返回 `NOT_FOUND`。可在列表中核对撤销时间。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -836,7 +1107,7 @@ paths:
                   $ref: '#/components/schemas/BatchInviteTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -869,9 +1140,11 @@ paths:
   /api/v1/nodes/batch/move:
     post:
       operationId: moveNodesBatch
+      tags: [Drive]
       x-anof-implementation-status: implemented
-      summary: 移动所选节点到同一目录
-      description: 仅同空间移动；按原 ID 核对节点的父目录。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量移动到同一目录
+      description: |-
+        只能在同一空间内移动。逐项提交，收到 200 后仍需逐项检查 `outcome`。结果不明时按原节点 ID 查询父目录。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -892,7 +1165,7 @@ paths:
                   $ref: '#/components/schemas/BatchNodeTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -925,9 +1198,11 @@ paths:
   /api/v1/nodes/batch/trash:
     post:
       operationId: trashNodesBatch
+      tags: [Drive]
       x-anof-implementation-status: implemented
-      summary: 将所选节点移入回收站
-      description: 成功给出 trash_id。失联后按原 root_node_id 筛选回收站核对。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量移入回收站
+      description: |-
+        逐项提交，收到 200 后仍需逐项检查 `outcome`。成功项包含 `trash_id`。响应丢失时按原节点 ID 使用 `root_node_id` 筛选回收站。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -945,7 +1220,7 @@ paths:
                   $ref: '#/components/schemas/BatchNodeTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -978,9 +1253,11 @@ paths:
   /api/v1/trash/batch/restore:
     post:
       operationId: restoreTrashBatch
+      tags: [Trash]
       x-anof-implementation-status: implemented
-      summary: 按原路径恢复所选条目
-      description: 成功给出恢复的根 node_id。按原条目及已知根节点核对，单凭条目消失无法证明恢复。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量按原路径恢复
+      description: |-
+        逐项提交，收到 200 后仍需逐项检查 `outcome`。成功项包含恢复后的根节点 `node_id`。结果不明时同时核对条目和原根节点。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -998,7 +1275,7 @@ paths:
                   $ref: '#/components/schemas/BatchTrashTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1031,9 +1308,11 @@ paths:
   /api/v1/trash/batch/purge:
     post:
       operationId: purgeTrashBatch
+      tags: [Trash]
       x-anof-implementation-status: implemented
-      summary: 永久删除所选条目
-      description: 保留单项目录树上限。核对回收站和原根节点；后续恢复、删除或到期会影响判断，缺席不能证明本次提交。 请求及逐项结果遵循 Batch*Targets 与批次规则。
+      summary: 批量永久删除
+      description: |-
+        逐项提交，收到 200 后仍需逐项检查 `outcome`。每项沿用单项操作的目录树规模限制。条目也可能因恢复或到期而消失，不能单凭列表确认删除成功。
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
@@ -1051,7 +1330,7 @@ paths:
                   $ref: '#/components/schemas/BatchTrashTargets'
       responses:
         '200':
-          description: 成功。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1084,32 +1363,14 @@ paths:
   /api/v1/nodes:
     post:
       operationId: createDirectory
-      tags:
-      - Drive
-      summary: 创建一个子目录
-      description: '只允许在自己私有空间或公共空间的活动目录下创建；管理员也不能写他人私有空间。根深度为 0，新目录深度不得超过 128。
+      tags: [Drive]
+      summary: 创建子目录
+      description: |-
+        在自己的私有空间或公共空间内指定一个有效的父目录。根目录深度为 0，新目录最深 128 层。文件和目录不能重名。新目录占一个节点，不占内容字节，公共空间还会计入创建者的贡献额度。
 
-        公共空间同时计入空间与创建者贡献节点额度，目录新增节点数 1、内容字节数 0；活动文件和目录共享同名约束，不覆盖已有节点。
+        发送单个 JSON 对象，最多 65536 字节，嵌套最多 32 层。允许 `Content-Length` 或 HTTP/1.1 分块传输，不接受尾部字段。只接受 UTF-8，除可选的 `charset=utf-8` 外不接受其他媒体类型参数。`Content-Encoding` 只能省略或设为 `identity`。接收正文和等待处理结果分别限时 15 秒和 30 秒，传输进度不会重置计时。收到 `100 Continue` 只表示可以继续发送正文。
 
-        凭据必须选择单个 Authorization: Bearer <token> 或唯一的 __Host-anof_session Cookie；混合凭据、重复或歧义字段返回 400，缺失/无效会话返回 401。合法无关 Cookie
-        不作为身份；Cookie 写入还须通过 Origin 与 X-ANOF-Request 同源防护。
-
-        token 为 32 字节随机值的规范无 padding base64url（43 字符，含规范末尾位）；不是 JWT，不能使用数据库 SessionDigest。Bearer scheme 大小写不敏感。
-
-        Content-Type 必须为 application/json，允许可选且唯一的 charset=utf-8（值可加双引号，大小写不敏感）；其他参数/charset 为 415。Content-Encoding 只允许缺省或单个
-        identity；其他编码为 415。重复歧义字段为 400。
-
-        允许 Content-Length 或 HTTP/1.1 chunked；不强制 411。不接受任何实际 trailer，也不从 trailer 获取认证字段。头部阶段拒绝默认关闭连接且不发送 100 Continue；100
-        Continue 仅表示允许继续传正文，不表示 Session 或创建权限已通过验证。
-
-        完整正文最多 65536 字节，JSON 容器深度最多 32（顶层对象深度 1）；必须是一个对象，拒绝重复键（按解码后的键比较）、未知字段、错误类型、非法 UTF-8/孤立 surrogate、空正文和多个 JSON 值。
-
-        body 总期限 15 秒，等待应用结果的 response 期限 30 秒，不因进展重置。仅在完整输入验证后提交一次元数据任务；事务内认证和提交前 Session 复验。
-
-        不要求父目录 If-Match；不实现此 POST 的条件创建或 Idempotency-Key 语义，携带它们不能获得幂等保证。
-
-        201 直接返回新目录及其 Location、ETag；parent revision、候选节点 ID 不作为额外字段暴露。 本契约提供 GET /api/v1/nodes/{node_id}，可查询已知节点 ID；超时未得到新
-        ID 时不保证可直接定位提交结果。'
+        创建成功返回 201、新目录、`Location` 和 `ETag`。无需父目录的 `If-Match`，传入条件头或 `Idempotency-Key` 也不保证幂等。若未收到新节点 ID，请先检查父目录，不要自动重发。
       x-anof-max-body-bytes: 65536
       x-anof-max-json-depth: 32
       x-anof-body-timeout-seconds: 15
@@ -1141,7 +1402,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2Unauthenticated'
         '403':
-          description: 节点额度不足；公共空间需同时满足空间及创建者贡献额度，管理员不豁免。没有部分计费或目录写入。；M5浏览器安全策略拒绝也可返回403。
+          description: 节点额度不足；公共空间需同时满足空间及创建者贡献额度，管理员不豁免。没有部分计费或目录写入。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1158,7 +1419,7 @@ paths:
         '408':
           $ref: '#/components/responses/M2RequestTimeout'
         '409':
-          description: 可见父节点不是目录、深度将超过 128、活动文件/目录同名，或事务条件冲突；均不覆盖既有节点。；M4实例节点总量上限另返回NODE_LIMIT_REACHED。
+          description: 可见父节点不是目录、深度将超过 128、活动文件/目录同名，或事务条件冲突；均不覆盖既有节点。实例节点数达到上限时返回 `NODE_LIMIT_REACHED`。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1202,12 +1463,14 @@ paths:
   /health/live:
     get:
       operationId: getLiveness
-      tags:
-      - Health
-      summary: 进程及 HTTP loop 可响应
-      description: 不访问 SQLite、不等待 worker、不返回账户或文件信息；200 不表示数据库可用或 READY。仍可能遭遇全局 HTTP 容量限制返回 503，或进程未监听而无法连接。
+      tags: [Health]
+      summary: 检查服务是否存活
+      description: |-
+        HTTP 事件循环可以响应时返回 200。探针不读取数据库或文件，也不等待后台任务。即使实例尚未就绪也可能返回 200。全局请求容量耗尽时可能返回 503。
       security: []
       responses:
+        '431':
+          $ref: '#/components/responses/M2ProtocolError'
         '200':
           description: 进程及 HTTP loop 可响应
           headers:
@@ -1226,13 +1489,14 @@ paths:
   /health/ready:
     get:
       operationId: getReadiness
-      tags:
-      - Health
-      summary: 实例已完成启动且未进入停止
-      description: 完成启动校验、业务数据库已在 worker 打开且未 STOPPING 才为 200；其他可响应的状态为 503/TEMPORARILY_UNAVAILABLE。每次请求不探测数据库，不是持续磁盘健康诊断。队列暂满不改变
-        ready 标志，但全局 HTTP 容量不足仍可拒绝探针；尚未监听或已停止可能无法连接。
+      tags: [Health]
+      summary: 检查实例是否就绪
+      description: |-
+        启动校验通过、后台线程已打开数据库且实例尚未开始停止时返回 200。其他可响应的状态返回 503。队列暂满不会改变就绪状态，但全局请求容量耗尽时仍可能返回 503。探针不会逐次检查数据库和磁盘。
       security: []
       responses:
+        '431':
+          $ref: '#/components/responses/M2ProtocolError'
         '200':
           description: 实例已完成启动且未进入停止
           headers:
@@ -1251,13 +1515,15 @@ paths:
   /api/v1/auth/register:
     post:
       operationId: registerUser
-      tags:
-      - Identity
-      summary: 邀请码注册，不自动登录
-      description: 邀请码注册，不自动登录。credential_mode默认bearer，Cookie 模式须显式指定 cookie；匿名凭据和同源规则同登录。事务创建用户、私有空间/根、额度、消费邀请和审计。保留原409业务拒绝及节点上限。
+      tags: [Identity]
+      summary: 使用邀请码注册
+      description: |-
+        注册成功会消耗一次邀请，创建账户、私有空间、根目录和额度，并记录审计。所有操作一起提交，成功后仍需登录。
+
+        `credential_mode` 默认为 `bearer`，浏览器使用 Cookie 时应显式选择 `cookie`。凭据和同源检查与登录相同。
       responses:
         '201':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 账户和私有空间已创建，尚未登录。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1270,7 +1536,7 @@ paths:
         '400':
           $ref: '#/components/responses/M2M2BadRequest'
         '409':
-          description: 409；具体触发条件见操作描述及 wire 补充。；M4实例节点总量上限另返回NODE_LIMIT_REACHED。
+          description: 请求与当前资源状态冲突，请根据错误码核对原因。实例节点数达到上限时返回 `NODE_LIMIT_REACHED`。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1340,14 +1606,17 @@ paths:
   /api/v1/auth/sessions:
     post:
       operationId: createSession
-      tags:
-      - Identity
-      summary: Bearer或Cookie登录
-      description: credential_mode必填bearer|cookie。匿名端点拒绝Authorization；bearer模式拒绝会话Cookie，cookie模式同源检查通过后忽略规范旧Cookie的身份状态并验证密码；非规范旧会话Cookie仍401且不清除。Cookie模式必须Origin及X-ANOF-Request:1；任何模式携带浏览器意图头均须同源验证。固定7天，两模式合计32会话，满409
-        SESSION_LIMIT_REACHED；限流429。未知提交不返回新token或新Cookie。账户不存在、已受理注销、密码错误或验密期间身份变化统一为401 INVALID_CREDENTIALS。密码正确且最终复核一致的禁用账户返回403 ACCOUNT_DISABLED。登录失败不设置或清除Cookie。
+      tags: [Identity]
+      summary: 登录
+      description: |-
+        必须指定 `credential_mode`。选择 `bearer` 获取令牌，选择 `cookie` 由浏览器保存会话。会话有效期为 7 天。
+
+        登录和注册均不接受 `Authorization`。Bearer 模式也不接受会话 Cookie。Cookie 模式须提供同源 `Origin` 和 `X-ANOF-Request: 1`。已有会话 Cookie 格式正确时仍按密码登录，格式错误时返回 401。两种模式只要带有浏览器来源标头，都要通过同源检查。
+
+        账户不存在、已受理注销、密码错误或验密期间身份变化时返回 401 `INVALID_CREDENTIALS`。只有密码正确且复核时账户仍被禁用，才返回 403 `ACCOUNT_DISABLED`。会话已满返回 409 `SESSION_LIMIT_REACHED`，请求过于频繁返回 429。登录失败不会设置或清除 Cookie，提交结果不明时也不会发放令牌。
       responses:
         '201':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 已创建会话。Bearer 模式在正文中返回令牌，Cookie 模式通过 Set-Cookie 设置会话。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1362,7 +1631,7 @@ paths:
                 - $ref: '#/components/schemas/M2LoginResult'
                 - $ref: '#/components/schemas/M5CookieLoginResult'
         '400':
-          description: 400；具体触发条件见操作描述及 wire 补充。
+          description: 请求格式、字段或参数无效。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1390,11 +1659,11 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                 - $ref: '#/components/schemas/M2M2UnauthenticatedBody'
                 - $ref: '#/components/schemas/InvalidCredentialsError'
         '409':
-          description: 409；具体触发条件见操作描述及 wire 补充。
+          description: 请求与当前资源状态冲突，请根据错误码核对原因。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1405,7 +1674,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2ConflictBody'
         '413':
-          description: 413；具体触发条件见操作描述及 wire 补充。
+          description: 请求正文超过大小限制。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1420,7 +1689,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '415':
-          description: 415；具体触发条件见操作描述及 wire 补充。
+          description: 不支持请求的媒体类型或内容编码。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1431,7 +1700,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnsupportedMediaBody'
         '429':
-          description: 429；具体触发条件见操作描述及 wire 补充。
+          description: 请求过于频繁，请稍后重试。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1447,7 +1716,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2RateLimitedBody'
         '500':
-          description: 500；具体触发条件见操作描述及 wire 补充。
+          description: 服务端处理失败。提交结果不明时，请先核对状态。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1462,7 +1731,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '503':
-          description: 503；具体触发条件见操作描述及 wire 补充。
+          description: 服务暂时不可用，请稍后重试。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1478,7 +1747,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnavailableBody'
         '507':
-          description: 507；具体触发条件见操作描述及 wire 补充。
+          description: 可用存储空间不足。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1499,7 +1768,7 @@ paths:
           content:
             application/json:
               schema:
-                oneOf:
+                anyOf:
                 - $ref: '#/components/schemas/M5SecurityError'
                 - $ref: '#/components/schemas/AccountDisabledError'
           headers:
@@ -1530,13 +1799,13 @@ paths:
   /api/v1/auth/session:
     delete:
       operationId: revokeCurrentSession
-      tags:
-      - Identity
-      summary: 登出当前 Session
-      description: 要求活跃Session，事务撤销当前Session并审计。Cookie模式先同源防护，ANOF可构造的最终响应均清Cookie；无Cookie但显式合法同源logout可401并清Cookie。Bearer保持原行为。网络失败不证明服务端撤销或Cookie清除。禁止正文。
+      tags: [Identity]
+      summary: 退出当前会话
+      description: |-
+        不发送正文。成功后当前会话失效，其他会话不受影响。Cookie 格式和同源检查通过后，即使退出失败，服务端生成的最终响应也会清除 Cookie。未携带凭据但显式通过同源检查时，也可能返回 401 并清除 Cookie。断连时无法据此确认会话已撤销或 Cookie 已清除。
       responses:
         '204':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 当前会话已撤销，不返回正文。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1545,7 +1814,7 @@ paths:
             Set-Cookie:
               $ref: '#/components/headers/M5SetCookie'
         '400':
-          description: 400；具体触发条件见操作描述及 wire 补充。
+          description: 请求格式、字段或参数无效。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1562,7 +1831,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '401':
-          description: 401；具体触发条件见操作描述及 wire 补充。
+          description: 缺少有效的身份凭据，或当前会话已失效。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1579,7 +1848,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnauthenticatedBody'
         '429':
-          description: 429；具体触发条件见操作描述及 wire 补充。
+          description: 请求过于频繁，请稍后重试。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1597,7 +1866,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2RateLimitedBody'
         '500':
-          description: 500；具体触发条件见操作描述及 wire 补充。
+          description: 服务端处理失败。提交结果不明时，请先核对状态。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1614,7 +1883,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '503':
-          description: 503；具体触发条件见操作描述及 wire 补充。
+          description: 服务暂时不可用，请稍后重试。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1632,7 +1901,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnavailableBody'
         '507':
-          description: 507；具体触发条件见操作描述及 wire 补充。
+          description: 可用存储空间不足。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1679,11 +1948,11 @@ paths:
   /api/v1/users/me:
     patch:
       operationId: updateCurrentDisplayName
-      tags:
-      - Accounts
-      summary: 修改本人显示名
+      tags: [Profile]
+      summary: 修改显示名
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅当前已认证用户。不改变auth_epoch或撤销Session。
+      description: |-
+        只修改当前账户的显示名。已有会话继续有效，认证代次保持不变。
       requestBody:
         required: true
         content:
@@ -1760,13 +2029,13 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     get:
       operationId: getCurrentUser
-      tags:
-      - Identity
-      summary: 当前用户资料
-      description: 不返回 hash、auth_epoch 或 password_version；额度通过 spaces 获取。禁止正文；不实现条件 GET/304。；M5此端点在原UserProfile字段基础上必填instance_id，用于本地记录身份绑定；其他UserProfile不变。
+      tags: [Identity]
+      summary: 查看当前账户
+      description: |-
+        使用 `instance_id` 和账户 ID 区分不同实例上的本地记录。响应不包含密码哈希、认证代次或密码版本。额度见空间列表。不接受正文，不支持条件缓存。
       responses:
         '200':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 返回实例 ID 和当前账户资料。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1820,13 +2089,13 @@ paths:
   /api/v1/admin/invites/{invite_id}/reveal:
     post:
       operationId: revealInvite
-      tags:
-      - Invites
-      summary: 查看未隐藏邀请的原码
-      description: 仅管理员。正文必须为空对象。失效记录仍可查看，不改变次数和期限。通过最终身份复核且审计提交后返回。未知或已隐藏为404。禁止查询参数、请求级 If-Match、重复或未知字段。
+      tags: [Invites]
+      summary: 查看邀请码
+      description: |-
+        正文必须为 `{}`。只要尚未隐藏，已失效的邀请也能查看。回看不会消耗次数或延长有效期。服务端复核权限并提交审计后返回原码和邀请信息。未知或已隐藏的邀请返回 404。不接受查询参数或 `If-Match`。
       responses:
         '200':
-          description: 成功。
+          description: 返回邀请码原码和当前邀请信息。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1841,7 +2110,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2M2Unauthenticated'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1903,13 +2172,13 @@ paths:
   /api/v1/admin/invites/{invite_id}/history:
     put:
       operationId: hideInviteHistory
-      tags:
-      - Invites
-      summary: 隐藏已失效的邀请
-      description: 仅管理员。用尽、过期或已撤销方可隐藏。有效返回409 INVITE_STILL_VALID，未知为404。重复操作返回首次隐藏时间。隐藏后不能回看或注册。禁止查询参数、请求级 If-Match、重复或未知字段。
+      tags: [Invites]
+      summary: 隐藏失效邀请
+      description: |-
+        仅允许隐藏已撤销、已过期或使用次数已用尽的邀请。仍有效时返回 409 `INVITE_STILL_VALID`，未知 ID 返回 404。隐藏无法撤回，重复请求返回首次隐藏时间。不接受查询参数或 `If-Match`。
       responses:
         '200':
-          description: 成功。
+          description: 返回邀请 ID 和首次隐藏时间。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -1924,7 +2193,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2M2Unauthenticated'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2001,13 +2270,13 @@ paths:
   /api/v1/admin/invites/batch/hide:
     post:
       operationId: hideInvitesBatch
-      tags:
-      - Invites
-      summary: 批量隐藏已失效的邀请
-      description: 仅管理员。遵循 BatchInviteTargets 批次规则。有效项拒绝，不自动撤销。重复隐藏成功。逐项结果不含原码。禁止查询参数、请求级 If-Match、重复或未知字段。
+      tags: [Invites]
+      summary: 批量隐藏失效邀请
+      description: |-
+        逐项提交，收到 200 后仍需逐项检查 `outcome`。有效邀请会被逐项拒绝，不会自动撤销。重复隐藏视为成功，回执不含原码。
       responses:
         '200':
-          description: 按输入顺序返回逐项结果。
+          description: 按输入顺序返回各项结果，部分操作可能未成功。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2022,7 +2291,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2M2Unauthenticated'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2080,13 +2349,13 @@ paths:
   /api/v1/admin/invites:
     post:
       operationId: createInvite
-      tags:
-      - Invites
-      summary: 创建邀请并返回邀请码
-      description: 仅启用管理员；空对象使用默认 1 次、7 天。邀请 max_uses 上限 10000、有效期上限 30 天。创建后元信息与明文分开，token 不出现在 Location 或日志。
+      tags: [Invites]
+      summary: 创建邀请
+      description: |-
+        提交 `{}` 时，邀请码可用一次，7 天后过期。最多允许使用 10000 次，有效期最长 30 天。响应中的 `invite` 包含邀请信息，`token` 是供注册使用的原码。请勿把原码放入 URL 或日志。
       responses:
         '201':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 返回新邀请的信息和邀请码。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2101,7 +2370,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2M2Unauthenticated'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2152,14 +2421,15 @@ paths:
       - $ref: '#/components/parameters/M5BrowserRequest'
     get:
       operationId: listInvites
-      tags:
-      - Invites
-      summary: 分页列出邀请元信息
-      description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。分页前排除已隐藏项；列表不返回原码。
+      tags: [Invites]
+      summary: 列出邀请
+      description: |-
+        默认按创建时间从新到旧排列。列表不含原码，分页前排除已隐藏的邀请。各页沿用首页的 `as_of` 判断是否过期。隐藏操作按提交时的实际状态判断。按时间排序时，空值排在最后。
+
+        用 `next_cursor` 获取下一页，为 `null` 时已到末页。每页默认 100 项，最多 200 项。更改筛选、排序或页大小后从首页重新查询。排序相同时按 ID 升序排列，翻页期间数据可能变化。
       responses:
         '200':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 返回一页邀请信息、过期判断时间和下一页游标。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2174,7 +2444,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2M2Unauthenticated'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2249,13 +2519,13 @@ paths:
   /api/v1/admin/invites/{invite_id}:
     delete:
       operationId: revokeInvite
-      tags:
-      - Invites
-      summary: 撤销邀请码
-      description: 仅管理员；未知或已隐藏 ID 返回 404，已撤销返回 204且不重复审计，不删除历史。无需 If-Match；禁止正文。
+      tags: [Invites]
+      summary: 撤销邀请
+      description: |-
+        不发送正文，无需 `If-Match`。撤销后仍可查看邀请记录。重复撤销返回 204，不重复记录审计。未知或已隐藏的邀请返回 404。
       responses:
         '204':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 邀请已撤销，不返回正文。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2266,7 +2536,7 @@ paths:
         '401':
           $ref: '#/components/responses/M2M2Unauthenticated'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2315,13 +2585,13 @@ paths:
   /api/v1/spaces:
     get:
       operationId: listSpaces
-      tags:
-      - Spaces
-      summary: 列出本人私有空间及公共空间
-      description: 恰两项，按空间 ID 升序；private owner 为本人，my_contribution_quota 为 null；public owner 为 null，贡献额度为当前用户。根也计节点额度。禁止正文。
+      tags: [Spaces]
+      summary: 列出可用空间
+      description: |-
+        不发送正文。返回两个空间，按空间 ID 升序排列。私有空间归本人所有，`my_contribution_quota` 为 `null`。公共空间没有个人所有者，返回本人在其中的贡献额度。根目录也占一个节点名额。
       responses:
         '200':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 返回私有空间和公共空间及其额度。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2373,14 +2643,13 @@ paths:
   /api/v1/nodes/{node_id}:
     get:
       operationId: getNode
-      tags:
-      - Drive
-      summary: 读取可见活动节点
-      description: 他人私有空间、缺失、回收站节点或非活动祖先均返回相同 404。root name为空、parent_id=null；响应头 ETag 等于正文 etag。文件大小/摘要来自 Blob；内容由 /nodes/{id}/content
-        提供。禁止正文，不实现条件 GET/304。
+      tags: [Drive]
+      summary: 查看文件或目录
+      description: |-
+        返回节点信息，响应头 `ETag` 与正文 `etag` 相同。根目录名称为空，`parent_id` 为 `null`。读取文件内容请使用下载接口。节点不存在、位于他人的私有空间、已移入回收站或祖先目录已失效时均返回 404。不接受正文，不支持条件缓存。
       responses:
         '200':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 返回节点信息及当前 ETag。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -2440,8 +2709,10 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     patch:
       operationId: updateNode
-      summary: 重命名及同空间移动
-      description: 客户端不能自动重试写入。
+      tags: [Drive]
+      summary: 重命名或移动文件和目录
+      description: |-
+        可在同一空间内更改名称或父目录。使用节点当前的 ETag 提交。响应丢失时先按原节点 ID 核对名称和父目录。
       parameters:
       - name: node_id
         in: path
@@ -2457,7 +2728,7 @@ paths:
       - $ref: '#/components/parameters/M5BrowserRequest'
       responses:
         '200':
-          description: 重命名及同空间移动成功。
+          description: 返回更新后的节点信息和 ETag。
           headers:
             X-Request-ID:
               schema:
@@ -2525,7 +2796,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -2807,8 +3078,10 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     delete:
       operationId: trashNode
-      summary: 整项移入回收站
-      description: 客户端不能自动重试写入。
+      tags: [Drive]
+      summary: 移入回收站
+      description: |-
+        目录和其中的文件会一起移入回收站。结果不明时按原节点 ID 查询回收站，避免重复提交。
       parameters:
       - name: node_id
         in: path
@@ -2896,7 +3169,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -3140,14 +3413,15 @@ paths:
   /api/v1/nodes/{node_id}/children:
     get:
       operationId: listChildren
-      tags:
-      - Drive
-      summary: 分页读取目录直接子项
-      description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。
+      tags: [Drive]
+      summary: 列出目录下的文件和子目录
+      description: |-
+        只返回直接子项，默认按名称升序排列。路径只用于展示。按大小排序时，目录视为大于任意文件。
+
+        用 `next_cursor` 获取下一页，为 `null` 时已到末页。每页默认 100 项，最多 200 项。更改筛选、排序或页大小后从首页重新查询。排序相同时按 ID 升序排列，翻页期间数据可能变化。
       responses:
         '200':
-          description: 已完成读取或已确认提交；不表示客户端已经收到。
+          description: 返回一页直接子项和下一页游标。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3252,10 +3526,13 @@ paths:
   /api/v1/users/me/deletion:
     post:
       operationId: requestOwnAccountDeletion
-      tags: [Accounts]
-      summary: 永久注销本人账户
+      tags: [Profile]
+      summary: 永久注销自己的账户
       x-anof-implementation-status: implemented
-      description: 禁止查询参数。Bearer 或 Cookie；Cookie 写请求须通过同源和 CSRF 检查。严格 JSON，仅接受操作者 current_password。缺少条件 428，格式错误 400，合法条件与目标不符 412。最终事务复核身份、权限、条件、密码快照。错误密码或目标为管理员返回 403 FORBIDDEN。提交结果未知返回 500 COMMIT_OUTCOME_UNKNOWN，不自动重放。本人成功受理后清除当前 Cookie；失败不发清除头。受理后的重复请求使用旧会话返回 401。
+      description: |-
+        使用当前账户的 ETag。确认受理后返回 202，撤销已有会话并清除当前会话 Cookie。失败时不清除 Cookie。受理后再使用旧会话会返回 401。
+
+        正文只提交操作者自己的 `current_password`。缺少 `If-Match` 返回 428，格式错误返回 400，版本不匹配返回 412。密码错误或目标为管理员时返回 403。提交结果不明时返回 500 `COMMIT_OUTCOME_UNKNOWN`，不要自动重发。不接受查询参数。
       x-anof-max-body-bytes: 65536
       x-anof-max-json-depth: 32
       x-anof-body-timeout-seconds: 15
@@ -3304,10 +3581,13 @@ paths:
       schema: { $ref: '#/components/schemas/M2InputId' }
     post:
       operationId: requestUserAccountDeletion
-      tags: [Accounts]
-      summary: 管理员永久注销普通账户
+      tags: [UserDeletions]
+      summary: 代办成员永久注销
       x-anof-implementation-status: implemented
-      description: 禁止查询参数。Bearer 或 Cookie；Cookie 写请求须通过同源和 CSRF 检查。严格 JSON，仅接受操作者 current_password。缺少条件 428，格式错误 400，合法条件与目标不符 412。最终事务复核身份、权限、条件、密码快照。错误密码或目标为管理员返回 403 FORBIDDEN。提交结果未知返回 500 COMMIT_OUTCOME_UNKNOWN，不自动重放。使用管理员当前密码及目标用户 ETag。权限检查先于目标查询；普通目标可已禁用。未知目标 404；已有任务返回 412，包括清理完成后按原条件重放。通过本路径 GET 核实结果。代办不清除管理员 Cookie。
+      description: |-
+        使用目标账户的 ETag 和管理员自己的密码。可以注销已禁用的成员。目标不存在返回 404，已有任务时按原条件重发返回 412。管理员自己的 Cookie 保持有效。
+
+        正文只提交操作者自己的 `current_password`。缺少 `If-Match` 返回 428，格式错误返回 400，版本不匹配返回 412。密码错误或目标为管理员时返回 403。提交结果不明时返回 500 `COMMIT_OUTCOME_UNKNOWN`，不要自动重发。可在同一路径使用 GET 核对结果。不接受查询参数。
       x-anof-max-body-bytes: 65536
       x-anof-max-json-depth: 32
       x-anof-body-timeout-seconds: 15
@@ -3350,10 +3630,11 @@ paths:
         default: { $ref: '#/components/responses/M2ProtocolError' }
     get:
       operationId: getUserAccountDeletion
-      tags: [Accounts]
-      summary: 查询账户注销进度
+      tags: [UserDeletions]
+      summary: 查询注销进度
       x-anof-implementation-status: implemented
-      description: 仅管理员。禁止查询参数及正文；Cookie 的 Origin 若提供须匹配。同一旧用户 ID 在清理完成后仍可查询。未知 ID 和从未受理均返回 404。响应使用 no-store，不返回 304。
+      description: |-
+        清理完成后仍可按原用户 ID 查询。用户不存在或从未受理注销时返回 404。不接受查询参数或正文，不支持条件缓存。不接受查询参数。
       parameters:
       - { $ref: '#/components/parameters/M5Origin' }
       responses:
@@ -3377,11 +3658,11 @@ paths:
   /api/v1/users/me/password:
     post:
       operationId: changeCurrentPassword
-      tags:
-      - Accounts
-      summary: 修改本人密码
+      tags: [Profile]
+      summary: 修改密码
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅当前已认证用户。旧密码错误403；最终Session失效401，仍有效但revision改变412。事务外验证并哈希，最终写事务比较密码快照、撤销全部Session并审计。未知结果不得自动重试。
+      description: |-
+        旧密码错误返回 403。提交前会重新检查会话和账户版本，会话失效返回 401，版本变化返回 412。修改成功后所有会话失效，需要重新登录。提交结果不明时不要自动重试。
       requestBody:
         required: true
         content:
@@ -3415,7 +3696,7 @@ paths:
             Set-Cookie:
               $ref: '#/components/headers/M5SetCookie'
         '400':
-          description: 400；具体触发条件见操作描述及 wire 补充。
+          description: 请求格式、字段或参数无效。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3432,7 +3713,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '401':
-          description: 401；具体触发条件见操作描述及 wire 补充。
+          description: 缺少有效的身份凭据，或当前会话已失效。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3449,7 +3730,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnauthenticatedBody'
         '500':
-          description: 500；具体触发条件见操作描述及 wire 补充。
+          description: 服务端处理失败。提交结果不明时，请先核对状态。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3466,7 +3747,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '503':
-          description: 503；具体触发条件见操作描述及 wire 补充。
+          description: 服务暂时不可用，请稍后重试。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3484,7 +3765,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnavailableBody'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3501,7 +3782,7 @@ paths:
         '408':
           $ref: '#/components/responses/M2RequestTimeout'
         '413':
-          description: 413；具体触发条件见操作描述及 wire 补充。
+          description: 请求正文超过大小限制。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3518,7 +3799,7 @@ paths:
                 type: string
                 description: 框架协议错误可能无正文或非 JSON。
         '415':
-          description: 415；具体触发条件见操作描述及 wire 补充。
+          description: 不支持请求的媒体类型或内容编码。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3531,7 +3812,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2M2UnsupportedMediaBody'
         '507':
-          description: 507；具体触发条件见操作描述及 wire 补充。
+          description: 可用存储空间不足。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3570,7 +3851,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M2AccountPreconditionRequiredError'
         '429':
-          description: 429；具体触发条件见操作描述及 wire 补充。
+          description: 请求过于频繁，请稍后重试。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3597,12 +3878,11 @@ paths:
   /api/v1/admin/users:
     get:
       operationId: listUsers
-      tags:
-      - Accounts
-      summary: 分页读取账户资料
+      tags: [Users]
+      summary: 列出账户
       x-anof-implementation-status: implemented
-      description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。
+      description: |-
+        默认按登录名升序排列。用 `next_cursor` 获取下一页，为 `null` 时已到末页。每页默认 100 项，最多 200 项。更改筛选、排序或页大小后从首页重新查询。排序相同时按 ID 升序排列，翻页期间数据可能变化。
       responses:
         '405':
           $ref: '#/components/responses/M2MethodNotAllowed'
@@ -3632,7 +3912,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M4Error'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3694,11 +3974,11 @@ paths:
         $ref: '#/components/schemas/M2InputId'
     get:
       operationId: getUser
-      tags:
-      - Accounts
-      summary: 读取管理账户资料
+      tags: [Users]
+      summary: 查看账户资料
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅管理员；认证与权限检查先于目标查询。禁止请求正文；不支持条件缓存/304。
+      description: |-
+        先验证管理员权限，再查询目标账户。需要修改账户或代办注销时，请保存响应头中的 ETag。不接受正文，不支持条件缓存。
       responses:
         '405':
           $ref: '#/components/responses/M2MethodNotAllowed'
@@ -3726,7 +4006,7 @@ paths:
         '503':
           $ref: '#/components/responses/M2M2Unavailable'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3751,11 +4031,11 @@ paths:
       - $ref: '#/components/parameters/M5Origin'
     patch:
       operationId: setUserEnabled
-      tags:
-      - Accounts
-      summary: 启用或禁用普通账户
+      tags: [Users]
+      summary: 启用或禁用账户
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅管理员；认证与权限检查先于目标查询。禁止禁用唯一管理员。实际禁用递增epoch并撤销全部Session；重新启用不复活旧会话。private_space_id不授予节点访问权。
+      description: |-
+        不能禁用唯一的管理员。禁用账户会撤销该账户的所有会话，重新启用后仍需重新登录。知道私有空间 ID 不会获得访问权。
       requestBody:
         required: true
         content:
@@ -3801,7 +4081,7 @@ paths:
         '503':
           $ref: '#/components/responses/M2M2Unavailable'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3843,11 +4123,11 @@ paths:
         $ref: '#/components/schemas/M2InputId'
     get:
       operationId: getSpaceQuota
-      tags:
-      - Accounts
-      summary: 读取空间额度
+      tags: [Quotas]
+      summary: 查看空间额度
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅管理员；认证与权限检查先于目标查询。禁止请求正文；不支持条件缓存/304。空间可为公共或私有；只管理额度，不授予节点访问权。
+      description: |-
+        适用于公共空间和私有空间。只返回额度信息，不返回文件内容。不接受正文，不支持条件缓存。
       responses:
         '405':
           $ref: '#/components/responses/M2MethodNotAllowed'
@@ -3875,7 +4155,7 @@ paths:
         '503':
           $ref: '#/components/responses/M2M2Unavailable'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -3900,12 +4180,11 @@ paths:
       - $ref: '#/components/parameters/M5Origin'
     put:
       operationId: setSpaceQuotaLimit
-      tags:
-      - Accounts
-      summary: 设置空间额度上限
+      tags: [Quotas]
+      summary: 设置空间额度
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅管理员；认证与权限检查先于目标查询。空间可为公共或私有；只管理额度，不授予节点访问权。必须同时给出bytes/nodes；低于used+reserved为409
-        QUOTA_EXCEEDED；与mkdir同事务隔离，额度计数变化使旧ETag失效。
+      description: |-
+        适用于公共空间和私有空间。同时指定 `bytes` 和 `nodes`。任一上限低于已用量与预留量之和时返回 409 `QUOTA_EXCEEDED`。额度计数变化也会使之前读取的 ETag 失效。
       requestBody:
         required: true
         content:
@@ -3951,7 +4230,7 @@ paths:
         '503':
           $ref: '#/components/responses/M2M2Unavailable'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -4000,11 +4279,11 @@ paths:
         $ref: '#/components/schemas/M2InputId'
     get:
       operationId: getContributionQuota
-      tags:
-      - Accounts
-      summary: 读取公共贡献额度
+      tags: [Quotas]
+      summary: 查看成员的公共空间贡献额度
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅管理员；认证与权限检查先于目标查询。禁止请求正文；不支持条件缓存/304。贡献仅允许公共空间；不返回节点内容。缺失目标404，存在目标缺必需额度行500。
+      description: |-
+        仅适用于公共空间。目标不存在返回 404，目标存在但缺少必要的额度记录时返回 500。不接受正文，不支持条件缓存。
       responses:
         '405':
           $ref: '#/components/responses/M2MethodNotAllowed'
@@ -4032,7 +4311,7 @@ paths:
         '503':
           $ref: '#/components/responses/M2M2Unavailable'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -4057,12 +4336,11 @@ paths:
       - $ref: '#/components/parameters/M5Origin'
     put:
       operationId: setContributionQuotaLimit
-      tags:
-      - Accounts
-      summary: 设置公共贡献额度上限
+      tags: [Quotas]
+      summary: 设置成员的公共空间贡献额度
       x-anof-implementation-status: implemented
-      description: 使用 Bearer 或 Cookie 身份。Cookie 请求须遵守同源规则。仅管理员；认证与权限检查先于目标查询。贡献仅允许公共空间；不返回节点内容。缺失目标404，存在目标缺必需额度行500。必须同时给出bytes/nodes；低于used+reserved为409
-        QUOTA_EXCEEDED；与mkdir同事务隔离，额度计数变化使旧ETag失效。
+      description: |-
+        仅适用于公共空间。目标不存在返回 404，缺少必要的额度记录时返回 500。同时指定 `bytes` 和 `nodes`。任一上限低于已用量与预留量之和时返回 409 `QUOTA_EXCEEDED`。额度计数变化也会使之前读取的 ETag 失效。
       requestBody:
         required: true
         content:
@@ -4108,7 +4386,7 @@ paths:
         '503':
           $ref: '#/components/responses/M2M2Unavailable'
         '403':
-          description: 403；具体触发条件见操作描述及 wire 补充。；M5浏览器安全策略拒绝也可返回403。
+          description: 当前身份无权执行此操作，或请求未通过安全检查。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M2RequestId'
@@ -4146,8 +4424,14 @@ paths:
   /api/v1/uploads:
     post:
       operationId: createUpload
-      summary: 创建持久化上传及完整预留
-      description: client_upload_id强制，(user,key)唯一；相同原始参数重试不重复预留，不同参数409。首次仅在数据库记录、文件/目录同步及OPEN提交后201。去重仅在记录保留期有效；无预占文件名。
+      tags: [Uploads]
+      summary: 登记上传并预留额度
+      description: |-
+        为每次上传指定 `client_upload_id`。首次登记会预留完整额度，但不占用文件名。记录和临时文件持久化且状态转为 `OPEN` 后才返回 201。
+
+        记录保留期间先核对同一账户的幂等键。原始参数一致时返回原记录，不重复预留。参数不同返回 409 `UPLOAD_KEY_CONFLICT`。
+
+        新登记时先验证空间权限和目标路径，再检查名称，最后判断登记限额、磁盘余量和配额。若目标目录已有同名活动文件或目录，返回 409 `NAME_CONFLICT`，不创建记录或预留额度。可改名或换目录后重新登记。上传期间仍可能发生重名，发布冲突时请查阅原任务状态，在 `READY` 下用原上传 ID 重新指定目标，无需重传。
       responses:
         '201':
           description: 首次完成OPEN创建。
@@ -4214,7 +4498,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M3Error'
         '403':
-          description: QUOTA_EXCEEDED；M5浏览器安全策略拒绝也可返回403。
+          description: QUOTA_EXCEEDED。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -4242,13 +4526,14 @@ paths:
               schema:
                 $ref: '#/components/schemas/M3Error'
         '409':
-          description: UPLOAD_KEY_CONFLICT/PARENT_NOT_DIRECTORY/DEPTH_LIMIT_EXCEEDED/STORAGE_BUDGET_EXCEEDED；M4实例节点总量上限另返回NODE_LIMIT_REACHED。
+          description: 名称、幂等键、目标目录、深度、实例预算或节点总量冲突。请按 error.code 区分。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
             Cache-Control:
               $ref: '#/components/headers/M3NoStore'
           x-anof-error-codes:
+          - NAME_CONFLICT
           - UPLOAD_KEY_CONFLICT
           - PARENT_NOT_DIRECTORY
           - DEPTH_LIMIT_EXCEEDED
@@ -4266,6 +4551,12 @@ paths:
                         properties:
                           code:
                             const: NODE_LIMIT_REACHED
+              example:
+                error:
+                  code: NAME_CONFLICT
+                  message: Name already exists
+                  request_id: 00000000-0000-4000-8000-000000000002
+                  details: {}
         '413':
           description: REQUEST_TOO_LARGE
           headers:
@@ -4308,6 +4599,7 @@ paths:
                 - $ref: '#/components/schemas/M3Error'
                 - properties:
                     error:
+                      additionalProperties: true
                       properties:
                         code: {const: UPLOAD_LIMIT_REACHED}
               example:
@@ -4367,9 +4659,14 @@ paths:
       - $ref: '#/components/parameters/M5BrowserRequest'
     get:
       operationId: listUploads
-      summary: 分页列出本人上传
-      description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。 普通历史排除隐藏项。client_upload_id模式返回所有者的保留记录（含隐藏），禁止cursor/sort_by/sort_order；隐藏不延长保留期。
+      tags: [Uploads]
+      summary: 列出自己的上传记录
+      description: |-
+        默认按创建时间从新到旧排列，排除已隐藏记录。按完成时间排序时空值排在最后。
+
+        用 `next_cursor` 获取下一页，为 `null` 时已到末页。每页默认 100 项，最多 200 项。更改筛选、排序或页大小后从首页重新查询。排序相同时按 ID 升序排列，翻页期间数据可能变化。
+
+        按 `client_upload_id` 精确查询时也能找到保留期内已隐藏的记录。此时不要发送 `cursor`、`sort_by` 或 `sort_order`。
       responses:
         '200':
           description: 一页，包含保留终态。
@@ -4494,8 +4791,10 @@ paths:
   /api/v1/uploads/{upload_id}:
     get:
       operationId: getUpload
-      summary: 查询本人上传状态
-      description: ''
+      tags: [Uploads]
+      summary: 查看上传状态
+      description: |-
+        按上传 ID 查看已确认的偏移量、处理状态和错误原因。保留期内也能查询已结束或已隐藏的记录。记录不可见或已清理时返回 404。
       responses:
         '200':
           description: 包含保留终态；不可见/已删除404。
@@ -4606,8 +4905,10 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     head:
       operationId: headUpload
-      summary: 查询确认偏移，无正文
-      description: 不发送正文或成功Content-Type/Content-Length；错误响应也无正文。
+      tags: [Uploads]
+      summary: 查询续传位置
+      description: |-
+        从 `Upload-Offset` 读取服务端已确认的字节数。成功时还可读取总长度、状态和到期时间。响应没有正文，成功时也不返回 `Content-Type` 或 `Content-Length`。
       responses:
         '200':
           description: 保留终态仍200；状态/有效期由头部返回。
@@ -4728,11 +5029,15 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     patch:
       operationId: patchUpload
-      summary: 写入并持久确认一段原始字节
-      description: OPEN且offset匹配才接收；无chunked/multipart/trailer，仅identity编码。同一上传 ID 的写入和清理互斥；竞争该 ID 返回 409 UPLOAD_BUSY。账户上传并发已满返回 429，实例上传名额已满返回 503；拒绝不推进偏移。超过剩余长度409。断连不推断回滚，HEAD查询确认值；未知提交先重读，禁止盲截断。204无正文/Content-Type。
+      tags: [Uploads]
+      summary: 上传一段文件内容
+      description: |-
+        仅接受处于 `OPEN` 状态且偏移量匹配的上传。发送原始字节，不支持分块传输、multipart、压缩或尾部字段。写入超过剩余长度返回 409。成功返回 204 和新的 `Upload-Offset`。
+
+        同一上传正在写入或清理时返回 409 `UPLOAD_BUSY`。账户并发已满返回 429，实例名额已满返回 503，这些拒绝不会推进偏移量。断连或提交结果不明时，先用 HEAD 查询续传位置。
       responses:
         '204':
-          description: 完整输入、所有磁盘写入、fdatasync及最终授权/offset事务提交成功。
+          description: 分段已持久化。请从响应头 Upload-Offset 指定的位置继续上传。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -4936,11 +5241,13 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     delete:
       operationId: cancelUpload
-      summary: 取消未完成上传
-      description: CREATING/OPEN/VERIFYING/READY可取消；COMMITTING409 UPLOAD_COMMIT_IN_PROGRESS；COMPLETED409 UPLOAD_STATE_CONFLICT。
+      tags: [Uploads]
+      summary: 取消未完成的上传
+      description: |-
+        可以取消 `CREATING`、`OPEN`、`VERIFYING` 和 `READY` 状态的上传。正在提交时返回 409 `UPLOAD_COMMIT_IN_PROGRESS`，已完成时返回 409 `UPLOAD_STATE_CONFLICT`。
       responses:
         '204':
-          description: 逻辑取消已提交，文件清理可以尚未完成；终止态重复取消也成功。
+          description: 上传已取消或已处于终态。临时文件可能仍在清理中。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -5060,8 +5367,12 @@ paths:
   /api/v1/uploads/{upload_id}/complete:
     post:
       operationId: completeUpload
-      summary: 接受校验和发布任务
-      description: 必须发送{}或完整parent_id/name对；不允许改space。OPEN需offset==length；READY可同空间修改目标，错误冲突保持READY。VERIFYING/COMMITTING/COMPLETED只接受空对象或相同目标。重复complete不得生成第二任务。后台摘要错误用GET查询FAILED/CHECKSUM_MISMATCH。
+      tags: [Uploads]
+      summary: 提交校验和发布请求
+      description: |-
+        发送 `{}` 使用原目标，或同时指定同一空间内的 `parent_id` 和 `name`。`OPEN` 状态必须已传完全部字节。`READY` 状态可更改目标，目标冲突后仍可重试。
+
+        进入 `VERIFYING`、`COMMITTING` 或 `COMPLETED` 后，只接受空对象或相同目标，重复请求不会创建第二个任务。受理后查询上传状态确认结果。摘要不匹配时状态为 `FAILED`，错误码为 `CHECKSUM_MISMATCH`。
       responses:
         '202':
           description: 已耐久接受/已在执行；非文件可见保证。
@@ -5248,8 +5559,12 @@ paths:
   /api/v1/nodes/{node_id}/content:
     get:
       operationId: downloadContent
-      summary: 流式读取不可变内容
-      description: 鉴权和真实文件检查先于条件求值。无Last-Modified，日期条件忽略。ETag是内容SHA-256，不能用node元数据标签续传。账户下载名额满返回 429，实例下载名额满返回 503。输出开始后失败终止连接，不追加JSON。
+      tags: [Downloads]
+      summary: 下载文件或指定字节范围
+      description: |-
+        服务端先检查访问权限和实际文件，再处理条件请求。ETag 来自内容的 SHA-256。响应不提供 `Last-Modified`，日期条件会被忽略。
+
+        账户下载并发已满返回 429，实例下载名额已满返回 503。发送内容后若读取失败，连接会断开，文件末尾不会追加 JSON 错误。
       responses:
         '200':
           description: 完整表示；非法/多范围/空文件Range或If-Range不匹配回退完整响应。
@@ -5429,6 +5744,7 @@ paths:
                 - $ref: '#/components/schemas/M3Error'
                 - properties:
                     error:
+                      additionalProperties: true
                       properties:
                         code:
                           const: DOWNLOAD_CONCURRENCY_LIMIT_REACHED
@@ -5506,8 +5822,10 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     head:
       operationId: headContent
-      summary: 读取完整表示头，无正文
-      description: 执行授权、读取资格和文件打开检查；不读取正文，忽略Range，不因HEAD回退绕过权限。
+      tags: [Downloads]
+      summary: 查看文件下载响应头
+      description: |-
+        检查权限并打开文件，返回完整文件的响应头。忽略 `Range`，不读取文件正文，也不占用下载正文名额。
       responses:
         '200':
           description: 完整GET的长度/ETag/下载头；忽略Range。
@@ -5692,8 +6010,10 @@ paths:
   /api/v1/admin/storage:
     get:
       operationId: getStorage
-      summary: 管理员读取预算与物理承诺
-      description: 管理员统计权限不授予私有文件访问权；不支持条件缓存304。
+      tags: [Storage]
+      summary: 查看实例存储用量
+      description: |-
+        返回内容预算、保留量、预留量和节点数等统计。查看统计不会授予私有文件访问权。此接口不支持条件缓存。
       responses:
         '200':
           description: 元数据与磁盘余量分别采样，disk失败值为null。
@@ -5738,7 +6058,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M3Error'
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -5796,8 +6116,10 @@ paths:
       - $ref: '#/components/parameters/M5Origin'
     put:
       operationId: setStorageBudget
-      summary: 条件更新实例内容预算
-      description: 先授权再检查完整资源/版本标签；预算不得低于P+R。不预分配磁盘、不自动清理；采样失败不将已提交更新改判为未知。
+      tags: [Storage]
+      summary: 设置实例内容预算
+      description: |-
+        使用读取存储用量时返回的 ETag。预算不得低于 `retained_bytes` 与 `reserved_bytes` 之和。修改预算不会预分配磁盘或触发自动清理。更新已提交后，即使磁盘采样失败，更新结果仍然有效。
       responses:
         '200':
           description: 确认提交后的storage视图；同值不递增revision。
@@ -5842,7 +6164,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/M3Error'
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               $ref: '#/components/headers/M3RequestId'
@@ -5974,9 +6296,12 @@ paths:
   /api/v1/search:
     get:
       operationId: searchNodes
-      summary: 活动节点名称搜索
-      description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。
+      tags: [Drive]
+      summary: 按名称搜索文件和目录
+      description: |-
+        指定 `space_id` 和搜索词 `q`，只搜索可见且未移入回收站的节点。搜索词为 1～128 个 UTF-8 字节，百分号、下划线、反斜杠和空格均按字面匹配。路径只用于展示。按大小排序时，目录视为大于任意文件。
+
+        用 `next_cursor` 获取下一页，为 `null` 时已到末页。每页默认 100 项，最多 200 项。更改筛选、排序或页大小后从首页重新查询。排序相同时按 ID 升序排列，翻页期间数据可能变化。
       parameters:
       - name: space_id
         in: query
@@ -6027,7 +6352,7 @@ paths:
           default: asc
       responses:
         '200':
-          description: 活动节点名称搜索成功。
+          description: 返回一页匹配的文件和目录及下一页游标。
           headers:
             X-Request-ID:
               schema:
@@ -6090,7 +6415,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -6198,9 +6523,12 @@ paths:
   /api/v1/trash:
     get:
       operationId: listTrash
-      summary: 列出可操作回收站条目
-      description: 在当前授权集合内按sort_by/sort_order排序后seek分页，末级ID始终升序。默认limit=100，上限200；无跨请求快照或总数承诺。空时间始终最后；普通目录大小视为正无穷。认证游标绑定所有查询参数，切换条件须从首页开始。未知/重复参数、游标错绑/篡改/失效为400
-        INVALID_ARGUMENT；预算超限503 QUERY_LIMIT_EXCEEDED。路径只展示，不排序。邀请过期判断固定首请求as_of；原始状态仍保留。
+      tags: [Trash]
+      summary: 列出回收站条目
+      description: |-
+        使用 `space_id` 指定空间。已知删除前的节点 ID 时，可以按 `root_node_id` 筛选。默认按删除时间从新到旧排列。
+
+        用 `next_cursor` 获取下一页，为 `null` 时已到末页。每页默认 100 项，最多 200 项。更改筛选、排序或页大小后从首页重新查询。排序相同时按 ID 升序排列，翻页期间数据可能变化。
       parameters:
       - name: space_id
         in: query
@@ -6248,7 +6576,7 @@ paths:
           default: desc
       responses:
         '200':
-          description: 列出可操作回收站条目成功。
+          description: 返回一页回收站条目和下一页游标。
           headers:
             X-Request-ID:
               schema:
@@ -6311,7 +6639,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -6419,8 +6747,10 @@ paths:
   /api/v1/trash/{id}:
     get:
       operationId: getTrash
-      summary: 查询回收站条目
-      description: 客户端不能自动重试写入。
+      tags: [Trash]
+      summary: 查看回收站条目
+      description: |-
+        查询当前有权操作的条目。恢复或永久删除前，先读取条目的 ETag。
       parameters:
       - name: id
         in: path
@@ -6430,7 +6760,7 @@ paths:
       - $ref: '#/components/parameters/M5Origin'
       responses:
         '200':
-          description: 查询回收站条目成功。
+          description: 返回条目信息及当前 ETag。
           headers:
             X-Request-ID:
               schema:
@@ -6496,7 +6826,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -6622,8 +6952,10 @@ paths:
         forwarded-source: trusted-single-loopback-proxy-only
     delete:
       operationId: purgeTrash
-      summary: 永久删除条目
-      description: 客户端不能自动重试写入。
+      tags: [Trash]
+      summary: 永久删除回收站条目
+      description: |-
+        删除后无法再从回收站恢复。结果不明时先核对条目和原根节点，不要自动重试。
       parameters:
       - name: id
         in: path
@@ -6700,7 +7032,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -6921,8 +7253,12 @@ paths:
   /api/v1/trash/{id}/restore:
     post:
       operationId: restoreTrash
-      summary: 整项恢复
-      description: 按删除时路径在原空间恢复；复用有效目录并原子补建缺失祖先。需现有If-Match。目录补建、归属/额度、恢复、删除条目与审计同事务。文件阻挡PARENT_NOT_DIRECTORY、最终名冲突NAME_CONFLICT、深度/节点/额度不足均拒绝；不覆盖、不自动改名、不合并其他回收站子树。未知提交为COMMIT_OUTCOME_UNKNOWN，查询条目及已知root_node_id核对；条目缺失不单独证明恢复成功。
+      tags: [Trash]
+      summary: 按原路径恢复
+      description: |-
+        用 `If-Match` 提交条目版本。服务端复用原空间中仍存在的目录，并在同一事务中补建缺失的祖先目录。路径被文件阻挡、名称冲突或深度、节点、额度超限时，整个恢复失败。不会覆盖、改名或合并其他回收站子树。
+
+        若返回 `COMMIT_OUTCOME_UNKNOWN`，同时查询条目和原 `root_node_id`。仅凭条目消失无法确认恢复成功。
       parameters:
       - name: id
         in: path
@@ -6938,7 +7274,7 @@ paths:
       - $ref: '#/components/parameters/M5BrowserRequest'
       responses:
         '200':
-          description: 整项恢复成功。
+          description: 条目已恢复到原路径。
           headers:
             X-Request-ID:
               schema:
@@ -7010,7 +7346,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -7291,10 +7627,10 @@ paths:
   /api/v1/uploads/{upload_id}/history:
     put:
       operationId: hideUploadHistory
-      tags:
-      - Transfer
-      summary: 隐藏自己的终态上传历史
-      description: 仅隐藏展示，不取消、不删除文件、不释放计量，不改变终态保留时间。重复隐藏返回首次时间且不重复审计。仅所有者和终态可操作；READY带错误也不可隐藏。普通列表排除隐藏项，GET按ID或client_upload_id仍可核对history_hidden_at。保留期正常清理后404不证明历史写入未发生。
+      tags: [Uploads]
+      summary: 隐藏已结束的上传记录
+      description: |-
+        只能隐藏自己的终态记录。`READY` 即使有错误也不能隐藏。重复请求返回首次隐藏时间。隐藏不会取消上传、删除文件、释放额度或延长保留期。清理前仍可按上传 ID 或 `client_upload_id` 查询 `history_hidden_at`。
       parameters:
       - name: upload_id
         in: path
@@ -7393,8 +7729,10 @@ paths:
   /api/v1/nodes/{node_id}/copy:
     post:
       operationId: copyNode
-      summary: 复制文件或递归复制目录
-      description: 一次事务复制可读活动树至可写目的目录；最多 1000 个节点，结果深度至多 128。未知提交时查询目标，禁止自动重放。
+      tags: [Drive]
+      summary: 复制文件或整个目录
+      description: |-
+        一次复制整棵可读目录树，目标目录必须可写。最多复制 1000 个节点，复制后的深度不能超过 128。所有节点一起提交。结果不明时先查看目标目录，不要自动重试。
       parameters:
       - name: node_id
         in: path
@@ -7482,7 +7820,7 @@ paths:
           x-anof-error-codes:
           - UNAUTHENTICATED
         '403':
-          description: FORBIDDEN/QUOTA_EXCEEDED；M5浏览器安全策略拒绝也可返回403。
+          description: FORBIDDEN/QUOTA_EXCEEDED。浏览器安全检查失败也会返回 403。
           headers:
             X-Request-ID:
               schema:
@@ -7771,11 +8109,12 @@ components:
     BearerSession:
       type: http
       scheme: bearer
+      description: 登录返回的 43 字符令牌，由 32 字节随机值按无填充 Base64URL 编码。请原样使用，不要按 JWT 解析。
     CookieSession:
       type: apiKey
       in: cookie
       name: __Host-anof_session
-      description: HttpOnly/Secure/SameSite=Strict/Path=/，无Domain；只接受cookie模式Session；不得与Authorization共存。
+      description: 仅用于 Cookie 会话，不能同时发送 Authorization。属性为 `HttpOnly`、`Secure`、`SameSite=Strict` 和 `Path=/`，不设置 Domain。
   headers:
     M2RequestId:
       description: ANOF 响应必须携带服务器生成的关联 ID；JSON 错误体 request_id 与本头相等。忽略客户端同名头。框架错误尽可能附加，策略失败的兜底响应可能缺失；不是幂等键。
@@ -7897,6 +8236,118 @@ components:
       type: string
       description: 实例、用户、策略 revision、启动默认、实例下载上限。
       pattern: ^"dc\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}\.(?:[1-9]|1[0-6])\.(?:[1-9]|1[0-6])"$
+    QuotaDefaultsTag:
+      type: string
+      description: '默认配额专用强标签，包含非零实例 UUID 和 1～9223372036854775807 的设置版本。离线修改用户数上限也会使旧标签失效。'
+      pattern: '^"qd\.(?!00000000-0000-0000-0000-000000000000\.)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[1-9][0-9]{0,18}"$'
+      examples: ['"qd.00000000-0000-4000-8000-000000000001.7"']
+    NewAccountQuota:
+      type: object
+      additionalProperties: false
+      required: [bytes, nodes]
+      properties:
+        bytes:
+          $ref: '#/components/schemas/M2DecimalQuantity'
+          description: 字节上限为 0～9223372036854775807。0 表示没有可用字节额度。
+        nodes:
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
+          x-anof-max-integer: '9223372036854775807'
+          description: 节点上限为 1～9223372036854775807 的规范十进制字符串。私有空间根目录占一个节点。
+    QuotaDefaults:
+      type: object
+      additionalProperties: false
+      required: [private, contribution]
+      properties:
+        private:
+          $ref: '#/components/schemas/NewAccountQuota'
+          description: 新账户的私有空间额度。
+        contribution:
+          $ref: '#/components/schemas/NewAccountQuota'
+          description: 新账户在公共空间中的个人贡献额度。
+    InstanceTransferLimits:
+      type: object
+      additionalProperties: false
+      required:
+      - max_upload_rate_kib_s_total
+      - max_download_rate_kib_s_total
+      - max_concurrent_uploads_total
+      - max_concurrent_downloads_total
+      - default_concurrent_uploads
+      - default_concurrent_downloads
+      - max_active_uploads_per_user
+      - max_active_uploads_total
+      - max_upload_records_per_user
+      - max_upload_records_total
+      - upload_idle_timeout_days
+      - upload_max_lifetime_days
+      - upload_history_retention_days
+      properties:
+        max_upload_rate_kib_s_total:
+          type: integer
+          minimum: 0
+          maximum: 1048576
+          description: 全实例上传速率上限，KiB/s。0 表示不限。
+        max_download_rate_kib_s_total:
+          type: integer
+          minimum: 0
+          maximum: 1048576
+          description: 全实例下载速率上限，KiB/s。0 表示不限。
+        max_concurrent_uploads_total:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: 实例同时接收的上传正文数上限。
+        max_concurrent_downloads_total:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: 实例同时发送的下载正文数上限。
+        default_concurrent_uploads:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: 账户默认上传并发数，未套用账户覆盖值或实例上限。
+        default_concurrent_downloads:
+          type: integer
+          minimum: 1
+          maximum: 16
+          description: 账户默认下载并发数，未套用账户覆盖值或实例上限。
+        max_active_uploads_per_user:
+          type: integer
+          minimum: 1
+          maximum: 100000
+          description: 每账户活动上传登记上限。
+        max_active_uploads_total:
+          type: integer
+          minimum: 0
+          maximum: 100000
+          description: 全实例活动上传登记上限。0 表示不限。
+        max_upload_records_per_user:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          description: 每账户保留的全部上传记录数上限。0 表示不限。
+        max_upload_records_total:
+          type: integer
+          minimum: 0
+          maximum: 2147483647
+          description: 全实例保留的全部上传记录数上限。0 表示不限。
+        upload_idle_timeout_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+          description: 活动上传空闲期限，单位为天。不得超过最长活动期限。
+        upload_max_lifetime_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+          description: 自登记起的最长活动期限，单位为天。
+        upload_history_retention_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+          description: 终态上传历史保留期限，单位为天。
     RateDefaultsTag:
       type: string
       description: 实例、默认策略 revision、TOML 上传和下载速率。
@@ -9171,12 +9622,6 @@ components:
       required:
       - invite
       - token
-    M2Cursor:
-      type: string
-      minLength: 45
-      maxLength: 2048
-      pattern: ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$
-      description: 版本2认证游标：base64url(payload).base64url(HMAC-SHA256)。绑定实例、用户、查询、排序、limit和邀请as_of。严格验签与值校验；无效或重启后失效均400 INVALID_ARGUMENT。
     M2QuotaAmount:
       type: object
       additionalProperties: false
@@ -9262,7 +9707,7 @@ components:
         name:
           type: string
           maxLength: 255
-          description: UTF-8 <=255 字节；仅根为空。非根名称沿用 M1 规则。
+          description: 名称最多 255 个 UTF-8 字节，只有根目录的名称为空。
         created_by:
           $ref: '#/components/schemas/M2M2Id'
         created_at:
@@ -9301,7 +9746,7 @@ components:
         name:
           type: string
           maxLength: 255
-          description: UTF-8 <=255 字节；仅根为空。非根名称沿用 M1 规则。
+          description: 名称最多 255 个 UTF-8 字节，只有根目录的名称为空。
         created_by:
           $ref: '#/components/schemas/M2M2Id'
         created_at:
@@ -10069,8 +10514,9 @@ components:
               type: 'null'
             sampled_at:
               type: 'null'
-      description: 'M4: GC字节为retained_bytes子集，deleting为pending_gc子集，不可相加；零字节对象计objects。node计活动+回收站，reserved计逻辑上传预留；ETag只约束预算/P/R原版本。'
+      description: 待回收字节已计入保留量，正在删除的字节已计入待回收量，请勿重复相加。空文件也计入对象数。已用节点包括活动节点和回收站节点，预留节点来自上传任务。ETag 只反映内容预算、保留量和预留量的版本。
     M3Error:
+      # The enclosing error schema limits fields. Each conditional checks only code or details.
       type: object
       additionalProperties: false
       required:
@@ -10128,9 +10574,11 @@ components:
               type: object
           allOf:
           - if:
+              additionalProperties: true
               properties:
                 code: {const: UPLOAD_OFFSET_MISMATCH}
             then:
+              additionalProperties: true
               properties:
                 details:
                   type: object
@@ -10141,9 +10589,11 @@ components:
                       $ref: '#/components/schemas/M3FileLength'
             else:
               if:
+                additionalProperties: true
                 properties:
                   code: {const: UPLOAD_LIMIT_REACHED}
               then:
+                additionalProperties: true
                 properties:
                   details:
                     type: object
@@ -10153,6 +10603,7 @@ components:
                       reason:
                         enum: [USER_ACTIVE, INSTANCE_ACTIVE, USER_RECORDS, INSTANCE_RECORDS]
               else:
+                additionalProperties: true
                 properties:
                   details: {type: object, maxProperties: 0}
       description: 偏移冲突返回 details.offset，登记满返回 details.reason，其余 details 为空对象。request_id 与 X-Request-ID 相同。
@@ -10487,7 +10938,7 @@ components:
       content:
         application/json:
           schema:
-            oneOf:
+            anyOf:
             - { $ref: '#/components/schemas/M2M2ForbiddenBody' }
             - { $ref: '#/components/schemas/M5SecurityError' }
     AccountDeletionForbidden:
@@ -10498,7 +10949,7 @@ components:
       content:
         application/json:
           schema:
-            oneOf:
+            anyOf:
             - { $ref: '#/components/schemas/M2M2ForbiddenBody' }
             - { $ref: '#/components/schemas/M5SecurityError' }
     M2AccountPreconditionFailed:
@@ -10561,17 +11012,6 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/M2UnauthenticatedError'
-    M2QuotaExceeded:
-      description: 节点额度不足；公共空间需同时满足空间及创建者贡献额度，管理员不豁免。没有部分计费或目录写入。
-      headers:
-        X-Request-ID:
-          $ref: '#/components/headers/M2RequestId'
-        Cache-Control:
-          $ref: '#/components/headers/M2NoStore'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/M2QuotaExceededError'
     M2NotFound:
       description: 空间/父目录不存在或不可见，父目录跨空间、在回收站或祖先不活动；未知路径也使用此状态。不得区分他人私有资源与不存在。
       headers:
@@ -10583,17 +11023,6 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/M2NotFoundError'
-    M2Conflict:
-      description: 可见父节点不是目录、深度将超过 128、活动文件/目录同名，或事务条件冲突；均不覆盖既有节点。
-      headers:
-        X-Request-ID:
-          $ref: '#/components/headers/M2RequestId'
-        Cache-Control:
-          $ref: '#/components/headers/M2NoStore'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/M2ConflictError'
     M2ContentTooLarge:
       description: 解码 HTTP transfer coding 后的 JSON 正文字节数超过 65536；不按字符数计算。框架可能直接返回空正文，不保证 JSON code。
       headers:
@@ -10695,8 +11124,7 @@ components:
           schema:
             type: string
     M2ProtocolError:
-      description: 框架的其他协议/容量错误，例如 414、417、431、501；不强制 JSON，可无 Content-Type、无 X-Request-ID，或直接断开而无 HTTP 响应。客户端先检查状态、Content-Type
-        和正文长度，再决定是否解析 JSON；不能凭空正文推断事务未提交。
+      description: 请求头过大可能返回 431。其他协议或容量错误包括 414、417 和 501。连接也可能直接断开。响应可能没有 Content-Type 或 X-Request-ID，解析 JSON 前请检查状态、媒体类型和正文长度。空正文不能证明写入未提交。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10707,7 +11135,7 @@ components:
           schema:
             type: string
     M2M2BadRequest:
-      description: 400；具体触发条件见操作描述及 wire 补充。
+      description: 请求格式、字段或参数无效。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10722,7 +11150,7 @@ components:
             type: string
             description: 框架协议错误可能无正文或非 JSON。
     M2M2Unauthenticated:
-      description: 401；具体触发条件见操作描述及 wire 补充。
+      description: 缺少有效的身份凭据，或当前会话已失效。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10736,19 +11164,8 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/M2M2UnauthenticatedBody'
-    M2M2Forbidden:
-      description: 403；具体触发条件见操作描述及 wire 补充。
-      headers:
-        X-Request-ID:
-          $ref: '#/components/headers/M2RequestId'
-        Cache-Control:
-          $ref: '#/components/headers/M2NoStore'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/M2M2ForbiddenBody'
     M2M2NotFound:
-      description: 404；具体触发条件见操作描述及 wire 补充。
+      description: 资源不存在或对当前用户不可见。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10758,19 +11175,8 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/M2M2NotFoundBody'
-    M2M2Conflict:
-      description: 409；具体触发条件见操作描述及 wire 补充。
-      headers:
-        X-Request-ID:
-          $ref: '#/components/headers/M2RequestId'
-        Cache-Control:
-          $ref: '#/components/headers/M2NoStore'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/M2M2ConflictBody'
     M2M2TooLarge:
-      description: 413；具体触发条件见操作描述及 wire 补充。
+      description: 请求正文超过大小限制。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10785,7 +11191,7 @@ components:
             type: string
             description: 框架协议错误可能无正文或非 JSON。
     M2M2UnsupportedMedia:
-      description: 415；具体触发条件见操作描述及 wire 补充。
+      description: 不支持请求的媒体类型或内容编码。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10796,7 +11202,7 @@ components:
           schema:
             $ref: '#/components/schemas/M2M2UnsupportedMediaBody'
     M2M2RateLimited:
-      description: 429；具体触发条件见操作描述及 wire 补充。
+      description: 请求过于频繁，请稍后重试。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10812,7 +11218,7 @@ components:
           schema:
             $ref: '#/components/schemas/M2M2RateLimitedBody'
     M2M2Internal:
-      description: 500；具体触发条件见操作描述及 wire 补充。
+      description: 服务端处理失败。提交结果不明时，请先核对状态。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10827,7 +11233,7 @@ components:
             type: string
             description: 框架协议错误可能无正文或非 JSON。
     M2M2Unavailable:
-      description: 503；具体触发条件见操作描述及 wire 补充。
+      description: 服务暂时不可用，请稍后重试。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
@@ -10843,7 +11249,7 @@ components:
           schema:
             $ref: '#/components/schemas/M2M2UnavailableBody'
     M2M2StorageFull:
-      description: 507；具体触发条件见操作描述及 wire 补充。
+      description: 可用存储空间不足。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'

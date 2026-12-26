@@ -231,12 +231,15 @@ struct Fixture {
     anof::test::CommitFault transferFault;
     std::function<void(MetadataWorkerResources&)> configureMetadata;
     std::unique_ptr<InstanceServer> server;
-    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1", std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue, TransferPolicySettings policy = {}) {
+    const InstanceLease* activeLease = nullptr;
+    const ContentProtection* activeKeys = nullptr;
+    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1", std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue, TransferPolicySettings policy = {}, ContentConfiguration content = {}) {
         char pattern[] = "/tmp/anof-http-identity-XXXXXX";
         auto* path = ::mkdtemp(pattern);
         BOOST_REQUIRE(path);
         root = path;
         auto options = anof::testing::testInitOptions(root);
+        options.instance.configuration.content = std::move(content);
         options.instance.configuration.shutdownGraceSeconds = 0;
         // 功能测试采用正常配置；容量1的拒绝语义由显式过载用例覆盖。
         options.instance.configuration.metadataQueue = metadataQueue;
@@ -263,15 +266,15 @@ struct Fixture {
         server->requestStop();
         if (!drive(loop, [&] { return server->state() == RuntimeState::Stopped; })) std::terminate();
         server.reset();
+        activeLease = nullptr;
+        activeKeys = nullptr;
     }
     void start(IdentityExecutor::Factory password = {}, bool uncertain = false, bool transferFaults = false, double grace = 0) {
-        auto locks = system::makeLinuxInstanceLockProvider();
-        auto config = config::makeTomlInstanceConfigurationLoader();
-        auto maintenance = sqlite::makeSqliteInstanceMaintenance({ instancePasswordPolicy().verification, {} });
-        BOOST_REQUIRE(locks && config && maintenance);
-        auto prepared = prepareInstance(root, *locks.value(), *config.value(), *maintenance.value());
+        auto prepared = prepareContentInstance(root);
         BOOST_REQUIRE(prepared);
         prepared.value().configuration.shutdownGraceSeconds = grace;
+        activeLease = prepared.value().lease.get();
+        activeKeys = prepared.value().protection.get();
         if (!password && !uncertain && !transferFaults && !controlledUtc && !configureMetadata) {
             auto created = makeInstanceServer(loop, std::move(prepared).value());
             BOOST_REQUIRE(created);
@@ -281,8 +284,9 @@ struct Fixture {
             auto ids = crypto::makeSodiumRequestIdentity();
             BOOST_REQUIRE(codec && ids);
             auto* lease = prepared.value().lease.get();
-            server = std::make_unique<InstanceServer>(loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() }, [this, uncertain, transferFaults, lease]() -> Result<MetadataWorkerResources> {
-                    auto resources = makeInstanceMetadataResources(*lease);
+            auto* keys = prepared.value().protection.get();
+            server = std::make_unique<InstanceServer>(loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() }, [this, uncertain, transferFaults, lease, keys]() -> Result<MetadataWorkerResources> {
+                    auto resources = makeInstanceMetadataResources(*lease, *keys);
                     if (!resources) return resources.error();
                     if (configureMetadata) configureMetadata(resources.value());
                     if (controlledUtc) resources.value().clock = std::make_unique<ControlledClock>(controlledUtc);

@@ -28,3 +28,6 @@ default_upload_rate_kib_s = 0
 default_download_rate_kib_s = 0
 max_upload_rate_kib_s_total = 0
 max_download_rate_kib_s_total = 0
+
+[content]
+mode = "plain"

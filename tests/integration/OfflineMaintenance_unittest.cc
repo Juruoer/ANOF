@@ -336,8 +336,8 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
         BOOST_REQUIRE(read->authorization().requireActiveSession(drive.admin->credential, drive.resources.clock->now()));
     }
     BOOST_CHECK(anof::testing::drive::take(drive.uploads().read(active.id)).state == UploadState::Open);
-    BOOST_CHECK(anof::testing::drive::take(drive.uploads().read(creatingId)).state == UploadState::Open);
-    BOOST_CHECK(std::filesystem::exists(drive.root / ".anof/uploads" / (creatingId.toString() + ".part")));
+    BOOST_CHECK(anof::testing::drive::take(drive.uploads().read(creatingId)).state == UploadState::Creating);
+    BOOST_CHECK(!std::filesystem::exists(drive.root / ".anof/uploads" / (creatingId.toString() + ".part")));
     auto resources = runtime::makeInstanceMetadataResources(restored / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(resources);
     {

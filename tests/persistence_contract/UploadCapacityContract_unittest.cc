@@ -1,3 +1,4 @@
+#include <anof/application/ports/ContentStore.h>
 #define BOOST_TEST_MODULE AnofUploadCapacityContract
 #include <anof/application/ports/OfflineUserLimit.h>
 #include <anof/application/ports/TransferPolicyDispatcher.h>
@@ -59,6 +60,9 @@ BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_t
     BOOST_CHECK_EQUAL(writer().userCounts(user).value().records, 0U);
     BOOST_REQUIRE(writer().insertWithLimits(first, limits));
     BOOST_REQUIRE(writer().insertWithLimits(second, limits));
+    for (const auto& u : {first, second})
+        BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).registerContent(u.id,
+            { ContentId::parse(u.id.toString()).value(), ContentFormat::Plain, u.original.length }));
     BOOST_REQUIRE(tx->commit());
     tx.reset();
 
@@ -98,6 +102,7 @@ BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_t
     BOOST_CHECK_EQUAL(writer().userCounts(user).value().active, 0U);
     BOOST_CHECK_EQUAL(writer().pruneExpiredHistory(now, PageSize{}, user).value(), 0U);
     const UploadMatch expected{cancelled.state, cancelled.generation, cancelled.durableOffset};
+    BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(cancelled.id, cancelled.generation));
     cancelled.generation = cancelled.generation.add(1).value();
     cancelled.cleanupPending = false;
     BOOST_REQUIRE(tx->uploads().replace(cancelled.id, expected, cancelled));

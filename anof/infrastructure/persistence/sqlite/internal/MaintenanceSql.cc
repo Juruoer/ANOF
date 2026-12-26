@@ -88,7 +88,8 @@ Result<void> verifyRecordedAccounting(SqliteTransactionContext& c) {
         reserved_bytes != (SELECT coalesce(sum(length),0) FROM uploads u WHERE u.space_id=q.space_id AND u.user_id=q.user_id AND u.state<5) OR
         reserved_nodes != (SELECT count(*) FROM uploads u WHERE u.space_id=q.space_id AND u.user_id=q.user_id AND u.state<5))
       AND (SELECT retained_bytes FROM storage_accounting WHERE singleton=1)=coalesce((SELECT sum(charged_bytes) FROM blobs),0)+coalesce((SELECT sum(charged_bytes) FROM quarantine_entries),0)
-      AND (SELECT reserved_bytes FROM storage_accounting WHERE singleton=1)=coalesce((SELECT sum(length) FROM uploads WHERE state<5 OR cleanup_pending=1),0)
+      AND (SELECT reserved_bytes FROM storage_accounting WHERE singleton=1)= )SQL" +
+                                  std::string("(SELECT coalesce(sum(reserved),0) FROM contents WHERE upload_id IS NOT NULL)") + R"SQL(
       AND (SELECT used_nodes FROM node_accounting WHERE singleton=1)=(SELECT count(*) FROM nodes)
       AND (SELECT reserved_nodes FROM node_accounting WHERE singleton=1)=(SELECT count(*) FROM uploads WHERE state<5))SQL");
     if (!q) return q.error();
@@ -109,7 +110,7 @@ Result<Sha256> accountingDigest(SqliteTransactionContext& c, bool update) {
     const char* statements[] = {
         "SELECT s.id,coalesce(sum(CASE WHEN n.kind=1 THEN b.size ELSE 0 END),0),count(n.id),(SELECT coalesce(sum(length),0) FROM uploads u WHERE u.space_id=s.id AND u.state<5),(SELECT count(*) FROM uploads u WHERE u.space_id=s.id AND u.state<5) FROM spaces s LEFT JOIN nodes n ON n.space_id=s.id LEFT JOIN blobs b ON b.id=n.blob_id GROUP BY s.id ORDER BY s.id",
         "SELECT q.space_id,q.user_id,coalesce(sum(CASE WHEN n.kind=1 THEN b.size ELSE 0 END),0),count(n.id),(SELECT coalesce(sum(length),0) FROM uploads u WHERE u.space_id=q.space_id AND u.user_id=q.user_id AND u.state<5),(SELECT count(*) FROM uploads u WHERE u.space_id=q.space_id AND u.user_id=q.user_id AND u.state<5) FROM public_contribution_quotas q LEFT JOIN nodes n ON n.space_id=q.space_id AND n.created_by=q.user_id LEFT JOIN blobs b ON b.id=n.blob_id GROUP BY q.space_id,q.user_id ORDER BY q.space_id,q.user_id",
-        "SELECT coalesce((SELECT sum(charged_bytes) FROM blobs),0),coalesce((SELECT sum(charged_bytes) FROM quarantine_entries),0),coalesce((SELECT sum(length) FROM uploads WHERE state<5 OR cleanup_pending=1),0),(SELECT count(*) FROM nodes),(SELECT count(*) FROM uploads WHERE state<5)"
+        "SELECT coalesce((SELECT sum(charged_bytes) FROM blobs),0),coalesce((SELECT sum(charged_bytes) FROM quarantine_entries),0),coalesce((SELECT sum(reserved) FROM contents WHERE upload_id IS NOT NULL),0),(SELECT count(*) FROM nodes),(SELECT count(*) FROM uploads WHERE state<5)"
     };
     crypto_hash_sha256_state hash;
     crypto_hash_sha256_init(&hash);

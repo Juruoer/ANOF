@@ -15,8 +15,6 @@ class SqliteInstanceBootstrap final : public InstanceBootstrap {
 public:
     SqliteInstanceBootstrap(SqliteBootstrapOptions options, detail::BootstrapHook hook) : options_(options), hook_(hook) {}
     InitResult<InitReceipt> createCurrent(const InstanceLease& lease, const TransferBootstrapSeed& input) override {
-        if (InitializationIdentity::schemaVersion != kSqliteSchemaVersion || InitializationIdentity::formatVersion != kSqliteSchemaVersion)
-            return InitFailure{ InitError::IntegrityError, InitStage::Validate };
         const auto& seed = input.identity;
         auto stage = InitStage::Validate;
         try {
@@ -48,6 +46,10 @@ public:
                 if (auto inserted = tx.users().insert(admin); !inserted) return detail::maintenanceFailure(inserted.error().code, stage);
                 if (auto inserted = tx.settings().insertBootstrap({ seed.identity.instanceId, seed.identity.operationId, seed.createdAt,
                     seed.maxUsers, seed.quotas.privateSpace, seed.quotas.contribution, Revision{} }); !inserted) return detail::maintenanceFailure(inserted.error().code, stage);
+                {
+                    auto inserted = tx.insertContentBinding(seed.identity.content);
+                    if (!inserted) return detail::maintenanceFailure(inserted.error().code, stage);
+                }
                 for (const auto& space : { Space{ seed.publicSpaceId, SpaceKind::Public, std::nullopt, seed.publicRootId },
                                           Space{ seed.privateSpaceId, SpaceKind::Private, seed.adminUserId, seed.privateRootId } }) {
                     if (auto inserted = tx.spaces().insert(space); !inserted) return detail::maintenanceFailure(inserted.error().code, stage);
@@ -110,7 +112,7 @@ public:
             if (!database) return database.error();
             auto checked = detail::verifyInitialized(*database.value()->connection, options_.passwordHashLimits, true);
             if (!checked) return detail::maintenanceFailure(checked.error().code, stage);
-            if (checked.value().identity.instanceId != identity.instanceId || checked.value().identity.operationId != identity.operationId)
+            if (!(checked.value().identity.content == identity.content) || checked.value().identity.instanceId != identity.instanceId || checked.value().identity.operationId != identity.operationId)
                 return InitFailure{ InitError::IntegrityError, stage };
             if (!detail::verifyInvites(*database.value()->connection, *protection.value()))
                 return InitFailure{InitError::IntegrityError, stage};
@@ -129,6 +131,9 @@ InitResult<std::unique_ptr<InstanceBootstrap>> detail::makeSqliteInstanceBootstr
         return InitFailure{ InitError::InvalidInput, InitStage::Validate };
     try { return std::unique_ptr<InstanceBootstrap>(new SqliteInstanceBootstrap(options, hook)); }
     catch (const std::bad_alloc&) { return InitFailure{ InitError::InternalError, InitStage::Validate }; }
+}
+InitResult<std::unique_ptr<InstanceBootstrap>> makeSqliteContentBootstrap(const SqliteBootstrapOptions& options) {
+    return detail::makeSqliteInstanceBootstrapWith(options, nullptr);
 }
 InitResult<std::unique_ptr<InstanceBootstrap>> makeSqliteInstanceBootstrap(const SqliteBootstrapOptions& options) {
     return detail::makeSqliteInstanceBootstrapWith(options, nullptr);

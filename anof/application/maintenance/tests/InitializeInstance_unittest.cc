@@ -116,7 +116,18 @@ InitOptions options() {
     config.diskSafety = { ByteCount::from(12345).value(), SafetyPercent::from(17).value() };
     return { "/test/instance", LoginName::parse("admin").value(), DisplayName::parse("Admin").value(), { quota, quota, quota }, UserLimit{}, config };
 }
+struct PlainKeys final : ContentKeyStore {
+    struct Protection final : ContentProtection {
+        ContentBinding binding() const noexcept override { return {}; }
+    };
+    ContentResult<std::unique_ptr<ContentProtection>> load(
+        const ContentConfiguration& cfg, const std::vector<std::filesystem::path>&, std::optional<ContentBinding>) override {
+        if (cfg.format != ContentFormat::Plain) return ContentError::UnsupportedFormat;
+        return std::unique_ptr<ContentProtection>(new Protection);
+    }
+};
 struct Fixture {
+    PlainKeys keys;
     State state;
     Files files{ state };
     Database db{ state };
@@ -124,7 +135,7 @@ struct Fixture {
     Ids ids;
     Time time;
     InitResult<InitReceipt> run() {
-        return InitializeInstance(files, db, passwords, ids, time).execute(TransferInitOptions{ options(), ByteCount::from(4096).value() }, PasswordInput::parse("test-password-here").value(), id<RequestId>());
+        return InitializeInstance(files, db, passwords, ids, time, keys).execute(TransferInitOptions{ options(), ByteCount::from(4096).value() }, PasswordInput::parse("test-password-here").value(), id<RequestId>());
     }
 };
 }  // namespace
@@ -136,7 +147,7 @@ BOOST_AUTO_TEST_CASE(sequence_and_lease_cover_all_writes) {
     BOOST_REQUIRE(f.state.safety);
     BOOST_CHECK_EQUAL(f.state.safety->minimum.value(), 12345);
     BOOST_CHECK_EQUAL(f.state.safety->percent.value(), 17);
-    static_assert(InitializationIdentity::schemaVersion == 11 && InitializationIdentity::formatVersion == 11);
+    static_assert(InitializationIdentity::schemaVersion == 12 && InitializationIdentity::formatVersion == 12);
     BOOST_CHECK(!f.state.held);
     const std::vector<InitStage> expected{ InitStage::HashPassword, InitStage::CreateDirectory, InitStage::WriteConfiguration,
                                            InitStage::Bootstrap, InitStage::PublishFormat, InitStage::ClearPending };
@@ -181,7 +192,7 @@ BOOST_AUTO_TEST_CASE(invalid_input_and_receipt_prevent_side_effects) {
     Fixture f;
     auto input = options();
     input.configuration.developmentHttp = false;
-    auto result = InitializeInstance(f.files, f.db, f.passwords, f.ids, f.time).execute(TransferInitOptions{ std::move(input), ByteCount::from(4096).value() }, PasswordInput::parse("test-password-here").value(), id<RequestId>());
+    auto result = InitializeInstance(f.files, f.db, f.passwords, f.ids, f.time, f.keys).execute(TransferInitOptions{ std::move(input), ByteCount::from(4096).value() }, PasswordInput::parse("test-password-here").value(), id<RequestId>());
     BOOST_CHECK(!result);
     BOOST_CHECK(f.state.calls.empty());
     f.state.badReceipt = true;

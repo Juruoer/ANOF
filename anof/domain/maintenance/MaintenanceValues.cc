@@ -1,4 +1,5 @@
 #include <anof/domain/maintenance/MaintenanceValues.h>
+#include <algorithm>
 #include <set>
 #include <type_traits>
 
@@ -16,8 +17,10 @@ MaintenanceReportStatus MaintenanceReport::status() const noexcept {
     if (!complete || detailsTruncated) return MaintenanceReportStatus::Incomplete;
     return warnings.value() || errors.value() ? MaintenanceReportStatus::Findings : MaintenanceReportStatus::Healthy;
 }
-Result<void> validateMaintenancePlan(const MaintenancePlan& p) {
-    if (p.schemaVersion != kInstanceSchemaVersion || p.formatVersion != kInstanceFormatVersion || p.planFormat != kMaintenancePlanFormat ||
+static Result<void> validatePlan(const MaintenancePlan& p, std::int64_t schema, std::int64_t format, int version) {
+    if (!p.inspection.content.valid() ||
+        (p.planFormat != kContentPlanFormat && p.inspection.content.format != ContentFormat::Plain)) return ErrorCode::InvalidArgument;
+    if (p.schemaVersion != schema || p.formatVersion != format || p.planFormat != version ||
         (p.mode != InspectionMode::Quick && p.mode != InspectionMode::Full) ||
         p.inspection.status() == MaintenanceReportStatus::Incomplete || p.actions.size() > kMaintenanceActionLimit)
         return ErrorCode::InvalidArgument;
@@ -26,7 +29,20 @@ Result<void> validateMaintenancePlan(const MaintenancePlan& p) {
     for (const auto& action : p.actions) {
         if (!ids.insert(action.id).second) return ErrorCode::InvalidArgument;
         if (const auto* tail = std::get_if<TruncateUnconfirmedTail>(&action.payload)) {
-            if (tail->confirmed.value() > kMaxFileBytes || tail->confirmed.value() >= tail->before.size.value())
+            if (p.planFormat == kContentPlanFormat) {
+                if (!tail->checkpoint || !tail->versionDigest || tail->checkpoint->confirmed != tail->confirmed ||
+                    tail->checkpoint->content.format != p.inspection.content.format || tail->checkpoint->seal)
+                    return ErrorCode::InvalidArgument;
+                auto layout = contentLayout(*tail->checkpoint);
+                if (!layout || tail->before.size.value() < layout.value().mainBytes.value()) return ErrorCode::InvalidArgument;
+                const auto slot = tail->checkpoint->slot;
+                const auto& active = slot == TailSlot::A ? tail->slotA : tail->slotB;
+                const bool extra = (slot != TailSlot::A && tail->slotA) || (slot != TailSlot::B && tail->slotB);
+                if ((slot != TailSlot::None && (!active || active->size != layout.value().tailBytes)) ||
+                    (extra && p.inspection.content.format == ContentFormat::Plain) ||
+                    (!extra && tail->before.size == layout.value().mainBytes)) return ErrorCode::InvalidArgument;
+            } else if (tail->checkpoint || tail->versionDigest || tail->slotA || tail->slotB ||
+                       tail->confirmed.value() > kMaxFileBytes || tail->confirmed.value() >= tail->before.size.value())
                 return ErrorCode::InvalidArgument;
         }
         if (const auto* orphan = std::get_if<QuarantineOrphan>(&action.payload))
@@ -36,6 +52,12 @@ Result<void> validateMaintenancePlan(const MaintenancePlan& p) {
     }
     // 这里只验证自包含结构；源绑定、证据及合法动作重建必须由执行入口在持锁后复验。
     return {};
+}
+Result<void> validateContentPlan(const MaintenancePlan& p) {
+    return validatePlan(p, kContentSchemaVersion, kContentInstanceFormat, kContentPlanFormat);
+}
+Result<void> validateMaintenancePlan(const MaintenancePlan& p) {
+    return validatePlan(p, kInstanceSchemaVersion, kInstanceFormatVersion, kMaintenancePlanFormat);
 }
 Result<void> validateQuarantineEntry(const QuarantineEntry& e) {
     if (e.chargedBytes != e.evidence.size || e.updatedAt < e.createdAt ||
@@ -65,7 +87,15 @@ Result<void> validateMaintenanceEvidence(const MaintenanceEvidenceBinding& b, co
     };
     if (const auto* tail = std::get_if<TruncateUnconfirmedTail>(&a.payload)) {
         const auto* f = find(tail->id);
-        if (e.files.size() != 1 || !f || !f->file || f->file->size.value() != tail->confirmed.value() ||
+        auto expectedSize = tail->confirmed.value();
+        if (tail->checkpoint) {
+            const auto layout = contentLayout(*tail->checkpoint);
+            if (!layout || tail->checkpoint->seal || !tail->versionDigest ||
+                tail->confirmed != tail->checkpoint->confirmed) return ErrorCode::IntegrityError;
+            // 主文件单独核对，槽归属及版本由持锁适配器复验并绑定到 postcondition。
+            expectedSize = layout.value().mainBytes.value();
+        }
+        if (e.files.size() != 1 || !f || !f->file || f->file->size.value() != expectedSize ||
             f->file->device != tail->before.device || f->file->inode != tail->before.inode) return ErrorCode::IntegrityError;
     } else if (const auto* q = std::get_if<QuarantineOrphan>(&a.payload)) {
         auto source = std::visit([](const auto& id) -> MaintenanceFileKey { return id; }, q->source);
@@ -103,8 +133,11 @@ Result<void> validateMaintenanceActionRecord(const MaintenanceActionRecord& r) {
     }
     return {};
 }
-Result<void> validateBackupManifest(const BackupManifest& m) {
-    if (m.backupFormat != kBackupFormat || m.backend != "sqlite" || m.schemaVersion != kInstanceSchemaVersion || m.formatVersion != kInstanceFormatVersion ||
+static Result<void> validateManifest(const BackupManifest& m, std::int64_t schema, std::int64_t format, int version) {
+    if (!m.content.valid() || (m.backupFormat != kContentBackupFormat &&
+        (m.content.format != ContentFormat::Plain || m.physicalBytes.value() || m.versionBytes.value())))
+        return ErrorCode::InvalidArgument;
+    if (m.backupFormat != version || m.backend != "sqlite" || m.schemaVersion != schema || m.formatVersion != format ||
         m.applicationVersion.empty() || m.applicationVersion.size() > 128 || m.database.size.value() == 0 ||
         m.configuration.size.value() == 0 || m.configuration.size.value() > 65536 ||
         m.objects.count.value() > static_cast<std::int64_t>(kBackupObjectLimit) ||
@@ -114,6 +147,30 @@ Result<void> validateBackupManifest(const BackupManifest& m) {
     if ((m.objects.count.value() == 0 && (m.objects.totalBytes.value() || m.objects.file.size.value())) ||
         (m.objects.count.value() != 0 && m.objects.file.size.value() == 0)) return ErrorCode::InvalidArgument;
     return {};
+}
+Result<void> validateContentManifest(const BackupManifest& m) {
+    if (!validateManifest(m, kContentSchemaVersion, kContentInstanceFormat, kContentBackupFormat))
+        return ErrorCode::InvalidArgument;
+    const auto count = m.objects.count.value();
+    const auto logical = m.objects.totalBytes.value();
+    const auto versions = m.versionBytes.value() / kContentVersionBytes;
+    if (logical > count * kMaxFileBytes || !m.physicalBytes.add(m.versionBytes.value())) return ErrorCode::InvalidArgument;
+    if (m.content.format == ContentFormat::Plain) {
+        if (m.physicalBytes != m.objects.totalBytes || m.versionBytes.value()) return ErrorCode::InvalidArgument;
+    } else {
+        const auto minimum = (logical + kContentBlockBytes - 1) / kContentBlockBytes;
+        const auto maximum = std::min(count * (kMaxFileBytes / kContentBlockBytes),
+                                      (logical + count * (kContentBlockBytes - 1)) / kContentBlockBytes);
+        if (m.versionBytes.value() % kContentVersionBytes || versions < minimum ||
+            versions > maximum ||
+            m.physicalBytes.value() != logical + count * (kContentHeaderBytes + kContentSealBytes) +
+                                         versions * kContentRecordOverhead) return ErrorCode::InvalidArgument;
+    }
+    return {};
+}
+Result<void> validateBackupManifest(const BackupManifest& m) {
+    if (kBackupFormat == kContentBackupFormat) return validateContentManifest(m);
+    return validateManifest(m, kInstanceSchemaVersion, kInstanceFormatVersion, kBackupFormat);
 }
 Result<void> BackupIndexValidator::append(const Blob& b) {
     if ((last_ && !(last_.value() < b.id)) || count_.value() >= static_cast<std::int64_t>(kBackupObjectLimit))

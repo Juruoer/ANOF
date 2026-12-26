@@ -13,6 +13,9 @@ struct InstanceDatabase {
     std::unique_ptr<SqliteConnection> connection;
     InitResult<void> close(const InstanceLease&, bool synchronize, InitStage);
 };
+// 校验实例绑定、内容账目和邀请密钥，返回同一条可用于后续事务的连接。
+Result<std::unique_ptr<SqliteConnection>> openVerifiedContentConnection(
+    const InstanceLease&, const ContentProtection&, const SqliteMaintenanceOptions&);
 InitResult<std::unique_ptr<InstanceDatabase>> openVerifiedInstance(const InstanceLease&, const SqliteMaintenanceOptions&);
 InitResult<std::unique_ptr<InstanceDatabase>> openInstanceDatabase(const InstanceLease&, SqliteOptions, bool create);
 }  // namespace anof::infrastructure::sqlite::detail

@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/ContentStore.h>
 
 #include <anof/application/ports/AuditRetention.h>
 #include <anof/application/ports/CreateDirectoryDispatcher.h>
@@ -39,6 +40,7 @@ struct MetadataWorkerResources {
     std::unique_ptr<DriveIdGenerator> driveIds{};
     std::unique_ptr<AuditRetention> auditRetention{};
     bool needsFreshConnection = false;
+    std::unique_ptr<ContentIdGenerator> contentIds{};
     Result<void> reopenConnection();
 };
 

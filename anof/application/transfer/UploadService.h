@@ -1,4 +1,5 @@
 #pragma once
+#include <anof/application/ports/ContentPatchCleanup.h>
 #include <anof/domain/transfer/TransferPolicySettings.h>
 #include <anof/application/ports/NodeIdGenerator.h>
 #include <anof/application/ports/TransferIdGenerator.h>
@@ -14,13 +15,14 @@ struct UploadPatch {
     Upload upload;
     UploadOffset end;
     TransferAdmissionPolicy policy{};
+    std::optional<ContentPatch> synced{};
 };
 // 每次调用只持有短 metadata 事务，不做磁盘、哈希或等待。跨阶段必须匹配 generation。
 class UploadService {
 public:
     UploadService(TransferMetadataStore& store, Clock& clock, TransferIdGenerator& ids, NodeIdGenerator& nodes,
-                  TransferPolicySettings settings = {}, UploadSettings uploads = {})
-        : store_(store), clock_(clock), ids_(ids), nodes_(nodes), settings_(settings), uploads_(uploads) {}
+                  ContentIdGenerator& contents, TransferPolicySettings settings = {}, UploadSettings uploads = {})
+        : store_(store), clock_(clock), ids_(ids), nodes_(nodes), settings_(settings), uploads_(uploads), contents_(contents) {}
     Result<std::optional<Upload>> findReplay(const RequestContext&, const CreateUploadCommand&);
     Result<UploadCreation> create(const RequestContext&, const CreateUploadCommand&, ByteCount free, ByteCount margin);
     Result<UploadView> get(const RequestContext&, UploadId);
@@ -30,7 +32,8 @@ public:
     Result<Upload> refresh(const RequestContext&, UploadId);
     Result<Upload> opened(UploadId, UploadGeneration);
     Result<UploadPatch> preparePatch(const RequestContext&, const PreparePatchCommand&);
-    Result<Upload> commitPatch(const RequestContext&, const UploadPatch&);
+    Result<Upload> commitPatch(const RequestContext&, const UploadPatch&,
+                               std::optional<CommittedContentPatch>& receipt);
     Result<Upload> acceptComplete(const RequestContext&, const CompleteUploadCommand&);
     Result<Upload> recordVerification(UploadId, UploadGeneration, Sha256, RequestId);
     Result<Upload> preparePublish(UploadId, UploadGeneration);
@@ -50,6 +53,7 @@ private:
     NodeIdGenerator& nodes_;
     TransferPolicySettings settings_;
     UploadSettings uploads_;
+    ContentIdGenerator& contents_;
     Result<UploadCreation> registerUpload(const RequestContext&, const CreateUploadCommand&, ByteCount, ByteCount, bool);
 };
 }  // namespace anof

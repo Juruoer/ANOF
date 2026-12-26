@@ -1,3 +1,6 @@
+#include "PlainProtection.h"
+#include "PlainUploadFixture.h"
+#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
 #define BOOST_TEST_MODULE SqliteAccountDeletion
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
@@ -52,7 +55,7 @@ BOOST_AUTO_TEST_CASE(private_tree_crosses_batch_limit_and_public_shared_blob_sur
     const auto user = f.accounts.member.id.toString(), space = f.accounts.privateSpace.toString(), root = bootstrapId<NodeId>(10).toString(), pub = bootstrapId<SpaceId>(3).toString(), pubroot = bootstrapId<NodeId>(5).toString();
     sql(*db, "BEGIN IMMEDIATE");
     for (unsigned n = 1; n <= 1001; ++n) sql(*db, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" + id(n) + "','" + space + "','" + root + "','n" + std::to_string(n) + "',0,'" + user + "',NULL,1,0,200,200)");
-    sql(*db, "INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" + id(2000) + "',7,zeroblob(32),0,200,200,1,7)");
+    sql(*db, plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" + id(2000) + "',0,'" + id(2000) + "',7,zeroblob(32),0,200,200,1,7)"));
     unsigned n = 2001;
     for (const auto& pair : { std::pair{ space, root }, std::pair{ pub, pubroot } }) {
         sql(*db, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" + id(n++) + "','" + pair.first + "','" + pair.second + "','shared',1,'" + user + "','" + id(2000) + "',1,0,200,200)");
@@ -94,7 +97,8 @@ BOOST_AUTO_TEST_CASE(private_trash_paths_and_last_reference_cleanup_are_atomic) 
     auto user = f.accounts.member.id.toString();
     auto space = f.accounts.privateSpace.toString();
     auto root = bootstrapId<NodeId>(10).toString();
-    sql(*db, "BEGIN IMMEDIATE;INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" + id(1) + "',7,zeroblob(32),0,200,200,1,7)");
+    sql(*db, "BEGIN IMMEDIATE");
+    sql(*db, plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" + id(1) + "',0,'" + id(1) + "',7,zeroblob(32),0,200,200,1,7)"));
     sql(*db, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trash_entry_id,trashed,created_at,updated_at) VALUES('" + id(2) + "','" + space + "',NULL,'removed',1,'" + user + "','" + id(1) + "',1,'" + id(3) + "',1,200,200)");
     sql(*db, "INSERT INTO trash_entries VALUES('" + id(3) + "','" + space + "','" + id(2) + "','" + root + "','removed',1,'" + user + "',200,2592000000200,1,1,7,'" + user + "');INSERT INTO trash_paths VALUES('" + id(3) + "','[\"removed\"]');UPDATE space_quotas SET used_nodes=2,used_bytes=7 WHERE space_id='" + space + "';UPDATE node_accounting SET used_nodes=4;UPDATE storage_accounting SET retained_bytes=7;COMMIT");
     auto store = connect(f);
@@ -269,7 +273,8 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         store.reset();
         std::atomic<bool> cancelled{ false };
         MaintenanceContext call{ bootstrapId<OperationId>(11), cancelled };
-        auto access = take(anof::infrastructure::system::makeLinuxOfflineInstanceAccess());
+        auto protection = anof::infrastructure::sqlite::testing::plainProtection(f.root);
+        auto access = take(anof::infrastructure::system::makeLinuxOfflineInstanceAccess(*protection));
         auto destination = access->acquireDestination(call, f.root, destinationOwner.root / "backup");
         BOOST_REQUIRE(destination);
         {
@@ -283,12 +288,12 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
             BOOST_REQUIRE_EQUAL(sqlite3_backup_finish(backup), SQLITE_OK);
         }
         std::filesystem::permissions(destination.value()->staging() / "metadata.sqlite3", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-        auto snapshot = take(makeSqliteMetadataSnapshot(bootstrapBudget));
+        auto snapshot = take(makeSqliteMetadataSnapshot(*protection, bootstrapBudget));
         auto excluded = snapshot->normalizeBackup(call, *destination.value());
         BOOST_REQUIRE(excluded);
         auto verified = snapshot->verifyBackup(call, *destination.value());
         BOOST_REQUIRE(verified);
-        auto files = take(anof::infrastructure::storage::makeLocalMaintenanceFileStore());
+        auto files = take(anof::infrastructure::storage::makeLocalMaintenanceFileStore(*protection));
         InstanceConfiguration config;
         config.developmentHttp = true;
         auto configuration = files->writeConfiguration(call, *destination.value(), config);
@@ -298,10 +303,10 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
 
         // 直接使用规范化副本，补入正常恢复流程在复制时传递的已核验清单。
         const auto instance = bootstrapId<InstanceId>(12);
-        BackupManifest manifest{ kBackupFormat, "sqlite", "test", InitializationIdentity::schemaVersion,
-                                 InitializationIdentity::formatVersion, bootstrapId<BackupId>(15), instance,
+        BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion,
+                                 kContentInstanceFormat, bootstrapId<BackupId>(15), instance,
                                  f.accounts.now, verified.value(), configuration.value(), index.value(), excluded.value() };
-        BOOST_REQUIRE(validateBackupManifest(manifest));
+        BOOST_REQUIRE(validateContentManifest(manifest));
         auto dest = anof::infrastructure::system::maintenance::destination(*destination.value());
         BOOST_REQUIRE(dest);
         dest.value()->restoreManifest = manifest;
@@ -358,6 +363,7 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
         Upload upload{ UploadId::parse(id(i)).value(), f.accounts.member.id, OperationId::parse(id(i)).value(), { space, target, {}, {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, f.accounts.now, f.accounts.now, uploadExpiry(f.accounts.now, f.accounts.now).value(), {}, {} };
         upload.deadline = makeUploadDeadline(upload.createdAt, {}).value();
         BOOST_REQUIRE(tx->uploads().insert(upload));
+        BOOST_REQUIRE(registerPlain(*tx, upload));
         BOOST_REQUIRE(tx->quotas().reserve(SpaceQuota{ space }, { {}, NodeCount::from(1).value() }));
         if (i == 2) BOOST_REQUIRE(tx->quotas().reserve(PublicContributionQuota{ space, f.accounts.member.id }, { {}, NodeCount::from(1).value() }));
         BOOST_REQUIRE(tx->nodeAccounting().reserve(NodeCount::from(1).value()));
@@ -385,7 +391,7 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
     BOOST_REQUIRE(!busy);
     BOOST_CHECK(busy.error().code == ErrorCode::UploadBusy);
     tx.reset();
-    sql(*db, "UPDATE uploads SET cleanup_pending=0,generation=generation+1");
+    sql(*db, "BEGIN;DELETE FROM contents WHERE upload_id IS NOT NULL;UPDATE uploads SET cleanup_pending=0,generation=generation+1;COMMIT");
     tx = take(store->beginDeletionWrite());
     take(tx->uploadHistory().hide(t.status.userId, UploadId::parse(id(1)).value(), f.accounts.now));
     finish(*tx, t, f.accounts.now);

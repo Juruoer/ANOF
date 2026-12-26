@@ -35,6 +35,9 @@ Result<TransferInitOptions> parseInitOptions(const InitArguments& arguments) {
     auto percent = parseTransferDecimal(arguments.diskSafetyPercent);
     if (!budget || !minimum || !percent || !SafetyPercent::from(percent.value().value())) return ErrorCode::InvalidArgument;
     InstanceConfiguration configuration;
+    if (arguments.contentKeyFile)
+        configuration.content = { ContentFormat::XChaCha20Poly1305V1, *arguments.contentKeyFile };
+    if (!validateContentConfiguration(configuration.content, arguments.root)) return ErrorCode::InvalidArgument;
     configuration.diskSafety = {minimum.value(), SafetyPercent::from(percent.value().value()).value()};
     configuration.developmentHttp = arguments.developmentHttp;
     if (!validateInitialQuotas(limits) || !validateInstanceConfiguration(configuration)) return ErrorCode::InvalidArgument;

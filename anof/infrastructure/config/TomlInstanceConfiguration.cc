@@ -16,7 +16,10 @@ namespace anof::infrastructure::config {
 namespace {
 
 class TomlInstanceConfigurationLoader final : public InstanceConfigurationLoader {
+    bool content_;
+
 public:
+    explicit TomlInstanceConfigurationLoader(bool content = false) : content_(content) {}
     Result<InstanceConfiguration> load(const InstanceLease& lease) override {
         try {
             auto directory = system::detail::instanceDirectory(lease);
@@ -25,7 +28,7 @@ public:
             if (!file) return file.error();
             auto text = system::detail::readBoundedFile(file.value().get(), 65536, ErrorCode::InvalidArgument);
             if (!text) return text.error();
-            return detail::parseConfiguration(text.value());
+            return detail::parseConfiguration(text.value(), false, content_);
         } catch (const toml::parse_error&) {
             // parser 诊断可能含凭据或整行配置，禁止传播或记录 what()。
             return ErrorCode::InvalidArgument;
@@ -36,7 +39,7 @@ public:
 };
 }
 
-Result<InstanceConfiguration> loadExplicitInstanceConfiguration(const std::filesystem::path& path) {
+static Result<InstanceConfiguration> loadExplicit(const std::filesystem::path& path, bool content) {
     if (!path.is_absolute() || path.lexically_normal() != path || path.filename().empty()) return ErrorCode::InvalidArgument;
     auto parent = system::detail::openControlledDirectory(path.parent_path());
     if (!parent) return parent.error();
@@ -44,7 +47,16 @@ Result<InstanceConfiguration> loadExplicitInstanceConfiguration(const std::files
     if (!file) return file.error();
     auto text = system::detail::readBoundedFile(file.value().get(), 65536, ErrorCode::InvalidArgument);
     if (!text) return text.error();
-    return detail::parseConfiguration(text.value(), true);
+    return detail::parseConfiguration(text.value(), true, content);
+}
+Result<InstanceConfiguration> loadExplicitInstanceConfiguration(const std::filesystem::path& path) {
+    return loadExplicit(path, false);
+}
+Result<InstanceConfiguration> loadExplicitContentConfiguration(const std::filesystem::path& path) {
+    return loadExplicit(path, true);
+}
+Result<std::unique_ptr<InstanceConfigurationLoader>> makeTomlContentConfigurationLoader() {
+    return std::unique_ptr<InstanceConfigurationLoader>(new TomlInstanceConfigurationLoader(true));
 }
 
 Result<std::unique_ptr<InstanceConfigurationLoader>> makeTomlInstanceConfigurationLoader() {

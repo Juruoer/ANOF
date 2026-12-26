@@ -40,24 +40,10 @@ bool drive(muduox::net::EventLoop& loop, const std::function<bool()>& done,
     return anof::test::waitFor(loop, done, 3, file, line);
 }
 
-// 只观测所有权，不声称验证真实 flock；跨进程锁由 infrastructure 适配测试负责。
-class Lease final : public InstanceLease {
-public:
-    Lease(std::filesystem::path root, bool& held) : root_(std::move(root)), held_(held) { held_ = true; }
-    ~Lease() override { held_ = false; }
-    const std::filesystem::path& root() const noexcept override { return root_; }
-private:
-    std::filesystem::path root_;
-    bool& held_;
-};
-
 struct Fixture {
     EventLoop loop;
     std::filesystem::path root;
-    bool held = false;
-    bool initialized = false;
     bool holdsLease() const {
-        if (!initialized) return held;
         auto probe = acquireTestLease(root);
         return !probe && probe.error().code == ErrorCode::Conflict;
     }
@@ -73,6 +59,7 @@ struct Fixture {
         auto directory = ::mkdtemp(name);
         if (!directory) throw std::runtime_error("temporary root failed");
         root = directory;
+        BOOST_REQUIRE(initializeTestInstance(root));
     }
     ~Fixture() {
         release();
@@ -90,14 +77,10 @@ struct Fixture {
         configuration.port = 0;
         configuration.metadataQueue = 1;
         configuration.shutdownGraceSeconds = 0;
-        if (!initialized) return { std::make_unique<Lease>(root, held), configuration };
-        auto lease = acquireTestLease(root);
-        BOOST_REQUIRE(lease);
-        return { std::move(lease).value(), configuration };
-    }
-    void initialize() {
-        BOOST_REQUIRE(initializeTestInstance(root));
-        initialized = true;
+        auto instance = prepareContentInstance(root);
+        BOOST_REQUIRE(instance);
+        instance.value().configuration = configuration;
+        return std::move(instance).value();
     }
     Result<MetadataWorkerResources> resources() {
         return makeInstanceMetadataResources(root / ".anof" / "metadata.sqlite3");
@@ -158,7 +141,6 @@ struct Socket {
 
 BOOST_AUTO_TEST_CASE(cursor_key_belongs_to_one_server_lifetime) {
     Fixture fixture;
-    fixture.initialize();
     fixture.production();
     auto tag = fixture.server->cursorAuthenticator().sign("bounded-cursor-payload");
     BOOST_REQUIRE(tag);
@@ -197,7 +179,6 @@ BOOST_AUTO_TEST_CASE(listener_errors_have_stable_application_categories) {
 BOOST_AUTO_TEST_CASE(bind_failure_joins_both_workers_before_stop_and_keeps_real_lock_until_destruction) {
     std::atomic<bool> metadataExited{false}, passwordExited{false};
     Fixture fixture;
-    fixture.initialize();
     Socket listener;
     InetAddress address(0, true);
     BOOST_REQUIRE_EQUAL(::bind(listener.fd, address.getSockAddr(), sizeof(sockaddr_in)), 0);
@@ -207,11 +188,8 @@ BOOST_AUTO_TEST_CASE(bind_failure_joins_both_workers_before_stop_and_keeps_real_
     BOOST_REQUIRE_EQUAL(::getsockname(listener.fd, reinterpret_cast<sockaddr*>(&bound), &length), 0);
     auto locks = infrastructure::system::makeLinuxInstanceLockProvider();
     BOOST_REQUIRE(locks);
-    auto lease = locks.value()->acquire(fixture.root);
-    BOOST_REQUIRE(lease);
-    InstanceConfiguration configuration;
-    configuration.developmentHttp = true;
-    configuration.port = ntohs(bound.sin_port);
+    auto prepared = fixture.prepared();
+    prepared.configuration.port = ntohs(bound.sin_port);
     auto tokens = infrastructure::crypto::makeSodiumSessionTokenCodec();
     auto requests = infrastructure::crypto::makeSodiumRequestIdentity();
     BOOST_REQUIRE(tokens && requests);
@@ -220,7 +198,7 @@ BOOST_AUTO_TEST_CASE(bind_failure_joins_both_workers_before_stop_and_keeps_real_
         ~ExitFlag() { *flag = true; }
     };
     fixture.server = std::make_unique<InstanceServer>(fixture.loop,
-        PreparedInstance{std::move(lease).value(), configuration},
+        std::move(prepared),
         InstanceCrypto{std::move(tokens).value(), std::move(requests).value()}, [&] {
             thread_local ExitFlag exited{&metadataExited};
             return fixture.resources();
@@ -260,7 +238,6 @@ BOOST_AUTO_TEST_CASE(bind_failure_joins_both_workers_before_stop_and_keeps_real_
 
 BOOST_AUTO_TEST_CASE(production_factory_delays_http_until_worker_ready_and_keeps_lease_through_stop) {
     Fixture fixture;
-    fixture.initialize();
     fixture.production();
     BOOST_CHECK(!fixture.server->port());
     BOOST_CHECK(!fixture.server->ready());
@@ -293,7 +270,6 @@ BOOST_AUTO_TEST_CASE(production_factory_delays_http_until_worker_ready_and_keeps
 
 BOOST_AUTO_TEST_CASE(password_startup_failure_never_binds_and_keeps_lease_until_destruction) {
     Fixture fixture;
-    fixture.initialize();
     fixture.injected([&] { return fixture.resources(); }, []() -> Result<PasswordWorkerResources> { return ErrorCode::InternalError; });
     fixture.start();
     BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.server->state() == RuntimeState::Stopped; }));
@@ -304,7 +280,6 @@ BOOST_AUTO_TEST_CASE(password_startup_failure_never_binds_and_keeps_lease_until_
 
 BOOST_AUTO_TEST_CASE(http_cleanup_precedes_upload_dispatcher_stop) {
     Fixture fixture;
-    fixture.initialize();
     bool observed = false, accepted = false, completed = false;
     const RequestContext context{{SessionDigest(SessionDigest::Bytes{}), CredentialMode::Bearer},
         RequestId::parse("10000000-0000-0000-0000-000000000001").value()};
@@ -345,7 +320,6 @@ BOOST_AUTO_TEST_CASE(http_cleanup_precedes_upload_dispatcher_stop) {
 
 BOOST_AUTO_TEST_CASE(replaced_invite_key_fails_before_listening_even_with_no_invites) {
     Fixture fixture;
-    fixture.initialize();
     fixture.production();
     const auto key = fixture.root / ".anof/invite.key";
     {
@@ -364,6 +338,7 @@ BOOST_AUTO_TEST_CASE(replaced_invite_key_fails_before_listening_even_with_no_inv
 BOOST_AUTO_TEST_CASE(missing_database_fails_before_binding_without_creating_database) {
     Fixture fixture;
     fixture.production();
+    BOOST_REQUIRE(std::filesystem::remove(fixture.root / ".anof" / "metadata.sqlite3"));
     fixture.start();
     BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.stoppedCalls == 1; }));
     BOOST_CHECK(fixture.startupError.has_value());
@@ -374,7 +349,6 @@ BOOST_AUTO_TEST_CASE(missing_database_fails_before_binding_without_creating_data
 
 BOOST_AUTO_TEST_CASE(stop_during_worker_initialization_never_publishes_ready_or_releases_lease_early) {
     Fixture fixture;
-    fixture.initialize();
     fixture.injected([&] { return fixture.gated(); });
     fixture.start();
     BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.entered.load(); }));
@@ -402,7 +376,6 @@ BOOST_AUTO_TEST_CASE(worker_factory_exception_is_a_failed_start_without_http) {
 
 BOOST_AUTO_TEST_CASE(ready_observer_exception_stops_and_stopped_observer_exception_is_contained) {
     Fixture fixture;
-    fixture.initialize();
     fixture.production();
     fixture.start(true, true);
     BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.server->state() == RuntimeState::Stopped; }));
@@ -422,12 +395,9 @@ BOOST_AUTO_TEST_CASE(invalid_prepared_configuration_releases_lease_without_worke
 
 BOOST_AUTO_TEST_CASE(real_lease_survives_cancelled_worker_start_until_instance_destruction) {
     Fixture fixture;
-    fixture.initialize();
     auto locks = infrastructure::system::makeLinuxInstanceLockProvider();
-    auto config = infrastructure::config::makeTomlInstanceConfigurationLoader();
-    auto maintenance = infrastructure::sqlite::makeSqliteInstanceMaintenance({instancePasswordPolicy().verification, {}});
-    BOOST_REQUIRE(locks && config && maintenance);
-    auto prepared = prepareInstance(fixture.root, *locks.value(), *config.value(), *maintenance.value());
+    BOOST_REQUIRE(locks);
+    auto prepared = prepareContentInstance(fixture.root);
     BOOST_REQUIRE(prepared);
     auto tokens = infrastructure::crypto::makeSodiumSessionTokenCodec();
     auto requests = infrastructure::crypto::makeSodiumRequestIdentity();
@@ -470,7 +440,6 @@ BOOST_AUTO_TEST_CASE(stop_before_start_is_terminal) {
 }
 BOOST_AUTO_TEST_CASE(content_recovery_failure_never_listens_and_drains_before_lease_release) {
     Fixture fixture;
-    fixture.initialize();
     const auto unknown = fixture.root / ".anof/uploads/unknown";
     { std::ofstream file(unknown); file << "preserve"; }
     fixture.production();
@@ -486,7 +455,6 @@ BOOST_AUTO_TEST_CASE(content_recovery_failure_never_listens_and_drains_before_le
 BOOST_AUTO_TEST_CASE(active_drive_task_retires_before_instance_unlock_without_stop_cycle) {
     std::atomic<bool> armed{false};
     Fixture fixture;
-    fixture.initialize();
     struct GatedClock : Clock {
         std::unique_ptr<Clock> inner;
         Fixture& fixture;

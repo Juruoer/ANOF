@@ -2,6 +2,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 namespace anof::infrastructure::sqlite {
 namespace {
 class Retention final : public AuditRetention {
@@ -85,6 +86,11 @@ public:
     }
 };
 }  // namespace
+Result<std::unique_ptr<AuditRetention>> openSqliteAuditRetention(const InstanceLease& lease, const ContentProtection& keys, SqliteOptions options) {
+    auto db = detail::openContentConnection(lease, keys, options, SqliteOpenMode::Inspect);
+    if (!db) return db.error();
+    return std::unique_ptr<AuditRetention>(new Retention(std::move(db).value()));
+}
 Result<std::unique_ptr<AuditRetention>> openSqliteAuditRetention(const std::filesystem::path& path, SqliteOptions options) {
     auto db = openSqliteDatabase(path, options);
     if (!db) return db.error();

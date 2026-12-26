@@ -1,3 +1,4 @@
+#include <anof/application/ports/ContentStore.h>
 #define BOOST_TEST_MODULE AnofTransferContract
 #include <tests/persistence_contract/TestTransferBackend.h>
 
@@ -51,6 +52,8 @@ void create(TransferTransaction& tx, const Scenario& s) {
     BOOST_REQUIRE(tx.quotas().reserve(s.scope, amount(16, 1)));
     BOOST_REQUIRE(tx.storage().reserve(bytes(16)));
     BOOST_REQUIRE(tx.uploads().insert(s.upload));
+    BOOST_REQUIRE(dynamic_cast<ContentRepository&>(tx).registerContent(s.upload.id,
+        { ContentId::parse(s.upload.id.toString()).value(), ContentFormat::Plain, s.upload.original.length }));
     BOOST_REQUIRE(tx.transferAudit().append(s.event()));
 }
 }  // namespace
@@ -167,6 +170,7 @@ BOOST_AUTO_TEST_CASE(logical_cancel_retains_physical_commitment_until_cleanup_tr
     cleaned.generation = cleaned.generation.add(1).value();
     {
         auto tx = begin(*store);
+        BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(cleaned.id, cancelled.generation));
         BOOST_REQUIRE(tx->uploads().replace(cleaned.id, { cancelled.state, cancelled.generation, cancelled.durableOffset }, cleaned));
         BOOST_REQUIRE(tx->storage().releaseReservation(bytes(16)));
         // 模拟清理确认事务失败：回滚必须同时恢复责任与 R。
@@ -183,6 +187,7 @@ BOOST_AUTO_TEST_CASE(logical_cancel_retains_physical_commitment_until_cleanup_tr
     }
     {
         auto tx = begin(*store);
+        BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(cleaned.id, cancelled.generation));
         BOOST_REQUIRE(tx->uploads().replace(cleaned.id, { cancelled.state, cancelled.generation, cancelled.durableOffset }, cleaned));
         BOOST_REQUIRE(tx->storage().releaseReservation(bytes(16)));
         BOOST_REQUIRE(tx->commit());

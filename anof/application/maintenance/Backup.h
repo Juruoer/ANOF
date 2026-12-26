@@ -9,6 +9,7 @@ struct BackupRequest {
 struct RestoreRequest {
     std::filesystem::path backup, root;
     InstanceConfiguration configuration;
+    std::filesystem::path workDirectory{};
 };
 struct BackupResult {
     BackupManifest manifest;
@@ -21,8 +22,8 @@ struct RestoreResult {
 class BackupService {
 public:
     BackupService(OfflineInstanceAccess&, MetadataInspection&, MetadataSnapshot&, MaintenanceFileStore&,
-                  InstanceConfigurationLoader&, MaintenanceRecovery&, MaintenanceIdGenerator&, Clock&, FsckService&);
-    MaintenanceResult<BackupResult> backup(const MaintenanceContext&, const BackupRequest&);
+                  InstanceConfigurationLoader&, MaintenanceIdGenerator&, Clock&, FsckService&);
+    MaintenanceResult<BackupResult> backup(const MaintenanceContext&, MaintenanceSource&, const BackupRequest&);
     MaintenanceResult<RestoreResult> restore(const MaintenanceContext&, const RestoreRequest&);
 
 private:
@@ -31,7 +32,6 @@ private:
     MetadataSnapshot& snapshot_;
     MaintenanceFileStore& files_;
     InstanceConfigurationLoader& configuration_;
-    MaintenanceRecovery& recovery_;
     MaintenanceIdGenerator& ids_;
     Clock& clock_;
     FsckService& fsck_;

@@ -28,14 +28,16 @@ Result<std::unique_ptr<InviteProtection>> detail::loadInviteKey(int directory, I
     return crypto::detail::protect(instance, key);
 }
 
-Result<std::unique_ptr<InviteProtection>> detail::instanceProtection(const InstanceLease& lease) {
+Result<std::unique_ptr<InviteProtection>> detail::instanceProtection(const InstanceLease& lease, const ContentProtection* keys) {
     auto directory = instanceDirectory(lease);
     if (!directory || !validateInstanceLease(lease)) return ErrorCode::IntegrityError;
     auto file = openPrivateFile(directory.value(), "instance.json", false);
     if (!file) return file.error();
     auto text = readBoundedFile(file.value().get(), 4096, ErrorCode::IntegrityError);
     if (!text) return text.error();
-    auto id = parseFormat(text.value(), InitStage::Verify);
+    ContentBinding binding;
+    auto id = parseFormat(text.value(), InitStage::Verify, keys ? &binding : nullptr);
+    if (keys && !(keys->binding() == binding)) return ErrorCode::IntegrityError;
     if (!id) return ErrorCode::IntegrityError;
     return loadInviteKey(directory.value(), id.value());
 }

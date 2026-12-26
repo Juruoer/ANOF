@@ -6,6 +6,7 @@
 #include <anof/application/ports/MetadataInspection.h>
 #include <anof/application/ports/MetadataRepair.h>
 
+#include <anof/application/ports/ContentMaintenance.h>
 #include <functional>
 namespace anof {
 // 同步离线用例，不可在HTTP/I/O loop调用；只借用端口，方法退出后不保留context或lease。
@@ -31,14 +32,30 @@ struct ApplyRepairResult {
     bool alreadyCompleted;
     FsckResult verification;
 };
+struct InspectionTools {
+    std::function<Result<std::unique_ptr<MaintenanceFileStore>>(ContentReader&)> captureFiles;
+    std::function<Result<Sha256>(const MaintenanceContext&, ContentReader&, const ContentCheckpoint&)> versionDigest;
+    std::function<Result<Sha256>(const TruncateUnconfirmedTail&)> tailPostcondition;
+};
+// 持有现有源锁。为按路径顺序加锁而重取源锁时，先复核配置和外部密钥。
+struct MaintenanceSource {
+    std::unique_ptr<InstanceLease> lease;
+    std::function<void(const InstanceLease&)> revalidate;
+    std::unique_ptr<MaintenanceDestination> lockDestination(
+        const MaintenanceContext&, OfflineInstanceAccess&, const std::filesystem::path& target);
+};
 class FsckService {
 public:
     FsckService(OfflineInstanceAccess&, MetadataInspection&, MaintenanceFileStore&, MetadataRepair&,
-                MaintenanceRecovery&, MaintenanceDigest&, MaintenanceIdGenerator&, Clock&);
+                MaintenanceRecovery&, MaintenanceDigest&, MaintenanceIdGenerator&, Clock&, InspectionTools);
     MaintenanceResult<FsckResult> inspect(const MaintenanceContext&, const FsckRequest&, const FindingSink& = {});
     MaintenanceResult<ApplyRepairResult> apply(const MaintenanceContext&, const ApplyRepairRequest&,
                                                const MaintenancePlan&, const FindingSink& = {});
 
+    MaintenanceResult<ApplyRepairResult> applyHeld(const MaintenanceContext&, MaintenanceSource&, const ApplyRepairRequest&,
+                                                  const MaintenancePlan&, const FindingSink&);
+    MaintenanceResult<FsckResult> inspectHeld(const MaintenanceContext&, const InstanceLease&, const FsckRequest&,
+                                              const FindingSink&);
 private:
     friend class BackupService;
     OfflineInstanceAccess& access_;
@@ -49,8 +66,7 @@ private:
     MaintenanceDigest& digest_;
     MaintenanceIdGenerator& ids_;
     Clock& clock_;
-    MaintenanceResult<FsckResult> inspectHeld(const MaintenanceContext&, const InstanceLease&, const FsckRequest&,
-                                              const FindingSink&);
+    InspectionTools tools_;
 };
 // 内部确定性编码用于摘要/语义比较，不是外部JSON解码，也不包含密码/路径/SQL。
 std::string maintenanceActionBytes(const MaintenanceActionPayload&);

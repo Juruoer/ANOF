@@ -6,7 +6,7 @@ SQLite 保存账户、空间、节点、上传和维护记录。本目录把应�
 
 ## 接入入口
 
-[SqliteMetadataStore.h](SqliteMetadataStore.h) 提供 Metadata、Transfer、Drive、Browse、AccountDeletion 和 DeletionListing 的类型化工厂。每次打开都会创建独立连接，调用者按所需端口选择工厂。打开参数显式指定密码编码读取预算；数据库必须已完成引导。Store opener 不获取实例锁，也不代替配置、格式文件和启动恢复检查。
+生产入口是 [openSqliteContentStore](SqliteContent.h)。[元数据线程](../../../runtime/InstanceIdentity.cc)用同一实例的 lease 和内容保护对象打开或重开连接，并单独打开 [审计保留连接](SqliteAuditRetention.h)。工厂核对绑定、已引导状态、账目和邀请密钥。返回的 `DeletionListingStore` 同时提供身份、空间、上传、Drive、Browse 和注销事务。单独按路径打开的[仓储工厂](SqliteMetadataStore.h)不负责持锁或加载密钥，不能替代服务启动流程。
 
 Store 独占连接，快照和事务借用 Store；这些对象都在所属元数据线程使用，先销毁快照或事务，再销毁 Store。一次只能有一个活动读写作用域。仓储返回自有值，不向调用者暴露 SQLite 行缓冲区或 SQL。
 
@@ -15,10 +15,12 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 | 连接设置、读快照、提交失败和仓储条件更新 | [事务与仓储契约](CONTRACTS.md) |
 | 邀请回看、隐藏与注册消费 | [邀请历史与审计](CONTRACTS.md#邀请历史与审计) · [维护校验](internal/InviteEvidence.cc) |
 | 账户传输策略的版本与审计、整树复制的计费与提交 | [传输策略与目录复制](CONTRACTS.md#传输策略与目录复制) · [SQLite 共享契约工厂及故障测试](tests/SqliteTestTransferPolicyBackend.cc) |
-| 上传登记容量、到期扫描与历史清理 | [上传与物理计量](CONTRACTS.md#上传与物理计量) · [上传仓储](SqliteUploadRepository.cc) |
+| 默认配额、过时标签和审计 | [默认配额与设置版本](CONTRACTS.md#默认配额与设置版本) · [管理资源测试](tests/SqliteTestAdminResourceBackend.cc) |
+| 上传名称、登记容量、到期与历史清理 | [上传与物理计量](CONTRACTS.md#上传与物理计量) · [上传仓储](SqliteUploadRepository.cc) |
+| 内容归属、版本页与磁盘线程读取 | [内容确认点与只读索引](CONTRACTS.md#内容确认点与只读索引) · [真实文件测试](tests/SqliteContent_unittest.cc) |
 | 离线调整用户数、检查副本、修复证据、备份及审计保留 | [离线维护](MAINTENANCE.md) |
 | 创建数据库、引导和普通启动 | [实例启动契约](../../InstanceStartupContract.md) |
-| 当前表、索引、触发器及结构校验 | [current.sql](schema/current.sql)、[SqliteSchema](SqliteSchema.cc) |
+| 当前表、索引、触发器及结构校验 | [建库定义与验证](CONTRACTS.md#打开连接与校验结构) · [SqliteSchema](SqliteSchema.cc) |
 | 应用如何组合这些端口 | [应用端口说明](../../../application/ports/README.md) |
 
 ## 修改时检查什么
@@ -27,6 +29,6 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 
 维护和传输测试保留提交未知、取消、故障 VFS 与文件证据等边界；根侧用例测试不能替代这些故障检查。构建和执行入口统一见 [BUILDING](../../../../BUILDING.md#测试)，不在这里维护通过数量或重复构建配置。
 
-展示查询、上传历史隐藏和删除时路径通过 [Browse 适配](BROWSE.md) 接入。该入口复用 Store 的单活动事务纪律，使用当前 schema 11，并要求删除时路径证据随事务写入。
+展示查询、上传历史隐藏和删除时路径见 [Browse 适配](BROWSE.md)。删除时的历史路径必须与回收站条目一起写入。
 
-生产元数据 worker 使用 `openSqliteDeletionListingStore` 打开或重开连接。该 Store 同时支持管理员任务分页、单项注销及后台清理。分页使用受理时间和原用户 ID，后台扫描按用户 ID 查找未完成任务。两者的读取条件见[账户注销持久化](ACCOUNT-DELETION.md)。
+管理员注销任务分页使用受理时间和原用户 ID，后台扫描按用户 ID 查找未完成任务。两者的读取条件见[账户注销持久化](ACCOUNT-DELETION.md)。

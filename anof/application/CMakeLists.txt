@@ -1,4 +1,5 @@
 add_library(anof_application STATIC
+        identity/AdminResourceService.cc
         browse/BrowseCommands.cc
         browse/BrowseService.cc
         maintenance/Backup.cc
@@ -6,6 +7,8 @@ add_library(anof_application STATIC
         maintenance/Repair.cc
         maintenance/RepairInvariant.cc
         maintenance/MaintenanceEncoding.cc
+        transfer/ContentPatchCleanup.cc
+        transfer/ContentTransfer.cc
         transfer/TransferRecovery.cc
         transfer/DownloadService.cc
         transfer/UploadService.cc

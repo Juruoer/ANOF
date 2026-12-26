@@ -45,7 +45,7 @@ MaintenanceResult<UserLimitChange> detail::userLimitTransaction(SqliteConnection
 namespace {
 class Limits final : public OfflineUserLimit {
 public:
-    explicit Limits(SqliteMaintenanceOptions options) : options_(options) {}
+    Limits(SqliteMaintenanceOptions options, const ContentProtection* keys) : options_(options), keys_(keys) {}
     MaintenanceResult<UserLimitSnapshot> read(const MaintenanceContext& call, const InstanceLease& lease) override {
         auto result = run(call, lease, {});
         if (!result) return result.error();
@@ -60,8 +60,11 @@ private:
         const auto stage = MaintenanceStage::Verify;
         auto valid = validateMaintenanceCall(call, call.operationId, stage);
         if (!valid) return valid.error();
-        if (InitializationIdentity::formatVersion != kSqliteSchemaVersion || InitializationIdentity::schemaVersion != kSqliteSchemaVersion)
-            return MaintenanceFailure{MaintenanceError::UnsupportedFormat, stage, call.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {}};
+        if (keys_) {
+            auto db = detail::openVerifiedContentConnection(lease, *keys_, options_);
+            if (!db) return maintenance::failure(call, db.error().code, stage);
+            return detail::userLimitTransaction(*db.value(), options_.passwordHashLimits, call, limit);
+        }
         auto db = detail::openVerifiedInstance(lease, options_);
         if (!db && db.error().code == InitError::UnsupportedFormat)
             return MaintenanceFailure{MaintenanceError::UnsupportedFormat, stage, call.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {}};
@@ -69,11 +72,18 @@ private:
         return detail::userLimitTransaction(*db.value()->connection, options_.passwordHashLimits, call, limit);
     }
     SqliteMaintenanceOptions options_;
+    const ContentProtection* keys_;
 };
-}
-Result<std::unique_ptr<OfflineUserLimit>> makeSqliteOfflineUserLimit(const SqliteMaintenanceOptions& options) {
+Result<std::unique_ptr<OfflineUserLimit>> makeLimits(const SqliteMaintenanceOptions& options, const ContentProtection* keys) {
     if (!detail::validPasswordLimits(options.passwordHashLimits) || options.connection.busyTimeoutMs < 0 || options.connection.busyTimeoutMs > 5000) return ErrorCode::InvalidArgument;
-    try { return std::unique_ptr<OfflineUserLimit>(new Limits(options)); }
+    try { return std::unique_ptr<OfflineUserLimit>(new Limits(options, keys)); }
     catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
+}  // namespace
+Result<std::unique_ptr<OfflineUserLimit>> makeSqliteOfflineUserLimit(const ContentProtection& keys, const SqliteMaintenanceOptions& options) {
+    return makeLimits(options, &keys);
 }
+Result<std::unique_ptr<OfflineUserLimit>> makeSqliteOfflineUserLimit(const SqliteMaintenanceOptions& options) {
+    return makeLimits(options, nullptr);
+}
+}  // namespace anof::infrastructure::sqlite

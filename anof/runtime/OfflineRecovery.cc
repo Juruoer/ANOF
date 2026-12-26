@@ -2,7 +2,8 @@
 #include <anof/application/maintenance/internal/FsckSupport.h>
 #include <anof/application/transfer/UploadService.h>
 #include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
-#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
+#include <anof/application/transfer/ContentTransfer.h>
+#include <sodium.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/OfflineRecovery.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
@@ -37,19 +38,40 @@ T file(const MaintenanceContext& c, FileResult<T> r) {
     }
     return std::move(std::get<T>(r));
 }
+Sha256 readPrefix(const MaintenanceContext& c, ContentTransfer& fs, TransferFileHandle& handle, UploadOffset end) {
+    auto hash = file(c, fs.beginHash());
+    TransferBlock block;
+    struct Wipe {
+        TransferBlock& block;
+        ~Wipe() { sodium_memzero(&block, sizeof(block)); }
+    } wipe{block};
+    for (std::int64_t at = 0; at < end.value();) {
+        check(c, MaintenanceStage::Recover);
+        auto count = static_cast<std::size_t>(std::min<std::int64_t>(kTransferBlockBytes, end.value() - at));
+        file(c, fs.read(handle, UploadOffset::from(at).value(), count, block));
+        if (block.size != count) throw failure(c, MaintenanceError::IntegrityError);
+        file(c, fs.updateHash(*hash, block));
+        at += static_cast<std::int64_t>(count);
+    }
+    return file(c, fs.finishHash(std::move(hash)));
+}
 class Recovery final : public MaintenanceRecovery {
+public:
+    explicit Recovery(const ContentProtection& keys) : keys_(keys) {}
+private:
+    const ContentProtection& keys_;
     MaintenanceResult<void> resume(const MaintenanceContext& c, const InstanceLease& lease, const ResumeUpload& p) override {
         bool effects = false;
         try {
             check(c, MaintenanceStage::Recover);
-            auto r = value(c, makeInstanceMetadataResources(lease.root() / ".anof/metadata.sqlite3"));
+            auto r = value(c, makeInstanceMetadataResources(lease, keys_));
             auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
             if (!store) throw failure(c, MaintenanceError::InternalError);
-            auto fs = file(c, infrastructure::storage::openLocalTransferFileStore(lease.root()));
-            auto inspect = value(c, infrastructure::storage::makeLocalMaintenanceFileStore());
-            auto loader = value(c, infrastructure::config::makeTomlInstanceConfigurationLoader());
+            auto fs = value(c, makeInstanceTransferFiles(lease, keys_));
+            auto inspect = value(c, infrastructure::storage::makeLocalMaintenanceFileStore(keys_));
+            auto loader = value(c, infrastructure::config::makeTomlContentConfigurationLoader());
             auto config = value(c, loader->load(lease));
-            UploadService service(*store, *r.clock, *r.transferIds, *r.nodeIds, config.transferPolicy, config.uploads);
+            UploadService service(*store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds, config.transferPolicy, config.uploads);
             auto u = value(c, service.read(p.id));
             {
                 auto* deletion = dynamic_cast<AccountDeletionStore*>(store);
@@ -62,7 +84,21 @@ class Recovery final : public MaintenanceRecovery {
             if (u.generation.value() < p.generation.value()) throw failure(c, MaintenanceError::StalePlan);
             auto request = RequestId::parse(u.id.toString()).value();
             auto observe = [&](MaintenanceFileKey key, InspectionMode mode) { return take(inspect->observe(c, lease, key, mode)); };
-            auto verified = [&](MaintenanceFileKey key) {auto f=observe(key,InspectionMode::Full);if(!f||f->evidence.size.value()!=u.original.length.value()||!f->sha256||(u.actualSha256&&f->sha256!=u.actualSha256))throw failure(c,MaintenanceError::IntegrityError);return *f->sha256; };
+            auto& content = dynamic_cast<ContentTransfer&>(*fs);
+            auto verified = [&](MaintenanceFileKey key) {
+                auto object = std::get_if<BlobId>(&key);
+                auto location = object ? TransferFileKey{ObjectFile{*object}} : TransferFileKey{TemporaryFile{u.id}};
+                const bool sealing = u.state == UploadState::Verifying;
+                auto handle = file(c, content.openFor(location, sealing ? ContentAccess::Verify : ContentAccess::Read));
+                auto digest = readPrefix(c, content, *handle, u.durableOffset);
+                if (u.actualSha256 && digest != *u.actualSha256) throw failure(c, MaintenanceError::IntegrityError);
+                check(c, MaintenanceStage::Recover);
+                if (sealing && (!u.original.expectedSha256 || digest == *u.original.expectedSha256)) {
+                    effects = true;
+                    file(c, content.seal(*handle, digest));
+                }
+                return digest;
+            };
             // 与在线恢复共用UploadService的generation/预留/发布事务，不开周期扫描或清理其他上传。
             if (u.state == UploadState::Committing) {
                 auto temp = observe(u.id, InspectionMode::Quick), object = observe(*u.pendingBlobId, InspectionMode::Quick);
@@ -126,9 +162,9 @@ class Recovery final : public MaintenanceRecovery {
                 if (u.state != UploadState::Creating) throw failure(c, MaintenanceError::IntegrityError);
                 effects = true;
                 auto created = file(c, fs->create(u.id));
-            } else if (observed->evidence.size.value() < u.durableOffset.value() || (u.state == UploadState::Creating && observed->evidence.size.value() != 0))
-                throw failure(c, MaintenanceError::IntegrityError);
-            auto opened = file(c, fs->open(TemporaryFile{ u.id }, true));
+            }
+            auto opened = file(c, content.openFor(TemporaryFile{ u.id }, ContentAccess::Recover));
+            readPrefix(c, content, *opened, u.durableOffset);
             check(c, MaintenanceStage::Recover);
             effects = true;
             file(c, fs->truncateAndSync(*opened, u.durableOffset));
@@ -143,7 +179,7 @@ class Recovery final : public MaintenanceRecovery {
     MaintenanceResult<void> remove(const MaintenanceContext& c, const InstanceLease& lease, const ResumeDeletingBlob& p) override {
         try {
             check(c, MaintenanceStage::Recover);
-            auto r = value(c, makeInstanceMetadataResources(lease.root() / ".anof/metadata.sqlite3"));
+            auto r = value(c, makeInstanceMetadataResources(lease, keys_));
             auto* store = dynamic_cast<DriveMetadataStore*>(r.metadata.get());
             if (!store) throw failure(c, MaintenanceError::InternalError);
             {
@@ -151,7 +187,7 @@ class Recovery final : public MaintenanceRecovery {
                 auto b = value(c, read->blobLifecycle().record(p.id));
                 if (!b || b->state != BlobState::Deleting || b->revision != p.revision || value(c, read->blobs().hasNodeReference(p.id)) || value(c, read->blobs().hasUploadReference(p.id))) throw failure(c, MaintenanceError::StalePlan);
             }
-            auto fs = file(c, infrastructure::storage::openLocalTransferFileStore(lease.root()));
+            auto fs = value(c, makeInstanceTransferFiles(lease, keys_));
             file(c, fs->removeAndSync(ObjectFile{ p.id }));
             return {};
         } catch (const MaintenanceFailure& e) {
@@ -161,7 +197,7 @@ class Recovery final : public MaintenanceRecovery {
     MaintenanceResult<void> finalize(const MaintenanceContext& c, const InstanceLease& lease, const ResumeDeletingBlob& p) override {
         try {
             check(c, MaintenanceStage::Recover);
-            auto r = value(c, makeInstanceMetadataResources(lease.root() / ".anof/metadata.sqlite3"));
+            auto r = value(c, makeInstanceMetadataResources(lease, keys_));
             auto* store = dynamic_cast<DriveMetadataStore*>(r.metadata.get());
             if (!store) throw failure(c, MaintenanceError::InternalError);
             {
@@ -170,7 +206,7 @@ class Recovery final : public MaintenanceRecovery {
                 if (!b) return {};
                 if (b->state != BlobState::Deleting || b->revision != p.revision) throw failure(c, MaintenanceError::StalePlan);
             }
-            auto files = value(c, infrastructure::storage::makeLocalMaintenanceFileStore());
+            auto files = value(c, infrastructure::storage::makeLocalMaintenanceFileStore(keys_));
             if (take(files->observe(c, lease, p.id, InspectionMode::Quick))) throw failure(c, MaintenanceError::IntegrityError);
             MaintenanceService service(*store, *r.clock);
             value(c, service.finalize(p.id, p.revision, RequestId::parse(c.operationId.toString()).value()));
@@ -181,5 +217,32 @@ class Recovery final : public MaintenanceRecovery {
     }
 };
 }  // namespace
-std::unique_ptr<MaintenanceRecovery> makeOfflineMaintenanceRecovery() { return std::make_unique<Recovery>(); }
+std::unique_ptr<MaintenanceRecovery> makeOfflineMaintenanceRecovery(const ContentProtection& keys) {
+    return std::make_unique<Recovery>(keys);
+}
+InspectionTools makeInspectionTools(const ContentProtection& keys) {
+    return {
+        [&keys](ContentReader& capture) { return infrastructure::storage::makeLocalMaintenanceFileStore(keys, &capture); },
+        [](const MaintenanceContext& c, ContentReader& reader, const ContentCheckpoint& point) -> Result<Sha256> {
+            auto layout = contentLayout(point);
+            if (!layout) return layout.error();
+            crypto_hash_sha256_state state;
+            if (crypto_hash_sha256_init(&state)) return ErrorCode::InternalError;
+            for (std::int64_t first = 0; first < layout.value().versions;) {
+                check(c);
+                const auto count = std::min<std::int64_t>(128, layout.value().versions - first);
+                const VersionRange range{first, static_cast<std::size_t>(count)};
+                auto page = reader.versions(point.content.id, range);
+                if (!page || !validateVersions(point.content, range, page.value())) return ErrorCode::IntegrityError;
+                for (const auto& version : page.value().versions)
+                    if (crypto_hash_sha256_update(&state, version.data(), version.size())) return ErrorCode::InternalError;
+                first += count;
+            }
+            std::array<std::uint8_t, 32> digest{};
+            if (crypto_hash_sha256_final(&state, digest.data())) return ErrorCode::InternalError;
+            return Sha256(digest);
+        },
+        infrastructure::storage::contentTailPostcondition
+    };
+}
 }  // namespace anof::runtime

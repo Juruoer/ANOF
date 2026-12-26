@@ -1,4 +1,5 @@
 add_library(anof_runtime STATIC
+        AdminResourceExecutor.cc
         AuditRetentionExecutor.cc
         LogSink.cc
         AuthenticationLimiter.cc
@@ -38,5 +39,5 @@ target_compile_options(anof_identity_resources PRIVATE -Wall -Wextra -Wconversio
 target_link_libraries(anof_instance_runtime PRIVATE anof_identity_resources)
 
 add_library(anof_offline_maintenance STATIC OfflineRecovery.cc InstanceMaintenance.cc)
-target_link_libraries(anof_offline_maintenance PUBLIC anof_application PRIVATE anof_identity_resources anof_infrastructure)
+target_link_libraries(anof_offline_maintenance PUBLIC anof_application PRIVATE anof_identity_resources anof_infrastructure PkgConfig::Sodium)
 target_compile_options(anof_offline_maintenance PRIVATE -Wall -Wextra -Wconversion -Wshadow)

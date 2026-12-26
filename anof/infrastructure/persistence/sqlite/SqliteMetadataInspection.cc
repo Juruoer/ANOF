@@ -1,4 +1,3 @@
-#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/application/maintenance/Initialization.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataInspection.h>
@@ -7,6 +6,8 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCall.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
 #include <anof/infrastructure/persistence/sqlite/internal/RepairInvariant.h>
@@ -17,7 +18,7 @@
 namespace anof::infrastructure::sqlite {
 namespace {
 using namespace maintenance;
-class Reader final : public MetadataInspectionReader {
+class Reader final : public MetadataInspectionReader, public ContentReader {
     OperationId operation_;
     std::optional<QueryBudget> repairDigestBudget_;
     bool invalidated_ = false;
@@ -30,6 +31,7 @@ class Reader final : public MetadataInspectionReader {
     MaintenanceReport report_;
     std::optional<InstanceId> formatIdentity_;
     InspectionIdentity identity_;
+    const ContentProtection* keys_;
     void finding(FindingCode code, MaintenanceResource resource = MaintenanceResource::Database) {
         report_.errors = report_.errors.add(1).value();
         if (findings_.size() < kMaintenanceFindingLimit)
@@ -51,7 +53,7 @@ class Reader final : public MetadataInspectionReader {
     }
 
     void inspectIdentity(const MaintenanceContext& call, const CallProgress& progress) {
-        if (formatIdentity_) identity_.formatVersion = InitializationIdentity::formatVersion;
+        if (formatIdentity_) identity_.formatVersion = kContentInstanceFormat;
         auto q = detail::query(*ctx_, "SELECT instance_id,(SELECT version FROM schema_info WHERE singleton=1) FROM instance_settings WHERE singleton=1");
         if (!q) {
             (void)bad(call, progress);
@@ -66,7 +68,7 @@ class Reader final : public MetadataInspectionReader {
         auto version = q.value()->integer(1);
         if (id) identity_.instance = id.value();
         if (version) identity_.schemaVersion = version.value();
-        const bool valid = InitializationIdentity::schemaVersion == kSqliteSchemaVersion && InitializationIdentity::formatVersion == kSqliteSchemaVersion && id && version && version.value() == kSqliteSchemaVersion && formatIdentity_ && *formatIdentity_ == id.value();
+        const bool valid = id && version && version.value() == kSqliteSchemaVersion && formatIdentity_ && *formatIdentity_ == id.value();
         row = q.value()->step();
         if (!valid || !row || row.value()) (void)bad(call, progress);
     }
@@ -84,7 +86,31 @@ class Reader final : public MetadataInspectionReader {
     };
 
 public:
-    Reader(const MaintenanceContext& call, system::detail::OwnedFd held, std::unique_ptr<SqliteConnection> db, std::optional<InstanceId> format, std::optional<QueryBudget> budget) : operation_(call.operationId), repairDigestBudget_(budget), held_(std::move(held)), db_(std::move(db)), formatIdentity_(format) {}
+    Result<ContentBinding> contentBinding() override {
+        if (!identity_.content || invalidated_) return ErrorCode::IntegrityError;
+        return *identity_.content;
+    }
+    Result<ContentCheckpoint> checkpoint(UploadId id) override {
+        ReadCall read(*this);
+        if (!keys_ || invalidated_ || !read.ready) return ErrorCode::IntegrityError;
+        return detail::ContentRows(*ctx_).checkpoint(id);
+    }
+    Result<ContentCheckpoint> checkpoint(BlobId id) override {
+        ReadCall read(*this);
+        if (!keys_ || invalidated_ || !read.ready) return ErrorCode::IntegrityError;
+        return detail::ContentRows(*ctx_).checkpoint(id);
+    }
+    Result<VersionWindow> versions(ContentId id, VersionRange range) override {
+        ReadCall read(*this);
+        if (!keys_ || invalidated_ || !read.ready) return ErrorCode::IntegrityError;
+        return detail::ContentRows(*ctx_).versions(id, range);
+    }
+    Result<ByteCount> unwrittenPhysicalBytes() override {
+        ReadCall read(*this);
+        if (!keys_ || invalidated_ || !read.ready) return ErrorCode::IntegrityError;
+        return detail::ContentRows(*ctx_).unwrittenPhysicalBytes();
+    }
+    Reader(const MaintenanceContext& call, system::detail::OwnedFd held, std::unique_ptr<SqliteConnection> db, std::optional<InstanceId> format, std::optional<QueryBudget> budget, const ContentProtection* keys) : operation_(call.operationId), repairDigestBudget_(budget), held_(std::move(held)), db_(std::move(db)), formatIdentity_(format), keys_(keys) {}
     MaintenanceResult<void> initialize(const MaintenanceContext& call, const InviteProtection* protection) {
         CallProgress progress(db_.get(), call, std::nullopt);
         inspect(call, progress);
@@ -126,6 +152,16 @@ public:
             return;
         }
         inspectIdentity(call, progress);
+        {
+            auto binding = detail::ContentRows(*ctx_).contentBinding();
+            if (!binding || !(binding.value() == (keys_ ? keys_->binding() : ContentBinding{})) || !detail::verifyContentRows(*ctx_)) {
+                finding(FindingCode::DatabaseCorrupt);
+                report_.complete = false;
+                return;
+            }
+            identity_.content = binding.value();
+            report_.content = binding.value();
+        }
         for (auto sql : { "PRAGMA integrity_check(10001)", "PRAGMA foreign_key_check" }) {
             auto q = SqliteStatement::prepare(*db_, sql);
             if (!q) {
@@ -411,7 +447,7 @@ public:
         auto n = nodes.get();
         auto h = accountingDigest(*ctx_, false);
         if (!s || !n || !h) return bad(call, progress);
-        auto q = detail::query(*ctx_, "SELECT coalesce((SELECT sum(charged_bytes) FROM blobs),0),coalesce((SELECT sum(charged_bytes) FROM quarantine_entries),0),coalesce((SELECT sum(length) FROM uploads WHERE state<5 OR cleanup_pending=1),0),(SELECT count(*) FROM nodes),(SELECT count(*) FROM uploads WHERE state<5)");
+        auto q = detail::query(*ctx_, "SELECT coalesce((SELECT sum(charged_bytes) FROM blobs),0),coalesce((SELECT sum(charged_bytes) FROM quarantine_entries),0),coalesce((SELECT sum(reserved) FROM contents WHERE upload_id IS NOT NULL),0),(SELECT count(*) FROM nodes),(SELECT count(*) FROM uploads WHERE state<5)");
         if (!q) return bad(call, progress);
         auto row = q.value()->step();
         if (!row || !row.value()) return bad(call, progress);
@@ -445,9 +481,10 @@ public:
     }
 };
 class Inspection final : public MetadataInspection {
+    const ContentProtection* keys_;
     std::optional<QueryBudget> repairDigestBudget_;
 public:
-    explicit Inspection(std::optional<QueryBudget> budget) : repairDigestBudget_(budget) {}
+    explicit Inspection(std::optional<QueryBudget> budget, const ContentProtection* keys = nullptr) : keys_(keys), repairDigestBudget_(budget) {}
     MaintenanceResult<std::unique_ptr<MetadataInspectionReader>> open(const MaintenanceContext& c, const InspectionCapture& copy) override {
         auto valid = validateMaintenanceCall(c, c.operationId, MaintenanceStage::Inspect);
         if (!valid) return valid.error();
@@ -460,16 +497,21 @@ public:
         auto formatFile = system::detail::openPrivateFile(root.value().rootFd.get(), "instance.json", false);
         auto text = formatFile ? system::detail::readBoundedFile(formatFile.value().get(), 65536, ErrorCode::IntegrityError) : Result<std::string>(formatFile.error());
         if (text) {
-            auto parsed = system::detail::parseFormat(text.value(), InitStage::Verify);
+            ContentBinding binding;
+            auto parsed = system::detail::parseFormat(text.value(), InitStage::Verify, keys_ ? &binding : nullptr);
+            if (keys_ && !(keys_->binding() == binding)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Inspect);
             if (parsed) format = parsed.value();
         }
-        auto reader = std::make_unique<Reader>(c, std::move(file).value(), db ? std::move(db).value() : nullptr, format, repairDigestBudget_);
+        auto reader = std::make_unique<Reader>(c, std::move(file).value(), db ? std::move(db).value() : nullptr, format, repairDigestBudget_, keys_);
         auto initialized = reader->initialize(c, system::detail::capturedProtection(copy));
         if (!initialized) return initialized.error();
         return std::unique_ptr<MetadataInspectionReader>(std::move(reader));
     }
 };
 }  // namespace
+Result<std::unique_ptr<MetadataInspection>> makeSqliteMetadataInspection(const ContentProtection& keys) {
+    return std::unique_ptr<MetadataInspection>(new Inspection(std::nullopt, &keys));
+}
 Result<std::unique_ptr<MetadataInspection>> makeSqliteMetadataInspection(std::optional<QueryBudget> repairDigestBudget) {
     if (repairDigestBudget && (repairDigestBudget->instructions == 0 || repairDigestBudget->elapsed.count() <= 0))
         return ErrorCode::InvalidArgument;

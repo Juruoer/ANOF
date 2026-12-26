@@ -42,8 +42,14 @@ target_link_libraries(anof_upload_capacity_contract_cases PUBLIC anof_applicatio
 target_compile_definitions(anof_upload_capacity_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_upload_capacity_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
-# Linked by the format-11 backend with makeTestMetadataBackend().
+# Linked by the SQLite backend with makeTestMetadataBackend().
 add_library(anof_invite_history_contract_cases OBJECT InviteHistoryContract_unittest.cc)
 target_link_libraries(anof_invite_history_contract_cases PUBLIC anof_application Boost::unit_test_framework)
 target_compile_definitions(anof_invite_history_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_invite_history_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+# 由具体后端提供独立测试库和 makeTestAdminResourceBackend。
+add_library(anof_admin_resource_contract_cases OBJECT AdminResourceContract_unittest.cc AdminResourceService_unittest.cc)
+target_link_libraries(anof_admin_resource_contract_cases PUBLIC anof_application Boost::unit_test_framework)
+target_compile_definitions(anof_admin_resource_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
+target_compile_options(anof_admin_resource_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)

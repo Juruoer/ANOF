@@ -26,7 +26,7 @@
 namespace anof::infrastructure::sqlite {
 namespace {
 namespace fs = std::filesystem;
-constexpr const char* kFormat = R"({"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":11})";
+const std::string kFormat = testing::bootstrapFormat();
 
 template <typename T>
 void errorIs(const Result<T>& result, ErrorCode code) {
@@ -78,7 +78,7 @@ struct Fixture {
         locks = std::move(lockFactory).value();
         configuration = std::move(configFactory).value();
         maintenance = std::move(maintenanceFactory).value();
-        write("config.toml", "development_http = true\nport = 0\n");
+        write("config.toml", "development_http = true\nport = 0\n[content]\nmode = \"plain\"\n");
         write("instance.json", kFormat);
     }
     ~Fixture() {
@@ -259,7 +259,7 @@ BOOST_AUTO_TEST_CASE(maintenance_failures_preserve_categories_release_resources_
     {
         auto connection = openSqliteDatabase(fixture.path("metadata.sqlite3"));
         BOOST_REQUIRE(connection);
-        BOOST_REQUIRE(connection.value()->execute("UPDATE schema_info SET version=12"));
+        BOOST_REQUIRE(connection.value()->execute("UPDATE schema_info SET version=" + std::to_string(kSqliteSchemaVersion + 1)));
     }
     const auto futureDatabase = fixture.read("metadata.sqlite3");
     reject(ErrorCode::IntegrityError);
@@ -268,7 +268,7 @@ BOOST_AUTO_TEST_CASE(maintenance_failures_preserve_categories_release_resources_
         // 仅测试夹具显式修复；生产准备流程不得自动修改版本。
         auto connection = SqliteConnection::open(fixture.path("metadata.sqlite3"));
         BOOST_REQUIRE(connection);
-        BOOST_REQUIRE(connection.value()->execute("UPDATE schema_info SET version=11; CREATE TABLE damaged(value INTEGER CHECK(value>0)); PRAGMA ignore_check_constraints=ON; INSERT INTO damaged VALUES(-1)"));
+        BOOST_REQUIRE(connection.value()->execute("UPDATE schema_info SET version=" + std::to_string(kSqliteSchemaVersion) + "; CREATE TABLE damaged(value INTEGER CHECK(value>0)); PRAGMA ignore_check_constraints=ON; INSERT INTO damaged VALUES(-1)"));
     }
     reject(ErrorCode::IntegrityError);
     {

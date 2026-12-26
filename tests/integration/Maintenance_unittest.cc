@@ -1,7 +1,7 @@
 #define BOOST_TEST_MODULE DriveMaintenanceIntegration
 #include <anof/application/drive/MaintenanceService.h>
 #include <anof/application/transfer/TransferRecovery.h>
-#include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
+#include <tests/integration/FaultFixtureFiles.h>
 #include <anof/infrastructure/storage/local/internal/FileOperations.h>
 #include <anof/runtime/InstanceServer.h>
 #include <anof/runtime/MaintenanceExecutor.h>
@@ -29,7 +29,7 @@ T fileTake(FileResult<T> result) {
     BOOST_REQUIRE(std::holds_alternative<T>(result));
     return std::move(std::get<T>(result));
 }
-std::unique_ptr<TransferFileStore> files(const std::filesystem::path& root) { return fileTake(infrastructure::storage::openLocalTransferFileStore(root)); }
+std::unique_ptr<TransferFileStore> files(const std::filesystem::path& root) { return fileTake(anof::testing::faultFixtureFiles(root)); }
 Upload publishFile(Fixture& f, const std::string& name = "content", std::int64_t length = 3) {
     auto upload = f.createUpload(f.personal->rootNodeId, name, length);
     auto fs = files(f.root);
@@ -119,17 +119,18 @@ struct FileProxy : TransferFileStore {
 };
 struct Runtime {
     Fixture& f;
+    PreparedInstance instance;
     Faults fault;
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop, { 4, 4 } };
     DiskExecutor disk{ loop };
     UploadExecutor uploads{ loop, metadata, disk, { ByteCount{}, SafetyPercent{} } };
     MaintenanceExecutor maintenance{ loop, metadata, disk, uploads.blobAccess() };
-    Runtime(Fixture& fixture, UtcTime now) : f(fixture) {
+    Runtime(Fixture& fixture, UtcTime now) : f(fixture), instance(take(prepareContentInstance(f.root))) {
         f.resources = {};
         bool m = false, d = false;
         BOOST_REQUIRE(metadata.start([this, now]() -> Result<MetadataWorkerResources> {
-            auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3"); if (!r) return r.error();
+            auto r = makeInstanceMetadataResources(*instance.lease, *instance.protection); if (!r) return r.error();
             struct WorkerClock : Clock {
                 UtcTime value; Faults& faults;
                 WorkerClock(UtcTime v, Faults& f) : value(v), faults(f) {}
@@ -152,9 +153,9 @@ struct Runtime {
             };
             return std::move(r).value(); }, [&](auto r) {BOOST_REQUIRE(r);m=true; }));
         BOOST_REQUIRE(disk.start([this]() -> Result<std::unique_ptr<TransferFileStore>> {
-            auto s = infrastructure::storage::openLocalTransferFileStore(f.root);
-            if (!std::holds_alternative<std::unique_ptr<TransferFileStore>>(s)) return ErrorCode::IntegrityError;
-            return std::unique_ptr<TransferFileStore>(new FileProxy(std::move(std::get<std::unique_ptr<TransferFileStore>>(s)), fault)); }, [&](auto r) {BOOST_REQUIRE(r);d=true; }, [] {}));
+            auto s = makeInstanceTransferFiles(*instance.lease, *instance.protection);
+            if (!s) return s.error();
+            return std::unique_ptr<TransferFileStore>(new FileProxy(std::move(s).value(), fault)); }, [&](auto r) {BOOST_REQUIRE(r);d=true; }, [] {}));
         wait([&] { return m && d; });
     }
     void wait(std::function<bool()> cb) { BOOST_REQUIRE(anof::test::waitFor(loop, cb)); }
@@ -339,7 +340,7 @@ BOOST_AUTO_TEST_CASE(process_exit_at_gc_boundaries_recovers_real_files_without_d
                         }
                     };
                     auto fs = stage == 2 ? infrastructure::storage::detail::openLocalTransferFileStore(f.root, std::make_shared<ExitAfterUnlink>())
-                                         : infrastructure::storage::openLocalTransferFileStore(f.root);
+                                         : anof::testing::faultFixtureFiles(f.root);
                     if (!std::holds_alternative<std::unique_ptr<TransferFileStore>>(fs)) _exit(94);
                     auto removed = std::get<std::unique_ptr<TransferFileStore>>(fs)->removeAndSync(ObjectFile{ b.content.id });
                     if (!std::holds_alternative<std::monostate>(removed)) _exit(95);
@@ -583,7 +584,7 @@ BOOST_AUTO_TEST_CASE(instance_ready_waits_for_deleting_recovery_and_keeps_lease_
     take(service.mark(b.content.id, b.revision, request()));
     fileTake(files(f.root)->removeAndSync(ObjectFile{ b.content.id }));
     f.resources = {};
-    auto lease = take(anof::testing::acquireTestLease(f.root));
+    auto instance = take(prepareContentInstance(f.root));
     auto held = [&] {
         auto probe = anof::testing::acquireTestLease(f.root);
         return !probe && probe.error().code == ErrorCode::Conflict;
@@ -594,7 +595,8 @@ BOOST_AUTO_TEST_CASE(instance_ready_waits_for_deleting_recovery_and_keeps_lease_
     config.developmentHttp = true;
     config.port = 0;
     config.shutdownGraceSeconds = 0;
-    auto server = take(makeInstanceServer(loop, { std::move(lease), config }));
+    instance.configuration = config;
+    auto server = take(makeInstanceServer(loop, std::move(instance)));
     struct Drain {
         muduox::net::EventLoop& loop;
         std::unique_ptr<InstanceServer>& server;

@@ -4,9 +4,9 @@
 
 ## 打开连接与校验结构
 
-连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。
+业务写连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。磁盘线程的在线只读连接与离线备份副本使用不同的[打开模式](SqliteConnection.h)。
 
-[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql) 与 [deletion.sql](schema/deletion.sql) 共同构成当前 schema 11 的建库定义，由构建嵌入程序。建库以独占、no-follow 方式创建 0600 主库；已有空文件或伴随文件也会导致拒绝，失败现场不会被静默重建。实例层面的路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql)、[deletion.sql](schema/deletion.sql) 和 [content.sql](schema/content.sql) 共同构成 schema 12 的唯一建库定义，由 [CMake](CMakeLists.txt) 合并嵌入。`createSqliteDatabase` 独占创建 0600 主库，已有空文件或伴随文件也会导致拒绝。`verifySqliteSchema` 核对 `PRAGMA user_version`、`schema_info` 中的版本及完整 DDL。实例路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -56,6 +56,12 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 额度上限更新先检查预期 revision，再判断无变化，并要求新上限不低于 used 加 reserved。逻辑空间额度、公共贡献额度和物理容量分别记账，算术溢出视为完整性错误。节点账本的 used 加 reserved 上限为 100000，charge、reserve、publish、release 不代替 Node 或 Upload 写入。调用者在同一事务中组合实体变更、计费和审计。
 
+## 默认配额与设置版本
+
+新成员的私有空间和公共贡献各有一组默认字节数和节点数，两组节点上限都至少为 1。[设置仓储](SqliteSettingsRepository.cc)只更新 `instance_settings`，不改已有用户的额度或预留。后续注册从当时的设置建立个人账目。
+
+[条件更新](../../../domain/instance/QuotaDefaults.cc)先比较实例 ID 和设置 revision 组成的标签。过时标签即使提交了相同值也返回 `PreconditionFailed`。标签有效且值相同则不推进版本。实际变更时，[管理员用例](../../../application/identity/AdminResourceService.cc)在同一事务内更新四个字段、推进一次版本并追加 `QuotaDefaultsChanged` 身份审计。审计失败时整体回滚。离线修改最大用户数也会推进同一个 revision，调用者要重新读取标签。
+
 ## 邀请历史与审计
 
 [邀请仓储](SqliteInviteRepository.cc) 为读快照的 `invites()` 提供 [InviteHistoryReader](../../../application/ports/InviteHistoryRepository.h)，为写事务提供 `InviteHistoryRepository`。创建时，[身份用例](../../../application/identity/IdentityService.cc) 在事务外生成并[加密邀请码](../../crypto/CONTRACTS.md#邀请码的认证加密)，事务内核对管理员权限、实例和密钥标识，将摘要、密文与创建审计一起提交。缺少密文时插入返回 `InvalidArgument`。
@@ -84,7 +90,9 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 [上传仓储](SqliteUploadRepository.cc)同时实现[容量端口](../../../application/ports/UploadCapacityRepository.h)。读快照的 `userCounts` 返回本账户活动数和记录总数，查询不预留名额。活动记录包括 COMMITTING，记录总数还包括全部终态历史和已隐藏记录。
 
-新登记时，应用先按账户与客户端创建键查重，相同参数可取回原任务。写事务通过 `insertWithLimits` 依次检查账户活动数、实例活动数、账户记录总数和实例记录总数。默认仅限制每账户 128 条活动上传，值为 0 的检查直接跳过。仓储对启用的上限只探测是否已到阈值。登记失败时，同一事务中的额度和物理预留一起回滚。下调上限只影响新登记，已有任务仍可推进。
+[上传登记](../../../application/transfer/UploadService.cc)先按账户与客户端创建键查重，相同原始参数可取回原任务。新请求校验目标和权限后，调用 [activeNameExists](SqliteNodeRepository.cc) 按空间、父目录和二进制名称查 `nodes_active_name`。现有活动文件或目录同名时返回 `NameConflict`，不建立上传或预留。回收站成员不占名，登记也不锁定名称。提交发布前还要复查，发生冲突可保留 READY 任务改投。
+
+写事务通过 `insertWithLimits` 依次检查账户活动数、实例活动数、账户记录总数和实例记录总数。默认仅限制每账户 128 条活动上传。仓储跳过值为 0 的限制，对启用的上限只探测是否已到阈值。登记失败时额度和物理预留随事务回滚。下调上限只影响新登记。
 
 上传保留原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消请求不可逆，包括 COMMITTING。停用账户时，`markUserCancellation` 在同一事务中批量标记尚未请求取消的活动记录，仅对这些记录推进 generation。进入终态释放活动名额，实际删除记录才释放总记录名额。
 
@@ -92,7 +100,30 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 `pruneExpiredHistory` 只删除已到 `forget_after` 且 `cleanup_pending=0` 的终态记录，可限定账户，按最早清理时间和 ID 分批删除。记录总数满额时，调用方先结束失败的登记事务，再用独立短事务清理合格历史，提交后重新检查登记条件。
 
-物理账本 P 表示已计费内容，R 表示预留；发布将 R 转入 P，清理释放相应预留。已超预算的实例仍可读取和清理，但不能新增超额预留。COMPLETED 上传中的 Node/Blob ID 是历史结果，不阻止内容永久删除；删除事务同时写入 `result_deleted_at` 并推进 generation。Node 到 Blob 仍是强引用。
+逻辑配额按原文长度 `N` 和一个节点预留。物理账本分开记录已计费量和预留量，按 [contentCharge](../../../domain/transfer/Content.cc) 计算。加密内容的块数 `K = ceil(N / 32768)`，以下各项单位为字节。
+
+| 项目 | 明文 | 加密 |
+|---|---|---|
+| 封口后文件长度 F | N | 176 + N + 40 × K |
+| 块版本净长度 I | 0 | 24 × K |
+| 发布后保留 C | N | F + I |
+| 登记预留 R | N | C 加旧尾槽余量。N ≤ 1 时余量为 0，否则为 40 + min(32767, N − 1) |
+
+发布时扣除完整 R，只增加 C。复制共享 Blob，不重复计费。SQLite 页、WAL 和文件系统分配取整不计入 C，登记仍须检查磁盘余量和未写入的预留。超预算时仍允许读取与清理。COMPLETED 的 Node/Blob ID 只记录历史结果，永久删除时写入 `result_deleted_at` 并推进 generation。
+
+## 内容确认点与只读索引
+
+[内容仓储](SqliteContent.cc)与上传、Blob 仓储共用写事务。`content_binding` 保存实例内容模式与密钥标识。`contents` 按独立 `ContentId` 记录声明长度、已确认偏移、活动尾槽、封口摘要和预留量，只能归属于一条上传或一个 Blob。`content_versions` 按每页最多 128 个块版本保存，加密块的每个版本为 24 字节。提交时延迟外键校验归属、长度、偏移和摘要的对应关系。
+
+| 事务 | 必须一起完成的变化 |
+|---|---|
+| 新登记 | 插入上传，`registerContent` 建立零偏移确认点，预留配额、节点和物理容量 |
+| PATCH 确认 | `confirmPatch` 按旧代次和偏移更新版本增量与尾槽，条件替换上传并推进偏移。只有明确提交成功才能交给磁盘线程[清理旧槽](../../storage/local/CONTRACTS.md#确认一次-patch) |
+| 校验 | 摘要匹配时 `confirmSeal` 与 READY 一起提交。预期摘要不符时保存实际摘要、FAILED、`ChecksumMismatch` 和清理责任，释放逻辑及节点预留并写失败审计，不登记成功封口 |
+| 发布 | 插入 Blob，`publishContent` 转移内容归属，建立文件节点、结算账目并写完成状态及审计。版本页无需复制 |
+| 终态清理 | 取消、到期或校验失败仍保留内容及物理预留。文件清理确认后才调用 `releaseContent`、解除清理责任和释放预留 |
+
+每个磁盘线程通过 [openSqliteContentIndex](SqliteContent.h) 独占一条在线只读 WAL 连接。`checkpoint` 和 `versions` 各自建立短快照，复核内容绑定，返回自有值后不再持有事务。尚未完成数据库发布的对象也可能由上传持有。索引按持久归属解析，不能仅凭文件已改名就认定发布完成。不同调用之间允许出现新提交，调用者须保持上传独占或对象读取资格。
 
 ## 文件树、回收站与搜索
 
@@ -106,14 +137,14 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 新 Blob 必须是 AVAILABLE、revision 1，且 `unreferencedAt` 为空；非法输入导致事务失败，不会被静默改写。合法历史无引用对象仍可读取，最后引用移除后的 `markUnreferenced` 才建立首次无引用时间。
 
-引用从实际 Node 和活动 Upload 查询，COMPLETED 上传历史不持有内容。AVAILABLE 对象新增引用时清除无引用标记；无引用满 24 小时后，`markDeleting` 按版本再次确认没有持有者。DELETING 意图不可逆，候选及重试每页最多 16 项。安全删除文件确认后，应用在事务中删除记录、释放 P 并追加审计。
+引用从实际 Node 和持有内容的 Upload 查询，COMPLETED 上传历史不持有内容。AVAILABLE 对象新增引用时清除无引用标记。无引用满 24 小时后，`markDeleting` 按版本再次确认没有持有者。DELETING 意图不可逆，候选及重试每页最多 16 项。确认文件删除后，在同一事务中调用 `releaseContent(BlobId)` 释放内容及版本页，删除 Blob，释放保留量并追加审计。
 
-UNAVAILABLE 保留内容身份、Missing/Length/Hash 证据及 `charged_bytes`，禁止新引用并退出普通 GC。最后引用移除也不能把它变回 AVAILABLE 或丢弃损坏证据。AVAILABLE/DELETING 的计费等于原大小；物理总计费还包括隔离条目。统计区分待回收、不可用和隔离内容，DELETING 属于待回收子集，零字节对象也计入个数。相关离线处理见[维护契约](MAINTENANCE.md)。
+UNAVAILABLE 保留内容身份、损坏证据及 `charged_bytes`，禁止新引用并退出普通 GC。缺失对象仍按 C 计费，有实测长度时按 `max(F, 实测长度) + I` 计费。最后引用移除不能抹去证据。物理总计费还包括独立隔离条目。DELETING 属于待回收子集，零字节对象也计入个数。详见[维护契约](MAINTENANCE.md)。
 
 记录更新时间可按旧记录下界归一化；认证、到期、宽限和审计观察时间使用原始 UTC。不要将仓储的局部时间保护解释为系统时钟单调。
 
 ## 展示分页与内部枚举
 
-可排序业务列表由 [ListingReader](../../../application/ports/BrowseMetadataStore.h) 提供，具体排序和隐藏规则见 [Browse 查询](BROWSE.md)。基础仓储的 `listChildren`、`users().list` 和 `uploads().list` 仍承担内部枚举：上传名称冲突检查、启动树遍历、账户额度与已完成上传对账依赖这些读取。上传的内部列表包含已隐藏历史，不能用带隐藏过滤的展示列表替代。`uploads().scan`、`trash().expired` 及 Blob 扫描保留各自清理顺序与资格条件。
+可排序业务列表由 [ListingReader](../../../application/ports/BrowseMetadataStore.h) 提供，具体排序和隐藏规则见 [Browse 查询](BROWSE.md)。基础仓储的 `listChildren`、`users().list` 和 `uploads().list` 仍承担内部枚举：启动树遍历、账户额度与已完成上传对账依赖这些读取。上传的内部列表包含已隐藏历史，不能用带隐藏过滤的展示列表替代。`uploads().scan`、`trash().expired` 及 Blob 扫描保留各自清理顺序与资格条件。
 
 `tree().restore` 是事务内的树更新原语，原路径恢复仍使用它；路径查找、补建父目录、额度及审计由应用在同一 BrowseTransaction 中组合。

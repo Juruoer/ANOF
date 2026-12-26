@@ -21,7 +21,7 @@ struct Encode {
 }  // namespace
 std::string maintenanceActionBytes(const MaintenanceActionPayload& value) {
     Encode e;
-    e.put("ANOF-ACTION-1");
+    e.put("ANOF-ACTION-2");
     e.put(static_cast<std::int64_t>(value.index()));
     std::visit([&](const auto& p) {
         using T = std::decay_t<decltype(p)>;
@@ -39,6 +39,19 @@ std::string maintenanceActionBytes(const MaintenanceActionPayload& value) {
                 e.put(p.generation.value());
                 e.put(p.confirmed.value());
                 e.put(p.before);
+                e.put(p.checkpoint ? 1 : 0);
+                if (p.checkpoint) {
+                    const auto& point = *p.checkpoint;
+                    e.put(point.content.id.toString());
+                    e.put(static_cast<int>(point.content.format));
+                    e.put(point.content.length.value());
+                    e.put(static_cast<int>(point.slot));
+                }
+                e.put(p.versionDigest ? p.versionDigest->toString() : "");
+                for (const auto* slot : { &p.slotA, &p.slotB }) {
+                    e.put(*slot ? 1 : 0);
+                    if (*slot) e.put(**slot);
+                }
             } else if constexpr (std::is_same_v<T, ResumeUpload>) {
                 e.put(p.generation.value());
                 e.put(p.responsibility.toString());
@@ -63,7 +76,7 @@ std::string maintenanceActionBytes(const MaintenanceActionPayload& value) {
 }
 std::string maintenancePlanBytes(const MaintenancePlan& p) {
     Encode e;
-    e.put("ANOF-PLAN-1");
+    e.put("ANOF-PLAN-2");
     e.put(p.id.toString());
     e.put(p.instance.toString());
     e.put(p.schemaVersion);
@@ -75,6 +88,8 @@ std::string maintenancePlanBytes(const MaintenancePlan& p) {
     e.put(p.inspection.info.value());
     e.put(p.inspection.warnings.value());
     e.put(p.inspection.errors.value());
+    e.put(static_cast<int>(p.inspection.content.format));
+    e.put(p.inspection.content.keyId ? p.inspection.content.keyId->toString() : "");
     e.put(p.inspection.complete);
     e.put(p.inspection.detailsTruncated);
     e.put(p.continuation ? 1 : 0);

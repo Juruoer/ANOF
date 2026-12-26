@@ -1,3 +1,5 @@
+#include "PlainUploadFixture.h"
+#include "PlainContentFixture.h"
 #define BOOST_TEST_MODULE SqliteBrowse
 #include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -25,7 +27,7 @@ void uploads(BrowseFixture& f) {
         const int state = i <= 5 ? static_cast<int>(i - 1) : i == 6 ? 6
                                                          : i == 7   ? 7
                                                                     : 8;
-        f.sql(
+        f.sql(std::string("BEGIN;") +
             "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,"
             "parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after)"
             " VALUES('" +
@@ -33,7 +35,7 @@ void uploads(BrowseFixture& f) {
             bootstrapId<SpaceId>(3).toString() + "','" + bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0,'" +
             bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0," + std::to_string(state) + ",1," +
             (state == 3 || state == 4 ? "'" + std::string(64, 'a') + "'" : "NULL") + "," + (state == 4 ? "'" + browseId<BlobId>(90).toString() + "'" : "NULL") +
-            ",0,200,200," + std::to_string(uploadExpiry(browseTime(200), browseTime(200)).value().time_since_epoch().count()) + "," + (state >= 5 ? "300" : "NULL") + "," + (i == 4 ? "0" : "NULL") + ",0," + (state >= 6 ? "1" : "0") + ",7,2592000000200," + (state >= 5 ? "604800000300" : "NULL") + ")");
+            ",0,200,200," + std::to_string(uploadExpiry(browseTime(200), browseTime(200)).value().time_since_epoch().count()) + "," + (state >= 5 ? "300" : "NULL") + "," + (i == 4 ? "0" : "NULL") + ",0," + (state >= 6 ? "1" : "0") + ",7,2592000000200," + (state >= 5 ? "604800000300" : "NULL") + ");" + plainUploadOwners + "COMMIT");
     }
     fileNode(f, 10, 0);
     f.sql(
@@ -51,8 +53,8 @@ void nodes(BrowseFixture& f) {
     }
 }
 void fileNode(BrowseFixture& f, unsigned i, std::int64_t size) {
-    f.sql("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" +
-          browseId<BlobId>(i).toString() + "'," + std::to_string(size) + ",X'" + std::string(64, 'a') + "',0,200,200,1," + std::to_string(size) + ")");
+    f.sql(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" +
+          browseId<BlobId>(i).toString() + "',0,'" + browseId<BlobId>(i).toString() + "'," + std::to_string(size) + ",X'" + std::string(64, 'a') + "',0,200,200,1," + std::to_string(size) + ")"));
     f.sql("INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" +
           browseId<NodeId>(i).toString() + "','" + bootstrapId<SpaceId>(3).toString() + "','" + bootstrapId<NodeId>(5).toString() +
           "','node" + std::to_string(i) + "',1,'" + browseActor().userId.toString() + "','" + browseId<BlobId>(i).toString() + "',1,0,200,210)");
@@ -91,18 +93,18 @@ void allPages(const std::vector<Item>& input, Field first, Field last, Fetch fet
 }  // namespace
 BOOST_AUTO_TEST_CASE(schema_cutover_is_explicit_and_existing_format_is_not_relabelled) {
     BrowseFixture f;
-    BOOST_REQUIRE(verifySqliteSchema(*f.db));
+    BOOST_TEST(f.scalar("PRAGMA user_version") == kSqliteSchemaVersion);
     BOOST_TEST(f.scalar("SELECT version FROM schema_info") == kSqliteSchemaVersion);
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
     BOOST_REQUIRE(createSqliteSchema(*f.db));
     auto opened = openSqliteBrowseMetadataStore(f.root / "db", { bootstrapBudget, {} });
     BOOST_REQUIRE(opened);
     BOOST_REQUIRE(openSqliteDriveMetadataStore(f.root / "db", { bootstrapBudget, {} }));
-    f.sql("UPDATE schema_info SET version=5");
+    f.sql("UPDATE schema_info SET version=11");
     errorIs(verifySqliteSchema(*f.db), ErrorCode::IntegrityError);
     errorIs(createSqliteSchema(*f.db), ErrorCode::IntegrityError);
     errorIs(openSqliteBrowseMetadataStore(f.root / "db", { bootstrapBudget, {} }), ErrorCode::IntegrityError);
-    BOOST_TEST(f.scalar("SELECT version FROM schema_info") == 5);
+    BOOST_TEST(f.scalar("SELECT version FROM schema_info") == 11);
 }
 BOOST_AUTO_TEST_CASE(children_and_search_sort_every_field_both_directions_over_pages) {
     BrowseFixture f;
@@ -318,6 +320,7 @@ BOOST_AUTO_TEST_CASE(visibility_cascades_after_retention_and_cleanup_not_after_h
         auto cleaned = *u.value();
         cleaned.cleanupPending = false;
         cleaned.generation = cleaned.generation.add(1).value();
+        BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(cleaned.id, u.value()->generation));
         BOOST_REQUIRE(tx->uploads().replace(cleaned.id, { u.value()->state, u.value()->generation, u.value()->durableOffset }, cleaned));
         BOOST_REQUIRE(tx->commit());
     }

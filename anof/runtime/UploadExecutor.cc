@@ -1,5 +1,6 @@
 #include <anof/application/identity/AccountDeletionCleanup.h>
 #include <anof/application/transfer/DownloadService.h>
+#include <anof/application/transfer/ContentTransfer.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/transfer/UploadService.h>
 #include <anof/runtime/UploadExecutor.h>
@@ -103,8 +104,8 @@ Result<void> selectRegularRecovery(TransferReadSnapshot& read, std::vector<Uploa
 }
 Result<UploadService> service(MetadataWorkerResources& r, TransferPolicySettings cfg = {}, UploadSettings uploads = {}) {
     auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
-    if (!store || !r.transferIds) return ErrorCode::InternalError;
-    return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds, cfg, uploads);
+    if (!store || !r.transferIds || !r.contentIds) return ErrorCode::InternalError;
+    return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds, cfg, uploads);
 }
 }  // namespace
 struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
@@ -305,7 +306,8 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     void resolve(UploadId);
     void hash(Upload u, RequestId request);
     void stop(std::function<void()> cb);
-    NodeCount quarantineSeen;
+    NodeCount quarantineSeen, unavailableSeen;
+    void reconcile(Upload, std::function<void(Result<void>)>);
     void recover(std::function<void(Result<void>)>);
     void recoverOne(Upload, std::function<void(Result<void>)>);
     void verifyFile(TransferFileKey, FileLength, std::optional<Sha256>, std::function<void(Result<void>)>);
@@ -331,6 +333,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
     std::shared_ptr<Impl> owner;
     RequestContext context;
     UploadPatch patch;
+    std::optional<CommittedContentPatch> receipt;
     OwnedTransferFile file;
     std::shared_ptr<RateStream> rate;
     UploadOffset written;
@@ -346,7 +349,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
         if (current && current->cleanupPending) owner->clean(*current);
         owner->finish();
     }
-    void close(bool trim, std::function<void(Result<void>)> cb = {}) {
+    void close(std::function<void(Result<void>)> cb = {}) {
         auto self = shared_from_this();
         inFlight = true;
         // 先权威重读；提交不明必须新连接。仅按数据库确认的前缀截断，失败保留现场。
@@ -360,30 +363,49 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
                 *current = s.value().read(self->patch.upload.id);
                 return {};
             },
-            [self, current, trim, cb](auto read) {
+            [self, current, cb](auto read) {
                 self->owner->io(
-                    [self, current, read, trim](auto& fs) -> Result<void> {
-                        Result<void> result;
-                        if (trim && read && *current && current->value().durableOffset.value() <= self->written.value())
-                            result = status(fs.truncateAndSync(*self->file, current->value().durableOffset));
-                        else if (trim)
-                            result = ErrorCode::CommitOutcomeUnknown;
+                    [self, current, read](auto&) -> Result<void> {
                         self->file.reset();
-                        return result;
+                        if (!read || !*current || current->value().durableOffset.value() > self->written.value())
+                            return ErrorCode::CommitOutcomeUnknown;
+                        return {};
                     },
                     [self, current, cb](auto result) {
-                        if (!result) self->owner->frozen.insert(self->patch.upload.id);
-                        self->inFlight = false;
-                        self->retire(*current ? &current->value() : nullptr);
-                        if (cb) cb(result);
+                        auto finish = [self, current, cb](Result<void> closed) {
+                            if (!closed) self->owner->frozen.insert(self->patch.upload.id);
+                            self->inFlight = false;
+                            self->retire(*current ? &current->value() : nullptr);
+                            if (cb) cb(closed);
+                        };
+                        if (result && !current->value().cleanupPending)
+                            self->owner->reconcile(current->value(), finish);
+                        else finish(result);
                     },
                     true);
             });
     }
+    void committed(std::function<void(Result<void>)> cb) {
+        auto self = shared_from_this();
+        owner->io(
+            [self](auto& fs) -> Result<void> {
+                auto held = std::move(self->file);
+                if (!self->receipt) return ErrorCode::IntegrityError;
+                auto* content = dynamic_cast<ContentTransfer*>(&fs);
+                if (!content) return ErrorCode::IntegrityError;
+                return status(content->finishPatch(*held, *self->receipt));
+            },
+            [self, cb](auto result) {
+                if (!result) self->owner->frozen.insert(self->patch.upload.id);
+                self->inFlight = false;
+                self->retire();
+                cb(result);
+            }, true);
+    }
     void cancel() {
         cancelled = true;
         rate->cancel();
-        if (!inFlight && !retired) close(true);
+        if (!inFlight && !retired) close();
     }
     void watch() {
         auto weak = weak_from_this();
@@ -422,7 +444,7 @@ public:
             [s, held](auto done) {
                 if (s->cancelled) {
                     s->inFlight = false;
-                    s->close(true);
+                    s->close();
                     done(ErrorCode::Retryable);
                     return;
                 }
@@ -434,7 +456,7 @@ public:
                                      s->progress = std::chrono::steady_clock::now();
                                  } else
                                      s->cancelled = true;
-                                 if (s->cancelled) s->close(true);
+                                 if (s->cancelled) s->close();
                                  if (result)
                                      done(std::move(*held));
                                  else
@@ -459,24 +481,32 @@ public:
         auto submitted = s->owner->template command<UploadOffset>(
             std::move(cb),
             [s](auto done) {
-                s->owner->io([s](auto& fs) { return status(fs.syncData(*s->file)); },
+                s->owner->io([s](auto& fs) -> Result<void> {
+                                 if (auto* content = dynamic_cast<ContentTransfer*>(&fs)) {
+                                     auto change = unwrap(content->syncPatch(*s->file, s->patch.upload.generation));
+                                     if (!change) return change.error();
+                                     s->patch.synced = std::move(change).value();
+                                     return {};
+                                 }
+                                 return ErrorCode::IntegrityError;
+                             },
                              [s, done](auto synced) {
                                  if (!synced || s->cancelled) {
-                                     s->close(true, [done, synced](auto) {
+                                     s->close([done, synced](auto) {
                                          done(synced ? Error{ ErrorCode::Retryable } : synced.error());
                                      });
                                      return;
                                  }
                                  s->owner->template use<Upload>(
-                                     [s](auto& service) { return service.commitPatch(s->context, s->patch); },
+                                     [s](auto& service) { return service.commitPatch(s->context, s->patch, s->receipt); },
                                      [s, done](auto committed) {
-                                         s->close(!committed, [s, done, committed](auto closed) {
-                                             if (!committed)
-                                                 done(committed.error());
-                                             else if (!closed)
-                                                 done(closed.error());
-                                             else
-                                                 done(s->patch.end);
+                                         if (!committed) {
+                                             s->close([done, committed](auto) { done(committed.error()); });
+                                             return;
+                                         }
+                                         s->committed([s, done](auto closed) {
+                                             if (!closed) done(closed.error());
+                                             else done(s->patch.end);
                                          });
                                      });
                              });
@@ -535,6 +565,16 @@ void UploadExecutor::Impl::hash(Upload u, RequestId request) {
             [self, u, request, digest](auto) {
                 self->verification = false;
                 if (!digest) {
+                    // 无法认证的文件留待核查。封口效果未知时按持久确认点恢复。
+                    if (digest.error().code == ErrorCode::IntegrityError) {
+                        self->frozen.insert(u.id);
+                        self->release(u.id);
+                        return;
+                    }
+                    if (digest.error().code == ErrorCode::CommitOutcomeUnknown) {
+                        self->resolve(u.id);
+                        return;
+                    }
                     self->use<Upload>(
                         [u](auto& s) { return s.read(u.id); },
                         [self, u, request](auto current) {
@@ -569,6 +609,10 @@ void UploadExecutor::Impl::hash(Upload u, RequestId request) {
                         return s.recordVerification(u.id, u.generation, digest.value(), request);
                     },
                     [self, u, request](auto updated) {
+                        if (!updated) {
+                            self->resolve(u.id);
+                            return;
+                        }
                         self->release(u.id);
                         if (updated) self->advance(updated.value(), request);
                         self->sweep();
@@ -587,7 +631,9 @@ void UploadExecutor::Impl::hash(Upload u, RequestId request) {
         self->io(
             [job, u, digest](auto& fs) -> Result<void> {
                 if (!job->file) {
-                    auto opened = unwrap(fs.open(TemporaryFile{ u.id }, false));
+                    auto* content = dynamic_cast<ContentTransfer*>(&fs);
+                    if (!content) return ErrorCode::IntegrityError;
+                    auto opened = unwrap(content->openFor(TemporaryFile{ u.id }, ContentAccess::Verify));
                     if (!opened) return opened.error();
                     job->file = std::move(opened).value();
                     auto size = unwrap(fs.stat(*job->file));
@@ -606,8 +652,12 @@ void UploadExecutor::Impl::hash(Upload u, RequestId request) {
                     if (!hashed) return hashed;
                     job->offset = job->offset.add(static_cast<std::int64_t>(count)).value();
                 }
-                if (job->offset.value() == u.original.length.value())
+                if (job->offset.value() == u.original.length.value()) {
                     *digest = unwrap(fs.finishHash(std::move(job->hash)));
+                    auto* content = dynamic_cast<ContentTransfer*>(&fs);
+                    if (content && *digest && (!u.original.expectedSha256 || *u.original.expectedSha256 == digest->value()))
+                        return status(content->seal(*job->file, digest->value()));
+                }
                 return {};
             },
             [job, u, next, finishHash, digest](auto read) {
@@ -703,6 +753,69 @@ void UploadExecutor::Impl::publish(Upload u, RequestId request) {
                         });
                 });
 }
+// 只在恢复或未确认的 PATCH 上扫描。每次退回调度器后再读取下一窗口。
+void UploadExecutor::Impl::reconcile(Upload u, std::function<void(Result<void>)> cb) {
+    struct Scan {
+        OwnedTransferFile file;
+        UploadOffset at;
+        TransferBlock block;
+    };
+    auto scan = std::make_shared<Scan>();
+    auto self = shared_from_this();
+    auto next = std::make_shared<std::function<void()>>();
+    *next = [self, scan, next, u, cb] {
+        // 停机仍排空最后一个窗口。更长的认证扫描留到下次启动，绝不提前截断。
+        const bool stop = self->stopping &&
+                          u.durableOffset.value() - scan->at.value() > static_cast<std::int64_t>(kTransferBlockBytes);
+        self->io([scan, u, stop, quick = !self->recovered && u.state == UploadState::Open](auto& fs) -> Result<void> {
+            if (stop) return ErrorCode::Retryable;
+            auto* content = dynamic_cast<ContentTransfer*>(&fs);
+            if (!content) return ErrorCode::InternalError;
+            if (!scan->file) {
+                auto opened = unwrap(content->openFor(TemporaryFile{ u.id }, ContentAccess::Recover));
+                if (!opened && opened.error().code == ErrorCode::NotFound && u.state == UploadState::Creating) {
+                    auto created = unwrap(fs.create(u.id));
+                    if (!created) return created.error();
+                    return {};
+                }
+                if (!opened) return opened.error();
+                scan->file = std::move(opened).value();
+                auto size = unwrap(fs.stat(*scan->file));
+                if (!size || size.value().size.value() != u.durableOffset.value()) return ErrorCode::IntegrityError;
+                if (quick) {
+                    auto clean = unwrap(content->checkOpenLayout(*scan->file, scan->block));
+                    if (!clean) return clean.error();
+                    if (clean.value()) {
+                        scan->at = u.durableOffset;
+                        return {};
+                    }
+                }
+            }
+            auto n = std::min<std::int64_t>(kTransferBlockBytes, u.durableOffset.value() - scan->at.value());
+            if (n) {
+                auto read = status(fs.read(*scan->file, scan->at, static_cast<std::size_t>(n), scan->block));
+                if (!read) return read;
+                scan->at = scan->at.add(n).value();
+            }
+            if (scan->at == u.durableOffset) return status(fs.truncateAndSync(*scan->file, scan->at));
+            return {};
+        }, [self, scan, next, u, cb](auto result) {
+            if (result && scan->at != u.durableOffset) {
+                auto invoke = *next;
+                invoke();
+                return;
+            }
+            *next = {};
+            self->io([scan](auto&) -> Result<void> {
+                scan->file.reset();
+                return {};
+            }, [cb, result](auto closed) { cb(result ? closed : result); }, true);
+        }, true);
+    };
+    auto invoke = *next;
+    invoke();
+}
+
 void UploadExecutor::Impl::verifyFile(TransferFileKey key, FileLength length, std::optional<Sha256> expected,
                                       std::function<void(Result<void>)> cb) {
     struct State {
@@ -796,8 +909,9 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                 cb(!read ? read.error() : page->error());
                 return;
             }
+            auto unavailable = std::make_shared<std::int64_t>(0);
             self->meta(
-                [page, area](auto& r) -> Result<void> {
+                [page, area, unavailable](auto& r) -> Result<void> {
                     auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
                     if (!store) return ErrorCode::InternalError;
                     auto opened = store->beginTransferRead();
@@ -834,8 +948,11 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                                 if (record.value()->state == BlobState::Unavailable) {
                                     const auto& evidence = record.value()->unavailable;
                                     if (!evidence || !evidence->file || !sameEvidence(*evidence->file, entry.evidence)) return ErrorCode::IntegrityError;
-                                } else if (entry.size.value() != blob.value()->size.value())
-                                    return ErrorCode::IntegrityError;
+                                    ++*unavailable;
+                                } else {
+                                    auto cost = contentCharge(blob.value()->format, blob.value()->size);
+                                    if (!cost || entry.size != cost.value().file) return ErrorCode::IntegrityError;
+                                }
                             }
                             if (!blob.value()) {
                                 bool owned = false;
@@ -862,11 +979,14 @@ void UploadExecutor::Impl::inventory(InventoryArea area, std::optional<Inventory
                     }
                     return {};
                 },
-                [self, area, page, cb](auto valid) {
+                [self, area, page, cb, unavailable](auto valid) {
                     if (!valid) {
                         cb(valid);
                         return;
                     }
+                    auto damaged = self->unavailableSeen.add(*unavailable);
+                    if (!damaged) return cb(ErrorCode::IntegrityError);
+                    self->unavailableSeen = damaged.value();
                     if (area == InventoryArea::Quarantine) {
                         auto count = self->quarantineSeen.add(static_cast<std::int64_t>(page->value().items.size()));
                         if (!count) {
@@ -904,8 +1024,9 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
     }
     auto self = shared_from_this();
     auto page = std::make_shared<Result<Page<BlobRecord, BlobId>>>(ErrorCode::InternalError);
+    auto remaining = std::make_shared<std::int64_t>(unavailableSeen.value());
     meta(
-        [page, after](auto& r) -> Result<void> {
+        [page, after, remaining](auto& r) -> Result<void> {
             auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
             if (!store) return ErrorCode::InternalError;
             auto read = store->beginTransferRead();
@@ -919,16 +1040,23 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
                 auto row = drive->blobLifecycle().record(blob.id);
                 if (!row) return row.error();
                 if (!row.value()) return ErrorCode::IntegrityError;
-                if (row.value()->state != BlobState::Deleting) available.push_back(*row.value());
+                // 已标损的对象不能按正常内容打开。盘点时已逐 ID 比对物证，此处反查缺失，
+                // 不在内存中保存完整 ID 集合。标为 Missing 的对象若重现，盘点已拒绝。
+                if (row.value()->state == BlobState::Unavailable) {
+                    if (!validateBlobRecord(*row.value()) || !row.value()->unavailable) return ErrorCode::IntegrityError;
+                    if (row.value()->unavailable->file && --*remaining < 0) return ErrorCode::IntegrityError;
+                } else if (row.value()->state != BlobState::Deleting) available.push_back(*row.value());
             }
+            if (!listed.value().next && *remaining != 0) return ErrorCode::IntegrityError;
             *page = Page<BlobRecord, BlobId>{ std::move(available), listed.value().next };
             return {};
         },
-        [self, page, cb](auto read) {
+        [self, page, cb, remaining](auto read) {
             if (!read || !*page) {
                 cb(!read ? read.error() : page->error());
                 return;
             }
+            self->unavailableSeen = NodeCount::from(*remaining).value();
             auto index = std::make_shared<std::size_t>(0);
             auto next = std::make_shared<std::function<void(Result<void>)>>();
             *next = [self, page, cb, index, next](auto valid) {
@@ -943,24 +1071,6 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
                     return;
                 }
                 const auto b = page->value().items[(*index)++];
-                if (b.state == BlobState::Unavailable) {
-                    self->io([b](auto& fs) -> Result<void> {
-                        if (!validateBlobRecord(b) || !b.unavailable) return ErrorCode::IntegrityError;
-                        auto opened=unwrap(fs.open(ObjectFile{b.content.id},false));
-                        if (b.unavailable->reason==UnavailableReason::Missing) {
-                            if (!opened && opened.error().code==ErrorCode::NotFound) return {};
-                            return ErrorCode::IntegrityError;
-                        }
-                        if (!opened) {
-                            if (opened.error().code==ErrorCode::NotFound) return ErrorCode::IntegrityError;
-                            return opened.error();
-                        }
-                        auto actual=unwrap(fs.stat(*opened.value()));
-                        if (!actual) return actual.error();
-                        return b.unavailable->file && sameEvidence(*b.unavailable->file,actual.value().evidence)
-                            ? Result<void>{} : Result<void>{ErrorCode::IntegrityError}; }, [next](auto r) { auto invoke=*next; invoke(r); });
-                    return;
-                }
                 self->verifyFile(ObjectFile{ b.content.id }, b.content.size, {}, [next](auto r) {
                     auto invoke = *next;
                     // AVAILABLE包含无引用宽限对象；缺文件是损坏，不能由GC补成功。
@@ -1133,33 +1243,12 @@ void UploadExecutor::Impl::recoverOne(Upload u, std::function<void(Result<void>)
                 self->verifyFile(key, u.original.length, u.actualSha256, cb);
                 return;
             }
-            self->io(
-                [u](auto& fs) -> Result<void> {
-                    auto opened = fs.open(TemporaryFile{ u.id }, true);
-                    if (auto* error = std::get_if<TransferFileError>(&opened)) {
-                        if (*error != TransferFileError::NotFound || u.state != UploadState::Creating)
-                            return ErrorCode::IntegrityError;
-                        opened = fs.create(u.id);
-                    }
-                    auto file = unwrap(std::move(opened));
-                    if (!file) return file.error();
-                    auto size = unwrap(fs.stat(*file.value()));
-                    if (!size) return size.error();
-                    if ((u.state == UploadState::Creating && size.value().size.value() != 0) ||
-                        size.value().size.value() < u.durableOffset.value() ||
-                        (u.state == UploadState::Verifying && size.value().size.value() != u.original.length.value()))
-                        return ErrorCode::IntegrityError;
-                    return status(fs.truncateAndSync(*file.value(), u.durableOffset));
-                },
-                [self, u, cb](auto valid) {
-                    if (!valid || u.state != UploadState::Creating) {
-                        cb(valid);
-                        return;
-                    }
-                    self->use<Upload>(
-                        [u](auto& s) { return s.opened(u.id, u.generation); },
-                        [cb](auto opened) { cb(opened ? Result<void>{} : Result<void>{ opened.error() }); });
-                });
+            self->reconcile(u, [self, u, cb](auto valid) {
+                if (!valid || u.state != UploadState::Creating) return cb(valid);
+                self->use<Upload>(
+                    [u](auto& s) { return s.opened(u.id, u.generation); },
+                    [cb](auto opened) { cb(opened ? Result<void>{} : Result<void>{ opened.error() }); });
+            });
         });
 }
 void UploadExecutor::Impl::recoverPage(UploadScan scan, std::optional<UploadPosition> after,
@@ -1214,6 +1303,7 @@ void UploadExecutor::Impl::recover(std::function<void(Result<void>)> cb) {
     }
     recovering = true;
     quarantineSeen = {};
+    unavailableSeen = {};
     ++backgrounds;
     auto self = shared_from_this();
     auto done = [self, cb](Result<void> result) {
@@ -1231,7 +1321,7 @@ void UploadExecutor::Impl::recover(std::function<void(Result<void>)> cb) {
     meta(
         [](auto& r) -> Result<void> {
             auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
-            if (!store) return ErrorCode::InternalError;
+            if (!store || !r.contentIds) return ErrorCode::InternalError;
             return auditTransferMetadata(*store, r.clock->now());
         },
         [self, done](auto valid) {

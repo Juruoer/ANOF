@@ -1,6 +1,7 @@
 #include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/application/ports/ContentStore.h>
 #define BOOST_TEST_MODULE SqliteDrive
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -240,6 +241,8 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
     f.reopen();
     {
         auto tx = f.read();
+        auto occupied = tx->nodes().activeNameExists(id<SpaceId>(1), id<NodeId>(1), "tree");
+        BOOST_REQUIRE(occupied && !occupied.value());
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(2)).value());
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(3)).value());
         auto hidden = tx->listings().trash({ { id<UserId>(1), UserRole::Member, {} }, id<SpaceId>(1), {}, {kTrashOrder, {}, {}}, {} });
@@ -269,6 +272,12 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
         BOOST_REQUIRE(tx->trash().erase({ id<TrashId>(1), {} }));
         BOOST_REQUIRE(tx->driveAudit().append({ id<RequestId>(1), time(50), id<UserId>(1), TreeRestored{ id<TrashId>(1), id<NodeId>(2) } }));
         BOOST_REQUIRE(tx->commit());
+    }
+    f.reopen();
+    {
+        auto tx = f.read();
+        auto occupied = tx->nodes().activeNameExists(id<SpaceId>(1), id<NodeId>(1), "restored");
+        BOOST_REQUIRE(occupied && occupied.value());
     }
     auto audit = f.backend.readDriveAudit();
     BOOST_REQUIRE(audit);
@@ -408,6 +417,7 @@ BOOST_AUTO_TEST_CASE(shared_blob_purge_logical_release_and_gc_zero_bytes) {
         auto tx = f.write();
         auto b = tx->blobs().record(id<BlobId>(2)).value().value();
         auto before = tx->storage().get().value();
+        BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(id<BlobId>(2)));
         BOOST_REQUIRE(tx->blobs().eraseDeleting(id<BlobId>(2), b.revision));
         BOOST_REQUIRE(tx->storage().releaseRetained(bytes(0)));
         BOOST_CHECK(tx->storage().get().value().revision == before.revision);

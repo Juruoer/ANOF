@@ -148,7 +148,9 @@ BOOST_AUTO_TEST_CASE(cookie_unknown_login_commit_preserves_cookie_without_exposi
     BOOST_CHECK_EQUAL(body(wire)["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
     BOOST_CHECK(!body(wire).contains("access_token"));
     f.stop();
-    auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    auto held = prepareContentInstance(f.root);
+    BOOST_REQUIRE(held);
+    auto r = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
     BOOST_REQUIRE(r);
     auto read = r.value().metadata->beginRead();
     BOOST_REQUIRE(read);
@@ -221,7 +223,9 @@ BOOST_AUTO_TEST_CASE(cookie_shutdown_waits_for_password_worker_and_does_not_issu
     auto locks = system::makeLinuxInstanceLockProvider();
     BOOST_REQUIRE(locks);
     BOOST_REQUIRE(locks.value()->acquire(f.root));
-    auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+    auto held = prepareContentInstance(f.root);
+    BOOST_REQUIRE(held);
+    auto r = makeInstanceMetadataResources(*held.value().lease, *held.value().protection);
     BOOST_REQUIRE(r);
     auto read = r.value().metadata->beginRead();
     BOOST_REQUIRE(read);
@@ -390,7 +394,7 @@ BOOST_AUTO_TEST_CASE(blocked_deletion_list_matches_individual_task) {
     const auto memberId = UserId::parse(member.at("id").get<std::string>()).value();
     // 在同一夹具事务中固定故障证据，两次 HTTP 查询都从真实实例读取。
     {
-        auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
+        auto resources = makeInstanceMetadataResources(*f.activeLease, *f.activeKeys);
         BOOST_REQUIRE(resources);
         auto& store = dynamic_cast<AccountDeletionStore&>(*resources.value().metadata);
         auto tx = store.beginDeletionWrite();

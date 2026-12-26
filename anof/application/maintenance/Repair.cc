@@ -23,6 +23,24 @@ bool sameActions(const MaintenancePlan& expected, const MaintenancePlan& generat
 }
 }  // namespace
 MaintenanceResult<ApplyRepairResult> FsckService::apply(const MaintenanceContext& c, const ApplyRepairRequest& request, const MaintenancePlan& plan, const FindingSink& sink) {
+    try {
+        MaintenanceSource source{take(access_.acquireExisting(c, request.root)), [](const InstanceLease&) {}};
+        return applyHeld(c, source, request, plan, sink);
+    } catch (const MaintenanceFailure& e) { return e; }
+}
+std::unique_ptr<MaintenanceDestination> MaintenanceSource::lockDestination(
+    const MaintenanceContext& c, OfflineInstanceAccess& access, const std::filesystem::path& target) {
+    const auto root = lease->root();
+    if (!target.is_absolute()) throw failure(c, MaintenanceError::InvalidArgument, MaintenanceStage::AcquireLocks);
+    if (target.lexically_normal() >= root.lexically_normal()) return take(access.acquireDestination(c, root, target));
+    lease.reset();
+    auto destination = take(access.acquireDestination(c, root, target));
+    lease = take(access.acquireExisting(c, root));
+    revalidate(*lease);
+    return destination;
+}
+MaintenanceResult<ApplyRepairResult> FsckService::applyHeld(const MaintenanceContext& c, MaintenanceSource& source,
+    const ApplyRepairRequest& request, const MaintenancePlan& plan, const FindingSink& sink) {
     bool effects = false;
     std::optional<std::filesystem::path> artifact;
     std::optional<MaintenanceActionId> actionId;
@@ -30,22 +48,28 @@ MaintenanceResult<ApplyRepairResult> FsckService::apply(const MaintenanceContext
         check(c, MaintenanceStage::Validate);
         if (!request.confirm || request.originalBackup.empty()) throw failure(c, MaintenanceError::InvalidArgument, MaintenanceStage::Validate);
         if (!validateMaintenancePlan(plan) || !plan.continuation || maintenancePlanBytes(plan).size() > kMaintenancePlanBytes) throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Validate);
-        for (const auto& a : plan.actions)
-            if (checked(c, digest_.digest(maintenanceActionBytes(a.payload))) != a.expectedPostcondition) throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Validate);
+        for (const auto& a : plan.actions) {
+            auto* tail = std::get_if<TruncateUnconfirmedTail>(&a.payload);
+            auto expected = tail ? tools_.tailPostcondition(*tail) : digest_.digest(maintenanceActionBytes(a.payload));
+            if (!expected || expected.value() != a.expectedPostcondition)
+                throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Validate);
+        }
         auto digest = checked(c, digest_.digest(maintenancePlanBytes(plan)));
-        auto lease = take(access_.acquireExisting(c, request.root));
+        auto& lease = source.lease;
+        if (!lease || lease->root() != request.root) throw failure(c, MaintenanceError::InvalidArgument);
         std::optional<MaintenanceRun> run;
         {
             auto copy = take(access_.captureInspection(c, *lease, request.workDirectory));
             auto read = take(inspection_.open(c, *copy));
             auto identity = take(read->identity(c));
-            if (identity.instance != plan.instance || identity.schemaVersion != plan.schemaVersion || identity.formatVersion != plan.formatVersion) throw failure(c, MaintenanceError::StalePlan);
+            if (!identity.content || !(*identity.content == plan.inspection.content) || identity.instance != plan.instance || identity.schemaVersion != plan.schemaVersion || identity.formatVersion != plan.formatVersion) throw failure(c, MaintenanceError::StalePlan);
             pages<MaintenanceRunId>(c, [&](auto cursor) { return read->runs(c, PageSize::from(200).value(), cursor); }, [&](const MaintenanceRun& r) {
                 if(r.plan==plan.id){if(run)throw failure(c,MaintenanceError::InvalidPlan);run=r;}
                 else if(!r.completed)throw failure(c,MaintenanceError::MaintenancePending); });
             if (run && run->planDigest != digest) throw failure(c, MaintenanceError::InvalidPlan);
             if (!run && !same(copy->fingerprint(), plan.source)) throw failure(c, MaintenanceError::StalePlan);
-            if (!same(continuation(c, *read, files_, *lease, digest_, plan, copy->configurationFingerprint()), *plan.continuation)) throw failure(c, MaintenanceError::StalePlan);
+            auto evidence = checked(c, tools_.captureFiles(dynamic_cast<ContentReader&>(*read)));
+            if (!same(continuation(c, *read, *evidence, *lease, digest_, plan, copy->configurationFingerprint()), *plan.continuation)) throw failure(c, MaintenanceError::StalePlan);
         }
         std::unique_ptr<MaintenanceDestination> destination;
         if (!run) {
@@ -53,15 +77,7 @@ MaintenanceResult<ApplyRepairResult> FsckService::apply(const MaintenanceContext
             if (!current.plan || !sameActions(plan, *current.plan) || !same(current.source, plan.source) ||
                 plan.inspection.info != current.report.info || plan.inspection.warnings != current.report.warnings || plan.inspection.errors != current.report.errors)
                 throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Plan);
-            // 非阻塞锁仍按规范绝对路径排序；重新取得源后再复核，关闭放锁窗口。
-            const auto source = request.root.lexically_normal(), target = request.originalBackup.lexically_normal();
-            if (!source.is_absolute() || !target.is_absolute()) throw failure(c, MaintenanceError::InvalidArgument, MaintenanceStage::AcquireLocks);
-            if (target < source) {
-                lease.reset();
-                destination = take(access_.acquireDestination(c, source, target));
-                lease = take(access_.acquireExisting(c, source));
-            } else
-                destination = take(access_.acquireDestination(c, source, target));
+            destination = source.lockDestination(c, access_, request.originalBackup);
             artifact = destination->staging();
             {
                 auto fresh = take(access_.captureInspection(c, *lease, request.workDirectory));

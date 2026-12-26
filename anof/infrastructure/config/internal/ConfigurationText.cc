@@ -29,15 +29,23 @@ bool quantity(const toml::node& node, Quantity& destination) {
 }
 
 }  // namespace
-Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool requireComplete) {
+Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool requireComplete, bool content) {
     try {
         if (text.size() > 65536) return ErrorCode::InvalidArgument;
         const auto table = toml::parse(text);
-        if (requireComplete && table.size() != 30) return ErrorCode::InvalidArgument;
+        if ((content && !table.contains("content")) || (requireComplete && table.size() != 31U)) return ErrorCode::InvalidArgument;
         InstanceConfiguration configuration;
         for (const auto& [key, node] : table) {
             const auto name = key.str();
-            if (name == "listen_address") {
+            if (name == "content") {
+                auto* section = node.as_table();
+                if (!section) return ErrorCode::InvalidArgument;
+                auto mode = (*section)["mode"].value_exact<std::string>();
+                if (mode == "plain" && section->size() == 1) continue;
+                auto path = (*section)["key_file"].value_exact<std::string>();
+                if (mode != "xchacha20poly1305-v1" || !path || section->size() != 2) return ErrorCode::InvalidArgument;
+                configuration.content = { ContentFormat::XChaCha20Poly1305V1, *path };
+            } else if (name == "listen_address") {
                 const auto value = node.value_exact<std::string>();
                 if (!value) return ErrorCode::InvalidArgument;
                 configuration.listenAddress = *value;
@@ -141,7 +149,6 @@ Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool req
     catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
 
-
 Result<std::string> serializeConfiguration(const InstanceConfiguration& configuration) {
     auto valid = validateInstanceConfiguration(configuration);
     if (!valid) return valid.error();
@@ -183,11 +190,18 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
         text << "max_concurrent_downloads_total = " << configuration.transferPolicy.instanceDownloads.value() << '\n';
         text << "max_upload_rate_kib_s_total = " << configuration.transferPolicy.totalRates.upload.value() << '\n';
         text << "max_download_rate_kib_s_total = " << configuration.transferPolicy.totalRates.download.value() << '\n';
+        {
+            text << "[content]\n";
+            if (configuration.content.format == ContentFormat::Plain)
+                text << "mode = \"plain\"\n";
+            else
+                text << "mode = \"xchacha20poly1305-v1\"\nkey_file = " << std::quoted(configuration.content.keyFile.native()) << '\n';
+        }
         return text.str();
     } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
 }
 bool sameConfiguration(const InstanceConfiguration& a, const InstanceConfiguration& b) {
-    return a.listenAddress == b.listenAddress && a.port == b.port && a.developmentHttp == b.developmentHttp &&
+    return a.content.format == b.content.format && a.content.keyFile == b.content.keyFile && a.listenAddress == b.listenAddress && a.port == b.port && a.developmentHttp == b.developmentHttp &&
            a.metadataQueue == b.metadataQueue && a.httpInFlight == b.httpInFlight && a.shutdownGraceSeconds == b.shutdownGraceSeconds &&
            a.diskSafety.minimum == b.diskSafety.minimum && a.diskSafety.percent == b.diskSafety.percent &&
            a.webEnabled == b.webEnabled && a.publicOrigin == b.publicOrigin && a.trustedProxies == b.trustedProxies &&

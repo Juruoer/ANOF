@@ -1,12 +1,13 @@
 #pragma once
 
-#include <anof/application/ports/InstancePreparation.h>
+#include <anof/application/ports/ContentStore.h>
 
 namespace anof {
 
 struct PreparedInstance {
     std::unique_ptr<InstanceLease> lease;
     InstanceConfiguration configuration;
+    std::unique_ptr<ContentProtection> protection{};
 };
 
 // 当前服务仅支持显式启用的本机 HTTP；0 端口让内核选取动态端口。

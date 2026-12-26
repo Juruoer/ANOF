@@ -604,6 +604,23 @@ BOOST_AUTO_TEST_CASE(patchCancelWhileWaitingForCreditAndFeedRejectionRefund) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(registrationConflictsNeverAdvertiseAnUpload) {
+    UploadFixture f;
+    for (auto [error, code] : { std::pair{ ErrorCode::NameConflict, "NAME_CONFLICT" },
+                                { ErrorCode::UploadKeyConflict, "UPLOAD_KEY_CONFLICT" } }) {
+        auto wire = complete<CreateUploadCommand, UploadCreated>(
+            f, uploadRequest("POST", "/api/v1/uploads", createUploadJson(), "Content-Type: application/json\r\n"), error);
+        status(wire, 409);
+        const auto json = Json::parse(body(wire));
+        BOOST_CHECK_EQUAL(json.size(), 1u);
+        BOOST_CHECK(json.at("error").at("code") == code);
+        BOOST_CHECK(json.at("error").at("details") == Json::object());
+        BOOST_CHECK(wire.find("location:") == std::string::npos);
+        BOOST_CHECK(wire.find("upload_id") == std::string::npos);
+        BOOST_CHECK(wire.find("file.txt") == std::string::npos);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(registrationReportsOnlyTheLimitingLayer) {
     UploadFixture f;
     for (auto [error, reason] : { std::pair{ ErrorCode::UserActiveUploadLimit, "USER_ACTIVE" },

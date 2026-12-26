@@ -60,10 +60,18 @@ MaintenanceFingerprint fingerprint(const J& j) {
     keys(j, { "metadata", "inventory" });
     return { hash(j.at("metadata")), hash(j.at("inventory")) };
 }
-J report(const MaintenanceReport& r) { return { { "info", std::to_string(r.info.value()) }, { "warnings", std::to_string(r.warnings.value()) }, { "errors", std::to_string(r.errors.value()) }, { "complete", r.complete }, { "details_truncated", r.detailsTruncated } }; }
+ContentFormat contentFormat(const J& value) {
+    if (!value.is_number_integer() || value < 0 || value > 1) invalid();
+    return static_cast<ContentFormat>(value.get<int>());
+}
+J report(const MaintenanceReport& r) { return { { "info", std::to_string(r.info.value()) }, { "warnings", std::to_string(r.warnings.value()) }, { "errors", std::to_string(r.errors.value()) }, { "complete", r.complete }, { "details_truncated", r.detailsTruncated },
+    { "content_format", static_cast<int>(r.content.format) }, { "key_id", r.content.keyId ? J(r.content.keyId->toString()) : J(nullptr) } }; }
 MaintenanceReport report(const J& j) {
-    keys(j, { "info", "warnings", "errors", "complete", "details_truncated" });
-    return { quantity<ByteCount>(j.at("info")), quantity<ByteCount>(j.at("warnings")), quantity<ByteCount>(j.at("errors")), boolean(j.at("complete")), boolean(j.at("details_truncated")) };
+    keys(j, { "info", "warnings", "errors", "complete", "details_truncated", "content_format", "key_id" });
+    ContentBinding binding{contentFormat(j.at("content_format")), {}};
+    if (!j.at("key_id").is_null()) binding.keyId = hash(j.at("key_id"));
+    if (!binding.valid()) invalid();
+    return { quantity<ByteCount>(j.at("info")), quantity<ByteCount>(j.at("warnings")), quantity<ByteCount>(j.at("errors")), boolean(j.at("complete")), boolean(j.at("details_truncated")), binding };
 }
 J payload(const MaintenanceActionPayload& p) {
     return std::visit([](const auto& v) -> J {
@@ -71,7 +79,13 @@ J payload(const MaintenanceActionPayload& p) {
         if constexpr (std::is_same_v<T, RecomputeAccounting>)
             return { { "type", "recompute_accounting" }, { "proven_ledger", v.provenLedger.toString() } };
         else if constexpr (std::is_same_v<T, TruncateUnconfirmedTail>)
-            return { { "type", "truncate_unconfirmed_tail" }, { "id", v.id.toString() }, { "generation", std::to_string(v.generation.value()) }, { "confirmed", std::to_string(v.confirmed.value()) }, { "before", file(v.before) } };
+            return { { "type", "truncate_unconfirmed_tail" }, { "id", v.id.toString() }, { "generation", std::to_string(v.generation.value()) }, { "confirmed", std::to_string(v.confirmed.value()) }, { "before", file(v.before) },
+                     { "content_id", v.checkpoint.value().content.id.toString() },
+                     { "content_format", static_cast<int>(v.checkpoint->content.format) },
+                     { "length", std::to_string(v.checkpoint->content.length.value()) },
+                     { "active_slot", static_cast<int>(v.checkpoint->slot) },
+                     { "version_digest", v.versionDigest.value().toString() },
+                     { "slot_a", v.slotA ? file(*v.slotA) : J(nullptr) }, { "slot_b", v.slotB ? file(*v.slotB) : J(nullptr) } };
         else if constexpr (std::is_same_v<T, ResumeUpload>)
             return { { "type", "resume_upload" }, { "id", v.id.toString() }, { "generation", std::to_string(v.generation.value()) }, { "responsibility", v.responsibility.toString() } };
         else if constexpr (std::is_same_v<T, ResumeDeletingBlob>)
@@ -95,8 +109,18 @@ MaintenanceActionPayload payload(const J& j) {
         return RecomputeAccounting{ hash(j.at("proven_ledger")) };
     }
     if (type == "truncate_unconfirmed_tail") {
-        keys(j, { "type", "id", "generation", "confirmed", "before" });
-        return TruncateUnconfirmedTail{ id<UploadId>(j.at("id")), quantity<UploadGeneration>(j.at("generation")), quantity<UploadOffset>(j.at("confirmed")), file(j.at("before")) };
+        keys(j, { "type", "id", "generation", "confirmed", "before", "content_id", "content_format",
+                  "length", "active_slot", "version_digest", "slot_a", "slot_b" });
+        const auto& slot = j.at("active_slot");
+        if (!slot.is_number_integer() || slot < 0 || slot > 2) invalid();
+        auto offset = quantity<UploadOffset>(j.at("confirmed"));
+        ContentCheckpoint point{ {id<ContentId>(j.at("content_id")), contentFormat(j.at("content_format")),
+                                   quantity<FileLength>(j.at("length"))}, offset, static_cast<TailSlot>(slot.get<int>()) };
+        TruncateUnconfirmedTail tail{ id<UploadId>(j.at("id")), quantity<UploadGeneration>(j.at("generation")),
+                                      offset, file(j.at("before")), point, hash(j.at("version_digest")) };
+        if (!j.at("slot_a").is_null()) tail.slotA = file(j.at("slot_a"));
+        if (!j.at("slot_b").is_null()) tail.slotB = file(j.at("slot_b"));
+        return tail;
     }
     if (type == "resume_upload") {
         keys(j, { "type", "id", "generation", "responsibility" });
@@ -152,9 +176,9 @@ Result<MaintenancePlan> parseMaintenancePlan(std::string_view bytes) {
             return true;
         });
         keys(j, { "plan_format", "id", "instance_id", "schema", "format", "source", "continuation", "mode", "inspection", "actions" });
-        if (!j.at("plan_format").is_number_integer() || j.at("plan_format") != 1) invalid();
+        if (!j.at("plan_format").is_number_integer() || j.at("plan_format") != kMaintenancePlanFormat) invalid();
         if (j.at("mode") != "full" && j.at("mode") != "quick") invalid();
-        MaintenancePlan p{ id<MaintenancePlanId>(j.at("id")), id<InstanceId>(j.at("instance_id")), version(j.at("schema"), InitializationIdentity::schemaVersion), version(j.at("format"), InitializationIdentity::formatVersion), 1, fingerprint(j.at("source")), j.at("mode") == "full" ? InspectionMode::Full : InspectionMode::Quick, report(j.at("inspection")), {}, fingerprint(j.at("continuation")) };
+        MaintenancePlan p{ id<MaintenancePlanId>(j.at("id")), id<InstanceId>(j.at("instance_id")), version(j.at("schema"), InitializationIdentity::schemaVersion), version(j.at("format"), InitializationIdentity::formatVersion), kMaintenancePlanFormat, fingerprint(j.at("source")), j.at("mode") == "full" ? InspectionMode::Full : InspectionMode::Quick, report(j.at("inspection")), {}, fingerprint(j.at("continuation")) };
         const auto& a = j.at("actions");
         if (!a.is_array() || a.size() > kMaintenanceActionLimit) invalid();
         for (const auto& v : a) {
@@ -180,6 +204,7 @@ nlohmann::json maintenanceFindingData(const MaintenanceFinding& f) {
 nlohmann::json maintenanceSummaryData(const MaintenanceReport& r) {
     auto j = report(r);
     j["type"] = "summary";
+    j["report_format"] = kMaintenanceReportFormat;
     j["status"] = maintenanceStatusName(r.status());
     j["source_changed"] = false;
     return j;

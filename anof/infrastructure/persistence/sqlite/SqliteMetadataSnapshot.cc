@@ -1,9 +1,10 @@
-#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <fcntl.h>
@@ -24,18 +25,20 @@ Result<std::unique_ptr<SqliteConnection>> copyDatabase(const MaintenanceDestinat
     return SqliteConnection::open(d.staging() / "metadata.sqlite3", {}, SqliteOpenMode::MaintenanceCopy);
 }
 class Snapshot final : public MetadataSnapshot {
+    const ContentProtection* keys_;
     PasswordHashLimits limits_;
 
 public:
-    explicit Snapshot(PasswordHashLimits limits) : limits_(limits) {}
+    explicit Snapshot(PasswordHashLimits limits, const ContentProtection* keys = nullptr) : keys_(keys), limits_(limits) {}
 
 private:
     MaintenanceResult<void> exportConsistent(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceDestination& d) override {
         auto destination = system::maintenance::destination(d);
         if (!destination || destination.value()->sealed || destination.value()->failed) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
+        if (!keys_ || !detail::matchesContent(lease, *keys_)) return failure(c, ErrorCode::IntegrityError);
         auto source = detail::openInstanceDatabase(lease, {}, false);
         if (!source) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
-        auto protection = system::detail::instanceProtection(lease);
+        auto protection = system::detail::instanceProtection(lease, keys_);
         if (!protection || !detail::verifyInvites(*source.value()->connection, *protection.value(), &c.cancelled))
             return system::maintenance::failure(c, MaintenanceStage::Export, c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);
         auto root = system::detail::openInstanceRoot(d.staging());
@@ -60,6 +63,7 @@ private:
         return {};
     }
     MaintenanceResult<BackupExclusions> normalizeBackup(const MaintenanceContext& c, const MaintenanceDestination& d) override {
+        if (!keys_) return system::maintenance::failure(c, MaintenanceStage::Normalize, MaintenanceError::UnsupportedFormat);
         auto db = copyDatabase(d);
         if (!db) return failure(c, db.error().code, MaintenanceStage::Normalize);
         auto schema = verifySqliteSchema(*db.value());
@@ -85,6 +89,12 @@ private:
         auto sql = trigger.value()->text(0);
         if (!sql) return failure(c, sql.error().code);
         trigger.value().reset();
+        {
+            auto binding = detail::ContentRows(ctx).contentBinding();
+            if (!binding || !(binding.value() == keys_->binding()) || !detail::verifyContentRows(ctx) ||
+                !db.value()->execute("DELETE FROM contents WHERE upload_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=contents.blob_id)"))
+                return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Normalize);
+        }
         auto deleted = db.value()->execute("DELETE FROM sessions;DELETE FROM uploads;DELETE FROM invites;DELETE FROM invite_key;DELETE FROM quarantine_entries;DELETE FROM maintenance_actions;DELETE FROM maintenance_runs;DROP TRIGGER blobs_no_referenced_delete;DELETE FROM blobs WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=blobs.id)");
         if (!deleted) return failure(c, deleted.error().code, MaintenanceStage::Normalize);
         auto restore = db.value()->execute(sql.value());
@@ -99,6 +109,7 @@ private:
         return out;
     }
     MaintenanceResult<BackupFileDigest> verifyBackup(const MaintenanceContext& c, const MaintenanceDestination& d) override {
+        if (!keys_) return system::maintenance::failure(c, MaintenanceStage::Verify, MaintenanceError::UnsupportedFormat);
         auto db = copyDatabase(d);
         if (!db) return failure(c, db.error().code, MaintenanceStage::Verify);
         if (!verifySqliteSchema(*db.value()) || !detail::verifyInitialized(*db.value(), limits_, false, false, detail::InviteBinding::NormalizedBackup)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
@@ -106,7 +117,12 @@ private:
             bool active = false;
             SqliteTransactionContext transaction(*db.value(), active);
             auto begun = transaction.beginRead();
-            if (!begun || !accountingDigest(transaction, false) || !verifyRecordedAccounting(transaction)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
+            if (!begun) return failure(c, begun.error().code, MaintenanceStage::Verify);
+            {
+                auto binding = detail::ContentRows(transaction).contentBinding();
+                if (!binding || !(binding.value() == keys_->binding())) return failure(c, ErrorCode::IntegrityError);
+            }
+            if (!accountingDigest(transaction, false) || !verifyRecordedAccounting(transaction)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
             // 读事务由上下文析构结束；写事务 commit 不适用于只读快照。
         }
         auto check = SqliteStatement::prepare(*db.value(), "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM invites) AND NOT EXISTS(SELECT 1 FROM invite_key) AND NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM blobs b WHERE state<>0 OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))");
@@ -148,8 +164,6 @@ private:
         return BackupFileDigest{ length, Sha256(digest) };
     }
     MaintenanceResult<void> prepareRestore(const MaintenanceContext& c, const MaintenanceDestination& d, InstanceId id) override {
-        if (InitializationIdentity::schemaVersion != kSqliteSchemaVersion || InitializationIdentity::formatVersion != kSqliteSchemaVersion)
-            return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
         auto verified = verifyBackup(c, d);
         if (!verified) return verified.error();
         auto db = copyDatabase(d);
@@ -161,6 +175,10 @@ private:
         q.value().reset();
         auto destination = system::maintenance::destination(d);
         if (!destination) return failure(c, destination.error().code);
+        if (!destination.value()->restoreManifest || !validateContentManifest(*destination.value()->restoreManifest) ||
+                      !(destination.value()->restoreManifest->content == keys_->binding()) ||
+                      destination.value()->restoreManifest->database.sha256 != verified.value().sha256 ||
+                      destination.value()->restoreManifest->database.size != verified.value().size) return failure(c, ErrorCode::IntegrityError);
         auto keys = system::makeLinuxInviteKeyStore();
         if (!keys) return failure(c, keys.error().code);
         auto created = keys.value()->createForRestore(c, d, id);
@@ -187,11 +205,16 @@ private:
         auto checkpoint = sqlite3_wal_checkpoint_v2(db.value()->handle(), "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
         if (checkpoint != SQLITE_OK) return failed(ErrorCode::InternalError);
         db.value().reset();
+        destination.value()->restoreLimits = limits_;
         destination.value()->restorePrepared = id;
         return {};
     }
 };
 }  // namespace
+Result<std::unique_ptr<MetadataSnapshot>> makeSqliteMetadataSnapshot(const ContentProtection& keys, PasswordHashLimits limits) {
+    if (!detail::validPasswordLimits(limits)) return ErrorCode::InvalidArgument;
+    return std::unique_ptr<MetadataSnapshot>(new Snapshot(limits, &keys));
+}
 Result<std::unique_ptr<MetadataSnapshot>> makeSqliteMetadataSnapshot(PasswordHashLimits limits) {
     if (!detail::validPasswordLimits(limits)) return ErrorCode::InvalidArgument;
     return std::unique_ptr<MetadataSnapshot>(new Snapshot(limits));

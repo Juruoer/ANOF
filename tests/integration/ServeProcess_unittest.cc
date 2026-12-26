@@ -2,6 +2,7 @@
 #include <tests/diagnostics/WaitTrace.h>
 #include <nlohmann/json.hpp>
 #define BOOST_TEST_MODULE ServeProcess
+#include <tests/integration/TestContentKey.h>
 #include <boost/test/unit_test.hpp>
 #include <tests/integration/InitializedInstance.h>
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
@@ -118,20 +119,34 @@ struct Process {
     void stop(int signal) { BOOST_REQUIRE_EQUAL(::kill(pid, signal), 0); exited(0); }
 };
 
-struct Fixture {
+struct Fixture : TestKey {
     fs::path root;
-    Fixture() {
+    std::string config;
+    explicit Fixture(bool encrypted = false) : TestKey(encrypted) {
         char name[] = "/tmp/anof-serve-process-XXXXXX";
         auto created = ::mkdtemp(name);
         if (!created) throw std::runtime_error("mkdtemp failed");
         root = created;
-        BOOST_REQUIRE(anof::testing::initializeTestInstance(root));
+        auto options = anof::testing::testInitOptions(root);
+        if (encrypted) options.instance.configuration.content = { anof::ContentFormat::XChaCha20Poly1305V1, key };
+        BOOST_REQUIRE(anof::runtime::initializeInstance(options, anof::PasswordInput::parse("fixture-password-only").value()));
+        std::ifstream input(root / ".anof/config.toml");
+        config.assign(std::istreambuf_iterator<char>(input), {});
+        BOOST_REQUIRE(!config.empty());
+    }
+    void configure(const std::string& property, const std::string& value) {
+        const auto start = config.find(property + " = ");
+        BOOST_REQUIRE(start != std::string::npos);
+        auto updated = config;
+        updated.replace(start, config.find('\n', start) - start, property + " = " + value);
+        write("config.toml", updated);
     }
     ~Fixture() { std::error_code ignored; fs::remove_all(root, ignored); }
     void write(const char* file, const std::string& contents) {
         auto path = root / ".anof" / file;
         std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-        stream << contents; stream.close();
+        stream << contents;
+        stream.close();
         BOOST_REQUIRE(stream);
         BOOST_REQUIRE_EQUAL(::chmod(path.c_str(), 0600), 0);
     }
@@ -188,6 +203,23 @@ BOOST_AUTO_TEST_CASE(command_line_rejects_unsupported_or_incomplete_commands) {
     BOOST_CHECK(help.text.find("--root") != std::string::npos);
 }
 
+BOOST_AUTO_TEST_CASE(encrypted_restart_rejects_wrong_key_and_releases_lock) {
+    Fixture fixture(true);
+    for (char value : {'k', 'x', 'k'}) {
+        fixture.writeKey(value);
+        Process process(fixture.arguments());
+        if (value == 'x') {
+            process.exited(3);
+            BOOST_CHECK(process.text.find(fixture.key.string()) == std::string::npos);
+        } else {
+            process.ready();
+            fixture.lockAvailable(false);
+            process.stop(SIGTERM);
+        }
+        fixture.lockAvailable(true);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(real_preparation_http_sigterm_and_sigint_allow_restart) {
     Fixture fixture;
     for (int signal : {SIGTERM, SIGINT}) {
@@ -227,17 +259,17 @@ BOOST_AUTO_TEST_CASE(preparation_failure_releases_lock_and_does_not_create_missi
     BOOST_CHECK(invalid.text.find("INVALID_ARGUMENT") != std::string::npos);
     BOOST_CHECK(invalid.text.find("DO_NOT_LOG_THIS") == std::string::npos);
     fixture.lockAvailable(true);
-    fixture.write("config.toml", "development_http=true\nport=0\n");
+    fixture.write("config.toml", fixture.config);
     fs::remove(fixture.root / ".anof/metadata.sqlite3");
     Process missing(fixture.arguments()); missing.exited(3);
-    BOOST_CHECK(missing.text.find("NOT_FOUND") != std::string::npos);
+    BOOST_CHECK(missing.text.find("INTEGRITY_ERROR") != std::string::npos);
     BOOST_CHECK(!fs::exists(fixture.root / ".anof/metadata.sqlite3"));
     fixture.lockAvailable(true);
 }
 
 BOOST_AUTO_TEST_CASE(signal_waits_for_active_http_cleanup_before_unlocking) {
     Fixture fixture;
-    fixture.write("config.toml", "development_http=true\nport=0\nshutdown_grace_seconds=1\n");
+    fixture.configure("shutdown_grace_seconds", "1");
     Process process(fixture.arguments()); const auto port = process.ready();
     Client partial(port, process);
     partial.send("POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + std::string(43, 'A') +
@@ -263,7 +295,7 @@ BOOST_AUTO_TEST_CASE(bind_failure_exits_cleanly_releases_lock_and_allows_restart
     BOOST_REQUIRE_EQUAL(::listen(listener, 1), 0);
     socklen_t length = sizeof address;
     BOOST_REQUIRE_EQUAL(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length), 0);
-    fixture.write("config.toml", "development_http=true\nport=" + std::to_string(ntohs(address.sin_port)) + "\n");
+    fixture.configure("port", std::to_string(ntohs(address.sin_port)));
     Process process(fixture.arguments());
     process.exited(4);
     BOOST_CHECK(process.text.find("\"code\":\"CONFLICT\"") != std::string::npos && process.text.find("\"stage\":\"startup\"") != std::string::npos);
@@ -282,7 +314,7 @@ BOOST_AUTO_TEST_CASE(port_conflict_does_not_disturb_another_live_instance) {
     Fixture firstRoot, secondRoot;
     Process first(firstRoot.arguments());
     const auto port = first.ready();
-    secondRoot.write("config.toml", "development_http=true\nport=" + std::to_string(port) + "\n");
+    secondRoot.configure("port", std::to_string(port));
     Process second(secondRoot.arguments());
     second.exited(4);
     BOOST_CHECK(second.text.find("\"stage\":\"startup\"") != std::string::npos && second.text.find("\"code\":\"CONFLICT\"") != std::string::npos);

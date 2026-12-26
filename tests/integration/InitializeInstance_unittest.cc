@@ -1,7 +1,9 @@
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #define BOOST_TEST_MODULE InitializeInstanceIntegration
 #include <anof/application/maintenance/InitializeInstance.h>
 #include <anof/application/maintenance/PrepareInstance.h>
-#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
+#include <anof/infrastructure/storage/local/LocalContentFileStore.h>
 #include <anof/infrastructure/crypto/SodiumIdentityIdGenerator.h>
 #include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
@@ -13,6 +15,7 @@
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/infrastructure/system/SystemClock.h>
 #include <tests/integration/InitializedInstance.h>
+#include <tests/integration/TestContentKey.h>
 #include <unistd.h>
 
 #include <boost/test/unit_test.hpp>
@@ -68,14 +71,12 @@ BOOST_AUTO_TEST_CASE(real_init_password_billing_and_prepare_share_policy) {
     BOOST_REQUIRE_MESSAGE(bool(result), (result ? "initialized" : "init code=" + std::to_string(static_cast<int>(result.error().code)) + " stage=" + std::to_string(static_cast<int>(result.error().stage))));
     BOOST_CHECK(!std::filesystem::exists(tree.root / ".anof/initialization.pending"));
     auto locks = system::makeLinuxInstanceLockProvider();
-    auto config = config::makeTomlInstanceConfigurationLoader();
-    auto maintenance = sqlite::makeSqliteInstanceMaintenance({ runtime::instancePasswordPolicy().verification, {} });
-    BOOST_REQUIRE(locks && config && maintenance);
-    auto prepared = prepareInstance(tree.root, *locks.value(), *config.value(), *maintenance.value());
+    BOOST_REQUIRE(locks);
+    auto prepared = runtime::prepareContentInstance(tree.root);
     BOOST_REQUIRE(prepared);
     BOOST_CHECK_EQUAL(prepared.value().configuration.diskSafety.minimum.value(), 12345);
     BOOST_CHECK_EQUAL(prepared.value().configuration.diskSafety.percent.value(), 17);
-    auto transfer = sqlite::openSqliteDriveMetadataStore(tree.root / ".anof/metadata.sqlite3", { runtime::instancePasswordPolicy().verification, {} });
+    auto transfer = sqlite::openSqliteContentStore(*prepared.value().lease, *prepared.value().protection, { runtime::instancePasswordPolicy().verification, {} });
     BOOST_REQUIRE(transfer);
     auto transferRead = transfer.value()->beginDriveRead();
     BOOST_REQUIRE(transferRead);
@@ -101,16 +102,18 @@ BOOST_AUTO_TEST_CASE(real_init_password_billing_and_prepare_share_policy) {
     BOOST_CHECK(!transfer.value()->beginDriveWrite());
     transferRead.value().reset();
     // 真正初始化的目录能够直接交给文件适配器；lease 覆盖全部句柄寿命。
-    auto files = storage::openLocalTransferFileStore(tree.root);
-    BOOST_REQUIRE(std::holds_alternative<std::unique_ptr<TransferFileStore>>(files));
-    auto& fileStore = *std::get<std::unique_ptr<TransferFileStore>>(files);
+    auto factory = storage::makeLocalContentFileFactory();
+    BOOST_REQUIRE(factory);
+    auto files = factory.value()->open(*prepared.value().lease, *prepared.value().protection);
+    BOOST_REQUIRE(std::holds_alternative<std::unique_ptr<ContentFileStore>>(files));
+    auto& fileStore = *std::get<std::unique_ptr<ContentFileStore>>(files);
     for (auto area : { InventoryArea::Uploads, InventoryArea::Objects, InventoryArea::Quarantine }) {
-        auto page = fileStore.inventory(area, PageSize::from(1).value(), {});
-        BOOST_REQUIRE((std::holds_alternative<Page<InventoryEntry, InventoryCursor>>(page)));
-        BOOST_CHECK((std::get<Page<InventoryEntry, InventoryCursor>>(page).items.empty()));
+        auto page = fileStore.contentInventory(area, PageSize::from(1).value(), {});
+        BOOST_REQUIRE((std::holds_alternative<Page<ContentInventoryEntry, InventoryCursor>>(page)));
+        BOOST_CHECK((std::get<Page<ContentInventoryEntry, InventoryCursor>>(page).items.empty()));
     }
     BOOST_CHECK(!locks.value()->acquire(tree.root));
-    auto store = sqlite::openSqliteMetadataStore(tree.root / ".anof/metadata.sqlite3", { runtime::instancePasswordPolicy().verification, {} });
+    auto store = sqlite::openSqliteContentStore(*prepared.value().lease, *prepared.value().protection, { runtime::instancePasswordPolicy().verification, {} });
     BOOST_REQUIRE(store);
     auto snapshot = store.value()->beginRead();
     BOOST_REQUIRE(snapshot);
@@ -135,36 +138,50 @@ BOOST_AUTO_TEST_CASE(real_init_password_billing_and_prepare_share_policy) {
     auto verified = hasher.value()->verify(PasswordInput::parse("fixture-password-only").value(), password.value()->encodedHash);
     BOOST_REQUIRE(verified);
     BOOST_CHECK(verified.value());
-    auto repeated = initializeTestInstance(tree.root);
+    auto repeated = runtime::initializeInstance(testInitOptions(tree.root), PasswordInput::parse("fixture-password-only").value());
     BOOST_REQUIRE(!repeated);
     BOOST_CHECK(repeated.error().code == InitError::AlreadyExists);
 }
-BOOST_AUTO_TEST_CASE(committed_bootstrap_can_finish_without_rehash_or_reseed) {
+static void resumeBootstrap(bool encrypted) {
     Tree tree;
-    auto files = system::makeLinuxInstanceInitializer();
-    auto database = sqlite::makeSqliteInstanceBootstrap({ runtime::instancePasswordPolicy().verification, {} });
+    TestKey secret(encrypted);
+    auto options = testInitOptions(tree.root);
+    if (encrypted) options.instance.configuration.content = { ContentFormat::XChaCha20Poly1305V1, secret.key };
+    auto files = system::makeLinuxContentInitializer(options.instance.configuration);
+    auto database = sqlite::makeSqliteContentBootstrap({ runtime::instancePasswordPolicy().verification, {} });
     auto hasher = crypto::makeSodiumPasswordHasher(runtime::instancePasswordPolicy());
     auto ids = crypto::makeSodiumIdentityIdGenerator();
     auto clock = system::makeSystemClock();
     auto requests = crypto::makeSodiumRequestIdentity();
     BOOST_REQUIRE(files && database && hasher && ids && clock && requests);
     FailingPublication failing(*files.value());
-    InitializeInstance init(failing, *database.value(), *hasher.value(), *ids.value(), *clock.value());
-    auto failed = init.execute(testInitOptions(tree.root), PasswordInput::parse("fixture-password-only").value(), requests.value()->forExchange(0, 1));
+    auto keys = crypto::makeSodiumContentKeyStore();
+    BOOST_REQUIRE(keys);
+    InitializeInstance init(failing, *database.value(), *hasher.value(), *ids.value(), *clock.value(), *keys.value());
+    auto failed = init.execute(std::move(options), PasswordInput::parse("fixture-password-only").value(), requests.value()->forExchange(0, 1));
     BOOST_REQUIRE(!failed);
     BOOST_CHECK(failed.error().code == InitError::PublicationOutcomeUnknown);
     BOOST_CHECK(std::filesystem::exists(tree.root / ".anof/initialization.pending"));
     auto locks = system::makeLinuxInstanceLockProvider();
-    auto config = config::makeTomlInstanceConfigurationLoader();
-    auto maintenance = sqlite::makeSqliteInstanceMaintenance({ runtime::instancePasswordPolicy().verification, {} });
-    BOOST_REQUIRE(locks && config && maintenance);
-    BOOST_CHECK(!prepareInstance(tree.root, *locks.value(), *config.value(), *maintenance.value()));
+    BOOST_REQUIRE(locks);
+    BOOST_CHECK(!runtime::prepareContentInstance(tree.root));
+    if (encrypted) {
+        secret.writeKey('x');
+        BOOST_CHECK(!runtime::finishInitialization(tree.root));
+        BOOST_CHECK(std::filesystem::exists(tree.root / ".anof/initialization.pending"));
+        BOOST_CHECK(!std::filesystem::exists(tree.root / ".anof/instance.json"));
+        secret.writeKey('k');
+    }
     auto finished = runtime::finishInitialization(tree.root);
     BOOST_REQUIRE(finished);
-    BOOST_CHECK(prepareInstance(tree.root, *locks.value(), *config.value(), *maintenance.value()));
+    BOOST_CHECK(runtime::prepareContentInstance(tree.root));
     auto repeated = runtime::finishInitialization(tree.root);
     BOOST_REQUIRE(!repeated);
     BOOST_CHECK(repeated.error().code == InitError::IncompleteInitialization);
+}
+BOOST_AUTO_TEST_CASE(committed_bootstrap_can_finish_without_rehash_or_reseed) {
+    resumeBootstrap(false);
+    resumeBootstrap(true);
 }
 BOOST_AUTO_TEST_CASE(invalid_options_never_create_instance_tree) {
     Tree tree;

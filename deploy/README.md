@@ -21,6 +21,28 @@
 sudo useradd --system --home-dir /var/lib/anof --shell /usr/sbin/nologin anof
 sudo install -d -o anof -g anof -m 0700 /var/lib/anof
 sudo -u anof mkdir -m 700 /var/lib/anof/instance
+```
+
+### 选择文件内容的存储方式
+
+默认按明文保存文件。如果希望上传中的数据和已经存好的文件都以密文落盘，在下面的 `init` 命令中加上
+`--content-key-file /etc/anof/keys/content.key`。请在初始化前做好选择，之后改配置无法转换已有文件。
+
+下面的命令只用于**首次生成**密钥。它会创建 32 字节的随机文件，遇到已有文件就停止。
+
+```sh
+sudo install -d -o root -g root -m 0755 /etc/anof/keys
+sudo sh -c 'umask 077; dd if=/dev/urandom of=/etc/anof/keys/content.key bs=32 count=1 iflag=fullblock oflag=excl status=none' &&
+  sudo chmod 0400 /etc/anof/keys/content.key &&
+  sudo chown anof:anof /etc/anof/keys/content.key
+```
+
+请用独立的安全存储保管一份密钥副本。**丢失全部密钥副本后，原实例和它的备份都无法恢复。**
+ANOF 运行时要能读取密钥，文件名、目录、账户等元数据仍在数据库中。请继续保护数据库、备份和服务账户。
+
+### 初始化
+
+```sh
 sudo -u anof /usr/local/bin/anof init --root /var/lib/anof/instance \
   --admin-login admin --admin-display-name Administrator --development-http \
   --content-budget-bytes 10737418240 \
@@ -31,7 +53,9 @@ sudo -u anof /usr/local/bin/anof init --root /var/lib/anof/instance \
 
 程序会要求输入并确认管理员密码，输入时不显示字符。密码为 8～64 个允许的 ASCII 字符，不要写进命令行或环境变量。
 
-示例将内容预算和各项额度设为 10 GiB、节点数设为 10000，可以自行修改。这些数值是使用上限，不会立即分配对应空间。磁盘上还要给数据库、临时上传、日志和备份留出余量。
+示例将内容预算和各项额度设为 10 GiB、节点数设为 10000。初始化不会立即分配这些空间。
+
+成员的额度按文件原始大小计算，实例内容预算则按实际保存的对象和上传预留计算。复制文件会增加成员用量，但两个文件共用的内容只占一份预算。加密实例还要为文件头、封口、每块的认证信息和版本索引留出空间，上传时还可能同时保留两份尾块。因此，即便成员额度足够，实例也可能放不下同等大小的文件。磁盘上还要给数据库、日志和备份留出余量。
 
 实例目录必须为空、属于运行账户且权限为 0700，路径不能包含符号链接或 `..`。nginx 只代理请求，实例目录应仅允许服务账户访问。
 
@@ -39,7 +63,19 @@ sudo -u anof /usr/local/bin/anof init --root /var/lib/anof/instance \
 
 ## 配置 ANOF
 
-复制 [config.toml](config.toml)，修改后保存为自己的配置文件。至少检查以下几项：
+复制 [config.toml](config.toml)，修改后保存为自己的配置文件。示例末尾的 `[content]` 使用明文模式。
+如果初始化时启用了加密，请保留实例初始配置里的整个 `[content]` 段。例如：
+
+```toml
+[content]
+mode = "xchacha20poly1305-v1"
+key_file = "/etc/anof/keys/content.key"
+```
+
+确认服务账户能在 systemd 的运行环境里读到这个文件。示例服务启用了 `ProtectHome`，不要将密钥放在家目录。
+外部挂载的密钥目录需要在服务启动前就绪。
+
+另外，请检查以下几项：
 
 | 配置项                   | 示例值与含义                                        |
 |--------------------------|-----------------------------------------------------|
@@ -62,7 +98,27 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 配置检查通过后再继续。也可以用 `config show --root /var/lib/anof/instance` 查看配置。ANOF 只需监听回环地址，不必向外开放
 8080 端口。
 
+### 设置新成员的默认额度
+
+`init` 的 `--private-bytes`、`--private-nodes` 决定新成员的私有空间额度，`--contribution-bytes`、`--contribution-nodes` 限制这个成员在公共空间中可以贡献多少内容。公共空间本身还有一份共享总额度。
+
+服务运行时，管理员可以通过 [HTTP API](../api/openapi.yaml) 调整这两组默认值。例如，要给之后注册的成员分配 10 GiB 私有空间和 1 GiB 公共贡献额度：
+
+1. 请求 `GET /api/v1/admin/quota-defaults`，保存响应头中的 `ETag`。
+2. 请求 `PUT /api/v1/admin/quota-defaults`，把标签连同双引号放入 `If-Match`，以 `application/json` 提交完整的两组值。
+
+```json
+{
+  "private": {"bytes": "10737418240", "nodes": "10000"},
+  "contribution": {"bytes": "1073741824", "nodes": "1000"}
+}
+```
+
+字节数和节点数都写成十进制字符串。字节数可以为 0，两组节点数都至少为 1，私有空间根目录占一个节点。修改只影响之后注册的成员。收到 412 时先重新读取并核对两组值，停机调整账户数量上限也可能让旧标签失效。
+
 ### 控制并发和带宽
+
+管理员可以用 `GET /api/v1/admin/transfer-limits` 查看当前进程加载的并发、速率、上传记录和期限设置。修改配置文件后要重启服务才会生效。这里显示的是启动配置，在线修改的默认速率和成员个人设置另行查询。
 
 默认可以同时上传 5 个文件、下载 5 个文件。即使上传名额已满，仍能下载。一个成员在几台设备上登录，同方向的名额和带宽都要一起算。
 
@@ -167,7 +223,7 @@ sudo -u anof /usr/local/bin/anof --json backup \
   --work-dir /var/lib/anof/maintenance
 ```
 
-备份保留文件、目录、回收站和用户密码哈希，不保留登录会话、邀请码和上传任务。它含有私人数据，请限制访问，并将副本放到其他存储设备；需要加密时请另外使用加密工具。
+备份保留文件、目录、回收站和用户密码哈希，不保留登录会话、邀请码和上传任务。加密实例的文件仍以密文保存，备份里没有内容主密钥。请限制备份目录的访问权限，将副本转存到其他设备，并另行保护包含元数据的整个备份包。
 
 如果实例中有隔离文件，备份默认会拒绝。确认不需要将这些文件纳入备份时，可以使用 `--exclude-quarantine`，排除项会记录在备份中。
 
@@ -184,14 +240,18 @@ sudo -u anof /usr/local/bin/anof --json fsck \
   --work-dir /var/lib/anof/maintenance
 ```
 
-示例沿用原配置，也可以提供为新服务器准备的配置。检查通过后，将 systemd 的 `ExecStartPre` 和 `ExecStart` 中的实例路径改为恢复目录，再执行
+示例沿用原配置，也可以提供为新服务器准备的配置。恢复加密实例时，将独立保管的原密钥放在新机器上，`key_file` 可以改为新的绝对路径。请勿生成替代密钥。
+
+建议定期在独立目录演练恢复。完成上面的完整检查后，用独立端口启动恢复实例，重新登录并核对额度、下载旧文件，再上传一个新文件，重启后确认仍能下载。演练期间保留原实例和备份。
+
+正式切换时，将 systemd 的 `ExecStartPre` 和 `ExecStart` 中的实例路径改为恢复目录，再执行
 `daemon-reload` 和 `start`。保留原实例，等重新登录、核对目录和下载文件都正常后再决定如何处理它。
 
 恢复后需要重新登录。新实例会生成独立的邀请密钥，原来的邀请码不能用于注册。还有成员没加入的话，请重新发出邀请。不要直接把备份文件覆盖到正在使用的实例上。
 
 ## 检查和修复
 
-`fsck` 用来检查目录、引用、用量和内容文件。加上 `--full` 会读取文件并核对 SHA-256，文件多时需要更长时间：
+`fsck` 用来检查目录、引用、用量和内容文件。默认的快速检查可以发现长度、文件封装和尾槽异常。要确认内容可读，请加上 `--full`。它会逐块验证加密文件，并核对原文 SHA-256，文件多时需要更长时间：
 
 ```sh
 sudo -u anof /usr/local/bin/anof --json fsck \
@@ -213,7 +273,7 @@ sudo -u anof /usr/local/bin/anof --json fsck \
   --work-dir /var/lib/anof/maintenance
 ```
 
-计划文件和原始副本目录都使用新路径。修复保存的原始副本用于保留修改前的现场，与 `backup` 生成的备份不同，不能交给 `restore`
+如果还要做停机备份，先备份，再生成修复计划。期间如果启动过服务或数据库旁文件发生变化，请重新检查并审阅新计划。计划文件和原始副本目录都使用新路径。修复保存的原始副本用于保留修改前的现场，与 `backup` 生成的备份不同，不能交给 `restore`
 使用。修复也不能重新生成已经丢失的文件内容。
 
 检查发现问题时可能返回退出码 4，同时输出报告。退出码 5 表示 I/O 或结果输出失败，6

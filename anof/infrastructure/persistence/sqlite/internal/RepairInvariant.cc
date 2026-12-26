@@ -1,4 +1,5 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 #include <anof/infrastructure/persistence/sqlite/internal/RepairInvariant.h>
 #include <sodium.h>
 
@@ -15,6 +16,10 @@ std::string list(const std::set<std::string>& ids) {
 }  // namespace
 Result<Sha256> repairInvariant(SqliteTransactionContext& ctx, const MaintenancePlan& plan) {
     std::set<std::string> uploads, deleted, changed, quarantine;
+    {
+        auto binding = detail::ContentRows(ctx).contentBinding();
+        if (!binding || !validateContentPlan(plan) || !(binding.value() == plan.inspection.content)) return ErrorCode::IntegrityError;
+    }
     bool ledger = false;
     for (const auto& a : plan.actions) std::visit([&](const auto& p) {
         using T = std::decay_t<decltype(p)>;
@@ -63,7 +68,7 @@ Result<Sha256> repairInvariant(SqliteTransactionContext& ctx, const MaintenanceP
             auto value = quoted(key);
             if (table == "storage_accounting" && (key == "retained_bytes" || key == "reserved_bytes" || key == "revision")) value = "NULL";
             if ((ledger || !uploads.empty()) && ((table == "node_accounting") || table == "space_quotas" || table == "public_contribution_quotas") && (key == "used_bytes" || key == "used_nodes" || key == "reserved_bytes" || key == "reserved_nodes" || key == "revision")) value = "NULL";
-            if (table == "blobs" && key != "id" && key != "size" && key != "sha256" && key != "storage_key" && key != "created_at" && key != "unreferenced_at") value = "CASE WHEN id IN " + edited + " THEN NULL ELSE " + value + " END";
+            if (table == "blobs" && key != "id" && key != "size" && key != "sha256" && key != "storage_key" && key != "content_id" && key != "content_format" && key != "created_at" && key != "unreferenced_at") value = "CASE WHEN id IN " + edited + " THEN NULL ELSE " + value + " END";
             if (table == "nodes" && !uploads.empty() && (key == "revision" || key == "updated_at")) {
                 const auto parent = "id IN (SELECT parent_id FROM uploads WHERE id IN " + resume + ")";
                 value = "CASE WHEN " + parent + " THEN " + (key == "updated_at" ? std::string("NULL") : "revision-(SELECT count(*) FROM uploads u WHERE u.id IN " + resume + " AND u.state=5 AND u.parent_id=nodes.id)") + " ELSE " + value + " END";
@@ -79,6 +84,9 @@ Result<Sha256> repairInvariant(SqliteTransactionContext& ctx, const MaintenanceP
         if (table == "maintenance_actions" || table == "maintenance_audit_events") where = "run_id NOT IN " + run;
         if (table == "quarantine_entries") where = "id NOT IN " + held;
         if (table == "blobs") where = "id NOT IN " + gone + " AND id NOT IN " + newBlobs;
+        const auto owners = "(coalesce(upload_id IN " + resume + ",0) OR coalesce(blob_id IN " + gone + ",0) OR coalesce(blob_id IN " + newBlobs + ",0))";
+        if (table == "contents") where = "NOT " + owners;
+        if (table == "content_versions") where = "content_id NOT IN (SELECT id FROM contents WHERE " + owners + ")";
         if (table == "nodes") where = "id NOT IN (SELECT result_node_id FROM uploads WHERE id IN " + resume + " AND result_node_id IS NOT NULL)";
         if (table == "transfer_audit_events") where = "upload_id IS NULL OR upload_id NOT IN " + resume;
         if (table == "audit_events") where = "request_id NOT IN " + resume;

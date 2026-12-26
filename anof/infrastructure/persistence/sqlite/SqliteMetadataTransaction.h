@@ -1,8 +1,6 @@
 #pragma once
-
 #include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
@@ -19,16 +17,31 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteSpaceRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTransferAuditRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTrashRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTreeRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 
 namespace anof::infrastructure::sqlite {
 
 // 内部事务实现；生产代码由 MetadataStore 创建，构造本身不启动 SQL 事务。
-class SqliteMetadataTransaction final : public AccountDeletionTransaction, public TransferPolicyRepository, public DownloadConcurrencyRepository, public DirectoryCopyRepository {
+class SqliteMetadataTransaction final : public AccountDeletionTransaction, public TransferPolicyRepository, public DownloadConcurrencyRepository, public DirectoryCopyRepository, public ContentRepository {
 public:
+    Result<ContentBinding> contentBinding() override { return detail::ContentRows(context_).contentBinding(); }
+    Result<ContentCheckpoint> checkpoint(UploadId id) override { return detail::ContentRows(context_).checkpoint(id); }
+    Result<ContentCheckpoint> checkpoint(BlobId id) override { return detail::ContentRows(context_).checkpoint(id); }
+    Result<VersionWindow> versions(ContentId id, VersionRange range) override { return detail::ContentRows(context_).versions(id, range); }
+    Result<ByteCount> unwrittenPhysicalBytes() override { return detail::ContentRows(context_).unwrittenPhysicalBytes(); }
+    Result<void> registerContent(UploadId id, const ContentDescriptor& descriptor) override { return detail::ContentRows(context_).registerContent(id, descriptor); }
+    Result<void> confirmPatch(UploadId id, const ContentPatch& patch) override { return detail::ContentRows(context_).confirmPatch(id, patch); }
+    Result<void> confirmSeal(UploadId id, UploadGeneration generation, const Sha256& hash) override { return detail::ContentRows(context_).confirmSeal(id, generation, hash); }
+    Result<void> publishContent(UploadId id, UploadGeneration generation, BlobId blob) override { return detail::ContentRows(context_).publishContent(id, generation, blob); }
+    Result<void> releaseContent(UploadId id, UploadGeneration generation) override { return detail::ContentRows(context_).releaseContent(id, generation); }
+    Result<void> releaseContent(BlobId id) override { return detail::ContentRows(context_).releaseContent(id); }
+    Result<void> insertContentBinding(ContentBinding binding) { return detail::insertBinding(context_, binding); }
+
     SqliteMetadataTransaction(SqliteConnection& connection, bool& storeActive, PasswordHashLimits limits);
     ~SqliteMetadataTransaction() override;
     Result<void> begin();

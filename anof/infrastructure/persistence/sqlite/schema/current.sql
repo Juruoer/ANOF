@@ -1,5 +1,5 @@
--- 当前 schema 11；用于新实例建库，无开发版本升级链。
-PRAGMA user_version=11;
+-- 当前 schema 12；用于新实例建库，无开发版本升级链。
+PRAGMA user_version=12;
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -142,6 +142,10 @@ CREATE TABLE blobs
 ) ,
     size INTEGER NOT NULL CHECK (typeof(size) = 'integer' AND size >= 0 AND size <= 1099511627776),
     sha256 BLOB NOT NULL CHECK (typeof(sha256) = 'blob' AND length(sha256) = 32),
+    content_id TEXT NOT NULL UNIQUE CHECK(anof_uuid(content_id)),
+    content_format INTEGER NOT NULL CHECK(content_format IN (0,1)),
+    file_bytes INTEGER GENERATED ALWAYS AS (size+content_format*(176+40*((size+32767)/32768))) VIRTUAL,
+    index_bytes INTEGER GENERATED ALWAYS AS (content_format*24*((size+32767)/32768)) VIRTUAL,
     storage_key TEXT GENERATED ALWAYS AS ('objects/' || substr(id,1,2) || '/' || id) VIRTUAL,
     state INTEGER NOT NULL CHECK(typeof(state)='integer' AND state IN (0,1,2)),
     created_at INTEGER NOT NULL CHECK(typeof(created_at)='integer'),
@@ -158,11 +162,12 @@ CREATE TABLE blobs
     observed_mtime_ns INTEGER CHECK(observed_mtime_ns IS NULL OR typeof(observed_mtime_ns)='integer'),
     observed_ctime_ns INTEGER CHECK(observed_ctime_ns IS NULL OR typeof(observed_ctime_ns)='integer'),
     CHECK((state IN (0,2) AND delete_started_at IS NULL) OR (state=1 AND unreferenced_at IS NOT NULL AND delete_started_at IS NOT NULL)),
-    CHECK((state IN (0,1) AND charged_bytes=size AND unavailable_reason IS NULL AND observed_size IS NULL AND observed_sha256 IS NULL AND observed_device IS NULL AND observed_inode IS NULL AND observed_mtime_ns IS NULL AND observed_ctime_ns IS NULL)
+    FOREIGN KEY(id,content_id,content_format,size,sha256) REFERENCES contents(blob_id,id,format,length,seal) DEFERRABLE INITIALLY DEFERRED,
+    CHECK((state IN (0,1) AND charged_bytes=file_bytes+index_bytes AND unavailable_reason IS NULL AND observed_size IS NULL AND observed_sha256 IS NULL AND observed_device IS NULL AND observed_inode IS NULL AND observed_mtime_ns IS NULL AND observed_ctime_ns IS NULL)
        OR (state=2 AND unavailable_reason IS NOT NULL AND (
-          (unavailable_reason=0 AND charged_bytes=size AND observed_size IS NULL AND observed_sha256 IS NULL AND observed_device IS NULL AND observed_inode IS NULL AND observed_mtime_ns IS NULL AND observed_ctime_ns IS NULL)
-          OR (unavailable_reason IN (1,2) AND observed_size IS NOT NULL AND observed_device IS NOT NULL AND observed_inode IS NOT NULL AND observed_mtime_ns IS NOT NULL AND observed_ctime_ns IS NOT NULL AND charged_bytes=max(size,observed_size) AND
-             ((unavailable_reason=1 AND observed_size<>size AND observed_sha256 IS NULL) OR (unavailable_reason=2 AND observed_size=size AND observed_sha256 IS NOT NULL AND observed_sha256<>sha256))))))
+          (unavailable_reason=0 AND charged_bytes=file_bytes+index_bytes AND observed_size IS NULL AND observed_sha256 IS NULL AND observed_device IS NULL AND observed_inode IS NULL AND observed_mtime_ns IS NULL AND observed_ctime_ns IS NULL)
+          OR (unavailable_reason IN (1,2) AND observed_size IS NOT NULL AND observed_device IS NOT NULL AND observed_inode IS NOT NULL AND observed_mtime_ns IS NOT NULL AND observed_ctime_ns IS NOT NULL AND charged_bytes=max(file_bytes,observed_size)+index_bytes AND
+             ((unavailable_reason=1 AND observed_size<>file_bytes AND observed_sha256 IS NULL) OR (unavailable_reason=2 AND observed_size=file_bytes AND observed_sha256 IS NOT NULL AND observed_sha256<>sha256))))))
 );
 
 CREATE TABLE nodes
@@ -556,7 +561,7 @@ CREATE TABLE identity_audit_events
             OR
         (action IN ('user_enabled','user_disabled') AND actor_id IS NOT NULL AND subject_user_id IS NOT NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
             OR
-        (action='quota_changed' AND actor_id IS NOT NULL AND subject_user_id IS NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NOT NULL AND quota_scope IS NOT NULL
+        (action='quota_defaults_changed' AND actor_id IS NOT NULL AND instance_id IS NOT NULL AND subject_user_id IS NULL AND invite_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL) OR (action='quota_changed' AND actor_id IS NOT NULL AND subject_user_id IS NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NOT NULL AND quota_scope IS NOT NULL
             AND ((quota_scope='space' AND user_id IS NULL) OR (quota_scope='contribution' AND user_id IS NOT NULL)))
         )
 );
@@ -648,6 +653,13 @@ CREATE TABLE uploads
         (absolute_deadline-created_at)%86400000000=0 AND absolute_deadline-created_at BETWEEN idle_days*86400000000 AND 315360000000000),
     forget_after INTEGER CHECK(forget_after IS NULL OR (typeof(forget_after)='integer' AND forget_after>terminal_at AND
         (forget_after-terminal_at)%86400000000=0 AND forget_after-terminal_at<=315360000000000)),
+    content_owner TEXT GENERATED ALWAYS AS (CASE WHEN state<5 OR cleanup_pending=1 THEN id END) VIRTUAL,
+    expected_seal TEXT GENERATED ALWAYS AS (
+        CASE WHEN state=8 AND last_error=4 THEN '' ELSE coalesce(actual_sha256,'') END
+    ) VIRTUAL,
+    CHECK(last_error IS NOT 4 OR (state=8 AND durable_offset=length AND staging_location=0 AND
+        expected_sha256 IS NOT NULL AND actual_sha256 IS NOT NULL AND expected_sha256<>actual_sha256)),
+    FOREIGN KEY(content_owner,length,durable_offset,expected_seal) REFERENCES contents(upload_id,length,confirmed,sealed_hash) DEFERRABLE INITIALLY DEFERRED,
     CHECK((state>=5)=(forget_after IS NOT NULL)),
     CHECK(last_progress_at<=9223372036854775807-idle_days*86400000000 AND expires_at=min(absolute_deadline,last_progress_at+idle_days*86400000000)),
     UNIQUE (user_id, client_upload_id),

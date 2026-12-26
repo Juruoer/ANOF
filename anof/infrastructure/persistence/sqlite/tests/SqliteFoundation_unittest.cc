@@ -1,3 +1,4 @@
+#include "PlainContentFixture.h"
 #define BOOST_TEST_MODULE AnofSqliteFoundation
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
@@ -102,12 +103,15 @@ Result<void> insertNode(SqliteConnection& connection, const char* id, std::strin
     return {};
 }
 
-void seed(SqliteConnection& connection) {
+void seed(SqliteConnection& connection, bool withBlob = true) {
     BOOST_REQUIRE(connection.beginWrite());
     BOOST_REQUIRE(connection.execute("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string(kHash) + "', 1, 1, 0, 0)"));
     BOOST_REQUIRE(connection.execute("INSERT INTO spaces VALUES (" + quoted(kSpace) + ", 1, NULL, " + quoted(kRoot) + ")"));
     BOOST_REQUIRE(insertNode(connection, kRoot, "", false, false, nullptr));
-    BOOST_REQUIRE(connection.execute("INSERT INTO blobs(id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)"));
+    if (withBlob) {
+        BOOST_REQUIRE(connection.execute(plainSettings));
+        BOOST_REQUIRE(connection.execute(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0," + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)")));
+    }
     BOOST_REQUIRE(connection.commit());
 }
 
@@ -212,8 +216,10 @@ BOOST_AUTO_TEST_CASE(value_decoding_rejects_corrupt_persistent_values) {
 }
 
 BOOST_AUTO_TEST_CASE(schema_rejects_unknown_definition_and_missing_objects) {
-    const std::pair<const char*, ErrorCode> changes[] = {
-        { "UPDATE schema_info SET version=12", ErrorCode::IntegrityError },
+    const std::pair<std::string, ErrorCode> changes[] = {
+        { "UPDATE schema_info SET version=" + std::to_string(kSqliteSchemaVersion + 1), ErrorCode::IntegrityError },
+        { "PRAGMA user_version=11", ErrorCode::IntegrityError },
+        { "UPDATE schema_info SET version=11", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=10", ErrorCode::IntegrityError },
         { "PRAGMA user_version=9", ErrorCode::IntegrityError },
         { "UPDATE schema_info SET version=9", ErrorCode::IntegrityError },
@@ -403,7 +409,7 @@ BOOST_AUTO_TEST_CASE(schema_verification_detects_foreign_key_corruption) {
 BOOST_AUTO_TEST_CASE(schema2_identity_values_reject_invalid_encodings_and_ranges) {
     Database database;
     auto connection = database.current();
-    seed(*connection);
+    seed(*connection, false);
     BOOST_TEST(scalar(*connection, "SELECT version FROM schema_info") == kSqliteSchemaVersion);
     BOOST_TEST(scalar(*connection, "SELECT count(*) FROM instance_settings") == 0);
     // 未引导库仅供 schema 层测试；没有管理员空间完整性的生产通过结论。
@@ -473,7 +479,7 @@ BOOST_AUTO_TEST_CASE(schema2_invites_enforce_administrator_uniqueness_and_usage)
 BOOST_AUTO_TEST_CASE(schema2_settings_and_identity_audit_have_typed_shapes) {
     Database database;
     auto connection = database.current();
-    seed(*connection);
+    seed(*connection, false);
     const auto settings = "INSERT INTO instance_settings VALUES(1," + quoted(kOther) + "," + quoted(kChild) + ",0,10,0,1,0,1,1)";
     BOOST_REQUIRE(connection->execute(settings));
     errorIs(connection->execute(settings), ErrorCode::IntegrityError);

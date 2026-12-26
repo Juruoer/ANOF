@@ -10,6 +10,8 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 | --- | --- |
 | 将 HTTP 接到服务中 | 下方装配示例、[HttpApi.h](HttpApi.h)、[runtime](../../runtime/README.md) |
 | 查找请求字段、路由、条件和响应 | [HTTP 协议](WIRE.md) |
+| 调整新成员的默认配额或查看实例传输限制 | [管理员资源](WIRE.md#管理员资源)、[权限与条件](SECURITY.md#管理员资源的授权顺序) |
+| 核对加密实例的续传、Range 和存储用量 | [内容加密与传输](STREAMS.md#内容加密与传输)、[上传与存储](WIRE.md#上传与存储) |
 | 排查上传登记失败、并发拒绝或传输等待 | [上传登记容量](WIRE.md#上传登记容量)、[传输策略](WIRE.md#传输策略)、[字节额度](STREAMS.md#正文如何等待账户速率额度) |
 | 排查登录失败、邀请码回看或隐藏 | [登录与邀请](WIRE.md#登录与邀请)、[回看与审计](STREAMS.md#回看邀请码与审计提交)、[回归测试](TESTING.md#登录失败与邀请历史) |
 | 调整凭据或代理接入 | [凭据与同源保护](SECURITY.md) |
@@ -27,7 +29,8 @@ CreateDirectoryHandler handler(directoryDispatcher, ready, taskObserver);
 HttpApi api(codec, requestIdentity, ready, handler.stream(),
             identityDispatcher, inviteHistoryDispatcher, accountDeletionDispatcher, transferDispatcher, driveDispatcher,
             browseDispatcher, managementBatchDispatcher, driveBatchDispatcher,
-            transferPolicyDispatcher, transferCapacityDispatcher, cursorAuthenticator, instanceConfiguration, httpObservation);
+            transferPolicyDispatcher, transferCapacityDispatcher, adminResourceDispatcher,
+            cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
 
@@ -38,6 +41,8 @@ api.configure(server);
 停止时先关闭新业务准入，再调用 `HttpServer::stop`。继续驱动事件循环，等待 HTTP 清理通知和外部任务完成，最后销毁依赖。如何处理运行中的事务、迟到结果和文件缓冲，见[停止与取消](STREAMS.md#停止与取消)；整个服务的 worker 退出及实例锁寿命见 [runtime 设计](../../runtime/DESIGN.md#停止顺序和锁的寿命)。
 
 ## 代码如何分工
+
+[AdminResourceHandler](internal/AdminResourceHandler.cc) 通过 [AdminResourceDispatcher](../../application/ports/AdminResourceDispatcher.h) 读取实例传输限制、读取和替换注册默认配额。[InstanceServer](../../runtime/InstanceServer.cc) 通过 `adminResourceDispatcher()` 注入 [AdminResourceExecutor](../../runtime/AdminResourceExecutor.cc)。它复用元数据队列执行授权和配额事务，传输限制取自启动时加载的配置。HTTP 直接编码任务返回的快照，见[管理员资源](WIRE.md#管理员资源)。
 
 [HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest`、`BrowseProtocol` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
 

@@ -9,7 +9,7 @@ ANOF 安装后，许可证保存在安装目录下的 `share/anof/licenses`。�
 | muduox | HTTP 服务，随 ANOF 源码编译并链接 | 安装后的 `muduox-LICENSE` |
 | SQLite | 保存元数据，默认随程序安装到 `lib/anof` | [SQLite 声明](licenses/SQLite.txt) |
 | nlohmann-json、CLI11 | JSON 处理和命令行解析，头文件代码编入程序 | [JSON](licenses/nlohmann-json3-dev.copyright)、[CLI11](licenses/libcli11-dev.copyright) |
-| toml++、libsodium | 配置解析、密码与摘要，由系统提供动态库 | [toml++](licenses/libtomlplusplus-dev.copyright)、[libsodium](licenses/libsodium-dev.copyright) |
+| toml++、libsodium | 配置解析、密码哈希、摘要及邀请码和文件内容加密，由系统提供动态库 | [toml++](licenses/libtomlplusplus-dev.copyright)、[libsodium](licenses/libsodium-dev.copyright) |
 
 如果构建时设置了 `ANOF_BUNDLE_SQLITE=OFF`，SQLite 也使用指定的外部安装，不会复制到 `lib/anof`。
 

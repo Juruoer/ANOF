@@ -9,6 +9,7 @@ std::string_view route(const std::optional<std::string>& target) {
     std::string_view path = *target;
     path = path.substr(0, path.find('?'));
     static constexpr std::string_view patterns[] = {
+        "/api/v1/admin/quota-defaults", "/api/v1/admin/transfer-limits",
         "/api/v1/users/me/upload-capacity",
         "/api/v1/users/me/download-concurrency",
         "/api/v1/admin/users/:user_id/download-concurrency",

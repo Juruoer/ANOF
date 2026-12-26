@@ -156,6 +156,9 @@ BOOST_AUTO_TEST_CASE(active_names_are_byte_unique_and_share_file_namespace) {
         auto backend = backendFor(s.seed);
         auto store = connect(*backend);
         auto tx = begin(*store);
+        auto occupied = tx->nodes().activeNameExists(s.space, s.root, "child");
+        BOOST_REQUIRE(occupied);
+        BOOST_CHECK(occupied.value());
         auto duplicate = s.directory();
         duplicate.id = id<NodeId>(3);
         auto result = tx->nodes().insertDirectory(duplicate);
@@ -165,8 +168,50 @@ BOOST_AUTO_TEST_CASE(active_names_are_byte_unique_and_share_file_namespace) {
         tx.reset();
         tx = begin(*store);
         duplicate.name = "Child";
+        auto freeName = tx->nodes().activeNameExists(s.space, s.root, duplicate.name);
+        BOOST_REQUIRE(freeName);
+        BOOST_CHECK(!freeName.value());
         BOOST_REQUIRE(tx->nodes().insertDirectory(duplicate));
     }
+}
+
+BOOST_AUTO_TEST_CASE(active_name_lookup_uses_exact_parent_space_and_current_transaction) {
+    Scenario s;
+    const auto otherSpace = id<SpaceId>(2);
+    const auto otherRoot = id<NodeId>(3);
+    s.seed.spaces.push_back({ otherSpace, SpaceKind::Private, s.user, otherRoot });
+    s.seed.nodes.push_back({ { otherRoot, otherSpace, std::nullopt, "", s.user, Revision{}, s.now, s.now }, {}, false });
+    s.seed.nodes.push_back({ { s.child, s.space, s.root, "folder", s.user, Revision{}, s.now, s.now }, {}, false });
+    s.seed.nodes.push_back({ { id<NodeId>(4), s.space, s.root, "old", s.user, Revision{}, s.now, s.now }, {}, true });
+    for (unsigned i = 0; i < 201; ++i) {
+        s.seed.nodes.push_back({ { id<NodeId>(10 + i), s.space, s.root, "a" + std::to_string(i), s.user, Revision{}, s.now, s.now }, {}, false });
+    }
+    auto backend = backendFor(s.seed);
+    auto store = connect(*backend);
+    auto check = [](NodeReader& nodes, SpaceId space, NodeId parent, const std::string& name, bool expected) {
+        auto found = nodes.activeNameExists(space, parent, name);
+        BOOST_REQUIRE(found);
+        BOOST_CHECK_EQUAL(found.value(), expected);
+    };
+    {
+        auto snapshot = store->beginRead();
+        BOOST_REQUIRE(snapshot);
+        auto& nodes = snapshot.value()->nodes();
+        check(nodes, s.space, s.root, "folder", true);
+        check(nodes, s.space, s.child, "folder", false);
+        check(nodes, otherSpace, otherRoot, "folder", false);
+        check(nodes, s.space, s.root, "old", false);
+    }
+    {
+        auto tx = begin(*store);
+        auto item = s.directory(u8"\u00e9");
+        item.id = id<NodeId>(5);
+        BOOST_REQUIRE(tx->nodes().insertDirectory(item));
+        check(tx->nodes(), s.space, s.root, item.name, true);
+        check(tx->nodes(), s.space, s.root, u8"e\u0301", false);
+    }
+    auto tx = begin(*store);
+    check(tx->nodes(), s.space, s.root, u8"\u00e9", false);
 }
 
 BOOST_AUTO_TEST_CASE(trashed_ancestor_and_non_directory_are_rejected) {
