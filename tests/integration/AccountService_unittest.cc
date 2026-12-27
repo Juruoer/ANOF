@@ -1,13 +1,15 @@
+// 在真实事务中验证账户权限、密码复验、额度和注销对在途任务的影响。
+
 #include <anof/application/browse/BrowseService.h>
 #define BOOST_TEST_MODULE AccountServiceIntegration
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/ports/AccountDeletionStore.h>
-#include <tests/integration/PlainUploadFixture.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <tests/integration/InitializedInstance.h>
+#include <tests/integration/PlainUploadFixture.h>
 #include <tests/integration/UnknownCommitStore.h>
 #include <unistd.h>
 
@@ -24,11 +26,15 @@ LoginCommand loginCommand(std::string name = "administrator") {
 // 模拟真实提交成功后确认丢失；证明应用不会返回 token，也不自动重试。
 using anof::testing::UnknownStore;
 using anof::testing::UnknownTransaction;
+
+/// 控制审计写入后的故障或并发动作，用调用次数识别自动重试。
 struct AuditControl {
     unsigned calls = 0;
     bool fail = false;
     std::function<void()> onAppend;
 };
+
+/// 先向真实事务追加审计再返回注入的错误，验证业务修改和审计一起回滚。
 struct AuditedTransaction final : UnknownTransaction, IdentityAuditRepository {
     AuditControl& control;
     AuditedTransaction(std::unique_ptr<MetadataTransaction> tx, AuditControl& value)
@@ -60,7 +66,7 @@ struct TestClock : Clock {
     UtcTime now() const override { return time; }
 };
 struct Fixture {
-    BrowseService browse() {return {dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds};}
+    BrowseService browse() { return { dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds }; }
     std::filesystem::path root;
     std::unique_ptr<InstanceLease> lease;
     std::optional<MetadataWorkerResources> resources;
@@ -144,6 +150,8 @@ EncodedPasswordHash newHash(Fixture& f) {
 }
 
 }  // namespace
+
+// 验证账户读取与分页的权限、条件和私有空间隔离。
 BOOST_AUTO_TEST_CASE(account_authorization_paging_conditions_and_private_isolation) {
     Fixture f;
     auto admin = f.login();
@@ -178,7 +186,10 @@ BOOST_AUTO_TEST_CASE(account_authorization_paging_conditions_and_private_isolati
             errorIs(f.accounts->execute(ac, GetQuotaCommand{ PublicContributionQuota{ view.space.id, member.value().id } }), ErrorCode::NotFound);
         }
     errorIs(f.accounts->execute(mc, UpdateDisplayNameCommand{ condition(admin.user), DisplayName::parse("No").value() }), ErrorCode::PreconditionFailed);
-    errorIs(f.accounts->execute(mc, UpdateDisplayNameCommand{ QuotaCondition{ SpaceQuota{ detail.value().privateSpaceId }, Revision{} }, DisplayName::parse("No").value() }), ErrorCode::PreconditionFailed);
+    errorIs(f.accounts->execute(
+                mc, UpdateDisplayNameCommand{ QuotaCondition{ SpaceQuota{ detail.value().privateSpaceId }, Revision{} },
+                                              DisplayName::parse("No").value() }),
+            ErrorCode::PreconditionFailed);
     auto renamed = f.accounts->execute(mc, UpdateDisplayNameCommand{ condition(member.value()), DisplayName::parse("Renamed").value() });
     BOOST_REQUIRE(renamed);
     BOOST_CHECK_EQUAL(renamed.value().revision.value(), 2);
@@ -190,6 +201,8 @@ BOOST_AUTO_TEST_CASE(account_authorization_paging_conditions_and_private_isolati
     BOOST_CHECK(same.value().updatedAt == renamed.value().updatedAt);
     errorIs(f.accounts->execute(mc, UpdateDisplayNameCommand{ condition(member.value()), renamed.value().displayName }), ErrorCode::PreconditionFailed);
 }
+
+// 账户重新启用不能恢复旧会话，管理员自身受到保护。
 BOOST_AUTO_TEST_CASE(disable_reenable_revokes_all_and_protects_administrator) {
     Fixture f;
     auto admin = f.login();
@@ -216,6 +229,8 @@ BOOST_AUTO_TEST_CASE(disable_reenable_revokes_all_and_protects_administrator) {
     BOOST_REQUIRE(f.service->execute(ac, GetMeCommand{}));
     BOOST_REQUIRE(f.service->execute(f.context(f.login("member_one")), GetMeCommand{}));
 }
+
+// 不同额度范围分别核对版本，创建目录时按约定顺序扣账。
 BOOST_AUTO_TEST_CASE(quota_scopes_conditions_and_mkdir_ordering) {
     Fixture f;
     auto admin = f.login();
@@ -260,6 +275,8 @@ BOOST_AUTO_TEST_CASE(quota_scopes_conditions_and_mkdir_ordering) {
         errorIs(mkdir.execute(mc, { view.space.id, view.space.rootNodeId, "over-limit" }), ErrorCode::QuotaExceeded);
     }
 }
+
+// 改密成功后所有旧会话及基于旧密码的登录快照同时失效。
 BOOST_AUTO_TEST_CASE(password_change_commits_then_invalidates_all_sessions_and_stale_logins) {
     Fixture f;
     auto first = f.login();
@@ -289,6 +306,8 @@ BOOST_AUTO_TEST_CASE(password_change_commits_then_invalidates_all_sessions_and_s
     BOOST_CHECK_EQUAL(fresh.value().user.revision.value(), 2);
     BOOST_CHECK_EQUAL(now.value()->passwordVersion.value(), 2);
 }
+
+// 验密期间改名、停用、退出或过期都必须在最终阶段重新判断。
 BOOST_AUTO_TEST_CASE(password_final_phase_rechecks_rename_disable_logout_and_expiry) {
     for (unsigned mode = 0; mode != 4; ++mode) {
         Fixture f;
@@ -313,6 +332,8 @@ BOOST_AUTO_TEST_CASE(password_final_phase_rechecks_rename_disable_logout_and_exp
         BOOST_CHECK_EQUAL(stored.value()->passwordVersion.value(), 1);
     }
 }
+
+// 账户提交结果未知时不返回成功，也不重放写入。
 BOOST_AUTO_TEST_CASE(account_commit_unknown_does_not_report_success_or_retry) {
     Fixture f;
     auto login = f.login();
@@ -329,6 +350,8 @@ BOOST_AUTO_TEST_CASE(account_commit_unknown_does_not_report_success_or_retry) {
     errorIs(service.completePasswordChange(context, condition(current.value().user), prepared.value(), newHash(f)), ErrorCode::CommitOutcomeUnknown);
     errorIs(f.service->execute(context, GetMeCommand{}), ErrorCode::Unauthenticated);
 }
+
+// 无变化请求不新增审计，审计失败须撤销对应账户写入。
 BOOST_AUTO_TEST_CASE(application_noops_skip_audits_and_audit_failures_roll_back_all_account_writes) {
     Fixture f;
     auto admin = f.login();
@@ -377,6 +400,8 @@ BOOST_AUTO_TEST_CASE(application_noops_skip_audits_and_audit_failures_roll_back_
     BOOST_REQUIRE(stored && stored.value());
     BOOST_CHECK(stored.value()->revision == member.value().revision);
 }
+
+// 停用时已标记取消的上传不能随账户重新启用而恢复。
 BOOST_AUTO_TEST_CASE(disable_and_reenable_cannot_resurrect_uploads) {
     Fixture f;
     auto admin = f.login();
@@ -394,7 +419,11 @@ BOOST_AUTO_TEST_CASE(disable_and_reenable_cannot_resurrect_uploads) {
     auto space = read.value()->spaces().findPrivate(user.value().id);
     BOOST_REQUIRE(space && space.value());
     read.value().reset();
-    auto created = uploads.create(mc, { OperationId::parse("11111111-2222-4333-8444-555555555555").value(), { space.value()->id, { space.value()->rootNodeId, "pending" }, FileLength::from(3).value(), {} } }, ByteCount::from(1048576).value(), {});
+    auto created = uploads.create(
+        mc,
+        { OperationId::parse("11111111-2222-4333-8444-555555555555").value(),
+          { space.value()->id, { space.value()->rootNodeId, "pending" }, FileLength::from(3).value(), {} } },
+        ByteCount::from(1048576).value(), {});
     BOOST_REQUIRE(created);
     auto hidden = uploads.get(ac, created.value().upload.id);
     BOOST_REQUIRE(!hidden);
@@ -414,6 +443,8 @@ BOOST_AUTO_TEST_CASE(disable_and_reenable_cannot_resurrect_uploads) {
     BOOST_REQUIRE(!stale);
     BOOST_CHECK(stale.error().code == ErrorCode::Conflict);
 }
+
+// 查询触发上传过期后，物理预留仍须保留到文件清理确认。
 BOOST_AUTO_TEST_CASE(upload_query_expiry_retains_physical_budget_until_cleanup) {
     Fixture f;
     auto admin = f.login();
@@ -427,7 +458,10 @@ BOOST_AUTO_TEST_CASE(upload_query_expiry_retains_physical_budget_until_cleanup) 
     BOOST_REQUIRE(spaces);
     auto space = spaces.value().front();
     read.value().reset();
-    auto created = uploads.create(ctx, { OperationId::parse("22222222-2222-4333-8444-555555555555").value(), { space.id, { space.rootNodeId, "expired" }, FileLength::from(3).value(), {} } }, ByteCount::from(1048576).value(), {});
+    auto created = uploads.create(ctx,
+                                  { OperationId::parse("22222222-2222-4333-8444-555555555555").value(),
+                                    { space.id, { space.rootNodeId, "expired" }, FileLength::from(3).value(), {} } },
+                                  ByteCount::from(1048576).value(), {});
     BOOST_REQUIRE(created);
     f.clock->time += std::chrono::hours(24 * 8);
     auto renewed = f.login();
@@ -449,6 +483,8 @@ BOOST_AUTO_TEST_CASE(upload_query_expiry_retains_physical_budget_until_cleanup) 
 }
 
 // 可控 UTC 回拨；真实仓储验证应用事件时间与预留，不修改系统时间。
+
+// 系统时间回拨不能倒退已确认进度或破坏取消记录。
 BOOST_AUTO_TEST_CASE(clock_rollback_preserves_upload_progress_and_cancel) {
     Fixture f;
     auto admin = f.login();
@@ -462,8 +498,11 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_upload_progress_and_cancel) {
     BOOST_REQUIRE(space && space.value());
     read.value().reset();
     const auto createdTime = f.clock->time;
-    auto created = uploads.create(ctx, { OperationId::parse("33333333-2222-4333-8444-555555555555").value(), { space.value()->id, { space.value()->rootNodeId, "clock-probe" }, FileLength::from(3).value(), {} } },
-                                  ByteCount::from(1048576).value(), {});
+    auto created = uploads.create(
+        ctx,
+        { OperationId::parse("33333333-2222-4333-8444-555555555555").value(),
+          { space.value()->id, { space.value()->rootNodeId, "clock-probe" }, FileLength::from(3).value(), {} } },
+        ByteCount::from(1048576).value(), {});
     BOOST_REQUIRE(created);
     auto opened = uploads.opened(created.value().upload.id, created.value().upload.generation);
     BOOST_REQUIRE(opened);
@@ -508,6 +547,7 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_upload_progress_and_cancel) {
     BOOST_CHECK(f.clock->now() == createdTime + std::chrono::seconds(1));
 }
 
+// 回拨后的账户更新应保持事件顺序并返回实际提交的资料。
 BOOST_AUTO_TEST_CASE(clock_rollback_preserves_account_timestamp_and_committed_response) {
     Fixture f;
     auto admin = f.login();
@@ -530,6 +570,8 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_account_timestamp_and_committed_re
 }
 
 // 应用发布边界测试，不代表真实文件发布或断电持久性。
+
+// 回拨不能使校验和发布的终态时间早于已有进度。
 BOOST_AUTO_TEST_CASE(clock_rollback_preserves_verification_and_publication_terminal_time) {
     for (bool mismatch : { false, true }) {
         BOOST_TEST_CONTEXT("checksum mismatch " << mismatch) {
@@ -548,7 +590,12 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_verification_and_publication_termi
             BOOST_REQUIRE(expected);
             auto actual = Sha256::parse(std::string(64, mismatch ? '1' : '0'));
             BOOST_REQUIRE(actual);
-            auto created = uploads.create(ctx, { OperationId::parse("44444444-2222-4333-8444-555555555555").value(), { space.value()->id, { space.value()->rootNodeId, "publication-clock" }, FileLength::from(3).value(), expected.value() } },
+            auto created = uploads.create(ctx,
+                                          { OperationId::parse("44444444-2222-4333-8444-555555555555").value(),
+                                            { space.value()->id,
+                                              { space.value()->rootNodeId, "publication-clock" },
+                                              FileLength::from(3).value(),
+                                              expected.value() } },
                                           ByteCount::from(1048576).value(), {});
             BOOST_REQUIRE(created);
             auto u = created.value().upload;
@@ -587,17 +634,18 @@ BOOST_AUTO_TEST_CASE(clock_rollback_preserves_verification_and_publication_termi
     }
 }
 
+// 本人注销在最终阶段复核目标，并撤销发起会话。
 BOOST_AUTO_TEST_CASE(self_deletion_rechecks_target_and_revokes_own_session) {
     Fixture f;
     auto admin = f.context(f.login());
     auto member = f.registerUser("remove_self", f.invite(admin));
     BOOST_REQUIRE(member);
     auto caller = f.context(f.login("remove_self"));
-    RequestAccountDeletion cmd{DeleteOwnAccount{}, condition(member.value()), PasswordInput::parse("fixture-password-only").value(), source()};
+    RequestAccountDeletion cmd{ DeleteOwnAccount{}, condition(member.value()), PasswordInput::parse("fixture-password-only").value(), source() };
     auto prepared = f.accounts->prepareDeletion(caller, cmd);
     BOOST_REQUIRE(prepared);
     errorIs(f.accounts->completeDeletion(caller, cmd, prepared.value(), false), ErrorCode::Forbidden);
-    auto renamed = f.accounts->execute(caller, UpdateDisplayNameCommand{condition(member.value()), DisplayName::parse("changed").value()});
+    auto renamed = f.accounts->execute(caller, UpdateDisplayNameCommand{ condition(member.value()), DisplayName::parse("changed").value() });
     BOOST_REQUIRE(renamed);
     errorIs(f.accounts->completeDeletion(caller, cmd, prepared.value(), true), ErrorCode::PreconditionFailed);
     cmd.expected = condition(renamed.value());
@@ -605,9 +653,10 @@ BOOST_AUTO_TEST_CASE(self_deletion_rechecks_target_and_revokes_own_session) {
     BOOST_REQUIRE(fresh);
     BOOST_REQUIRE(f.accounts->completeDeletion(caller, cmd, fresh.value(), true));
     errorIs(f.accounts->prepareDeletion(caller, cmd), ErrorCode::Unauthenticated);
-    BOOST_REQUIRE(f.accounts->execute(admin, GetAccountDeletion{member.value().id}));
+    BOOST_REQUIRE(f.accounts->execute(admin, GetAccountDeletion{ member.value().id }));
 }
 
+// 批量注销中途退出或改密只能阻止后续项目，不能撤销首项。
 BOOST_AUTO_TEST_CASE(batch_deletion_retains_first_commit_after_caller_logout_or_password_change) {
     for (bool changePassword : { false, true }) {
         Fixture f;

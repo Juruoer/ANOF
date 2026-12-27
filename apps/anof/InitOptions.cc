@@ -1,5 +1,6 @@
-#include <apps/anof/Init.h>
 #include <anof/application/maintenance/PrepareInstance.h>
+#include <apps/anof/Init.h>
+
 #include <limits>
 
 namespace anof::app {
@@ -14,7 +15,7 @@ Result<std::int64_t> number(const std::string& text) {
     }
     return value;
 }
-}
+}  // namespace
 Result<TransferInitOptions> parseInitOptions(const InitArguments& arguments) {
     auto login = LoginName::parse(arguments.login);
     auto name = DisplayName::parse(arguments.displayName);
@@ -27,9 +28,9 @@ Result<TransferInitOptions> parseInitOptions(const InitArguments& arguments) {
         if (!value) return value.error();
         quota[i] = value.value();
     }
-    InitialQuotas limits{{ByteCount::from(quota[0]).value(), NodeCount::from(quota[1]).value()},
-        {ByteCount::from(quota[2]).value(), NodeCount::from(quota[3]).value()},
-        {ByteCount::from(quota[4]).value(), NodeCount::from(quota[5]).value()}};
+    InitialQuotas limits{ { ByteCount::from(quota[0]).value(), NodeCount::from(quota[1]).value() },
+                          { ByteCount::from(quota[2]).value(), NodeCount::from(quota[3]).value() },
+                          { ByteCount::from(quota[4]).value(), NodeCount::from(quota[5]).value() } };
     auto budget = parseTransferDecimal(arguments.contentBudget);
     auto minimum = parseTransferDecimal(arguments.diskSafetyMinimum);
     auto percent = parseTransferDecimal(arguments.diskSafetyPercent);
@@ -38,10 +39,11 @@ Result<TransferInitOptions> parseInitOptions(const InitArguments& arguments) {
     if (arguments.contentKeyFile)
         configuration.content = { ContentFormat::XChaCha20Poly1305V1, *arguments.contentKeyFile };
     if (!validateContentConfiguration(configuration.content, arguments.root)) return ErrorCode::InvalidArgument;
-    configuration.diskSafety = {minimum.value(), SafetyPercent::from(percent.value().value()).value()};
+    configuration.diskSafety = { minimum.value(), SafetyPercent::from(percent.value().value()).value() };
     configuration.developmentHttp = arguments.developmentHttp;
     if (!validateInitialQuotas(limits) || !validateInstanceConfiguration(configuration)) return ErrorCode::InvalidArgument;
-    return TransferInitOptions{InitOptions{arguments.root, std::move(login).value(), std::move(name).value(), limits,
-        UserLimit::from(count.value()).value(), configuration}, budget.value()};
+    return TransferInitOptions{ InitOptions{ arguments.root, std::move(login).value(), std::move(name).value(), limits,
+                                             UserLimit::from(count.value()).value(), configuration },
+                                budget.value() };
 }
 }  // namespace anof::app

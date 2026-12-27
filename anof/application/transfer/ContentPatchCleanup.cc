@@ -2,13 +2,18 @@
 
 namespace anof {
 namespace {
+/// 文件名相同不足以证明内容没变，还要核对同步时的设备、文件身份、大小与时间。
 bool sameFile(const FileEvidence& a, const FileEvidence& b) {
     return a.device == b.device && a.inode == b.inode && a.size == b.size &&
            a.mtimeNs == b.mtimeNs && a.ctimeNs == b.ctimeNs;
 }
+
+/// 只接受同一设备上的不同文件，避免把主文件或有效槽的硬链接当作废槽。
 bool distinct(const FileEvidence& a, const FileEvidence& b) {
     return a.device == b.device && a.inode != b.inode;
 }
+
+/// 核对尾槽在同步后是否保持原状，预期长度为零时两次观察都必须确认它不存在。
 bool sameSlot(const std::optional<FileEvidence>& synced, const std::optional<FileEvidence>& current,
               ByteCount expected) {
     if (!expected.value()) return !synced && !current;
@@ -18,6 +23,7 @@ bool sameSlot(const std::optional<FileEvidence>& synced, const std::optional<Fil
 
 ContentResult<TailSlot> SyncedContentPatch::consume(const CommittedContentPatch& receipt, const ContentObservation& current) {
     if (consumed_) return ContentError::Integrity;
+    // 核对失败同样耗尽本次机会，避免文件变化后再次拿同一份回执尝试清理。
     consumed_ = true;
     const auto generation = candidate_.expected.add(1);
     const auto next = confirmContentPatch(before_, candidate_.expected, candidate_);

@@ -45,6 +45,8 @@ TaskSubmission BrowseExecutor::enqueue(RequestContext context, C command, Comple
             },
             [this, result, callback = std::move(callback)](TaskCompletion<void> completion) mutable {
                 // 包含回调执行期；异常也必须归还名额。metadata负责恰一次完成与异常隔离。
+
+                /// 把在途计数的归还绑到作用域退出，回调抛出时也要归还。
                 struct Retire {
                     std::size_t& count;
                     ~Retire() { --count; }

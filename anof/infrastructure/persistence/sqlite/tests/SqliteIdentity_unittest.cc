@@ -1,3 +1,5 @@
+// 在真实事务中核对账户、会话、邀请及身份审计的一致性。
+
 #include <anof/infrastructure/persistence/sqlite/SqliteListingReader.h>
 #define BOOST_TEST_MODULE SqliteIdentity
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
@@ -45,7 +47,10 @@ EncodedPasswordHash hash() {
 }
 
 NewUser newUser(unsigned n, std::string_view login = "member", UserRole role = UserRole::Member) {
-    return { { id<UserId>(n), LoginName::parse(login).value(), DisplayName::parse("Member").value(), role, true, AuthEpoch{}, Revision{}, time(0), time(0) }, hash(), PasswordVersion{} };
+    return { { id<UserId>(n), LoginName::parse(login).value(), DisplayName::parse("Member").value(), role, true,
+               AuthEpoch{}, Revision{}, time(0), time(0) },
+             hash(),
+             PasswordVersion{} };
 }
 
 SessionDigest digest(unsigned n) {
@@ -61,7 +66,15 @@ InviteDigest inviteDigest(unsigned n) {
 }
 
 NewInvite newInvite(unsigned n, std::int64_t maximum = 1, std::int64_t created = 0, std::int64_t expires = 100) {
-    return { { id<InviteId>(n), id<UserId>(1), time(created), time(expires), InviteUseLimit::from(maximum).value(), InviteUseCount{}, {} }, inviteDigest(n), SealedInvite::from({1}).value() };
+    return { { id<InviteId>(n),
+               id<UserId>(1),
+               time(created),
+               time(expires),
+               InviteUseLimit::from(maximum).value(),
+               InviteUseCount{},
+               {} },
+             inviteDigest(n),
+             SealedInvite::from({ 1 }).value() };
 }
 
 NewSession newSession(unsigned n, unsigned user = 2, std::int64_t epoch = 0, std::int64_t expires = 100) {
@@ -69,7 +82,13 @@ NewSession newSession(unsigned n, unsigned user = 2, std::int64_t epoch = 0, std
 }
 
 InstanceSettings settings(std::int64_t maxUsers = 10) {
-    return { id<InstanceId>(10), id<OperationId>(11), time(0), UserLimit::from(maxUsers).value(), { ByteCount{}, NodeCount::from(5).value() }, { ByteCount{}, NodeCount::from(5).value() }, Revision{} };
+    return { id<InstanceId>(10),
+             id<OperationId>(11),
+             time(0),
+             UserLimit::from(maxUsers).value(),
+             { ByteCount{}, NodeCount::from(5).value() },
+             { ByteCount{}, NodeCount::from(5).value() },
+             Revision{} };
 }
 
 std::int64_t scalar(SqliteConnection& c, std::string_view sql) {
@@ -81,6 +100,7 @@ std::int64_t scalar(SqliteConnection& c, std::string_view sql) {
     BOOST_REQUIRE(n);
     return n.value();
 }
+/// 在同一上下文中组合身份仓储，让测试选择提交或析构回滚。
 struct Transaction {
     SqliteTransactionContext context;
     SqliteUserRepository users;
@@ -90,8 +110,15 @@ struct Transaction {
     SqliteIdentityAuditRepository audit;
     SqliteAuthorizationReader authorization;
     Transaction(SqliteConnection& c, bool& active, PasswordHashLimits budget = limits)
-        : context(c, active), users(context, budget), sessions(context), invites(context), settings(context), audit(context), authorization(context) {}
+        : context(c, active),
+          users(context, budget),
+          sessions(context),
+          invites(context),
+          settings(context),
+          audit(context),
+          authorization(context) {}
 };
+/// 维护可从多个连接打开的数据库及固定身份样本。
 struct Database {
     std::filesystem::path root;
     std::unique_ptr<SqliteConnection> connection;
@@ -122,6 +149,7 @@ struct Database {
 };
 }  // namespace
 
+// 账户读取结果独立于语句，查无资料与读取错误分开。
 BOOST_AUTO_TEST_CASE(user_reads_are_owned_and_missing_is_optional) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -147,6 +175,7 @@ BOOST_AUTO_TEST_CASE(user_reads_are_owned_and_missing_is_optional) {
     BOOST_REQUIRE(next.context.commit());
 }
 
+// 登录名冲突或初始值非法后不能继续提交其他写入。
 BOOST_AUTO_TEST_CASE(login_conflict_and_invalid_initial_values_poison_transaction) {
     Database f;
     {
@@ -171,6 +200,7 @@ BOOST_AUTO_TEST_CASE(login_conflict_and_invalid_initial_values_poison_transactio
     }
 }
 
+// 显示名和启用状态按版本比较，同值不推进版本。
 BOOST_AUTO_TEST_CASE(display_and_status_changes_compare_revision_and_preserve_noops) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -215,6 +245,7 @@ BOOST_AUTO_TEST_CASE(display_and_status_changes_compare_revision_and_preserve_no
     }
 }
 
+// 同值请求仍需验证旧版本，不能绕过管理员保护。
 BOOST_AUTO_TEST_CASE(account_conditions_precede_noops_and_administrator_protection) {
     Database f;
     for (unsigned scenario = 0; scenario != 3; ++scenario) {
@@ -247,6 +278,7 @@ BOOST_AUTO_TEST_CASE(account_conditions_precede_noops_and_administrator_protecti
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM users WHERE revision=1 AND auth_epoch=0 AND updated_at=0 AND enabled=1"), 2);
 }
 
+// 逐项改变口令替换前提，禁用账户即使版本匹配也不能修改。
 BOOST_AUTO_TEST_CASE(password_replacement_checks_each_expectation_and_enabled_state) {
     Database f;
     for (unsigned scenario = 0; scenario != 4; ++scenario) {
@@ -275,6 +307,7 @@ BOOST_AUTO_TEST_CASE(password_replacement_checks_each_expectation_and_enabled_st
     }
 }
 
+// 重开能读到新编码，再写相同编码仍按一次口令变更处理。
 BOOST_AUTO_TEST_CASE(password_replacement_persists_hash_and_same_hash_is_still_a_change) {
     Database f;
     std::string replacement(hashText);
@@ -285,9 +318,10 @@ BOOST_AUTO_TEST_CASE(password_replacement_persists_hash_and_same_hash_is_still_a
         {
             Transaction t(*f.connection, f.active);
             BOOST_REQUIRE(t.context.begin());
-            auto changed = t.users.replacePassword(id<UserId>(2),
-                                                   { PasswordVersion::from(round).value(), AuthEpoch::from(round - 1).value(), Revision::from(round).value() },
-                                                   parsed.value(), time(round));
+            auto changed = t.users.replacePassword(
+                id<UserId>(2),
+                { PasswordVersion::from(round).value(), AuthEpoch::from(round - 1).value(), Revision::from(round).value() },
+                parsed.value(), time(round));
             BOOST_REQUIRE(changed);
             BOOST_CHECK_EQUAL(changed.value().revision.value(), round + 1);
             BOOST_CHECK_EQUAL(changed.value().authEpoch.value(), round);
@@ -309,6 +343,7 @@ BOOST_AUTO_TEST_CASE(password_replacement_persists_hash_and_same_hash_is_still_a
     }
 }
 
+// 版本耗尽时拒绝实际修改，同值请求不需要新版本。
 BOOST_AUTO_TEST_CASE(profile_and_status_overflow_preserve_state_but_allow_noops) {
     Database f;
     const auto maximum = Revision::from(std::numeric_limits<std::int64_t>::max()).value();
@@ -321,7 +356,9 @@ BOOST_AUTO_TEST_CASE(profile_and_status_overflow_preserve_state_but_allow_noops)
         BOOST_REQUIRE(t.context.commit());
     }
     for (unsigned scenario = 0; scenario != 3; ++scenario) {
-        if (scenario == 2) BOOST_REQUIRE(f.connection->execute("UPDATE users SET revision=1,auth_epoch=9223372036854775807 WHERE login='member'"));
+        if (scenario == 2)
+            BOOST_REQUIRE(
+                f.connection->execute("UPDATE users SET revision=1,auth_epoch=9223372036854775807 WHERE login='member'"));
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
         if (scenario == 0) {
@@ -330,7 +367,11 @@ BOOST_AUTO_TEST_CASE(profile_and_status_overflow_preserve_state_but_allow_noops)
             errorIs(t.users.setEnabled(id<UserId>(2), scenario == 1 ? maximum : Revision{}, false, time(9)), ErrorCode::IntegrityError);
         }
         BOOST_CHECK(!t.context.commit());
-        BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM users WHERE login='member' AND display_name='Member' AND enabled=1 AND updated_at=0"), 1);
+        BOOST_CHECK_EQUAL(
+            scalar(
+                *f.connection,
+                "SELECT count(*) FROM users WHERE login='member' AND display_name='Member' AND enabled=1 AND updated_at=0"),
+            1);
         BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT revision FROM users WHERE login='member'"), scenario == 2 ? 1 : maximum.value());
         BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT auth_epoch FROM users WHERE login='member'"), scenario == 2 ? maximum.value() : 0);
     }
@@ -347,6 +388,7 @@ BOOST_AUTO_TEST_CASE(profile_and_status_overflow_preserve_state_but_allow_noops)
     }
 }
 
+// 显示名变化不能撤销会话，同值请求不得重复审计。
 BOOST_AUTO_TEST_CASE(display_update_and_caller_noops_do_not_revoke_or_duplicate_audit) {
     Database f;
     {
@@ -386,6 +428,7 @@ BOOST_AUTO_TEST_CASE(display_update_and_caller_noops_do_not_revoke_or_duplicate_
     BOOST_CHECK(profile.value()->updatedAt == time(5));
 }
 
+// 停用和撤销同时提交，重新启用也不会复活原会话。
 BOOST_AUTO_TEST_CASE(disable_revoke_and_reenable_commit_without_reviving_old_sessions) {
     Database f;
     {
@@ -437,6 +480,7 @@ BOOST_AUTO_TEST_CASE(disable_revoke_and_reenable_commit_without_reviving_old_ses
     BOOST_CHECK_EQUAL(scalar(*observer, "SELECT count(*) FROM identity_audit_events"), 2);
 }
 
+// 审计写入失败或放弃提交均须撤销资料和会话变更。
 BOOST_AUTO_TEST_CASE(account_audit_failure_or_abandonment_rolls_back_updates_and_revocations) {
     for (unsigned operation = 0; operation != 4; ++operation) {
         for (unsigned failure = 0; failure != 3; ++failure) {
@@ -451,9 +495,11 @@ BOOST_AUTO_TEST_CASE(account_audit_failure_or_abandonment_rolls_back_updates_and
             }
             // 先通过当前 schema 校验打开观察连接，再安装测试专用触发器。
             auto observer = f.open();
-            if (failure != 2) BOOST_REQUIRE(f.connection->execute(failure == 0
-                                                                      ? "CREATE TRIGGER reject_account_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"
-                                                                      : "CREATE TRIGGER ignore_account_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(IGNORE); END"));
+            if (failure != 2)
+                BOOST_REQUIRE(f.connection->execute(
+                    failure == 0
+                        ? "CREATE TRIGGER reject_account_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"
+                        : "CREATE TRIGGER ignore_account_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(IGNORE); END"));
             {
                 Transaction t(*f.connection, f.active);
                 BOOST_REQUIRE(t.context.begin());
@@ -468,7 +514,8 @@ BOOST_AUTO_TEST_CASE(account_audit_failure_or_abandonment_rolls_back_updates_and
                     replacement.back() = 'E';
                     auto encoded = EncodedPasswordHash::parse(replacement, limits);
                     BOOST_REQUIRE(encoded);
-                    BOOST_REQUIRE(t.users.replacePassword(id<UserId>(2), { PasswordVersion{}, AuthEpoch{}, Revision{} }, encoded.value(), time(5)));
+                    BOOST_REQUIRE(t.users.replacePassword(id<UserId>(2), { PasswordVersion{}, AuthEpoch{}, Revision{} },
+                                                          encoded.value(), time(5)));
                     event = PasswordChanged{ id<UserId>(2) };
                 } else {
                     BOOST_REQUIRE(t.users.setEnabled(id<UserId>(2), Revision::from(2).value(), true, time(5)));
@@ -490,7 +537,10 @@ BOOST_AUTO_TEST_CASE(account_audit_failure_or_abandonment_rolls_back_updates_and
             BOOST_CHECK_EQUAL(scalar(*observer, "SELECT count(*) FROM identity_audit_events"), 0);
             BOOST_CHECK_EQUAL(scalar(*observer, "SELECT count(*) FROM sessions WHERE revoked=0"), 2);
             BOOST_CHECK_EQUAL(scalar(*observer, "SELECT password_version FROM users WHERE login='member'"), 1);
-            BOOST_CHECK_EQUAL(scalar(*observer, std::string("SELECT count(*) FROM users WHERE login='member' AND password_hash='") + hashText + "'"), 1);
+            BOOST_CHECK_EQUAL(
+                scalar(*observer,
+                       std::string("SELECT count(*) FROM users WHERE login='member' AND password_hash='") + hashText + "'"),
+                1);
             BOOST_CHECK_EQUAL(scalar(*observer, "SELECT revision FROM users WHERE login='member'"), operation == 3 ? 2 : 1);
             BOOST_CHECK_EQUAL(scalar(*observer, "SELECT auth_epoch FROM users WHERE login='member'"), operation == 3 ? 1 : 0);
             BOOST_CHECK_EQUAL(scalar(*observer, "SELECT enabled FROM users WHERE login='member'"), operation == 3 ? 0 : 1);
@@ -500,6 +550,7 @@ BOOST_AUTO_TEST_CASE(account_audit_failure_or_abandonment_rolls_back_updates_and
     }
 }
 
+// 口令提交效果不明时关闭原事务并停用连接。
 BOOST_AUTO_TEST_CASE(password_update_commit_unknown_closes_transaction_and_quarantines_connection) {
     Database f;
     {
@@ -538,6 +589,7 @@ BOOST_AUTO_TEST_CASE(password_update_commit_unknown_closes_transaction_and_quara
     BOOST_CHECK_EQUAL(scalar(*observer, "SELECT count(*) FROM identity_audit_events"), 0);
 }
 
+// 口令更新、旧会话撤销及审计必须共同提交。
 BOOST_AUTO_TEST_CASE(password_change_revocation_and_audit_share_commit) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -556,26 +608,33 @@ BOOST_AUTO_TEST_CASE(password_change_revocation_and_audit_share_commit) {
     BOOST_REQUIRE(t.context.commit());
     Transaction stale(*f.connection, f.active);
     BOOST_REQUIRE(stale.context.begin());
-    errorIs(stale.users.replacePassword(id<UserId>(2), { PasswordVersion{}, AuthEpoch{}, Revision{} }, hash(), time(6)), ErrorCode::PreconditionFailed);
+    errorIs(stale.users.replacePassword(id<UserId>(2), { PasswordVersion{}, AuthEpoch{}, Revision{} }, hash(), time(6)),
+            ErrorCode::PreconditionFailed);
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT password_version FROM users WHERE login='member'"), 2);
 }
 
+// 版本或授权代次溢出时不能留下部分新值。
 BOOST_AUTO_TEST_CASE(revision_and_epoch_overflow_do_not_partially_write) {
     Database f;
     for (const char* column : { "revision", "auth_epoch", "password_version" }) {
-        BOOST_REQUIRE(f.connection->execute(std::string("UPDATE users SET revision=1,auth_epoch=0,password_version=1,") + column + "=9223372036854775807 WHERE login='member'"));
+        BOOST_REQUIRE(f.connection->execute(std::string("UPDATE users SET revision=1,auth_epoch=0,password_version=1,") +
+                                            column + "=9223372036854775807 WHERE login='member'"));
         {
             Transaction t(*f.connection, f.active);
             BOOST_REQUIRE(t.context.begin());
             auto snapshot = t.users.findPasswordById(id<UserId>(2));
             BOOST_REQUIRE(snapshot && snapshot.value());
             const auto& s = *snapshot.value();
-            errorIs(t.users.replacePassword(id<UserId>(2), { s.passwordVersion, s.authEpoch, s.userRevision }, hash(), time(1)), ErrorCode::IntegrityError);
+            errorIs(
+                t.users.replacePassword(id<UserId>(2), { s.passwordVersion, s.authEpoch, s.userRevision }, hash(), time(1)),
+                ErrorCode::IntegrityError);
         }
-        BOOST_CHECK_EQUAL(scalar(*f.connection, std::string("SELECT ") + column + " FROM users WHERE login='member'"), std::numeric_limits<std::int64_t>::max());
+        BOOST_CHECK_EQUAL(scalar(*f.connection, std::string("SELECT ") + column + " FROM users WHERE login='member'"),
+                          std::numeric_limits<std::int64_t>::max());
     }
 }
 
+// 授权同时受凭据模式、过期时刻、代次和撤销状态约束。
 BOOST_AUTO_TEST_CASE(session_authorization_modes_expiry_epoch_and_revocation) {
     Database f;
     {
@@ -615,6 +674,7 @@ BOOST_AUTO_TEST_CASE(session_authorization_modes_expiry_epoch_and_revocation) {
     }
 }
 
+// 清理按稳定顺序受批量限制且不得误删有效会话。
 BOOST_AUTO_TEST_CASE(session_cleanup_is_bounded_ordered_and_does_not_remove_active_rows) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -624,12 +684,17 @@ BOOST_AUTO_TEST_CASE(session_cleanup_is_bounded_ordered_and_does_not_remove_acti
     auto erased = t.sessions.eraseInactive(time(10), PageSize::from(2).value());
     BOOST_REQUIRE(erased);
     BOOST_CHECK_EQUAL(erased.value().value(), 2);
-    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM sessions WHERE token_hash IN (x'0100000000000000000000000000000000000000000000000000000000000000',x'0200000000000000000000000000000000000000000000000000000000000000')"), 0);
+    BOOST_CHECK_EQUAL(
+        scalar(
+            *f.connection,
+            "SELECT count(*) FROM sessions WHERE token_hash IN (x'0100000000000000000000000000000000000000000000000000000000000000',x'0200000000000000000000000000000000000000000000000000000000000000')"),
+        0);
     BOOST_CHECK_EQUAL(t.sessions.eraseInactive(time(10), PageSize::from(200).value()).value().value(), 2);
     BOOST_CHECK_EQUAL(t.sessions.eraseInactive(time(10), PageSize{}).value().value(), 0);
     BOOST_REQUIRE(t.context.commit());
 }
 
+// 密文缺失时拒绝读取，访问审计失败不得提交相关变更。
 BOOST_AUTO_TEST_CASE(invite_missing_ciphertext_and_failed_access_audit_rollback) {
     Database f;
     {
@@ -646,19 +711,21 @@ BOOST_AUTO_TEST_CASE(invite_missing_ciphertext_and_failed_access_audit_rollback)
         BOOST_REQUIRE(t.invites.insert(newInvite(3)));
         BOOST_REQUIRE(t.context.commit());
     }
-    BOOST_REQUIRE(f.connection->execute("CREATE TRIGGER deny_access BEFORE INSERT ON identity_audit_events "
+    BOOST_REQUIRE(f.connection->execute(
+        "CREATE TRIGGER deny_access BEFORE INSERT ON identity_audit_events "
         "BEGIN SELECT RAISE(ABORT,'audit failure'); END"));
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
         BOOST_REQUIRE(t.invites.hide(id<InviteId>(3), time(100)));
-        BOOST_CHECK(!t.invites.appendAccess({id<RequestId>(4), time(100), id<UserId>(1), id<InviteId>(3), InviteAccessAction::Hidden}));
+        BOOST_CHECK(!t.invites.appendAccess({ id<RequestId>(4), time(100), id<UserId>(1), id<InviteId>(3), InviteAccessAction::Hidden }));
         BOOST_CHECK(!t.context.commit());
     }
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM invites WHERE hidden_at IS NULL AND length(sealed_token)=96"), 1);
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events WHERE action='invite_hidden'"), 0);
 }
 
+// 邀请消费可回滚，失效后不能再使用，列表续页必须完整。
 BOOST_AUTO_TEST_CASE(invite_consume_rollback_unavailability_and_seek_pagination) {
     Database f;
     {
@@ -681,7 +748,7 @@ BOOST_AUTO_TEST_CASE(invite_consume_rollback_unavailability_and_seek_pagination)
         BOOST_REQUIRE(found && found.value());
         BOOST_CHECK_EQUAL(found.value()->usedCount.value(), 0);
         SqliteListingReader listing(t.context, limits);
-        InviteListing request{{id<UserId>(1), UserRole::Administrator, {}}, {kInviteOrder, PageSize::from(2).value(), {}}, time(1), {}};
+        InviteListing request{ { id<UserId>(1), UserRole::Administrator, {} }, { kInviteOrder, PageSize::from(2).value(), {} }, time(1), {} };
         auto page = listing.invites(request);
         BOOST_REQUIRE(page && page.value().next);
         BOOST_CHECK(page.value().items[0].id == id<InviteId>(3));
@@ -714,6 +781,7 @@ BOOST_AUTO_TEST_CASE(invite_consume_rollback_unavailability_and_seek_pagination)
     }
 }
 
+// 设置尚未写入可返回空，重复或不合法的初值必须拒绝。
 BOOST_AUTO_TEST_CASE(settings_optional_insert_duplicate_and_invalid_initial_values) {
     Database f;
     {
@@ -736,6 +804,7 @@ BOOST_AUTO_TEST_CASE(settings_optional_insert_duplicate_and_invalid_initial_valu
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events"), 1);
 }
 
+// 逐类读回身份事件，审计结构不得包含秘密字段。
 BOOST_AUTO_TEST_CASE(identity_audit_encodes_every_variant_without_secret_columns) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -747,15 +816,37 @@ BOOST_AUTO_TEST_CASE(identity_audit_encodes_every_variant_without_secret_columns
     auto invite = id<InviteId>(3);
     auto space = id<SpaceId>(4);
     auto root = id<NodeId>(5);
-    BOOST_REQUIRE(f.connection->execute("INSERT INTO spaces VALUES('" + space.toString() + "',1,NULL,'" + root.toString() + "'); INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" + root.toString() + "','" + space.toString() + "',NULL,'',0,'" + admin.toString() + "',NULL,1,0,0,0)"));
-    const IdentityAction actions[] = { InstanceInitialized{ admin, id<InstanceId>(10) }, InviteCreated{ admin, invite }, InviteRevoked{ admin, invite }, UserRegistered{ member, invite }, SessionCreated{ member }, SessionRevoked{ member }, PasswordChanged{ member }, UserEnabled{ admin, member }, UserDisabled{ admin, member }, DisplayNameChanged{ member }, QuotaChanged{ admin, SpaceQuota{ space } }, QuotaChanged{ admin, PublicContributionQuota{ space, member } } };
+    BOOST_REQUIRE(f.connection->execute(
+        "INSERT INTO spaces VALUES('" + space.toString() + "',1,NULL,'" + root.toString() +
+        "'); INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" +
+        root.toString() + "','" + space.toString() + "',NULL,'',0,'" + admin.toString() + "',NULL,1,0,0,0)"));
+    const IdentityAction actions[] = { InstanceInitialized{ admin, id<InstanceId>(10) },
+                                       InviteCreated{ admin, invite },
+                                       InviteRevoked{ admin, invite },
+                                       UserRegistered{ member, invite },
+                                       SessionCreated{ member },
+                                       SessionRevoked{ member },
+                                       PasswordChanged{ member },
+                                       UserEnabled{ admin, member },
+                                       UserDisabled{ admin, member },
+                                       DisplayNameChanged{ member },
+                                       QuotaChanged{ admin, SpaceQuota{ space } },
+                                       QuotaChanged{ admin, PublicContributionQuota{ space, member } } };
     for (const auto& action : actions) BOOST_REQUIRE(t.audit.append({ id<RequestId>(20), time(0), action }));
     BOOST_REQUIRE(t.context.commit());
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events"), 12);
-    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events WHERE action='session_created' AND actor_id=subject_user_id"), 1);
-    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM pragma_table_info('identity_audit_events') WHERE name IN ('password_hash','token_hash','token','password')"), 0);
+    BOOST_CHECK_EQUAL(
+        scalar(*f.connection,
+               "SELECT count(*) FROM identity_audit_events WHERE action='session_created' AND actor_id=subject_user_id"),
+        1);
+    BOOST_CHECK_EQUAL(
+        scalar(
+            *f.connection,
+            "SELECT count(*) FROM pragma_table_info('identity_audit_events') WHERE name IN ('password_hash','token_hash','token','password')"),
+        0);
 }
 
+// 审计失败必须同时回滚账户、会话和邀请消费。
 BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_user_session_and_invite_changes) {
     Database f;
     {
@@ -764,7 +855,8 @@ BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_user_session_and_invite_changes) {
         BOOST_REQUIRE(t.invites.insert(newInvite(3)));
         BOOST_REQUIRE(t.context.commit());
     }
-    BOOST_REQUIRE(f.connection->execute("CREATE TRIGGER reject_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"));
+    BOOST_REQUIRE(f.connection->execute(
+        "CREATE TRIGGER reject_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"));
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
@@ -779,6 +871,7 @@ BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_user_session_and_invite_changes) {
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT used_count FROM invites"), 0);
 }
 
+// 竞争同一登录名和最后一次邀请时只有一个连接成功。
 BOOST_AUTO_TEST_CASE(independent_connections_serialize_login_conflict_and_last_invite) {
     Database f;
     auto other = f.open();
@@ -818,6 +911,7 @@ BOOST_AUTO_TEST_CASE(independent_connections_serialize_login_conflict_and_last_i
     BOOST_CHECK_EQUAL(scalar(*other, "SELECT used_count FROM invites"), 1);
 }
 
+// 名额统计与登记由同一写事务串行化。
 BOOST_AUTO_TEST_CASE(caller_count_and_insert_limits_are_serialized_by_same_write_transaction) {
     Database f;
     auto other = f.open();
@@ -854,6 +948,7 @@ BOOST_AUTO_TEST_CASE(caller_count_and_insert_limits_are_serialized_by_same_write
     BOOST_CHECK_EQUAL(scalar(*other, "SELECT count(*) FROM sessions"), 32);
 }
 
+// 持久值损坏或口令成本超出读取预算时拒绝提供凭据。
 BOOST_AUTO_TEST_CASE(corrupt_persistent_values_and_hash_budget_fail_closed) {
     Database f;
     {
@@ -866,13 +961,15 @@ BOOST_AUTO_TEST_CASE(corrupt_persistent_values_and_hash_budget_fail_closed) {
         BOOST_REQUIRE(t.context.begin());
         errorIs(t.users.findPasswordById(id<UserId>(2)), ErrorCode::InvalidArgument);
     }
-    BOOST_REQUIRE(f.connection->execute("PRAGMA ignore_check_constraints=ON; UPDATE users SET display_name=CAST(x'ff' AS TEXT) WHERE login='member'; PRAGMA ignore_check_constraints=OFF"));
+    BOOST_REQUIRE(f.connection->execute(
+        "PRAGMA ignore_check_constraints=ON; UPDATE users SET display_name=CAST(x'ff' AS TEXT) WHERE login='member'; PRAGMA ignore_check_constraints=OFF"));
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
         errorIs(t.users.find(id<UserId>(2)), ErrorCode::IntegrityError);
     }
-    BOOST_REQUIRE(f.connection->execute("PRAGMA ignore_check_constraints=ON; UPDATE users SET password_hash=password_hash || 'A' WHERE login='member'; PRAGMA ignore_check_constraints=OFF"));
+    BOOST_REQUIRE(f.connection->execute(
+        "PRAGMA ignore_check_constraints=ON; UPDATE users SET password_hash=password_hash || 'A' WHERE login='member'; PRAGMA ignore_check_constraints=OFF"));
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
@@ -880,6 +977,7 @@ BOOST_AUTO_TEST_CASE(corrupt_persistent_values_and_hash_budget_fail_closed) {
     }
 }
 
+// 触发器导致零行变化不能报成功，已结束上下文不能复用。
 BOOST_AUTO_TEST_CASE(zero_row_trigger_is_not_success_and_finished_context_cannot_reuse) {
     Database f;
     BOOST_REQUIRE(f.connection->execute("CREATE TRIGGER ignore_user BEFORE INSERT ON users BEGIN SELECT RAISE(IGNORE); END"));
@@ -894,6 +992,7 @@ BOOST_AUTO_TEST_CASE(zero_row_trigger_is_not_success_and_finished_context_cannot
     BOOST_CHECK(!f.connection->inTransaction());
 }
 
+// 提交失败不得单独确认身份变更或审计。
 BOOST_AUTO_TEST_CASE(commit_failure_does_not_claim_audit_or_identity_success) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -910,6 +1009,7 @@ BOOST_AUTO_TEST_CASE(commit_failure_does_not_claim_audit_or_identity_success) {
     BOOST_CHECK(!f.connection->usable());
 }
 
+// 无效输入和更新不存在账户不能伪装成功。
 BOOST_AUTO_TEST_CASE(invalid_inputs_and_missing_updates_do_not_report_success) {
     Database f;
     {
@@ -958,6 +1058,7 @@ BOOST_AUTO_TEST_CASE(invalid_inputs_and_missing_updates_do_not_report_success) {
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM invites"), 0);
 }
 
+// 撤销须限定所有者，清理同时识别已撤销和代次过时的记录。
 BOOST_AUTO_TEST_CASE(session_revoke_binds_owner_and_cleanup_includes_revoked_and_stale_epochs) {
     Database f;
     Transaction t(*f.connection, f.active);
@@ -973,6 +1074,7 @@ BOOST_AUTO_TEST_CASE(session_revoke_binds_owner_and_cleanup_includes_revoked_and
     BOOST_REQUIRE(t.context.commit());
 }
 
+// 损坏会话与超长口令编码均应报告持久数据异常。
 BOOST_AUTO_TEST_CASE(malformed_session_and_oversized_hash_are_integrity_errors) {
     Database f;
     {
@@ -981,19 +1083,22 @@ BOOST_AUTO_TEST_CASE(malformed_session_and_oversized_hash_are_integrity_errors) 
         BOOST_REQUIRE(t.sessions.insert(newSession(1)));
         BOOST_REQUIRE(t.context.commit());
     }
-    BOOST_REQUIRE(f.connection->execute("PRAGMA ignore_check_constraints=ON; UPDATE sessions SET credential_mode='unknown'; PRAGMA ignore_check_constraints=OFF"));
+    BOOST_REQUIRE(f.connection->execute(
+        "PRAGMA ignore_check_constraints=ON; UPDATE sessions SET credential_mode='unknown'; PRAGMA ignore_check_constraints=OFF"));
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
         errorIs(t.authorization.requireActiveSession({ digest(1), CredentialMode::Bearer }, time(1)), ErrorCode::IntegrityError);
     }
-    BOOST_REQUIRE(f.connection->execute("PRAGMA ignore_check_constraints=ON; UPDATE users SET password_hash=CAST(zeroblob(2048) AS TEXT) WHERE login='member'; PRAGMA ignore_check_constraints=OFF"));
+    BOOST_REQUIRE(f.connection->execute(
+        "PRAGMA ignore_check_constraints=ON; UPDATE users SET password_hash=CAST(zeroblob(2048) AS TEXT) WHERE login='member'; PRAGMA ignore_check_constraints=OFF"));
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
         errorIs(t.users.findPasswordById(id<UserId>(2)), ErrorCode::IntegrityError);
     }
 }
+// 账户事件时间经过回滚和重新打开后仍与实际提交一致。
 BOOST_AUTO_TEST_CASE(account_event_times_survive_rollback_and_connection_reopen) {
     for (int operation = 0; operation < 3; ++operation) {
         Database f;
@@ -1086,6 +1191,7 @@ BOOST_AUTO_TEST_CASE(account_event_times_survive_rollback_and_connection_reopen)
         }
     }
 }
+// 撤销时间持久保留，过期判断按原始时间而非显示精度。
 BOOST_AUTO_TEST_CASE(invite_revoke_event_time_is_persistent_and_expiry_uses_raw_utc) {
     for (auto observed : { std::int64_t{ 99 }, std::int64_t{ 100 }, std::int64_t{ 150 } }) {
         Database f;
@@ -1136,6 +1242,7 @@ BOOST_AUTO_TEST_CASE(invite_revoke_event_time_is_persistent_and_expiry_uses_raw_
 }  // namespace anof::infrastructure::sqlite
 
 namespace anof::infrastructure::sqlite {
+// 两种凭据模式不能互换，但共同占用账户会话名额。
 BOOST_AUTO_TEST_CASE(cookie_mode_isolation_and_combined_session_count) {
     Database f;
     {

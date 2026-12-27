@@ -34,6 +34,7 @@ Result<QuotaDefaultsView> AdminResourceService::execute(const RequestContext& co
         auto audit = tx.identityAudit().append({ context.requestId, clock_.now(), QuotaDefaultsChanged{ actor.value(), current.tag.instance } });
         if (!audit) return audit.error();
     }
+    // 即使新旧额度相同，提交前也必须确认管理员会话仍然有效。
     auto final = administrator(tx.authorization(), context, clock_);
     if (!final) return final.error();
     if (final.value() != actor.value()) return ErrorCode::Unauthenticated;

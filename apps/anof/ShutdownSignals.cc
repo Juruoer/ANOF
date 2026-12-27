@@ -1,5 +1,4 @@
 #include <apps/anof/ShutdownSignals.h>
-
 #include <pthread.h>
 #include <sys/signalfd.h>
 #include <unistd.h>
@@ -13,7 +12,6 @@ namespace anof::app {
 namespace {
 std::atomic<bool> registered{ false };
 }
-
 
 Result<std::unique_ptr<ShutdownSignals>> ShutdownSignals::create() {
     try {
@@ -30,7 +28,9 @@ Result<std::unique_ptr<ShutdownSignals>> ShutdownSignals::create() {
         result->fd_ = ::signalfd(-1, &signals, SFD_CLOEXEC | SFD_NONBLOCK);
         if (result->fd_ < 0) return ErrorCode::InternalError;
         return result;
-    } catch (...) { return ErrorCode::InternalError; }
+    } catch (...) {
+        return ErrorCode::InternalError;
+    }
 }
 
 ShutdownSignals::~ShutdownSignals() {

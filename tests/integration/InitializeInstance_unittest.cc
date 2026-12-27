@@ -1,15 +1,17 @@
+// 检查实例首次引导及初始化中断后的补完。
+
 #include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #define BOOST_TEST_MODULE InitializeInstanceIntegration
 #include <anof/application/maintenance/InitializeInstance.h>
 #include <anof/application/maintenance/PrepareInstance.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
-#include <anof/infrastructure/storage/local/LocalContentFileStore.h>
 #include <anof/infrastructure/crypto/SodiumIdentityIdGenerator.h>
 #include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceBootstrap.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
+#include <anof/infrastructure/storage/local/LocalContentFileStore.h>
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/infrastructure/system/LinuxInstanceInitializer.h>
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
@@ -37,6 +39,8 @@ struct Tree {
         std::filesystem::remove_all(root, ignored);
     }
 };
+
+/// 在格式发布时返回结果未知，任何随后的清理都可能破坏待补完现场。
 struct PublicationFailure : InitializationLease {
     std::unique_ptr<InitializationLease> inner;
     explicit PublicationFailure(std::unique_ptr<InitializationLease> value) : inner(std::move(value)) {}
@@ -51,6 +55,8 @@ struct PublicationFailure : InitializationLease {
         return {};
     }
 };
+
+/// 仅首次创建使用故障租约，重新打开待完成实例走真实入口。
 struct FailingPublication : InstanceInitializer {
     InstanceInitializer& inner;
     explicit FailingPublication(InstanceInitializer& value) : inner(value) {}
@@ -62,13 +68,18 @@ struct FailingPublication : InstanceInitializer {
     InitResult<std::unique_ptr<InitializationLease>> openPending(const std::filesystem::path& root) override { return inner.openPending(root); }
 };
 }  // namespace
+
+// 初始化与启动准备对口令和计费使用相同策略。
 BOOST_AUTO_TEST_CASE(real_init_password_billing_and_prepare_share_policy) {
     Tree tree;
     auto options = testInitOptions(tree.root);
     options.contentBudget = ByteCount::from(987654).value();
     options.instance.configuration.diskSafety = { ByteCount::from(12345).value(), SafetyPercent::from(17).value() };
     auto result = runtime::initializeInstance(std::move(options), PasswordInput::parse("fixture-password-only").value());
-    BOOST_REQUIRE_MESSAGE(bool(result), (result ? "initialized" : "init code=" + std::to_string(static_cast<int>(result.error().code)) + " stage=" + std::to_string(static_cast<int>(result.error().stage))));
+    BOOST_REQUIRE_MESSAGE(bool(result),
+                          (result ? "initialized"
+                                  : "init code=" + std::to_string(static_cast<int>(result.error().code)) +
+                                        " stage=" + std::to_string(static_cast<int>(result.error().stage))));
     BOOST_CHECK(!std::filesystem::exists(tree.root / ".anof/initialization.pending"));
     auto locks = system::makeLinuxInstanceLockProvider();
     BOOST_REQUIRE(locks);
@@ -179,10 +190,14 @@ static void resumeBootstrap(bool encrypted) {
     BOOST_REQUIRE(!repeated);
     BOOST_CHECK(repeated.error().code == InitError::IncompleteInitialization);
 }
+
+// 引导事务已提交时续做初始化不能重新散列或生成初始数据。
 BOOST_AUTO_TEST_CASE(committed_bootstrap_can_finish_without_rehash_or_reseed) {
     resumeBootstrap(false);
     resumeBootstrap(true);
 }
+
+// 选项无效时不得创建实例目录。
 BOOST_AUTO_TEST_CASE(invalid_options_never_create_instance_tree) {
     Tree tree;
     auto options = testInitOptions(tree.root);

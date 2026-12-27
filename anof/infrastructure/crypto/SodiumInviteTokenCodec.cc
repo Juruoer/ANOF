@@ -1,10 +1,12 @@
 #include <anof/infrastructure/crypto/SodiumInviteTokenCodec.h>
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
 #include <sodium.h>
+
 #include <new>
 
 namespace anof::infrastructure::crypto {
 namespace {
+/// 将邀请令牌转换为查询摘要。输入只借用到调用结束，前缀只参与类型检查。
 class SodiumInviteTokenCodec final : public InviteTokenCodec {
 public:
     Result<InviteDigest> digest(const InviteTokenText& token) override {
@@ -21,7 +23,10 @@ public:
 Result<std::unique_ptr<InviteTokenCodec>> makeSodiumInviteTokenCodec() {
     auto initialized = detail::initializeSodium();
     if (!initialized) return initialized.error();
-    try { return std::unique_ptr<InviteTokenCodec>(new SodiumInviteTokenCodec); }
-    catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    try {
+        return std::unique_ptr<InviteTokenCodec>(new SodiumInviteTokenCodec);
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 }  // namespace anof::infrastructure::crypto

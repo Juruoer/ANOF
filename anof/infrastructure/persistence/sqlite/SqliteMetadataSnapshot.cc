@@ -14,6 +14,7 @@
 namespace anof::infrastructure::sqlite {
 namespace {
 using namespace maintenance;
+/// 重新打开暂存目录内已导出的私有数据库，不允许操作已封存的目标。
 Result<std::unique_ptr<SqliteConnection>> copyDatabase(const MaintenanceDestination& d) {
     auto destination = system::maintenance::destination(d);
     if (!destination || destination.value()->failed || destination.value()->sealed) return ErrorCode::IntegrityError;
@@ -24,6 +25,9 @@ Result<std::unique_ptr<SqliteConnection>> copyDatabase(const MaintenanceDestinat
     file.value() = system::detail::OwnedFd{};
     return SqliteConnection::open(d.staging() / "metadata.sqlite3", {}, SqliteOpenMode::MaintenanceCopy);
 }
+/// 导出持锁实例的数据库副本，并在暂存目录内规范化、验证或准备恢复。
+/// 规范化只修改副本。恢复须先验证备份，再按清单建立新的邀请密钥绑定。
+/// 适配器保存口令校验预算，调用方保持内容保护对象存活。
 class Snapshot final : public MetadataSnapshot {
     const ContentProtection* keys_;
     PasswordHashLimits limits_;
@@ -32,18 +36,23 @@ public:
     explicit Snapshot(PasswordHashLimits limits, const ContentProtection* keys = nullptr) : keys_(keys), limits_(limits) {}
 
 private:
+    /// 在独立目标上导出源数据库，失败不能把部分结果视作备份。
     MaintenanceResult<void> exportConsistent(const MaintenanceContext& c, const InstanceLease& lease, const MaintenanceDestination& d) override {
         auto destination = system::maintenance::destination(d);
-        if (!destination || destination.value()->sealed || destination.value()->failed) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
+        if (!destination || destination.value()->sealed || destination.value()->failed)
+            return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
         if (!keys_ || !detail::matchesContent(lease, *keys_)) return failure(c, ErrorCode::IntegrityError);
         auto source = detail::openInstanceDatabase(lease, {}, false);
         if (!source) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Export);
         auto protection = system::detail::instanceProtection(lease, keys_);
         if (!protection || !detail::verifyInvites(*source.value()->connection, *protection.value(), &c.cancelled))
-            return system::maintenance::failure(c, MaintenanceStage::Export, c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);
+            return system::maintenance::failure(
+                c, MaintenanceStage::Export,
+                c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);
         auto root = system::detail::openInstanceRoot(d.staging());
         if (!root) return failure(c, root.error().code, MaintenanceStage::Export);
-        system::detail::OwnedFd file(::openat(root.value().rootFd.get(), "metadata.sqlite3", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600));
+        system::detail::OwnedFd file(::openat(root.value().rootFd.get(), "metadata.sqlite3",
+                                              O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600));
         if (file.get() < 0) return failure(c, system::detail::filesystemError(errno), MaintenanceStage::Export);
         file = system::detail::OwnedFd{};
         auto dest = SqliteConnection::open(d.staging() / "metadata.sqlite3", {}, SqliteOpenMode::MaintenanceCopy);
@@ -54,7 +63,13 @@ private:
         do {
             if (c.cancelled.load()) {
                 sqlite3_backup_finish(backup);
-                return MaintenanceFailure{ MaintenanceError::Cancelled, MaintenanceStage::Export, c.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {} };
+                return MaintenanceFailure{ MaintenanceError::Cancelled,
+                                           MaintenanceStage::Export,
+                                           c.operationId,
+                                           MaintenanceOutcome::NotStarted,
+                                           MaintenanceReportStatus::Incomplete,
+                                           {},
+                                           {} };
             }
             code = sqlite3_backup_step(backup, 128);
         } while (code == SQLITE_OK);
@@ -62,6 +77,7 @@ private:
         if (code != SQLITE_DONE || finished != SQLITE_OK) return failure(c, ErrorCode::InternalError, MaintenanceStage::Export);
         return {};
     }
+    /// 仅清除副本中的临时责任和凭据，按保留对象重算账目。
     MaintenanceResult<BackupExclusions> normalizeBackup(const MaintenanceContext& c, const MaintenanceDestination& d) override {
         if (!keys_) return system::maintenance::failure(c, MaintenanceStage::Normalize, MaintenanceError::UnsupportedFormat);
         auto db = copyDatabase(d);
@@ -73,14 +89,25 @@ private:
         SqliteTransactionContext ctx(*db.value(), active);
         auto begun = ctx.begin();
         if (!begun) return failure(c, begun.error().code, MaintenanceStage::Normalize);
-        auto q = detail::query(ctx, "SELECT (SELECT count(*) FROM quarantine_entries),(SELECT coalesce(sum(charged_bytes),0) FROM quarantine_entries),(SELECT count(*) FROM blobs b WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id)),(SELECT coalesce(sum(charged_bytes),0) FROM blobs b WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id)),(SELECT count(*) FROM uploads),EXISTS(SELECT 1 FROM blobs WHERE state=2),EXISTS(SELECT 1 FROM maintenance_runs WHERE completed=0),EXISTS(SELECT 1 FROM blobs b JOIN nodes n ON n.blob_id=b.id WHERE b.state<>0)");
+        auto q = detail::query(
+            ctx,
+            "SELECT (SELECT count(*) FROM quarantine_entries),(SELECT coalesce(sum(charged_bytes),0) FROM quarantine_entries),(SELECT count(*) FROM blobs b WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id)),(SELECT coalesce(sum(charged_bytes),0) FROM blobs b WHERE NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id)),(SELECT count(*) FROM uploads),EXISTS(SELECT 1 FROM blobs WHERE state=2),EXISTS(SELECT 1 FROM maintenance_runs WHERE completed=0),EXISTS(SELECT 1 FROM blobs b JOIN nodes n ON n.blob_id=b.id WHERE b.state<>0)");
         if (!q) return failure(c, q.error().code, MaintenanceStage::Normalize);
         auto row = q.value()->step();
         if (!row || !row.value()) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Normalize);
         auto& s = *q.value();
         if (s.integer(5).value() || s.integer(7).value()) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Normalize);
-        if (s.integer(6).value()) return MaintenanceFailure{ MaintenanceError::MaintenancePending, MaintenanceStage::Normalize, c.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {} };
-        BackupExclusions out{ readQuantity<NodeCount>(s, 0).value(), readQuantity<ByteCount>(s, 1).value(), readQuantity<NodeCount>(s, 2).value(), readQuantity<ByteCount>(s, 3).value(), readQuantity<NodeCount>(s, 4).value() };
+        if (s.integer(6).value())
+            return MaintenanceFailure{ MaintenanceError::MaintenancePending,
+                                       MaintenanceStage::Normalize,
+                                       c.operationId,
+                                       MaintenanceOutcome::NotStarted,
+                                       MaintenanceReportStatus::Incomplete,
+                                       {},
+                                       {} };
+        BackupExclusions out{ readQuantity<NodeCount>(s, 0).value(), readQuantity<ByteCount>(s, 1).value(),
+                              readQuantity<NodeCount>(s, 2).value(), readQuantity<ByteCount>(s, 3).value(),
+                              readQuantity<NodeCount>(s, 4).value() };
         q.value().reset();
         auto trigger = detail::query(ctx, "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='blobs_no_referenced_delete'");
         if (!trigger) return failure(c, trigger.error().code);
@@ -89,14 +116,18 @@ private:
         auto sql = trigger.value()->text(0);
         if (!sql) return failure(c, sql.error().code);
         trigger.value().reset();
+        // 先根据上传和节点判断内容归属，清除归属行后才移除相应临时记录。
         {
             auto binding = detail::ContentRows(ctx).contentBinding();
             if (!binding || !(binding.value() == keys_->binding()) || !detail::verifyContentRows(ctx) ||
-                !db.value()->execute("DELETE FROM contents WHERE upload_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=contents.blob_id)"))
+                !db.value()->execute(
+                    "DELETE FROM contents WHERE upload_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=contents.blob_id)"))
                 return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Normalize);
         }
-        auto deleted = db.value()->execute("DELETE FROM sessions;DELETE FROM uploads;DELETE FROM invites;DELETE FROM invite_key;DELETE FROM quarantine_entries;DELETE FROM maintenance_actions;DELETE FROM maintenance_runs;DROP TRIGGER blobs_no_referenced_delete;DELETE FROM blobs WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=blobs.id)");
+        auto deleted = db.value()->execute(
+            "DELETE FROM sessions;DELETE FROM uploads;DELETE FROM invites;DELETE FROM invite_key;DELETE FROM quarantine_entries;DELETE FROM maintenance_actions;DELETE FROM maintenance_runs;DROP TRIGGER blobs_no_referenced_delete;DELETE FROM blobs WHERE NOT EXISTS(SELECT 1 FROM nodes WHERE blob_id=blobs.id)");
         if (!deleted) return failure(c, deleted.error().code, MaintenanceStage::Normalize);
+        // 只在已通过结构核对的副本事务内恢复原触发器，恢复失败不能提交临时放宽的删除约束。
         auto restore = db.value()->execute(sql.value());
         if (!restore) return failure(c, restore.error().code, MaintenanceStage::Normalize);
         auto ledger = accountingDigest(ctx, true);
@@ -108,11 +139,14 @@ private:
         if (!rebuilt) return failure(c, rebuilt.error().code, MaintenanceStage::Normalize);
         return out;
     }
+    /// 按备份约束验证规范化结果，不允许依赖原实例旁文件。
     MaintenanceResult<BackupFileDigest> verifyBackup(const MaintenanceContext& c, const MaintenanceDestination& d) override {
         if (!keys_) return system::maintenance::failure(c, MaintenanceStage::Verify, MaintenanceError::UnsupportedFormat);
         auto db = copyDatabase(d);
         if (!db) return failure(c, db.error().code, MaintenanceStage::Verify);
-        if (!verifySqliteSchema(*db.value()) || !detail::verifyInitialized(*db.value(), limits_, false, false, detail::InviteBinding::NormalizedBackup)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
+        if (!verifySqliteSchema(*db.value()) ||
+            !detail::verifyInitialized(*db.value(), limits_, false, false, detail::InviteBinding::NormalizedBackup))
+            return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
         {
             bool active = false;
             SqliteTransactionContext transaction(*db.value(), active);
@@ -122,10 +156,13 @@ private:
                 auto binding = detail::ContentRows(transaction).contentBinding();
                 if (!binding || !(binding.value() == keys_->binding())) return failure(c, ErrorCode::IntegrityError);
             }
-            if (!accountingDigest(transaction, false) || !verifyRecordedAccounting(transaction)) return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
+            if (!accountingDigest(transaction, false) || !verifyRecordedAccounting(transaction))
+                return failure(c, ErrorCode::IntegrityError, MaintenanceStage::Verify);
             // 读事务由上下文析构结束；写事务 commit 不适用于只读快照。
         }
-        auto check = SqliteStatement::prepare(*db.value(), "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM invites) AND NOT EXISTS(SELECT 1 FROM invite_key) AND NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM blobs b WHERE state<>0 OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))");
+        auto check = SqliteStatement::prepare(
+            *db.value(),
+            "SELECT NOT EXISTS(SELECT 1 FROM sessions) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM invites) AND NOT EXISTS(SELECT 1 FROM invite_key) AND NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM blobs b WHERE state<>0 OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))");
         if (!check) return failure(c, check.error().code);
         auto row = check.value()->step();
         if (!row || !row.value() || check.value()->integer(0).value() != 1) return failure(c, ErrorCode::IntegrityError);
@@ -135,9 +172,11 @@ private:
         db.value().reset();
         auto root = system::detail::openInstanceRoot(d.staging());
         if (!root) return failure(c, root.error().code);
-        for (const auto* suffix : { "invite.key", "invite.key.pending", "metadata.sqlite3-wal", "metadata.sqlite3-shm", "metadata.sqlite3-journal" }) {
-            struct stat st{};
-            if (::fstatat(root.value().rootFd.get(), suffix, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) return failure(c, ErrorCode::IntegrityError);
+        for (const auto* suffix : { "invite.key", "invite.key.pending", "metadata.sqlite3-wal", "metadata.sqlite3-shm",
+                                    "metadata.sqlite3-journal" }) {
+            struct stat st {};
+            if (::fstatat(root.value().rootFd.get(), suffix, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT)
+                return failure(c, ErrorCode::IntegrityError);
         }
         auto file = system::detail::openPrivateFile(root.value().rootFd.get(), "metadata.sqlite3", true);
         if (!file) return failure(c, file.error().code);
@@ -147,7 +186,14 @@ private:
         std::array<unsigned char, kMaintenanceBlockBytes> bytes{};
         ByteCount length;
         for (;;) {
-            if (c.cancelled.load()) return MaintenanceFailure{ MaintenanceError::Cancelled, MaintenanceStage::Verify, c.operationId, MaintenanceOutcome::NotStarted, MaintenanceReportStatus::Incomplete, {}, {} };
+            if (c.cancelled.load())
+                return MaintenanceFailure{ MaintenanceError::Cancelled,
+                                           MaintenanceStage::Verify,
+                                           c.operationId,
+                                           MaintenanceOutcome::NotStarted,
+                                           MaintenanceReportStatus::Incomplete,
+                                           {},
+                                           {} };
             auto n = ::read(file.value().get(), bytes.data(), bytes.size());
             if (n < 0) {
                 if (errno == EINTR) continue;
@@ -163,6 +209,7 @@ private:
         crypto_hash_sha256_final(&hash, digest.data());
         return BackupFileDigest{ length, Sha256(digest) };
     }
+    /// 核对已验证清单后建立新的邀请密钥绑定，内容密钥绑定保持不变。
     MaintenanceResult<void> prepareRestore(const MaintenanceContext& c, const MaintenanceDestination& d, InstanceId id) override {
         auto verified = verifyBackup(c, d);
         if (!verified) return verified.error();
@@ -176,11 +223,12 @@ private:
         auto destination = system::maintenance::destination(d);
         if (!destination) return failure(c, destination.error().code);
         if (!destination.value()->restoreManifest || !validateContentManifest(*destination.value()->restoreManifest) ||
-                      !(destination.value()->restoreManifest->content == keys_->binding()) ||
-                      destination.value()->restoreManifest->database.sha256 != verified.value().sha256 ||
-                      destination.value()->restoreManifest->database.size != verified.value().size) return failure(c, ErrorCode::IntegrityError);
+            !(destination.value()->restoreManifest->content == keys_->binding()) ||
+            destination.value()->restoreManifest->database.sha256 != verified.value().sha256 ||
+            destination.value()->restoreManifest->database.size != verified.value().size) return failure(c, ErrorCode::IntegrityError);
         auto keys = system::makeLinuxInviteKeyStore();
         if (!keys) return failure(c, keys.error().code);
+        // 文件创建早于数据库绑定提交。中断后保留暂存现场，数据库回滚不会删除已经发布的密钥文件。
         auto created = keys.value()->createForRestore(c, d, id);
         if (!created) return created.error();
         // 密钥已持久化。后续失败必须保留 staging，禁止以同一目标重试发布。

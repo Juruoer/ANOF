@@ -1,5 +1,6 @@
-#include <anof/infrastructure/system/LinuxInstanceLock.h>
+// 在独立进程中探测实例锁，避免把继承的描述符当作重新获得的锁。
 
+#include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <fcntl.h>
 #include <unistd.h>
 

@@ -1,3 +1,5 @@
+// 核对离线检查、修复和快照适配器应满足的后端契约。
+
 #include <anof/application/maintenance/Initialization.h>
 #define BOOST_TEST_MODULE MaintenanceBackendContract
 #include <tests/persistence_contract/TestMaintenanceBackend.h>
@@ -19,6 +21,8 @@ MaintenanceRun run(InstanceId instance) {
     return { id<MaintenanceRunId>(), id<MaintenancePlanId>(), instance, Sha256::parse(std::string(64, 'a')).value(), now(), now(), false, {} };
 }
 }  // namespace
+
+// 检查结果和清单在创建上下文销毁后仍有效。
 BOOST_AUTO_TEST_CASE(inspection_and_inventory_outlive_creation_context) {
     auto b = makeTestMaintenanceBackend();
     std::unique_ptr<InspectionCapture> capture;
@@ -44,6 +48,8 @@ BOOST_AUTO_TEST_CASE(inspection_and_inventory_outlive_creation_context) {
     auto entries = take(inventory->next(call, PageSize::from(1).value()));
     BOOST_CHECK(entries.empty());
 }
+
+// 重连核实修复的回滚与提交结果。
 BOOST_AUTO_TEST_CASE(repair_rollback_commit_and_reopen_are_authoritative) {
     auto b = makeTestMaintenanceBackend();
     std::unique_ptr<MetadataRepairSession> session;
@@ -71,6 +77,8 @@ BOOST_AUTO_TEST_CASE(repair_rollback_commit_and_reopen_are_authoritative) {
     BOOST_CHECK(persisted->id == value.id);
     BOOST_CHECK(persisted->planDigest == value.planDigest);
 }
+
+// 调用被拒后不允许提交先前的部分写入。
 BOOST_AUTO_TEST_CASE(rejected_call_cannot_commit_prior_writes) {
     auto b = makeTestMaintenanceBackend();
     std::atomic<bool> flag{ false };
@@ -91,6 +99,8 @@ BOOST_AUTO_TEST_CASE(rejected_call_cannot_commit_prior_writes) {
     session = take(b->repair().open(call, b->lease()));
     BOOST_CHECK(!take(session->findRun(call, value.plan)));
 }
+
+// 规范化快照和发布恢复目录不能改写源身份。
 BOOST_AUTO_TEST_CASE(snapshot_normalization_and_restore_publish_preserve_source_identity) {
     auto b = makeTestMaintenanceBackend();
     std::atomic<bool> flag{ false };
@@ -104,7 +114,18 @@ BOOST_AUTO_TEST_CASE(snapshot_normalization_and_restore_publish_preserve_source_
     config.developmentHttp = true;
     auto configuration = take(b->files().writeConfiguration(call, *destination, config));
     auto index = take(b->files().finishObjectIndex(call, *destination));
-    BackupManifest manifest{ kBackupFormat, "sqlite", "contract", InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, id<BackupId>(), b->instance(), now(), metadata, configuration, index, exclusions };
+    BackupManifest manifest{ kBackupFormat,
+                             "sqlite",
+                             "contract",
+                             InitializationIdentity::schemaVersion,
+                             InitializationIdentity::formatVersion,
+                             id<BackupId>(),
+                             b->instance(),
+                             now(),
+                             metadata,
+                             configuration,
+                             index,
+                             exclusions };
     BOOST_REQUIRE(b->files().sealBackup(call, *destination, manifest));
     BOOST_REQUIRE(b->files().publish(call, *destination));
     BOOST_CHECK(!b->access().acquireDestination(call, b->root(), target));

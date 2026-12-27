@@ -11,7 +11,10 @@ Result<SpacePath> SpacePath::parse(std::vector<std::string> segments) {
 }
 std::string SpacePath::display() const {
     std::string text;
-    for (const auto& segment : segments_) { text += '/'; text += segment; }
+    for (const auto& segment : segments_) {
+        text += '/';
+        text += segment;
+    }
     return text.empty() ? "/" : text;
 }
 }  // namespace anof

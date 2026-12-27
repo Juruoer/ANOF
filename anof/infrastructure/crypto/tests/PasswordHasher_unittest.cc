@@ -1,3 +1,5 @@
+// 验证口令策略、计算预算、互操作及计算失败的分类。
+
 #define BOOST_TEST_MODULE AnofPasswordHasher
 #include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
 #include <anof/infrastructure/crypto/internal/PasswordWork.h>
@@ -35,6 +37,7 @@ int failDerive(unsigned char*, unsigned long long, const char*, unsigned long lo
 }
 }  // namespace
 
+// 在不执行昂贵计算的情况下检查两类预算的上下界。
 BOOST_AUTO_TEST_CASE(explicit_policy_boundaries_are_validated_without_password_work) {
     errorIs(makeSodiumPasswordHasher({}), ErrorCode::InvalidArgument);
     for (const SodiumPasswordPolicy bad : {
@@ -53,6 +56,7 @@ BOOST_AUTO_TEST_CASE(explicit_policy_boundaries_are_validated_without_password_w
     BOOST_REQUIRE(makeSodiumPasswordHasher(policy));
 }
 
+// 真实编码可与库互验，错误口令只返回不匹配。
 BOOST_AUTO_TEST_CASE(real_round_trip_wrong_password_and_sodium_interoperability) {
     auto h = hasher();
     auto input = password();
@@ -70,6 +74,7 @@ BOOST_AUTO_TEST_CASE(real_round_trip_wrong_password_and_sodium_interoperability)
     BOOST_CHECK_EQUAL(crypto_pwhash_argon2id_str_verify(terminated.bytes.data(), input.view().data(), input.view().size()), 0);
 }
 
+// 长度按原始字节检查，不能裁剪或规范化。
 BOOST_AUTO_TEST_CASE(password_boundaries_are_exact_without_trimming_or_normalizing) {
     auto h = hasher();
     for (const auto size : { 8, 11, 12, 64 }) {
@@ -86,6 +91,7 @@ BOOST_AUTO_TEST_CASE(password_boundaries_are_exact_without_trimming_or_normalizi
         errorIs(PasswordInput::parse(text), ErrorCode::InvalidArgument);
 }
 
+// 超预算的存量编码必须在调用派生函数前拒绝。
 BOOST_AUTO_TEST_CASE(over_budget_phc_never_reaches_expensive_work) {
     auto h = hasher();
     const std::string base(encoding);
@@ -102,6 +108,7 @@ BOOST_AUTO_TEST_CASE(over_budget_phc_never_reaches_expensive_work) {
     }
 }
 
+// 领域可解析的盐或摘要长度仍须满足适配器约束。
 BOOST_AUTO_TEST_CASE(domain_supported_but_adapter_unsupported_salt_and_hash_lengths_are_rejected) {
     auto h = hasher();
     for (bool salt : { false, true }) {
@@ -116,11 +123,13 @@ BOOST_AUTO_TEST_CASE(domain_supported_but_adapter_unsupported_salt_and_hash_leng
         errorIs(detail::verifyPasswordWith(password(), encoded.value(), policy, failDerive), ErrorCode::InvalidArgument);
         BOOST_CHECK_EQUAL(calls, 0);
     }
-    for (const auto& text : { std::string{}, std::string("$argon2i$v=19$m=8192,t=1,p=1$invalid"), std::string(513, 'x'), std::string(encoding) + "=" }) {
+    for (const auto& text : { std::string{}, std::string("$argon2i$v=19$m=8192,t=1,p=1$invalid"), std::string(513, 'x'),
+                              std::string(encoding) + "=" }) {
         errorIs(EncodedPasswordHash::parse(text, policy.verification), ErrorCode::InvalidArgument);
     }
 }
 
+// 库调用失败或返回异常编码均不能当作口令不匹配。
 BOOST_AUTO_TEST_CASE(calculation_failures_and_bad_hash_postconditions_are_internal_errors) {
     auto h = hasher();
     auto encoded = EncodedPasswordHash::parse(encoding, policy.verification);
@@ -140,6 +149,7 @@ BOOST_AUTO_TEST_CASE(calculation_failures_and_bad_hash_postconditions_are_intern
     errorIs(detail::hashPasswordWith(password(), policy, malformed), ErrorCode::InternalError);
 }
 
+// 移走的输入失效，已生成的结果不借用原对象。
 BOOST_AUTO_TEST_CASE(moved_from_secret_values_are_rejected_and_owned_results_survive) {
     static_assert(!std::is_copy_constructible_v<PasswordInput>);
     static_assert(!std::is_copy_constructible_v<EncodedPasswordHash>);

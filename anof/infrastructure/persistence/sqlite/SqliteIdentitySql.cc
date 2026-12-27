@@ -1,9 +1,11 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <sqlite3.h>
+
 #include <type_traits>
 
 namespace anof::infrastructure::sqlite::detail {
-Result<std::unique_ptr<SqliteStatement>> query(SqliteTransactionContext& context, std::string_view sql, std::initializer_list<Parameter> parameters) {
+Result<std::unique_ptr<SqliteStatement>> query(SqliteTransactionContext& context, std::string_view sql,
+                                               std::initializer_list<Parameter> parameters) {
     auto ready = context.requireOpen();
     if (!ready) return ready.error();
     auto statement = SqliteStatement::prepare(context.connection(), sql);
@@ -12,11 +14,16 @@ Result<std::unique_ptr<SqliteStatement>> query(SqliteTransactionContext& context
     for (const auto& p : parameters) {
         auto bound = std::visit([&](auto value) -> Result<void> {
             using T = decltype(value);
-            if constexpr (std::is_same_v<T, std::nullptr_t>) return statement.value()->bindNull(index);
-            else if constexpr (std::is_same_v<T, std::int64_t>) return statement.value()->bindInt64(index, value);
-            else if constexpr (std::is_same_v<T, std::string_view>) return statement.value()->bindText(index, value);
-            else return statement.value()->bindBlob(index, value.data, value.size);
-        }, p.value);
+            if constexpr (std::is_same_v<T, std::nullptr_t>)
+                return statement.value()->bindNull(index);
+            else if constexpr (std::is_same_v<T, std::int64_t>)
+                return statement.value()->bindInt64(index, value);
+            else if constexpr (std::is_same_v<T, std::string_view>)
+                return statement.value()->bindText(index, value);
+            else
+                return statement.value()->bindBlob(index, value.data, value.size);
+        },
+                                p.value);
         if (!bound) return context.fail(bound.error());
         ++index;
     }
@@ -37,4 +44,4 @@ Result<void> one(SqliteTransactionContext& context, const Result<std::int64_t>& 
     if (count.value() != 1) return context.fail(ErrorCode::IntegrityError);
     return {};
 }
-}
+}  // namespace anof::infrastructure::sqlite::detail

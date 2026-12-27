@@ -1,19 +1,32 @@
+// 提供管理员资源请求的异步入口和停止准入开关。
+
 #pragma once
 
 #include <anof/application/ports/AdminResourceDispatcher.h>
 #include <anof/runtime/MetadataExecutor.h>
 
 namespace anof::runtime {
-// 仅所属循环投递和停止。任务、取消句柄和完成槽均由 metadata 管理，已接纳任务不借用本对象。
+/// 将管理员的资源查询和默认额度更新交给元数据线程执行。
+/// 仅所属循环投递和停止。任务、取消句柄和完成槽均由 metadata 管理，已接纳任务不借用本对象。
 class AdminResourceExecutor final : public AdminResourceDispatcher {
 public:
+    /// 借用元数据执行器，保存启动时加载的实例限制供后续查询。
     AdminResourceExecutor(muduox::net::EventLoop&, MetadataExecutor&, InstanceTransferLimits);
+
+    /// 关闭新请求入口，已提交的元数据任务仍须交付结果。
     void requestStop();
+
+    /// 异步查询创建新账户时采用的默认额度。
     TaskSubmission submit(RequestContext, GetQuotaDefaults, Completion<QuotaDefaultsView>) override;
+
+    /// 按版本更新新账户默认额度，既有账户不随之调整。
     TaskSubmission submit(RequestContext, SetQuotaDefaults, Completion<QuotaDefaultsView>) override;
+
+    /// 异步查询实例级传输保护和默认策略。
     TaskSubmission submit(RequestContext, GetInstanceTransferLimits, Completion<InstanceTransferLimits>) override;
 
 private:
+    /// 在共享元数据队列中执行管理员命令，提交失败时不调用完成回调。
     template <class Command, class T>
     TaskSubmission enqueue(RequestContext, Command, Completion<T>);
 

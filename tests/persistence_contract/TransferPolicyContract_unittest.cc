@@ -1,3 +1,5 @@
+// 验证用户传输设置的版本约束和失败后可见性。
+
 #define BOOST_TEST_MODULE AnofTransferPolicyContract
 #include <tests/persistence_contract/TestTransferPolicyBackend.h>
 
@@ -6,6 +8,7 @@
 using namespace anof;
 using namespace anof::testing;
 
+// 清除覆盖后保留修订号，未知提交可回读。
 BOOST_AUTO_TEST_CASE(clear_retains_revision_and_unknown_commit_can_be_read_back) {
     auto backend = makeTestTransferPolicyBackend();
     const auto user = backend->member();
@@ -49,6 +52,7 @@ BOOST_AUTO_TEST_CASE(clear_retains_revision_and_unknown_commit_can_be_read_back)
     BOOST_CHECK(stale.error().code == ErrorCode::PreconditionFailed);
 }
 
+// 复制中断不留下目标成员或审计。
 BOOST_AUTO_TEST_CASE(interrupted_copy_leaves_no_destination_members_or_audit) {
     auto backend = makeTestTransferPolicyBackend();
     auto plan = backend->copyPlan();
@@ -74,6 +78,7 @@ BOOST_AUTO_TEST_CASE(interrupted_copy_leaves_no_destination_members_or_audit) {
     BOOST_CHECK_EQUAL(backend->copyAuditCount(), 0U);
 }
 
+// 同一事务内实例与账户速率各自持久化。
 BOOST_AUTO_TEST_CASE(online_and_account_rates_persist_independently_on_the_same_transaction) {
     auto backend = makeTestTransferPolicyBackend();
     auto store = backend->connect();

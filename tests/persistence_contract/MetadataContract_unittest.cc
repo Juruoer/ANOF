@@ -1,3 +1,5 @@
+// 验证元数据仓储的快照、隔离、提交与回滚语义。
+
 #define BOOST_TEST_MODULE AnofMetadataContract
 #include <tests/persistence_contract/TestMetadataBackend.h>
 
@@ -108,6 +110,7 @@ void checkCreation(TestMetadataBackend& backend, const Scenario& s, bool committ
 
 }  // namespace
 
+// 重连后各仓储均可看到已提交结果。
 BOOST_AUTO_TEST_CASE(commit_persists_all_repositories_after_reconnect) {
     const Scenario s;
     auto backend = backendFor(s.seed);
@@ -127,6 +130,7 @@ BOOST_AUTO_TEST_CASE(commit_persists_all_repositories_after_reconnect) {
     BOOST_CHECK(path.value().back().id == s.child);
 }
 
+// 逐阶段放弃事务验证析构回滚。
 BOOST_AUTO_TEST_CASE(destructor_rolls_back_each_partial_stage) {
     const Scenario s;
     for (int stage = 0; stage < 5; ++stage) {
@@ -144,6 +148,7 @@ BOOST_AUTO_TEST_CASE(destructor_rolls_back_each_partial_stage) {
     }
 }
 
+// 活动名称按字节唯一且文件与目录共用名称。
 BOOST_AUTO_TEST_CASE(active_names_are_byte_unique_and_share_file_namespace) {
     for (bool file : { false, true }) {
         Scenario s;
@@ -175,6 +180,7 @@ BOOST_AUTO_TEST_CASE(active_names_are_byte_unique_and_share_file_namespace) {
     }
 }
 
+// 重名查询须限定空间和父节点并看到本事务写入。
 BOOST_AUTO_TEST_CASE(active_name_lookup_uses_exact_parent_space_and_current_transaction) {
     Scenario s;
     const auto otherSpace = id<SpaceId>(2);
@@ -214,6 +220,7 @@ BOOST_AUTO_TEST_CASE(active_name_lookup_uses_exact_parent_space_and_current_tran
     check(tx->nodes(), s.space, s.root, u8"\u00e9", false);
 }
 
+// 拒绝位于回收站下或类型不符的父节点。
 BOOST_AUTO_TEST_CASE(trashed_ancestor_and_non_directory_are_rejected) {
     for (bool file : { false, true }) {
         Scenario s;
@@ -241,6 +248,7 @@ BOOST_AUTO_TEST_CASE(trashed_ancestor_and_non_directory_are_rejected) {
     }
 }
 
+// 在事务内复查授权状态。
 BOOST_AUTO_TEST_CASE(auth_state_is_checked_inside_transaction) {
     for (int invalid = 0; invalid < 6; ++invalid) {
         Scenario s;
@@ -267,6 +275,7 @@ BOOST_AUTO_TEST_CASE(auth_state_is_checked_inside_transaction) {
     }
 }
 
+// 保留量冲突或第二个范围失败不能改变用量。
 BOOST_AUTO_TEST_CASE(reserved_and_second_scope_failure_preserve_usage) {
     Scenario s;
     s.seed.quotas[1].state.limit.nodes = NodeCount::from(1).value();
@@ -286,6 +295,7 @@ BOOST_AUTO_TEST_CASE(reserved_and_second_scope_failure_preserve_usage) {
     BOOST_TEST(usage.value().reserved.nodes.value() == 1);
 }
 
+// 检查修订号比较和嵌套事务拒绝。
 BOOST_AUTO_TEST_CASE(revision_compare_and_nested_transaction_rejection) {
     const Scenario s;
     auto backend = backendFor(s.seed);

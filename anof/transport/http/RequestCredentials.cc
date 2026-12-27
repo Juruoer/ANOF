@@ -1,14 +1,17 @@
-#include <anof/transport/http/RequestCredentials.h>
 #include <anof/domain/identity/IdentityValues.h>
+#include <anof/transport/http/RequestCredentials.h>
+
 #include <set>
 
 namespace anof::http {
 namespace {
+/// 返回去除外侧空白的借用视图。
 std::string_view trim(std::string_view text) {
     while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
     return text;
 }
+/// 仅折叠 ASCII 大小写，不对令牌内容做转换。
 bool equalAscii(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -28,7 +31,9 @@ CookieSession readCookieSession(const muduox::net::HttpHeaders& headers) {
     std::optional<std::string_view> session;
     auto rest = field.value;
     // OWS 可含 HTAB，但值内部及其他控制字节不可进入 Cookie。
-    for (unsigned char c : rest) if ((c < 32 && c != '\t') || c >= 127) return ProtocolError::InvalidArgument;
+    for (unsigned char c : rest)
+        if ((c < 32 && c != '\t') || c >= 127) return ProtocolError::InvalidArgument;
+    // 检查所有名字，避免代理和应用对同名项选择不同的值。
     do {
         const auto separator = rest.find(';');
         auto pair = trim(rest.substr(0, separator));
@@ -37,9 +42,11 @@ CookieSession readCookieSession(const muduox::net::HttpHeaders& headers) {
         auto name = pair.substr(0, equals), value = pair.substr(equals + 1);
         for (unsigned char c : name) {
             const bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-            if (!alpha && std::string_view("!#$%&'*+-.^_`|~").find(static_cast<char>(c)) == std::string_view::npos) return ProtocolError::InvalidArgument;
+            if (!alpha && std::string_view("!#$%&'*+-.^_`|~").find(static_cast<char>(c)) == std::string_view::npos)
+                return ProtocolError::InvalidArgument;
         }
-        for (unsigned char c : value) if (c <= 32 || c >= 127) return ProtocolError::InvalidArgument;
+        for (unsigned char c : value)
+            if (c <= 32 || c >= 127) return ProtocolError::InvalidArgument;
         if (!names.insert(name).second || names.size() > 64) return ProtocolError::InvalidArgument;
         if (name == "__Host-anof_session") session = value;
         if (separator == std::string_view::npos) break;
@@ -48,7 +55,8 @@ CookieSession readCookieSession(const muduox::net::HttpHeaders& headers) {
     return session;
 }
 
-std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const muduox::net::HttpHeaders& headers, const SessionTokenCodec& codec) {
+std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const muduox::net::HttpHeaders& headers,
+                                                                       const SessionTokenCodec& codec) {
     using Single = muduox::net::HttpHeaders::SingleStatus;
     const auto auth = headers.getSingle("authorization");
     auto cookie = readCookieSession(headers);
@@ -59,7 +67,7 @@ std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const mud
         if (!SecretToken::session(*session)) return ProtocolError::Unauthenticated;
         auto digest = codec.digestBearer(*session);
         if (!digest) return digest.error().code == ErrorCode::Unauthenticated ? ProtocolError::Unauthenticated : ProtocolError::InternalError;
-        return RequestCredentials{digest.value(), CredentialMode::Cookie};
+        return RequestCredentials{ digest.value(), CredentialMode::Cookie };
     }
     if (auth.status != Single::Unique) return ProtocolError::Unauthenticated;
     auto value = trim(auth.value);
@@ -71,7 +79,7 @@ std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const mud
     // 编码规范与摘要算法属于注入端口；只传 token，不复制或记录凭据。
     const auto digest = codec.digestBearer(value);
     if (!digest) return digest.error().code == ErrorCode::Unauthenticated ? ProtocolError::Unauthenticated : ProtocolError::InternalError;
-    return RequestCredentials{digest.value(), CredentialMode::Bearer};
+    return RequestCredentials{ digest.value(), CredentialMode::Bearer };
 }
 
 std::optional<ProtocolError> validateJsonContentHeaders(const muduox::net::HttpHeaders& headers) {

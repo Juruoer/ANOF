@@ -1,5 +1,4 @@
 #include <anof/infrastructure/crypto/internal/RequestIdDerivation.h>
-
 #include <sodium.h>
 
 #include <algorithm>
@@ -11,6 +10,7 @@ namespace {
 
 constexpr std::string_view prefix = "ANOF/request-id/v1";
 
+/// 把包含种子的输入和摘要限制在一次派生的作用域内。
 struct DerivationBuffers {
     std::array<unsigned char, prefix.size() + 32 + 16> input{};
     RequestIdentityDigest digest{};
@@ -21,6 +21,7 @@ struct DerivationBuffers {
     }
 };
 
+/// 向调用者提供的八字节空间按高位在前写入序号。
 void writeBigEndian(unsigned char* output, std::uint64_t number) {
     for (unsigned int i = 0; i < 8; ++i) {
         output[i] = static_cast<unsigned char>(number >> (56 - 8 * i));

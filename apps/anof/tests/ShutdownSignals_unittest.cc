@@ -1,3 +1,5 @@
+// 验证停止信号的线程继承、轮询与重复读取。
+
 #define BOOST_TEST_MODULE ShutdownSignals
 #include <apps/anof/ShutdownSignals.h>
 #include <pthread.h>
@@ -6,6 +8,8 @@
 #include <boost/test/unit_test.hpp>
 
 namespace anof::app::testing {
+
+// 只有轮询消费停止信号，首次观察到后持续报告停止。
 BOOST_AUTO_TEST_CASE(blocked_signals_are_consumed_on_poll_and_request_is_sticky) {
     sigset_t before;
     BOOST_REQUIRE_EQUAL(::pthread_sigmask(SIG_SETMASK, nullptr, &before), 0);
@@ -34,6 +38,7 @@ BOOST_AUTO_TEST_CASE(blocked_signals_are_consumed_on_poll_and_request_is_sticky)
     BOOST_CHECK_EQUAL(::sigismember(&after, SIGTERM), ::sigismember(&before, SIGTERM));
 }
 
+// 工作线程继承屏蔽集，不能抢走前台进程的停止请求。
 BOOST_AUTO_TEST_CASE(worker_inherits_mask_and_cannot_consume_process_stop_request) {
     auto result = ShutdownSignals::create();
     BOOST_REQUIRE(result);

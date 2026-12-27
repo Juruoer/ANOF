@@ -29,7 +29,9 @@ Result<Principal> SqliteAuthorizationReader::requireActiveSession(const SessionC
     auto epoch = readQuantity<AuthEpoch>(statement, 7);
     auto mode = statement.boundedTextView(8, 6);
     auto createdAt = readTime(statement, 9);
-    if (!mode || (mode.value() != "bearer" && mode.value() != "cookie") || !createdAt || (expiresAt && createdAt.value() >= expiresAt.value())) return context_.fail(ErrorCode::IntegrityError);
+    if (!mode || (mode.value() != "bearer" && mode.value() != "cookie") || !createdAt ||
+        (expiresAt && createdAt.value() >= expiresAt.value()))
+        return context_.fail(ErrorCode::IntegrityError);
     if (!sessionUser || !sessionEpoch || !expiresAt || !revoked || !user || !role || !enabled || !epoch) {
         return context_.fail(ErrorCode::IntegrityError);
     }

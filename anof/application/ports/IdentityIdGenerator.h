@@ -1,8 +1,11 @@
+// 为账户、空间、邀请和实例引导生成用途独立的标识。
+
 #pragma once
 
 #include <anof/core/Id.h>
 
 namespace anof {
+/// 为账户、空间和初始化流程分配各自类型的标识。
 class IdentityIdGenerator {
 public:
     virtual ~IdentityIdGenerator() = default;

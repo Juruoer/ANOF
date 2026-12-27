@@ -1,6 +1,8 @@
+// 验证文件树单项与批量请求在共享队列中的执行和收尾。
+
 #define BOOST_TEST_MODULE DriveExecutorIntegration
-#include <anof/runtime/DriveExecutor.h>
 #include <anof/runtime/BrowseExecutor.h>
+#include <anof/runtime/DriveExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/integration/DriveFixture.h>
 #include <tests/support/EventLoopWait.h>
@@ -16,7 +18,7 @@ struct Runtime : Fixture {
     MetadataExecutor metadata{ loop, { 4, 4 } };
     DriveExecutor drive;
     explicit Runtime(DriveExecutor::BatchNow now = std::chrono::steady_clock::now) : drive(loop, metadata, 2, std::move(now)) {}
-    BrowseExecutor browse{loop,metadata};
+    BrowseExecutor browse{ loop, metadata };
     void start(bool brokenIds = false, std::function<void()> beforeTrashId = {}) {
         resources = {};
         bool ready = false;
@@ -48,7 +50,8 @@ struct Runtime : Fixture {
     }
     template <class T, class C>
     Result<T> run(C c) { return run<T>(drive, std::move(c)); }
-    template<class T,class D,class C> Result<T> run(D& dispatcher,C c) {
+    template <class T, class D, class C>
+    Result<T> run(D& dispatcher, C c) {
         std::optional<Result<T>> result;
         auto task = dispatcher.submit(*admin, std::move(c), [&](TaskCompletion<T> completed) {
             BOOST_REQUIRE(std::holds_alternative<Result<T>>(completed.outcome));
@@ -60,6 +63,8 @@ struct Runtime : Fixture {
         return std::move(*result);
     }
 };
+
+/// 控制元数据线程的进度，为任务排队与停止建立确定的先后关系。
 struct Gate {
     std::promise<void> release;
     std::shared_future<void> future = release.get_future().share();
@@ -78,6 +83,8 @@ struct ReleaseGate {
     ~ReleaseGate() { gate.open(); }
 };
 }  // namespace
+
+// 各类文件管理命令共用工作线程，停机时排空已接纳项。
 BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     Runtime f;
     auto upload = f.publish(f.createUpload(f.personal->rootNodeId, "source"));
@@ -96,6 +103,8 @@ BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     BOOST_REQUIRE(f.run<void>(PurgeTrashCommand{ trash.entry.id, TrashCondition{ trash.entry.id, trash.entry.revision } }));
     BOOST_CHECK_EQUAL(f.drive.outstanding(), 0);
 }
+
+// 取消和异常回调都要按原有容量规则释放请求。
 BOOST_AUTO_TEST_CASE(capacity_cancel_and_callback_exception_keep_retirement_bounded) {
     Gate gate;
     Runtime f;
@@ -104,7 +113,7 @@ BOOST_AUTO_TEST_CASE(capacity_cancel_and_callback_exception_keep_retirement_boun
     auto blocker = f.metadata.submitOperation([&](auto&) -> Result<void> {gate.entered = true; gate.future.wait(); return {}; }, [](auto) {});
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(blocker));
     BOOST_REQUIRE(anof::test::waitFor(f.loop, [&] { return gate.entered.load(); }));
-    PurgeTrashCommand command{TrashId::parse("10000000-0000-4000-8000-000000000001").value(), TrashCondition{TrashId::parse("10000000-0000-4000-8000-000000000001").value(), {}}};
+    PurgeTrashCommand command{ TrashId::parse("10000000-0000-4000-8000-000000000001").value(), TrashCondition{ TrashId::parse("10000000-0000-4000-8000-000000000001").value(), {} } };
     unsigned delivered = 0;
     auto first = f.drive.submit(*f.admin, command, [&](TaskCompletion<void> c) {
         BOOST_CHECK(std::holds_alternative<CancelledBeforeStart>(c.outcome));
@@ -132,6 +141,8 @@ BOOST_AUTO_TEST_CASE(capacity_cancel_and_callback_exception_keep_retirement_boun
     BOOST_CHECK(f.drive.stopped());
     BOOST_CHECK_EQUAL(f.metadata.snapshot().callbackExceptions, 1);
 }
+
+// 写入抛出异常后返回未知结果且不遗失名额。
 BOOST_AUTO_TEST_CASE(write_exception_is_unknown_and_does_not_leak_capacity) {
     Runtime f;
     auto node = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "folder");
@@ -144,6 +155,7 @@ BOOST_AUTO_TEST_CASE(write_exception_is_unknown_and_does_not_leak_capacity) {
     BOOST_CHECK_EQUAL(f.drive.outstanding(), 0);
 }
 
+// 停止时允许已启动的事务完成，取消不能打断它。
 BOOST_AUTO_TEST_CASE(running_write_rejects_cancellation_and_finishes_during_stop) {
     Gate gate;
     Runtime f;
@@ -212,6 +224,7 @@ TrashEntry trash(Fixture& f, NodeId id) {
 }
 }  // namespace
 
+// 按输入次序交付移动结果，重名只影响对应目标。
 BOOST_AUTO_TEST_CASE(batch_move_preserves_order_and_rejects_conflicts_independently) {
     Runtime f;
     auto root = f.personal->rootNodeId;
@@ -234,6 +247,7 @@ BOOST_AUTO_TEST_CASE(batch_move_preserves_order_and_rejects_conflicts_independen
     BOOST_CHECK(f.node(last.metadata.id).metadata.parentId == dest.metadata.id);
 }
 
+// 父子节点按指定顺序移入回收站，每项都要检查强条件。
 BOOST_AUTO_TEST_CASE(trash_batch_honors_parent_child_input_order_and_strong_conditions) {
     for (bool parentFirst : { true, false }) {
         Runtime f;
@@ -257,6 +271,7 @@ BOOST_AUTO_TEST_CASE(trash_batch_honors_parent_child_input_order_and_strong_cond
     }
 }
 
+// 批量恢复可补建祖先，额度不足时撤销该项全部写入。
 BOOST_AUTO_TEST_CASE(batch_restore_rebuilds_ancestors_or_rolls_back_quota_failure) {
     for (bool constrain : { false, true }) {
         Runtime f;
@@ -290,6 +305,7 @@ BOOST_AUTO_TEST_CASE(batch_restore_rebuilds_ancestors_or_rolls_back_quota_failur
     }
 }
 
+// 清除按整树扣回用量，下一项开始前检查剩余预算。
 BOOST_AUTO_TEST_CASE(batch_purge_charges_whole_tree_and_checks_budget_before_next_target) {
     unsigned turns = 0;
     Runtime f([&] { return std::chrono::steady_clock::time_point{} + (turns++ ? kBatchExecutionBudget : std::chrono::seconds(0)); });
@@ -309,6 +325,7 @@ BOOST_AUTO_TEST_CASE(batch_purge_charges_whole_tree_and_checks_budget_before_nex
     BOOST_CHECK_EQUAL(take(read->quotas().get(SpaceQuota{ f.personal->id })).state.used.nodes.value(), 2);
 }
 
+// 批次只占一个名额，停止时完成当前写入并跳过其余目标。
 BOOST_AUTO_TEST_CASE(batch_retains_one_slot_drains_running_write_and_skips_remaining_targets) {
     Gate gate;
     Runtime f;
@@ -341,6 +358,7 @@ BOOST_AUTO_TEST_CASE(batch_retains_one_slot_drains_running_write_and_skips_remai
     BOOST_CHECK(f.node(next.metadata.id).metadata.parentId == f.personal->rootNodeId);
 }
 
+// 两项之间允许撤销会话生效，下一项不得沿用旧授权。
 BOOST_AUTO_TEST_CASE(batch_yields_to_session_revocation_before_next_target) {
     Gate gate;
     Runtime f;
@@ -362,8 +380,7 @@ BOOST_AUTO_TEST_CASE(batch_yields_to_session_revocation_before_next_target) {
         if (!tx) return tx.error();
         auto revoked = tx.value()->sessions().revokeAll(user, resources.clock->now());
         if (!revoked) return revoked.error();
-        return tx.value()->commit();
-    }, [](auto done) { BOOST_CHECK(std::get<Result<void>>(done.outcome)); });
+        return tx.value()->commit(); }, [](auto done) { BOOST_CHECK(std::get<Result<void>>(done.outcome)); });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(revoke));
     gate.open();
     BOOST_REQUIRE(anof::test::waitFor(f.loop, [&] { return final.has_value(); }));
@@ -377,6 +394,7 @@ BOOST_AUTO_TEST_CASE(batch_yields_to_session_revocation_before_next_target) {
     BOOST_CHECK(f.node(last.metadata.id).metadata.parentId == f.personal->rootNodeId);
 }
 
+// 保留已成功项，只报告一次提交未知的目标。
 BOOST_AUTO_TEST_CASE(batch_preserves_previous_success_and_reports_uncertain_target_once) {
     Runtime f;
     auto first = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "first");
@@ -392,6 +410,7 @@ BOOST_AUTO_TEST_CASE(batch_preserves_previous_success_and_reports_uncertain_targ
     BOOST_REQUIRE(f.run<HistoricalTrashView>(f.browse, GetHistoricalTrashCommand{ std::get<TrashId>(reply[0].outcome) }));
 }
 
+// 会话无效应在首笔写入前拒绝，单项目标不可见不影响其余项。
 BOOST_AUTO_TEST_CASE(batch_session_rejection_precedes_any_write_and_hidden_target_is_local) {
     Runtime f;
     const auto owner = *f.admin;
@@ -413,6 +432,7 @@ BOOST_AUTO_TEST_CASE(batch_session_rejection_precedes_any_write_and_hidden_targe
     BOOST_CHECK(f.node(privateNode.metadata.id).metadata.parentId == f.personal->rootNodeId);
 }
 
+// 排队批次允许取消，但回调退出前继续占用共享名额。
 BOOST_AUTO_TEST_CASE(queued_batch_can_cancel_and_shares_command_capacity_until_callback_returns) {
     Gate gate;
     Runtime f;
@@ -423,8 +443,7 @@ BOOST_AUTO_TEST_CASE(queued_batch_can_cancel_and_shares_command_capacity_until_c
     auto blocker = f.metadata.submitOperation([&](auto&) -> Result<void> {
         gate.entered = true;
         gate.future.wait();
-        return {};
-    }, [](auto) {});
+        return {}; }, [](auto) {});
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(blocker));
     BOOST_REQUIRE(anof::test::waitFor(f.loop, [&] { return gate.entered.load(); }));
     unsigned callbacks = 0;

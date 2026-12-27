@@ -1,3 +1,5 @@
+// 检查节点和回收站条件、文件操作表示与错误隔离。
+
 #include <anof/transport/http/BrowseResponse.h>
 #define BOOST_TEST_MODULE DriveProtocol
 #include <nlohmann/json.hpp>
@@ -12,6 +14,7 @@ CursorFixture cursors;
 const auto rid = Identity{}.forExchange(1, 1);
 DriveCondition condition() { return NodeCondition{ driveNode, Revision::from(3).value() }; }
 }  // namespace
+// 节点与回收站标签分别保留原种类、ID 和版本。
 BOOST_AUTO_TEST_CASE(conditionsRetainActualKindAndBinding) {
     muduox::net::HttpHeaders h;
     BOOST_CHECK(std::get<ProtocolError>(parseDriveCondition(h)) == ProtocolError::PreconditionRequired);
@@ -21,9 +24,16 @@ BOOST_AUTO_TEST_CASE(conditionsRetainActualKindAndBinding) {
         BOOST_REQUIRE(std::holds_alternative<DriveCondition>(parsed));
         auto value = std::get<DriveCondition>(parsed);
         BOOST_CHECK(std::holds_alternative<NodeCondition>(value) == (tag == nodeTag));
-        std::visit([&](auto v) { BOOST_CHECK_EQUAL(v.id.toString(), driveNode.toString()); BOOST_CHECK_EQUAL(v.revision.value(), 3); }, value);
+        std::visit(
+            [&](auto v) {
+                BOOST_CHECK_EQUAL(v.id.toString(), driveNode.toString());
+                BOOST_CHECK_EQUAL(v.revision.value(), 3);
+            },
+            value);
     }
-    for (auto tag : { std::string("*"), "W/" + nodeTag, nodeTag + "," + nodeTag, "\"node-" + driveNode.toString() + "-0\"", "\"node-" + driveNode.toString() + "-03\"", "\"node-" + driveNode.toString() + "-9223372036854775808\"" }) {
+    for (auto tag :
+         { std::string("*"), "W/" + nodeTag, nodeTag + "," + nodeTag, "\"node-" + driveNode.toString() + "-0\"",
+           "\"node-" + driveNode.toString() + "-03\"", "\"node-" + driveNode.toString() + "-9223372036854775808\"" }) {
         h.set("If-Match", tag);
         BOOST_CHECK(std::holds_alternative<ProtocolError>(parseDriveCondition(h)));
     }
@@ -31,8 +41,10 @@ BOOST_AUTO_TEST_CASE(conditionsRetainActualKindAndBinding) {
     h.append("If-Match", nodeTag);
     BOOST_CHECK(std::holds_alternative<ProtocolError>(parseDriveCondition(h)));
 }
+// 写入字段严格受限，还原只能使用允许的目标形态。
 BOOST_AUTO_TEST_CASE(strictWriteJsonAndOptionalRestoreTarget) {
-    for (auto text : { "{}", "{\"name\":null}", "{\"name\":1}", "{\"name\":\"x\",\"name\":\"y\"}", "{\"other\":\"x\"}", "{\"parent_id\":{}}", "[]", "{\"name\":\"../x\"}" })
+    for (auto text : { "{}", "{\"name\":null}", "{\"name\":1}", "{\"name\":\"x\",\"name\":\"y\"}", "{\"other\":\"x\"}",
+                       "{\"parent_id\":{}}", "[]", "{\"name\":\"../x\"}" })
         BOOST_CHECK(std::holds_alternative<ProtocolError>(parseUpdateNode(text, driveNode, condition())));
     BOOST_CHECK(std::holds_alternative<UpdateNodeCommand>(parseUpdateNode("{\"name\":\"家庭\"}", driveNode, condition())));
     BOOST_CHECK(std::holds_alternative<ProtocolError>(parseUpdateNode(std::string(65537, ' '), driveNode, condition())));
@@ -40,8 +52,10 @@ BOOST_AUTO_TEST_CASE(strictWriteJsonAndOptionalRestoreTarget) {
     BOOST_REQUIRE(std::holds_alternative<RestoreOriginalPathCommand>(restored));
     BOOST_CHECK(std::get<TrashCondition>(std::get<RestoreOriginalPathCommand>(restored).expected).id == driveTrash);
     BOOST_CHECK(std::holds_alternative<ProtocolError>(parseCopyNode("{}", driveNode, condition())));
-    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseRestoreOriginalPath("{\"name\":\"new\"}", driveTrash, TrashCondition{ driveTrash, Revision::from(3).value() })));
+    BOOST_CHECK(std::holds_alternative<ProtocolError>(parseRestoreOriginalPath(
+        "{\"name\":\"new\"}", driveTrash, TrashCondition{ driveTrash, Revision::from(3).value() })));
 }
+// 回收站只暴露允许字段，列表和详情的头部约束分别检查。
 BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
     auto value = driveTrashView();
     auto response = trashedNodeResponse(value, rid);
@@ -53,7 +67,9 @@ BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
     BOOST_CHECK_EQUAL(json["original_parent_id"], uploadParent.toString());
     BOOST_CHECK_EQUAL(json["etag"], trashTag);
     for (auto key : { "deleted_by", "sole_creator_id", "blob_id", "members" }) BOOST_CHECK(!json.contains(key));
-    BrowseTrashPage page{ { historicalTrashView() }, listingCursor(driveUser, ListingScope::Trash, kTrashOrder, std::int64_t{ 0 }, driveTrash, uploadSpace, {}, driveNode) };
+    BrowseTrashPage page{ { historicalTrashView() },
+                          listingCursor(driveUser, ListingScope::Trash, kTrashOrder, std::int64_t{ 0 }, driveTrash,
+                                        uploadSpace, {}, driveNode) };
     auto output = browseTrashResponse(page, rid, cursors);
     BOOST_REQUIRE(output);
     BOOST_CHECK_EQUAL(Json::parse(output.value().body)["items"].size(), 1);
@@ -61,11 +77,14 @@ BOOST_AUTO_TEST_CASE(trashWireHasExactPublicFieldsAndPageHeaders) {
     BOOST_CHECK(!browseTrashResponse(page, rid, cursors));
     value.entry.expiresAt = UtcTime{};
     BOOST_CHECK(!trashedNodeResponse(value, rid));
-    BrowseNodePage nodes{ { driveNodeView() }, listingCursor(driveUser, ListingScope::Search, kNodeOrder, std::string("家庭"), driveNode, uploadSpace, {}, {}, SearchText::parse("x").value()) };
+    BrowseNodePage nodes{ { driveNodeView() },
+                          listingCursor(driveUser, ListingScope::Search, kNodeOrder, std::string("家庭"), driveNode,
+                                        uploadSpace, {}, {}, SearchText::parse("x").value()) };
     BOOST_CHECK(browseNodesResponse(nodes, rid, cursors));
     nodes.next->position.key = std::string("other");
     BOOST_CHECK(!browseNodesResponse(nodes, rid, cursors));
 }
+// 核对历史展示字段与存储派生计量的边界。
 BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     auto upload = uploadView();
     auto output = uploadCreatedResponse({ upload, UploadCreateDisposition::Existing }, rid);
@@ -105,7 +124,9 @@ BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     BOOST_CHECK(!uploadCreatedResponse({ upload, UploadCreateDisposition::Existing }, rid));
     auto storage = storageView();
     storage.accounting.retained = ByteCount::from(100).value();
-    storage.gc = { ByteCount::from(80).value(), NodeCount::from(3).value(), ByteCount::from(20).value(), NodeCount::from(1).value(), ByteCount::from(5).value(), NodeCount::from(1).value(), ByteCount::from(15).value(), NodeCount::from(2).value() };
+    storage.gc = { ByteCount::from(80).value(), NodeCount::from(3).value(), ByteCount::from(20).value(),
+                   NodeCount::from(1).value(), ByteCount::from(5).value(), NodeCount::from(1).value(),
+                   ByteCount::from(15).value(), NodeCount::from(2).value() };
     storage.nodes = { NodeCount::from(5).value(), NodeCount::from(2).value(), Revision::from(1).value() };
     auto view = storageResponse(storage, rid);
     BOOST_REQUIRE(view);
@@ -128,8 +149,15 @@ BOOST_AUTO_TEST_CASE(uploadHistoryAndStorageDerivedFields) {
     storage.gc.deletingBytes = ByteCount::from(81).value();
     BOOST_CHECK(!storageResponse(storage, rid));
 }
+// 文件冲突的机器码稳定，元数据和传输存储不足使用不同状态。
 BOOST_AUTO_TEST_CASE(newErrorsHaveStableCodesAndOperationMappingsRemainDistinct) {
-    const std::pair<ErrorCode, const char*> errors[] = { { ErrorCode::CrossSpaceMove, "CROSS_SPACE_MOVE" }, { ErrorCode::DirectoryCycle, "DIRECTORY_CYCLE" }, { ErrorCode::TreeLimitExceeded, "TREE_LIMIT_EXCEEDED" }, { ErrorCode::NodeLimitReached, "NODE_LIMIT_REACHED" }, { ErrorCode::RestoreTargetUnavailable, "RESTORE_TARGET_UNAVAILABLE" }, { ErrorCode::QueryLimitExceeded, "QUERY_LIMIT_EXCEEDED" } };
+    const std::pair<ErrorCode, const char*> errors[] = { { ErrorCode::CrossSpaceMove, "CROSS_SPACE_MOVE" },
+                                                         { ErrorCode::DirectoryCycle, "DIRECTORY_CYCLE" },
+                                                         { ErrorCode::TreeLimitExceeded, "TREE_LIMIT_EXCEEDED" },
+                                                         { ErrorCode::NodeLimitReached, "NODE_LIMIT_REACHED" },
+                                                         { ErrorCode::RestoreTargetUnavailable,
+                                                           "RESTORE_TARGET_UNAVAILABLE" },
+                                                         { ErrorCode::QueryLimitExceeded, "QUERY_LIMIT_EXCEEDED" } };
     for (auto [code, text] : errors) {
         auto response = errorResponse(protocolError(code), rid);
         BOOST_CHECK_EQUAL(Json::parse(response.body)["error"]["code"], text);

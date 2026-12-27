@@ -1,3 +1,5 @@
+// 提供邀请凭据到查询摘要的转换入口。
+
 #pragma once
 
 #include <anof/application/ports/InviteTokenCodec.h>
@@ -6,7 +8,7 @@
 
 namespace anof::infrastructure::crypto {
 
-// 工厂显式初始化 libsodium；成功对象非空，初始化失败无不安全回退。
+/// 初始化 libsodium 后创建邀请摘要编码器，调用时先验证邀请前缀再摘要随机字节。
 Result<std::unique_ptr<InviteTokenCodec>> makeSodiumInviteTokenCodec();
 
 }  // namespace anof::infrastructure::crypto

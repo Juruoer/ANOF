@@ -1,3 +1,5 @@
+// 采集进程运行状态，辅助区分退出等待与线程阻塞。
+
 #pragma once
 
 #include <sys/types.h>
@@ -10,7 +12,7 @@
 #include <string>
 
 namespace anof::test {
-// 在原等待期限已经失败后读取，不增加被测进程的等待期限，也不读取业务文件。
+/// 在原等待期限已经失败后读取，不增加被测进程的等待期限，也不读取业务文件。
 inline void processSnapshot(pid_t pid) {
     const auto root = std::filesystem::path("/proc") / std::to_string(pid);
     std::set<std::string> sockets;

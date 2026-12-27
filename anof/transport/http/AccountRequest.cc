@@ -5,14 +5,17 @@
 
 namespace anof::http {
 namespace {
-// from_chars 负责溢出检查；语法检查排除符号、空白和前导零。
+/// 将规范十进制文本解析为非负整数。符号、空白、多余前导零或溢出均返回空选项。
 std::optional<std::int64_t> decimal(std::string_view text) {
-    if (text.empty() || (text.size() > 1 && text.front() == '0') || text.find_first_not_of("0123456789") != std::string_view::npos) return std::nullopt;
+    if (text.empty() || (text.size() > 1 && text.front() == '0') ||
+        text.find_first_not_of("0123456789") != std::string_view::npos)
+        return std::nullopt;
     std::int64_t value = 0;
     const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
     if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) return std::nullopt;
     return value;
 }
+/// 消费一个规范 ID 及其分隔符，失败时保留原视图。
 template <typename IdType>
 std::optional<IdType> takeId(std::string_view& text) {
     if (text.size() < 37 || text[36] != '-') return std::nullopt;
@@ -22,14 +25,18 @@ std::optional<IdType> takeId(std::string_view& text) {
     text.remove_prefix(37);
     return id.value();
 }
-// 个人额度只允许 limit，注册默认额度要求 private 和 contribution。两种结构共享内层校验。
+/// 按请求类型提取一组额度或注册默认的两组额度。
+/// 单项模式把 limit 保存到 first，默认模式把 private 和 contribution 分别保存到对应结果。
+/// 每份正文使用独立解析器，只有 parse 成功后才能读取结果。
 class QuotaJson final : public nlohmann::json_sax<nlohmann::json> {
 public:
     explicit QuotaJson(bool defaults) : defaults_(defaults) {}
     std::optional<QuotaDelta> first;
     std::optional<QuotaDelta> contribution;
+    /// 解析一份额度正文，检查所选模式要求的所有额度是否齐全。
     bool parse(std::string_view body) {
-        return body.find('\0') == body.npos && nlohmann::json::sax_parse(body.begin(), body.end(), this) && first && (!defaults_ || contribution);
+        return body.find('\0') == body.npos && nlohmann::json::sax_parse(body.begin(), body.end(), this) && first &&
+               (!defaults_ || contribution);
     }
     bool null() override { return false; }
     bool boolean(bool) override { return false; }
@@ -46,6 +53,7 @@ public:
         return true;
     }
     bool key(string_t& key) override {
+        // 键已经解码，转义拼写不能绕过同组字段的重复检查。
         if (depth_ == 1) {
             if (key == (defaults_ ? "private" : "limit") && !first)
                 group_ = &first;
@@ -70,6 +78,7 @@ public:
     bool end_object() override {
         if (--depth_ == 0) return true;
         if (!bytes_ || !nodes_) return false;
+        // 一组完整后才写入目标，清空临时值以免下一组从前一组补齐缺项。
         *group_ = QuotaDelta{ ByteCount::from(*bytes_).value(), NodeCount::from(*nodes_).value() };
         bytes_.reset();
         nodes_.reset();
@@ -86,6 +95,8 @@ private:
     std::optional<std::int64_t>* field_ = nullptr;
 };
 
+/// 取唯一条件并剥去外侧空白。
+/// 返回值借用请求头，具体资源语法由调用者验证。
 Parsed<std::string_view> strongCondition(const muduox::net::HttpHeaders& headers) {
     using Status = muduox::net::HttpHeaders::SingleStatus;
     const auto header = headers.getSingle("if-match");

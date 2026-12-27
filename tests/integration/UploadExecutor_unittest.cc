@@ -1,31 +1,35 @@
+// 检查上传各持久阶段的故障恢复、并发名额和清理责任。
+
 #define BOOST_TEST_MODULE UploadExecutorIntegration
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/identity/AccountDeletionCleanup.h>
 #include <anof/application/identity/AccountService.h>
-#include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/identity/IdentityService.h>
-#include <tests/integration/PlainUploadFixture.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
-#include <tests/integration/FaultFixtureFiles.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <sys/wait.h>
 #include <tests/integration/DriveFixture.h>
+#include <tests/integration/FaultFixtureFiles.h>
+#include <tests/integration/PlainUploadFixture.h>
 #include <tests/integration/TransferFaultStore.h>
 #include <tests/support/EventLoopWait.h>
 #include <unistd.h>
-#include <utility>
 
 #include <boost/test/unit_test.hpp>
 #include <cerrno>
-#include <future>
 #include <csignal>
 #include <fstream>
+#include <future>
+#include <utility>
 using namespace anof;
 using namespace anof::runtime;
 namespace {
 RequestId request() { return RequestId::parse("12345678-1234-4234-8234-123456789abc").value(); }
+
+/// 在同一实例上装配元数据、磁盘和传输执行器，允许在恢复前布置持久现场。
 struct Fixture {
     std::filesystem::path root;
     muduox::net::EventLoop loop;
@@ -37,7 +41,7 @@ struct Fixture {
     std::optional<Space> space;
     Fixture(std::function<void(Fixture&)> seed = {}, bool expectRecovery = true, test::CommitFault* fault = nullptr,
             TransferPolicySettings settings = {}, UploadSettings options = {})
-        : uploads(loop, metadata, disk, DiskSafetyPolicy{ByteCount{}, SafetyPercent{}}, settings, options) {
+        : uploads(loop, metadata, disk, DiskSafetyPolicy{ ByteCount{}, SafetyPercent{} }, settings, options) {
         char pattern[] = "/tmp/anof-upload-runtime-XXXXXX";
         auto* path = mkdtemp(pattern);
         BOOST_REQUIRE(path);
@@ -137,6 +141,8 @@ struct Fixture {
     }
 };
 }  // namespace
+
+// 走通登记、分段写入、完成和重放。
 BOOST_AUTO_TEST_CASE(create_patch_complete_and_replay) {
     Fixture f;
     auto command = f.command();
@@ -197,6 +203,8 @@ BOOST_AUTO_TEST_CASE(create_patch_complete_and_replay) {
     BOOST_REQUIRE(duplicate);
     BOOST_CHECK(duplicate.value().upload.state == UploadState::Completed);
 }
+
+// 取消后等清理结束才释放相应预留。
 BOOST_AUTO_TEST_CASE(cancel_releases_reservations_only_after_cleanup) {
     Fixture f;
     auto created = f.run<UploadCreated>(f.command());
@@ -255,12 +263,15 @@ Upload seedUpload(Fixture& f, UploadState desired, bool object = false, bool sho
     const auto monotonicBefore = std::chrono::steady_clock::now();
     auto committed = service.commitPatch(*f.context, patch.value());
     const auto utcAfter = r.clock->now();
-    BOOST_REQUIRE_MESSAGE(committed, "commitPatch failed: error_value=" << (committed ? -1 : static_cast<int>(committed.error().code))
-                                                                        << " created_us=" << u.createdAt.time_since_epoch().count()
-                                                                        << " previous_progress_us=" << u.lastProgressAt.time_since_epoch().count()
-                                                                        << " utc_before_us=" << utcBefore.time_since_epoch().count()
-                                                                        << " utc_after_us=" << utcAfter.time_since_epoch().count()
-                                                                        << " elapsed_us=" << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - monotonicBefore).count());
+    BOOST_REQUIRE_MESSAGE(
+        committed,
+        "commitPatch failed: error_value="
+            << (committed ? -1 : static_cast<int>(committed.error().code))
+            << " created_us=" << u.createdAt.time_since_epoch().count() << " previous_progress_us="
+            << u.lastProgressAt.time_since_epoch().count() << " utc_before_us=" << utcBefore.time_since_epoch().count()
+            << " utc_after_us=" << utcAfter.time_since_epoch().count() << " elapsed_us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - monotonicBefore)
+                   .count());
     u = committed.value();
     if (shortFile || desired == UploadState::Open) return finish(u);
     auto accepted = service.acceptComplete(*f.context, { u.id, {} });
@@ -281,6 +292,8 @@ Upload seedUpload(Fixture& f, UploadState desired, bool object = false, bool sho
     return finish(u);
 }
 }  // namespace
+
+// 恢复时补建空文件并截断未确认的尾部。
 BOOST_AUTO_TEST_CASE(recovery_creates_missing_empty_and_truncates_unconfirmed_tail) {
     for (auto state : { UploadState::Creating, UploadState::Open }) {
         std::optional<Upload> seeded;
@@ -292,11 +305,15 @@ BOOST_AUTO_TEST_CASE(recovery_creates_missing_empty_and_truncates_unconfirmed_ta
         BOOST_CHECK_EQUAL(std::filesystem::file_size(f.root / ".anof/uploads" / (seeded->id.toString() + ".part")), 0);
     }
 }
+
+// 已确认前缀不足时拒绝恢复并保留现场。
 BOOST_AUTO_TEST_CASE(recovery_rejects_short_confirmed_prefix_and_preserves_file) {
     std::optional<Upload> seeded;
     Fixture f([&](auto& fixture) { seeded = seedUpload(fixture, UploadState::Open, false, true); }, false);
     BOOST_CHECK_EQUAL(std::filesystem::file_size(f.root / ".anof/uploads" / (seeded->id.toString() + ".part")), 1);
 }
+
+// 发布改名前后中断均可恢复提交。
 BOOST_AUTO_TEST_CASE(recovery_resumes_committing_before_or_after_rename) {
     for (bool moved : { false, true }) {
         std::optional<Upload> seeded;
@@ -310,6 +327,8 @@ BOOST_AUTO_TEST_CASE(recovery_resumes_committing_before_or_after_rename) {
         BOOST_CHECK_EQUAL(storage.value().accounting.reserved.value(), 0);
     }
 }
+
+// 清单出现未知对象时拒绝恢复且不删除文件。
 BOOST_AUTO_TEST_CASE(recovery_rejects_unknown_inventory_without_deletion) {
     Fixture f(
         [](auto& fixture) {
@@ -319,6 +338,8 @@ BOOST_AUTO_TEST_CASE(recovery_rejects_unknown_inventory_without_deletion) {
         false);
     BOOST_CHECK_EQUAL(std::filesystem::file_size(f.root / ".anof/uploads/unowned"), 4);
 }
+
+// 取消排队中的写入后归还租约并截断尾部。
 BOOST_AUTO_TEST_CASE(queued_feed_cancellation_retires_lease_and_truncates_tail) {
     Fixture f;
     auto created = f.run<UploadCreated>(f.command());
@@ -337,6 +358,8 @@ BOOST_AUTO_TEST_CASE(queued_feed_cancellation_retires_lease_and_truncates_tail) 
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return cancelled; }));
     stream.reset();
 }
+
+// 分段提交不明确时先用独立证据确认偏移再截断。
 BOOST_AUTO_TEST_CASE(uncertain_patch_commit_uses_fresh_evidence_before_truncating) {
     for (bool durable : { false, true }) {
         test::CommitFault fault;
@@ -374,6 +397,8 @@ BOOST_AUTO_TEST_CASE(uncertain_patch_commit_uses_fresh_evidence_before_truncatin
                           durable ? 3 : 0);
     }
 }
+
+// 就绪后重名仍保留预留，改换目标可继续发布。
 BOOST_AUTO_TEST_CASE(ready_name_conflict_keeps_reservation_and_retarget_publishes) {
     std::optional<Upload> seeded;
     Fixture f([&](auto& fixture) { seeded = seedUpload(fixture, UploadState::Ready); });
@@ -403,6 +428,8 @@ BOOST_AUTO_TEST_CASE(ready_name_conflict_keeps_reservation_and_retarget_publishe
     }
     BOOST_REQUIRE(published);
 }
+
+// 校验失败不得发布，清理后归还容量。
 BOOST_AUTO_TEST_CASE(checksum_mismatch_fails_without_publishing_and_releases_after_cleanup) {
     std::optional<Upload> seeded;
     Fixture f([&](auto& fixture) { seeded = seedUpload(fixture, UploadState::Verifying, false, false, true); });
@@ -423,6 +450,8 @@ BOOST_AUTO_TEST_CASE(checksum_mismatch_fails_without_publishing_and_releases_aft
     }
     BOOST_REQUIRE(released);
 }
+
+// 已取消的排队任务到回调结束前仍占控制名额。
 BOOST_AUTO_TEST_CASE(control_capacity_counts_queued_cancellations_until_callback_retirement) {
     Fixture f;
     unsigned completions = 0;
@@ -443,6 +472,8 @@ BOOST_AUTO_TEST_CASE(control_capacity_counts_queued_cancellations_until_callback
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return completions == 128; }));
     BOOST_REQUIRE(f.run<StorageView>(GetStorageCommand{}));
 }
+
+// 分段准备排队时停机不能交付可用的写入流。
 BOOST_AUTO_TEST_CASE(stop_during_queued_patch_preparation_cannot_create_a_live_stream) {
     Fixture f;
     auto created = f.run<UploadCreated>(f.command());
@@ -461,6 +492,8 @@ BOOST_AUTO_TEST_CASE(stop_during_queued_patch_preparation_cannot_create_a_live_s
     });
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return completed && stopped && f.disk.snapshot().stopped; }));
 }
+
+// 计费不符时拒绝恢复且不重置预算。
 BOOST_AUTO_TEST_CASE(recovery_rejects_accounting_mismatch_without_resetting_budget) {
     anof::testing::drive::Fixture f;
     {
@@ -486,6 +519,8 @@ BOOST_AUTO_TEST_CASE(recovery_rejects_accounting_mismatch_without_resetting_budg
 
 // 在启动任何worker前fork；子进程用真实端口达到持久边界后SIGKILL，不执行资源析构。
 // 父进程重新打开SQLite/文件并执行生产恢复；这验证进程崩溃，不模拟硬件掉电。
+
+// 在各持久化边界强杀子进程，重启后不得重复计费。
 BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double_accounting) {
     enum class Boundary { Creating,
                           Tail,
@@ -537,6 +572,7 @@ BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double
                                                    BOOST_REQUIRE(service.confirmCleanup(upload.id, cancelled.value().generation));
                                            }
                                        }
+                                       // 不运行子进程析构和正常停机清理，让父进程面对该持久化边界的原始现场。
                                        ::kill(::getpid(), SIGKILL);
                                        _exit(91);
                                    });
@@ -553,6 +589,7 @@ BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double
                 BOOST_REQUIRE_EQUAL(waited, pid);
                 BOOST_REQUIRE_MESSAGE(WIFSIGNALED(status), "child failed before planned SIGKILL: wait_status=" << status
                                                                                                                << " exit_code=" << (WIFEXITED(status) ? WEXITSTATUS(status) : -1));
+                // 必须确认子进程到达预定中断点，断言失败或其他异常退出不算成功注入。
                 BOOST_REQUIRE_EQUAL(WTERMSIG(status), SIGKILL);
                 auto resources = makeInstanceMetadataResources(fixture.root / ".anof/metadata.sqlite3");
                 BOOST_REQUIRE(resources);
@@ -607,6 +644,7 @@ BOOST_AUTO_TEST_CASE(process_death_at_durable_boundaries_recovers_without_double
     }
 }
 
+// 写入结果无法呈现时返回未知，重放可找回结果。
 BOOST_AUTO_TEST_CASE(mutation_presentation_failure_is_unknown_and_replay_recovers) {
     test::CommitFault fault;
     Fixture f({}, true, &fault);
@@ -644,22 +682,25 @@ BOOST_AUTO_TEST_CASE(mutation_presentation_failure_is_unknown_and_replay_recover
 }
 
 namespace {
-enum class Candidate { Moved, Corrupt, RemovedBeforeConfirmation };
+/// 区分候选文件已移动、内容损坏和删除待记账，三者需要不同的注销恢复依据。
+enum class Candidate { Moved,
+                       Corrupt,
+                       RemovedBeforeConfirmation };
 UserProfile enterNewMember(Fixture& seed, MetadataWorkerResources& r, const char* name, const char* password,
                            AuthenticationSource source) {
     IdentityService ids(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites, nullptr);
     auto invite = seed.instance ? anof::testing::issueTestInvite(*seed.instance->lease, *seed.context)
                                 : anof::testing::issueTestInvite(seed.root, *seed.context);
     BOOST_REQUIRE(invite);
-    RegisterCommand registration{LoginName::parse(name).value(), DisplayName::parse("Member").value(),
-        PasswordInput::parse(password).value(), InviteTokenText::parse(invite.value().token.view()).value(), source};
+    RegisterCommand registration{ LoginName::parse(name).value(), DisplayName::parse("Member").value(),
+                                  PasswordInput::parse(password).value(), InviteTokenText::parse(invite.value().token.view()).value(), source };
     auto crypto = makeInstancePasswordResources();
     BOOST_REQUIRE(crypto);
     auto hash = crypto.value().hasher->hash(registration.password);
     BOOST_REQUIRE(hash);
     auto member = ids.registerUser(request(), registration, std::move(hash).value());
     BOOST_REQUIRE(member);
-    LoginCommand login{registration.login, PasswordInput::parse(password).value(), CredentialMode::Bearer, source};
+    LoginCommand login{ registration.login, PasswordInput::parse(password).value(), CredentialMode::Bearer, source };
     auto snapshot = ids.prepareLogin(login.login);
     BOOST_REQUIRE(snapshot);
     auto session = ids.completeLogin(request(), login, snapshot.value(), true);
@@ -668,7 +709,7 @@ UserProfile enterNewMember(Fixture& seed, MetadataWorkerResources& r, const char
     BOOST_REQUIRE(codec);
     auto digest = codec.value()->digestBearer(session.value().accessToken.view());
     BOOST_REQUIRE(digest);
-    seed.context = RequestContext{{digest.value(), CredentialMode::Bearer}, request()};
+    seed.context = RequestContext{ { digest.value(), CredentialMode::Bearer }, request() };
     auto read = r.metadata->beginRead();
     BOOST_REQUIRE(read);
     auto space = read.value()->spaces().findPrivate(member.value().id);
@@ -687,14 +728,14 @@ void recoverDeletingMember(Candidate candidate) {
         auto resources = makeInstanceMetadataResources(seed.root / ".anof/metadata.sqlite3");
         BOOST_REQUIRE(resources);
         auto& r = resources.value();
-        auto source = AuthenticationSource::ipv4({127, 0, 0, 4});
+        auto source = AuthenticationSource::ipv4({ 127, 0, 0, 4 });
         auto member = enterNewMember(seed, r, "retiring_user", "retiring-password", source);
         target = member.id;
         pending = seedUpload(seed, UploadState::Committing, !corruptCandidate);
         if (corruptCandidate) {
             auto fs = anof::testing::faultFixtureFiles(seed.root);
             auto& files = *std::get<std::unique_ptr<TransferFileStore>>(fs);
-            auto opened = files.open(TemporaryFile{pending->id}, true);
+            auto opened = files.open(TemporaryFile{ pending->id }, true);
             BOOST_REQUIRE(std::holds_alternative<OwnedTransferFile>(opened));
             auto& handle = *std::get<OwnedTransferFile>(opened);
             TransferBlock changed;
@@ -719,8 +760,8 @@ void recoverDeletingMember(Candidate candidate) {
             }
         }
         AccountService accounts(*r.metadata, *r.clock);
-        RequestAccountDeletion cmd{DeleteOwnAccount{}, UserCondition{*target, member.revision},
-            PasswordInput::parse("retiring-password").value(), source};
+        RequestAccountDeletion cmd{ DeleteOwnAccount{}, UserCondition{ *target, member.revision },
+                                    PasswordInput::parse("retiring-password").value(), source };
         auto prepared = accounts.prepareDeletion(*seed.context, cmd);
         BOOST_REQUIRE(prepared);
         BOOST_REQUIRE(accounts.completeDeletion(*seed.context, cmd, prepared.value(), true));
@@ -736,7 +777,7 @@ void recoverDeletingMember(Candidate candidate) {
             BOOST_REQUIRE(terminal && terminal.value().cleanupPending);
             auto fs = anof::testing::faultFixtureFiles(seed.root);
             auto& files = *std::get<std::unique_ptr<TransferFileStore>>(fs);
-            BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.removeAndSync(ObjectFile{*pending->pendingBlobId})));
+            BOOST_REQUIRE(std::holds_alternative<std::monostate>(files.removeAndSync(ObjectFile{ *pending->pendingBlobId })));
             auto readTask = store.beginDeletionRead();
             BOOST_REQUIRE(readTask);
             auto task = readTask.value()->deletions().findTask(*target);
@@ -751,7 +792,8 @@ void recoverDeletingMember(Candidate candidate) {
             auto blocked = std::get_if<BlockedDeletion>(&persisted.value()->status.progress);
             BOOST_REQUIRE(blocked && blocked->reason == DeletionBlockReason::StorageUnavailable);
         }
-    }, true, nullptr, {}, options);
+    },
+              true, nullptr, {}, options);
     auto r = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(r);
     auto& store = dynamic_cast<AccountDeletionStore&>(*r.value().metadata);
@@ -767,8 +809,7 @@ void recoverDeletingMember(Candidate candidate) {
         }
         auto state = view.value()->deletions().lifecycle(*target);
         BOOST_REQUIRE(state);
-        return state.value() == AccountLifecycle::Deleted;
-    }, 10));
+        return state.value() == AccountLifecycle::Deleted; }, 10));
     auto read = store.beginDeletionRead();
     BOOST_REQUIRE(read);
     for (auto id : extra) {
@@ -781,7 +822,7 @@ void recoverDeletingMember(Candidate candidate) {
     BOOST_REQUIRE(upload && upload.value());
     BOOST_CHECK(!upload.value()->resultNodeId);
     auto fs = anof::testing::faultFixtureFiles(f.root);
-    auto object = std::get<std::unique_ptr<TransferFileStore>>(std::move(fs))->open(ObjectFile{*pending->pendingBlobId}, false);
+    auto object = std::get<std::unique_ptr<TransferFileStore>>(std::move(fs))->open(ObjectFile{ *pending->pendingBlobId }, false);
     if (corruptCandidate) {
         BOOST_CHECK(upload.value()->state == UploadState::Committing);
         BOOST_CHECK(std::holds_alternative<OwnedTransferFile>(object));
@@ -794,30 +835,34 @@ void recoverDeletingMember(Candidate candidate) {
 }
 }  // namespace
 
+// 注销完成前须先处理已移动的候选文件。
 BOOST_AUTO_TEST_CASE(recovery_retires_moved_candidate_before_completing_account_deletion) {
     recoverDeletingMember(Candidate::Moved);
 }
 
+// 注销时保留损坏的候选文件并标记传输受阻。
 BOOST_AUTO_TEST_CASE(deletion_preserves_corrupt_candidate_and_reports_blocked_transfers) {
     recoverDeletingMember(Candidate::Corrupt);
 }
 
+// 文件已删除但计费未确认时可继续注销。
 BOOST_AUTO_TEST_CASE(deletion_resumes_blocked_transfer_after_unlink_before_accounting_confirmation) {
     recoverDeletingMember(Candidate::RemovedBeforeConfirmation);
 }
 
+// 调整策略时已占用的写入名额仍须计入。
 BOOST_AUTO_TEST_CASE(policy_updates_and_held_patch_slots) {
     Fixture f;
     auto view = f.run<UploadConcurrencyView>(GetUploadConcurrency{});
     BOOST_REQUIRE(view);
     auto user = view.value().tag.user;
     auto set = [&](TransferCount count) {
-        return f.run<UploadConcurrencyView>(SetUploadConcurrency{user, view.value().tag, count});
+        return f.run<UploadConcurrencyView>(SetUploadConcurrency{ user, view.value().tag, count });
     };
     auto before = view.value().tag;
     view = set(TransferCount::from(3).value());
     BOOST_REQUIRE(view);
-    auto stale = f.run<UploadConcurrencyView>(SetUploadConcurrency{user, before, {}});
+    auto stale = f.run<UploadConcurrencyView>(SetUploadConcurrency{ user, before, {} });
     BOOST_REQUIRE(!stale);
     BOOST_CHECK(stale.error().code == ErrorCode::PreconditionFailed);
     auto defaults = f.run<RateDefaultsView>(GetRateDefaults{});
@@ -832,7 +877,7 @@ BOOST_AUTO_TEST_CASE(policy_updates_and_held_patch_slots) {
         return f.run<UploadCreated>(cmd).value().upload.id;
     };
     auto open = [&](UploadId id) {
-        return f.run<PatchPreparation>(PreparePatchCommand{id, {}, ByteCount::from(3).value()});
+        return f.run<PatchPreparation>(PreparePatchCommand{ id, {}, ByteCount::from(3).value() });
     };
     auto a = create('1'), b = create('2'), c = create('3'), d = create('4');
     auto first = open(a), second = open(b), third = open(c);
@@ -844,17 +889,17 @@ BOOST_AUTO_TEST_CASE(policy_updates_and_held_patch_slots) {
     auto& allowance = *std::get<PreparedPatch>(first.value()).allowance;
     BOOST_REQUIRE_EQUAL(allowance.acquire(65536, {}), 65536U);
     allowance.settle(65536);
-    defaults = f.run<RateDefaultsView>(SetRateDefaults{defaults.value().tag, {TransferRate::from(1).value(), {}}});
+    defaults = f.run<RateDefaultsView>(SetRateDefaults{ defaults.value().tag, { TransferRate::from(1).value(), {} } });
     BOOST_REQUIRE(defaults);
     auto grant = allowance.acquire(65536, [] {});
     BOOST_CHECK_LE(grant, 1024U);
     if (grant) allowance.settle(grant);
-    auto invalid = f.run<UserRatesView>(SetUserRates{user, rates.value().tag, {}});
+    auto invalid = f.run<UserRatesView>(SetUserRates{ user, rates.value().tag, {} });
     BOOST_REQUIRE(!invalid);
     BOOST_CHECK(invalid.error().code == ErrorCode::PreconditionFailed);
-    rates = f.run<UserRatesView>(GetUserRates{user});
+    rates = f.run<UserRatesView>(GetUserRates{ user });
     BOOST_REQUIRE(rates);
-    BOOST_REQUIRE(f.run<UserRatesView>(SetUserRates{user, rates.value().tag, {TransferRate{}, {}}}));
+    BOOST_REQUIRE(f.run<UserRatesView>(SetUserRates{ user, rates.value().tag, { TransferRate{}, {} } }));
     auto& other = *std::get<PreparedPatch>(second.value()).allowance;
     BOOST_REQUIRE_EQUAL(other.acquire(65536, {}), 65536U);
     other.settle(65536);
@@ -875,6 +920,7 @@ BOOST_AUTO_TEST_CASE(policy_updates_and_held_patch_slots) {
     BOOST_CHECK(retiring.error().code == ErrorCode::UploadConcurrencyLimitReached);
 }
 
+// 登记上传的上限和分段并发名额独立生效。
 BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent) {
     UploadSettings options;
     options.capacity.activeUser = UserActiveLimit::from(32).value();
@@ -886,7 +932,7 @@ BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent)
         auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
         BOOST_REQUIRE(resources);
         f.context = admin;
-        enterNewMember(f, resources.value(), name, "fixture-password-only", AuthenticationSource::ipv4({127, 0, 0, 4}));
+        enterNewMember(f, resources.value(), name, "fixture-password-only", AuthenticationSource::ipv4({ 127, 0, 0, 4 }));
     };
     auto create = [&](unsigned i) {
         auto command = f.command();
@@ -909,7 +955,7 @@ BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent)
     BOOST_CHECK(denied.error().code == ErrorCode::UserActiveUploadLimit);
     {
         auto open = [&](UploadId id) {
-            return f.run<PatchPreparation>(PreparePatchCommand{id, {}, ByteCount::from(3).value()});
+            return f.run<PatchPreparation>(PreparePatchCommand{ id, {}, ByteCount::from(3).value() });
         };
         auto first = open(uploads[0]), second = open(uploads[1]);
         BOOST_REQUIRE(first && second);
@@ -926,10 +972,11 @@ BOOST_AUTO_TEST_CASE(upload_registration_limits_and_patch_slots_are_independent)
     denied = create(1);
     BOOST_REQUIRE(!denied);
     BOOST_CHECK(denied.error().code == ErrorCode::InstanceActiveUploadLimit);
-    BOOST_REQUIRE(f.run<void>(CancelUploadCommand{last.value().upload.id}));
+    BOOST_REQUIRE(f.run<void>(CancelUploadCommand{ last.value().upload.id }));
     BOOST_REQUIRE(create(1));
 }
 
+// 下载策略独立校验版本，提交结果不明时重新核实。
 BOOST_AUTO_TEST_CASE(download_policy_is_independent_conditional_and_reconciled_after_unknown_commit) {
     test::CommitFault fault;
     Fixture f({}, true, &fault);
@@ -965,6 +1012,7 @@ BOOST_AUTO_TEST_CASE(download_policy_is_independent_conditional_and_reconciled_a
     BOOST_CHECK(unchanged.value().tag.revision == upload.value().tag.revision);
 }
 
+// 历史满时登记前仅尝试一次清理，既有到期时间不变。
 BOOST_AUTO_TEST_CASE(full_history_prunes_once_before_registration_and_preserves_existing_deadlines) {
     Fixture f;
     auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
@@ -1033,6 +1081,7 @@ BOOST_AUTO_TEST_CASE(full_history_prunes_once_before_registration_and_preserves_
     BOOST_CHECK(admitted.value().upload.expiresAt == clock.time + std::chrono::hours(24));
 }
 
+// 每页一条时能越过正常记录并在禁用后绕回扫描。
 BOOST_AUTO_TEST_CASE(one_row_sweeps_pass_healthy_first_page_and_wrap_after_disable) {
     UploadSettings options;
     options.scanBatch = PageSize::from(1).value();
@@ -1044,7 +1093,7 @@ BOOST_AUTO_TEST_CASE(one_row_sweeps_pass_healthy_first_page_and_wrap_after_disab
     auto resources = makeInstanceMetadataResources(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(resources);
     auto& r = resources.value();
-    auto member = enterNewMember(f, r, "sweep_user", "fixture-password-only", AuthenticationSource::ipv4({127,0,0,5}));
+    auto member = enterNewMember(f, r, "sweep_user", "fixture-password-only", AuthenticationSource::ipv4({ 127, 0, 0, 5 }));
     for (char i : std::string("123")) {
         auto cmd = f.command();
         auto key = cmd.clientUploadId.toString();
@@ -1068,16 +1117,17 @@ BOOST_AUTO_TEST_CASE(one_row_sweeps_pass_healthy_first_page_and_wrap_after_disab
     sweep();
     f.context = admin;
     AccountService accounts(*r.metadata, *r.clock);
-    BOOST_REQUIRE(accounts.execute(*admin, SetUserEnabledCommand{member.id, UserCondition{member.id, member.revision}, false}));
+    BOOST_REQUIRE(accounts.execute(*admin, SetUserEnabledCommand{ member.id, UserCondition{ member.id, member.revision }, false }));
     for (int i = 0; i < 6; ++i) sweep();
     auto storage = f.run<StorageView>(GetStorageCommand{});
     BOOST_REQUIRE(storage);
     BOOST_CHECK_EQUAL(storage.value().accounting.reserved.value(), 3);
-    auto remaining = f.run<UploadView>(GetUploadCommand{first.value().upload.id});
+    auto remaining = f.run<UploadView>(GetUploadCommand{ first.value().upload.id });
     BOOST_REQUIRE(remaining);
     BOOST_CHECK(remaining.value().state == UploadState::Open);
 }
 
+// 降低上限后恢复仍保留多页已有上传。
 BOOST_AUTO_TEST_CASE(recovery_with_lower_limits_preserves_existing_uploads_across_pages) {
     UploadSettings reduced;
     reduced.capacity.activeUser = UserActiveLimit::from(1).value();
@@ -1099,7 +1149,8 @@ BOOST_AUTO_TEST_CASE(recovery_with_lower_limits_preserves_existing_uploads_acros
             BOOST_REQUIRE(result);
             seeded.push_back(result.value().upload);
         }
-    }, true, nullptr, {}, reduced);
+    },
+              true, nullptr, {}, reduced);
     auto snapshot = f.run<UploadCapacityView>(GetMyUploadCapacity{});
     BOOST_REQUIRE(snapshot);
     BOOST_CHECK_EQUAL(snapshot.value().activeCount, 3U);
@@ -1122,6 +1173,7 @@ BOOST_AUTO_TEST_CASE(recovery_with_lower_limits_preserves_existing_uploads_acros
     BOOST_CHECK(blocked.error().code == ErrorCode::InstanceUploadRecordLimit);
 }
 
+// 磁盘队列满时重试清理并继续处理余项。
 BOOST_AUTO_TEST_CASE(cleanup_window_retries_full_disk_queue_and_revisits_remaining_rows) {
     UploadSettings options;
     options.scanBatch = PageSize::from(2).value();
@@ -1166,6 +1218,7 @@ BOOST_AUTO_TEST_CASE(cleanup_window_retries_full_disk_queue_and_revisits_remaini
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return reserved() == 0; }));
 }
 
+// 冻结的上传不能阻塞后续页清理。
 BOOST_AUTO_TEST_CASE(frozen_upload_does_not_block_later_cleanup_pages) {
     UploadSettings settings;
     settings.scanBatch = PageSize::from(1).value();
@@ -1182,8 +1235,7 @@ BOOST_AUTO_TEST_CASE(frozen_upload_does_not_block_later_cleanup_pages) {
             if (std::exchange(fail, false)) return ErrorCode::Retryable;
             return reopen();
         };
-        return {};
-    }, [&](auto) { armed = true; });
+        return {}; }, [&](auto) { armed = true; });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(inject));
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return armed; }));
     std::get<PreparedPatch>(patch.value()).stream->cancel();
@@ -1215,6 +1267,7 @@ BOOST_AUTO_TEST_CASE(frozen_upload_does_not_block_later_cleanup_pages) {
     BOOST_CHECK(std::filesystem::exists(f.root / ".anof/uploads" / (id.toString() + ".part")));
 }
 
+// 暂停记录占满前页也不能饿死过期和校验工作。
 BOOST_AUTO_TEST_CASE(paused_pages_do_not_starve_expiry_or_verification) {
     UploadSettings options;
     options.scanBatch = PageSize::from(1).value();
@@ -1259,8 +1312,7 @@ BOOST_AUTO_TEST_CASE(paused_pages_do_not_starve_expiry_or_verification) {
         auto clock = std::make_unique<Later>();
         clock->time = worker.clock->now() + std::chrono::hours(48);
         worker.clock = std::move(clock);
-        return {};
-    }, [&](auto) { changed = true; });
+        return {}; }, [&](auto) { changed = true; });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(advance));
     BOOST_REQUIRE(test::waitFor(f.loop, [&] { return changed; }));
     for (int i = 0; i < 6; ++i) {
@@ -1307,6 +1359,7 @@ UploadView waitForPublication(Fixture& f, UploadId id, UploadState state) {
 }
 }  // namespace
 
+// 目标已占用时在分配标识、访问磁盘和检查容量前拒绝登记。
 BOOST_AUTO_TEST_CASE(registration_rejects_occupied_directory_before_id_disk_and_capacity_checks) {
     UploadSettings options;
     options.capacity.activeUser = UserActiveLimit::from(1).value();
@@ -1353,6 +1406,7 @@ BOOST_AUTO_TEST_CASE(registration_rejects_occupied_directory_before_id_disk_and_
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
 }
 
+// 同名登记不占名，发布完成后拒绝新键再次登记。
 BOOST_AUTO_TEST_CASE(same_name_registrations_do_not_reserve_the_name_and_published_file_blocks_new_keys) {
     Fixture f;
     auto cmd = f.command(0);
@@ -1386,6 +1440,7 @@ BOOST_AUTO_TEST_CASE(same_name_registrations_do_not_reserve_the_name_and_publish
     BOOST_CHECK(retried.value().upload.presentation.originalTarget == cmd.parameters.target);
 }
 
+// 发布意图已写入后发生重名，保留已移动内容供改换目标或取消。
 BOOST_AUTO_TEST_CASE(occupied_after_publication_intent_keeps_moved_bytes_for_retarget_or_cancel) {
     for (bool cancel : { false, true }) {
         std::optional<Upload> seeded;

@@ -1,5 +1,4 @@
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
-
 #include <sodium.h>
 
 namespace anof::infrastructure::crypto::detail {

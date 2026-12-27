@@ -1,7 +1,8 @@
+// 验证回收站到期、对象回收和维护任务中断后的持久责任。
+
 #define BOOST_TEST_MODULE DriveMaintenanceIntegration
 #include <anof/application/drive/MaintenanceService.h>
 #include <anof/application/transfer/TransferRecovery.h>
-#include <tests/integration/FaultFixtureFiles.h>
 #include <anof/infrastructure/storage/local/internal/FileOperations.h>
 #include <anof/runtime/InstanceServer.h>
 #include <anof/runtime/MaintenanceExecutor.h>
@@ -9,6 +10,7 @@
 #include <muduox/net/EventLoop.h>
 #include <sys/wait.h>
 #include <tests/integration/DriveFixture.h>
+#include <tests/integration/FaultFixtureFiles.h>
 #include <tests/integration/TransferFaultStore.h>
 #include <tests/support/EventLoopWait.h>
 
@@ -19,6 +21,7 @@ using namespace anof;
 using namespace anof::runtime;
 using namespace anof::testing::drive;
 namespace {
+/// 固定保留期判定的业务时间，异步等待仍使用真实事件循环。
 struct FixedClock : Clock {
     UtcTime value;
     explicit FixedClock(UtcTime v) : value(v) {}
@@ -74,6 +77,8 @@ void settled(Fixture& f, BlobId id) {
     BOOST_CHECK_EQUAL(take(read->storage().get()).retained.value(), 0);
     BOOST_CHECK_EQUAL(take(read->blobLifecycle().gcStatistics()).pendingObjects.value(), 0);
 }
+
+/// 一次性触发提交、磁盘或重连故障，用共享信号解除受控阻塞。
 struct Faults {
     test::CommitFault commit;
     std::atomic<bool> failDisk{ false }, unknownDisk{ false }, armFinal{ false }, blockDisk{ false }, blockClock{ false }, entered{ false }, failReopen{ false };
@@ -87,6 +92,8 @@ struct Faults {
         }
     }
 };
+
+/// 转发真实文件操作，只在删除边界控制失败时机和返回结果。
 struct FileProxy : TransferFileStore {
     std::unique_ptr<TransferFileStore> inner;
     Faults& fault;
@@ -107,6 +114,7 @@ struct FileProxy : TransferFileStore {
         }
         if (fault.failDisk.exchange(false)) return TransferFileError::Transient;
         auto result = inner->removeAndSync(k);
+        // 把故障留给删除后的账目确认，避免提前拦截删除意图的提交。
         if (fault.armFinal.exchange(false)) fault.commit.armed = true;
         if (fault.unknownDisk.exchange(false)) return TransferFileError::UnknownEffect;
         return result;
@@ -117,6 +125,8 @@ struct FileProxy : TransferFileStore {
     FileResult<Page<InventoryEntry, InventoryCursor>> inventory(InventoryArea a, PageSize p, std::optional<InventoryCursor> c) override { return inner->inventory(a, p, c); }
     FileResult<DiskCapacity> capacity() override { return inner->capacity(); }
 };
+
+/// 按生产顺序恢复上传和对象，测试可单独触发巡检并等到本轮结束。
 struct Runtime {
     Fixture& f;
     PreparedInstance instance;
@@ -185,6 +195,8 @@ struct Runtime {
     }
 };
 }  // namespace
+
+// 到达保留期限时重新检查资格并保留物理计费。
 BOOST_AUTO_TEST_CASE(retention_boundary_rechecks_and_keeps_physical_charge) {
     Fixture f;
     auto u = publishFile(f);
@@ -204,6 +216,8 @@ BOOST_AUTO_TEST_CASE(retention_boundary_rechecks_and_keeps_physical_charge) {
     BOOST_CHECK(*row->unreferencedAt == entry.expiresAt);
     BOOST_CHECK(take(read->uploads().find(u.id))->resultDeletedAt.has_value());
 }
+
+// 共享和回收站中的已完成结果恢复后不能重新发布。
 BOOST_AUTO_TEST_CASE(shared_and_trashed_completed_results_pass_recovery_without_resurrection) {
     Fixture f;
     auto u = publishFile(f);
@@ -224,6 +238,8 @@ BOOST_AUTO_TEST_CASE(shared_and_trashed_completed_results_pass_recovery_without_
     BOOST_REQUIRE(take(read->uploads().find(u.id))->resultDeletedAt);
     BOOST_CHECK_EQUAL(take(read->storage().get()).retained.value(), 3);
 }
+
+// 读租约存续期间延迟回收，释放后只扣减一次。
 BOOST_AUTO_TEST_CASE(gc_respects_read_lease_then_reclaims_once) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -240,6 +256,8 @@ BOOST_AUTO_TEST_CASE(gc_respects_read_lease_then_reclaims_once) {
     }
     settled(f, b.content.id);
 }
+
+// 标记、最终提交或磁盘操作结果不明时按证据核对状态。
 BOOST_AUTO_TEST_CASE(unknown_mark_final_commit_and_disk_effect_are_reconciled) {
     for (unsigned stage = 0; stage < 5; ++stage) {
         BOOST_TEST_CONTEXT("stage " << stage) {
@@ -275,6 +293,8 @@ BOOST_AUTO_TEST_CASE(unknown_mark_final_commit_and_disk_effect_are_reconciled) {
         }
     }
 }
+
+// 无法核实回收标记时暂停并阻止新的读租约。
 BOOST_AUTO_TEST_CASE(unreadable_unknown_mark_blocks_leases_and_pauses) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -294,6 +314,8 @@ BOOST_AUTO_TEST_CASE(unreadable_unknown_mark_blocks_leases_and_pauses) {
     }
     settled(f, b.content.id);
 }
+
+// 停机先接收在途磁盘结果再回收线程和租约。
 BOOST_AUTO_TEST_CASE(stop_consumes_inflight_disk_before_workers_and_lease_retire) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -313,6 +335,8 @@ BOOST_AUTO_TEST_CASE(stop_consumes_inflight_disk_before_workers_and_lease_retire
     }
     settled(f, b.content.id);
 }
+
+// 跨进程模拟回收中断，重启后核对文件及计费。
 BOOST_AUTO_TEST_CASE(process_exit_at_gc_boundaries_recovers_real_files_without_double_charge) {
     for (unsigned stage = 0; stage < 5; ++stage) {
         BOOST_TEST_CONTEXT("boundary " << stage) {
@@ -361,6 +385,8 @@ BOOST_AUTO_TEST_CASE(process_exit_at_gc_boundaries_recovers_real_files_without_d
         }
     }
 }
+
+// 可用对象缺失不能被回收流程掩盖。
 BOOST_AUTO_TEST_CASE(available_missing_object_is_not_hidden_by_gc) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -370,6 +396,8 @@ BOOST_AUTO_TEST_CASE(available_missing_object_is_not_hidden_by_gc) {
     BOOST_REQUIRE(!result);
     BOOST_CHECK(result.error().code == ErrorCode::IntegrityError);
 }
+
+// 无需在线会话即可分页推进过期处理，单轮工作量受限。
 BOOST_AUTO_TEST_CASE(tick_limits_expiry_and_continues_cursor_without_live_session) {
     Fixture f;
     std::optional<UtcTime> due;
@@ -394,6 +422,8 @@ BOOST_AUTO_TEST_CASE(tick_limits_expiry_and_continues_cursor_without_live_sessio
     BOOST_CHECK(take(read->trash().expired(*due, PageSize::from(16).value(), {})).items.empty());
     BOOST_CHECK_EQUAL(take(read->nodeAccounting().get()).used.value(), 2);
 }
+
+// 宽限期边界和短暂删除失败不能丢失回收责任。
 BOOST_AUTO_TEST_CASE(grace_boundary_and_transient_deleting_failure_preserve_responsibility) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -433,6 +463,8 @@ BOOST_AUTO_TEST_CASE(grace_boundary_and_transient_deleting_failure_preserve_resp
     }
     settled(f, b.content.id);
 }
+
+// 候选分页受限，前项失败不能阻塞后续对象。
 BOOST_AUTO_TEST_CASE(gc_candidate_page_is_bounded_and_failed_id_does_not_starve_following_objects) {
     Fixture f;
     const auto seededAt = f.resources.clock->now() + std::chrono::minutes(1);
@@ -465,6 +497,8 @@ BOOST_AUTO_TEST_CASE(gc_candidate_page_is_bounded_and_failed_id_does_not_starve_
     auto read = take(f.store().beginDriveRead());
     BOOST_CHECK_EQUAL(take(read->storage().get()).retained.value(), 0);
 }
+
+// 下载流全程持有读租约，HEAD 在完成通知前释放租约。
 BOOST_AUTO_TEST_CASE(download_read_lease_covers_stream_and_head_retires_before_completion) {
     Fixture f;
     auto u = publishFile(f);
@@ -505,6 +539,7 @@ BOOST_AUTO_TEST_CASE(download_read_lease_covers_stream_and_head_retires_before_c
     BOOST_REQUIRE(lease);
 }
 
+// 取得读租约后重查先前的下载快照。
 BOOST_AUTO_TEST_CASE(download_old_snapshot_is_rechecked_after_read_lease_acquisition) {
     Fixture f;
     auto u = publishFile(f);
@@ -521,14 +556,28 @@ BOOST_AUTO_TEST_CASE(download_old_snapshot_is_rechecked_after_read_lease_acquisi
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(accepted));
     r.wait([&] { return r.fault.entered.load(); });
     bool removed = false;
-    auto mutation = r.metadata.submitOperation([&](MetadataWorkerResources& resources) -> Result<void> {
-        auto* store=dynamic_cast<DriveMetadataStore*>(resources.metadata.get()); if(!store) return ErrorCode::InternalError;
-        DriveService service(*store,*resources.clock,*resources.nodeIds,*resources.driveIds);
-        auto read=store->beginDriveRead(); if(!read) return read.error();
-        auto node=read.value()->nodes().find(*u.resultNodeId); if(!node || !node.value()) return ErrorCode::IntegrityError;
-        auto revision=node.value()->metadata.revision; read.value().reset();
-        auto entry=service.execute(*f.admin,TrashNodeCommand{*u.resultNodeId,NodeCondition{*u.resultNodeId,revision}}); if(!entry) return entry.error();
-        return service.execute(*f.admin,PurgeTrashCommand{entry.value().entry.id,TrashCondition{entry.value().entry.id,entry.value().entry.revision}}); }, [&](TaskCompletion<void> c) {BOOST_REQUIRE(std::get<Result<void>>(c.outcome));removed=true; });
+    auto mutation = r.metadata.submitOperation(
+        [&](MetadataWorkerResources& resources) -> Result<void> {
+            auto* store = dynamic_cast<DriveMetadataStore*>(resources.metadata.get());
+            if (!store) return ErrorCode::InternalError;
+            DriveService service(*store, *resources.clock, *resources.nodeIds, *resources.driveIds);
+            auto read = store->beginDriveRead();
+            if (!read) return read.error();
+            auto node = read.value()->nodes().find(*u.resultNodeId);
+            if (!node || !node.value()) return ErrorCode::IntegrityError;
+            auto revision = node.value()->metadata.revision;
+            read.value().reset();
+            auto entry = service.execute(
+                *f.admin, TrashNodeCommand{ *u.resultNodeId, NodeCondition{ *u.resultNodeId, revision } });
+            if (!entry) return entry.error();
+            return service.execute(
+                *f.admin, PurgeTrashCommand{ entry.value().entry.id,
+                                             TrashCondition{ entry.value().entry.id, entry.value().entry.revision } });
+        },
+        [&](TaskCompletion<void> c) {
+            BOOST_REQUIRE(std::get<Result<void>>(c.outcome));
+            removed = true;
+        });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(mutation));
     r.fault.open();
     r.wait([&] { return result.has_value() && removed; });
@@ -537,6 +586,7 @@ BOOST_AUTO_TEST_CASE(download_old_snapshot_is_rechecked_after_read_lease_acquisi
     BOOST_CHECK(!r.uploads.blobPinned(*u.pendingBlobId));
 }
 
+// 回收空对象应删除文件和记录且不推进物理修订号。
 BOOST_AUTO_TEST_CASE(zero_byte_gc_removes_object_and_row_without_physical_revision_change) {
     Fixture f;
     auto b = purge(f, publishFile(f, "empty", 0));
@@ -557,6 +607,8 @@ BOOST_AUTO_TEST_CASE(zero_byte_gc_removes_object_and_row_without_physical_revisi
     auto read = take(f.store().beginDriveRead());
     BOOST_CHECK(take(read->storage().get()).revision == before);
 }
+
+// 待删除对象长度不符时应在破坏性恢复前停止。
 BOOST_AUTO_TEST_CASE(deleting_object_with_wrong_length_fails_before_destructive_recovery) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -575,6 +627,8 @@ BOOST_AUTO_TEST_CASE(deleting_object_with_wrong_length_fails_before_destructive_
     BOOST_CHECK(result.error().code == ErrorCode::IntegrityError);
     BOOST_CHECK(std::filesystem::exists(f.root / ".anof" / b.content.storageKey()));
 }
+
+// 启动须等删除恢复完成才就绪，实例锁保留到析构。
 BOOST_AUTO_TEST_CASE(instance_ready_waits_for_deleting_recovery_and_keeps_lease_until_destruction) {
     Fixture f;
     auto b = purge(f, publishFile(f));
@@ -626,6 +680,7 @@ BOOST_AUTO_TEST_CASE(instance_ready_waits_for_deleting_recovery_and_keeps_lease_
     BOOST_CHECK(!held());
 }
 
+// 元数据队列满时延后过期任务，事件循环仍可运行且工作不丢失。
 BOOST_AUTO_TEST_CASE(full_metadata_queue_defers_expiry_without_blocking_loop_or_losing_work) {
     Fixture f;
     auto entry = trash(f, *publishFile(f).resultNodeId);

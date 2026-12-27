@@ -1,10 +1,13 @@
-#include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceStateReader.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteMaintenanceStateReader.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCodec.h>
 
 namespace anof::infrastructure::sqlite {
 Result<std::optional<QuarantineEntry>> SqliteMaintenanceStateReader::findQuarantine(QuarantineId id) {
-    auto q = detail::query(context_, "SELECT id,source_area,source_id,evidence,sha256,charged_bytes,state,plan_id,action_id,created_at,updated_at,revision FROM quarantine_entries WHERE id=?1", { id.toString() });
+    auto q = detail::query(
+        context_,
+        "SELECT id,source_area,source_id,evidence,sha256,charged_bytes,state,plan_id,action_id,created_at,updated_at,revision FROM quarantine_entries WHERE id=?1",
+        { id.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
@@ -13,8 +16,8 @@ Result<std::optional<QuarantineEntry>> SqliteMaintenanceStateReader::findQuarant
         auto& s = *q.value();
         using maintenance::Json;
         Json j = Json::array({ s.text(0).value(), Json::array({ s.integer(1).value(), s.text(2).value() }),
-            Json::parse(s.boundedTextView(3, 4096).value()), s.text(4).value(), s.integer(5).value(), s.integer(6).value(),
-            s.text(7).value(), s.text(8).value(), s.integer(9).value(), s.integer(10).value(), s.integer(11).value() });
+                               Json::parse(s.boundedTextView(3, 4096).value()), s.text(4).value(), s.integer(5).value(), s.integer(6).value(),
+                               s.text(7).value(), s.text(8).value(), s.integer(9).value(), s.integer(10).value(), s.integer(11).value() });
         auto entry = maintenance::quarantine(j);
         if (!validateQuarantineEntry(entry) || entry.id != id) return context_.fail(ErrorCode::IntegrityError);
         row = s.step();
@@ -26,7 +29,9 @@ Result<std::optional<QuarantineEntry>> SqliteMaintenanceStateReader::findQuarant
     }
 }
 Result<bool> SqliteMaintenanceStateReader::hasPendingRuns() {
-    auto q = detail::query(context_, "SELECT EXISTS(SELECT 1 FROM maintenance_runs WHERE completed=0) OR EXISTS(SELECT 1 FROM quarantine_entries WHERE state=0)");
+    auto q = detail::query(
+        context_,
+        "SELECT EXISTS(SELECT 1 FROM maintenance_runs WHERE completed=0) OR EXISTS(SELECT 1 FROM quarantine_entries WHERE state=0)");
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());

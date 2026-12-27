@@ -17,6 +17,7 @@
 namespace anof::infrastructure::sqlite {
 namespace {
 static_assert(kSqliteSchemaVersion == 12 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
+/// 保护结构检查和建库中途返回的路径，活动事务由析构清理。
 class RollbackGuard {
 public:
     explicit RollbackGuard(SqliteConnection& connection) : connection_(connection) {}
@@ -25,6 +26,7 @@ public:
 private:
     SqliteConnection& connection_;
 };
+/// 读取单个整数结果，拒绝缺行或列类型异常。
 Result<std::int64_t> scalar(SqliteConnection& connection, std::string_view sql) {
     auto statement = SqliteStatement::prepare(connection, sql);
     if (!statement) return statement.error();
@@ -34,6 +36,7 @@ Result<std::int64_t> scalar(SqliteConnection& connection, std::string_view sql) 
     return statement.value()->integer(0);
 }
 
+/// 用内存参考库逐项核对持久对象定义，不运行待检库中的脚本。
 Result<void> verifyDefinition(SqliteConnection& connection) {
     // 参考库只执行编译进程序的 DDL，绝不执行数据库记录的 definition。
     sqlite3* raw = nullptr;
@@ -45,7 +48,9 @@ Result<void> verifyDefinition(SqliteConnection& connection) {
     int result = sqlite3_exec(raw, kSchemaSql, nullptr, nullptr, nullptr);
     if (result != SQLITE_OK) return sqliteError(result, SqliteOperation::Step);
     sqlite3_stmt* query = nullptr;
-    result = sqlite3_prepare_v2(raw, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name", -1, &query, nullptr);
+    result = sqlite3_prepare_v2(
+        raw, "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name", -1, &query,
+        nullptr);
     std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> expected(query, sqlite3_finalize);
     if (result != SQLITE_OK) return sqliteError(result, SqliteOperation::Prepare);
     std::int64_t count = 0;
@@ -56,7 +61,9 @@ Result<void> verifyDefinition(SqliteConnection& connection) {
         for (int column = 0; column != 4; ++column) {
             const auto* text = sqlite3_column_text(query, column);
             if (!text) return ErrorCode::InternalError;
-            auto bound = match.value()->bindText(column + 1, std::string_view(reinterpret_cast<const char*>(text), static_cast<std::size_t>(sqlite3_column_bytes(query, column))));
+            auto bound = match.value()->bindText(
+                column + 1, std::string_view(reinterpret_cast<const char*>(text),
+                                             static_cast<std::size_t>(sqlite3_column_bytes(query, column))));
             if (!bound) return bound.error();
         }
         auto row = match.value()->step();
@@ -73,6 +80,7 @@ Result<void> verifyDefinition(SqliteConnection& connection) {
     return {};
 }
 
+/// 在同一视图检查版本、结构、外键和数据库完整性。
 Result<void> verifyInside(SqliteConnection& connection) {
     auto marker = scalar(connection, "PRAGMA user_version");
     if (!marker) return marker.error();
@@ -93,8 +101,8 @@ Result<void> verifyInside(SqliteConnection& connection) {
     auto matches = record.value()->integer(1);
     if (!version || !matches || version.value() != kSqliteSchemaVersion || matches.value() != 1) return ErrorCode::IntegrityError;
     auto policyOwners = scalar(connection,
-        "SELECT NOT EXISTS(SELECT 1 FROM transfer_policy p JOIN users u ON p.user_id=u.id WHERE u.lifecycle<>0) "
-        "AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events e JOIN users u ON e.actor_id=u.id WHERE u.role<>1)");
+                               "SELECT NOT EXISTS(SELECT 1 FROM transfer_policy p JOIN users u ON p.user_id=u.id WHERE u.lifecycle<>0) "
+                               "AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events e JOIN users u ON e.actor_id=u.id WHERE u.role<>1)");
     if (!policyOwners) return policyOwners.error();
     if (policyOwners.value() != 1) return ErrorCode::IntegrityError;
     auto foreignKeys = SqliteStatement::prepare(connection, "PRAGMA foreign_key_check");
@@ -116,6 +124,7 @@ Result<void> verifyInside(SqliteConnection& connection) {
 }
 }  // namespace
 
+/// 只有重开明确因完整性受阻的任务时允许保留待修正的用量差异。
 static Result<void> checkDeletionEvidence(SqliteConnection&, bool allowBlockedQuota);
 
 Result<void> verifySqliteSchema(SqliteConnection& connection, DeletionInspection inspection) {
@@ -197,27 +206,29 @@ Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
 
 static Result<void> checkDeletionEvidence(SqliteConnection& c, bool allowBlockedQuota) {
     auto invalid = scalar(c,
-        "SELECT EXISTS(SELECT 1 FROM users u LEFT JOIN account_deletions d ON d.user_id=u.id WHERE "
-        "(u.lifecycle=0 AND d.user_id IS NOT NULL) OR (u.lifecycle<>0 AND (d.user_id IS NULL OR u.enabled<>0 OR u.role<>0)) "
-        "OR (u.lifecycle=1 AND (d.state=2 OR NOT EXISTS(SELECT 1 FROM spaces s WHERE s.owner_id=u.id AND s.kind=0))) "
-        "OR (u.lifecycle=2 AND (d.state<>2 OR u.login IS NOT NULL OR u.display_name IS NOT NULL OR u.password_hash IS NOT NULL OR EXISTS(SELECT 1 FROM spaces s WHERE s.owner_id=u.id))) "
-        "OR (u.lifecycle<>0 AND EXISTS(SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.revoked=0))) "
-        "OR EXISTS(SELECT 1 FROM account_deletions d LEFT JOIN users u ON u.id=d.user_id WHERE u.id IS NULL) "
-        "OR EXISTS(SELECT 1 FROM account_deletions d JOIN spaces s ON s.owner_id=d.user_id LEFT JOIN nodes n ON n.id=s.root_node_id WHERE d.phase=2 AND (n.id IS NULL OR n.parent_id IS NOT NULL OR n.trashed<>0 OR n.kind<>0 OR (SELECT count(*) FROM nodes WHERE space_id=s.id)<>1)) "
-        "OR EXISTS(SELECT 1 FROM uploads u WHERE u.state<5 AND NOT EXISTS(SELECT 1 FROM spaces s WHERE s.id=u.space_id)) "
-        "OR EXISTS(SELECT 1 FROM spaces s WHERE NOT EXISTS(SELECT 1 FROM space_identities h WHERE h.id=s.id)) "
-        "OR EXISTS(SELECT 1 FROM account_deletions d WHERE d.phase>0 AND (EXISTS(SELECT 1 FROM uploads u WHERE u.user_id=d.user_id AND (u.state<5 OR u.cleanup_pending=1)) "
-        "OR EXISTS(SELECT 1 FROM public_contribution_quotas q WHERE q.user_id=d.user_id AND (q.reserved_bytes<>0 OR q.reserved_nodes<>0)))) "
-        "OR EXISTS(SELECT 1 FROM users u JOIN spaces s ON s.owner_id=u.id LEFT JOIN space_quotas q ON q.space_id=s.id WHERE u.lifecycle=1 AND (q.space_id IS NULL "
-        "OR ((NOT " + std::to_string(allowBlockedQuota) + " OR NOT EXISTS(SELECT 1 FROM account_deletions d WHERE d.user_id=u.id AND d.state=1 AND d.reason=1)) AND (q.used_nodes<>(SELECT count(*) FROM nodes n WHERE n.space_id=s.id) "
-        "OR q.used_bytes<>(SELECT coalesce(sum(b.size),0) FROM nodes n JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=s.id)))))");
+                          "SELECT EXISTS(SELECT 1 FROM users u LEFT JOIN account_deletions d ON d.user_id=u.id WHERE "
+                          "(u.lifecycle=0 AND d.user_id IS NOT NULL) OR (u.lifecycle<>0 AND (d.user_id IS NULL OR u.enabled<>0 OR u.role<>0)) "
+                          "OR (u.lifecycle=1 AND (d.state=2 OR NOT EXISTS(SELECT 1 FROM spaces s WHERE s.owner_id=u.id AND s.kind=0))) "
+                          "OR (u.lifecycle=2 AND (d.state<>2 OR u.login IS NOT NULL OR u.display_name IS NOT NULL OR u.password_hash IS NOT NULL OR EXISTS(SELECT 1 FROM spaces s WHERE s.owner_id=u.id))) "
+                          "OR (u.lifecycle<>0 AND EXISTS(SELECT 1 FROM sessions s WHERE s.user_id=u.id AND s.revoked=0))) "
+                          "OR EXISTS(SELECT 1 FROM account_deletions d LEFT JOIN users u ON u.id=d.user_id WHERE u.id IS NULL) "
+                          "OR EXISTS(SELECT 1 FROM account_deletions d JOIN spaces s ON s.owner_id=d.user_id LEFT JOIN nodes n ON n.id=s.root_node_id WHERE d.phase=2 AND (n.id IS NULL OR n.parent_id IS NOT NULL OR n.trashed<>0 OR n.kind<>0 OR (SELECT count(*) FROM nodes WHERE space_id=s.id)<>1)) "
+                          "OR EXISTS(SELECT 1 FROM uploads u WHERE u.state<5 AND NOT EXISTS(SELECT 1 FROM spaces s WHERE s.id=u.space_id)) "
+                          "OR EXISTS(SELECT 1 FROM spaces s WHERE NOT EXISTS(SELECT 1 FROM space_identities h WHERE h.id=s.id)) "
+                          "OR EXISTS(SELECT 1 FROM account_deletions d WHERE d.phase>0 AND (EXISTS(SELECT 1 FROM uploads u WHERE u.user_id=d.user_id AND (u.state<5 OR u.cleanup_pending=1)) "
+                          "OR EXISTS(SELECT 1 FROM public_contribution_quotas q WHERE q.user_id=d.user_id AND (q.reserved_bytes<>0 OR q.reserved_nodes<>0)))) "
+                          "OR EXISTS(SELECT 1 FROM users u JOIN spaces s ON s.owner_id=u.id LEFT JOIN space_quotas q ON q.space_id=s.id WHERE u.lifecycle=1 AND (q.space_id IS NULL "
+                          "OR ((NOT " +
+                              std::to_string(allowBlockedQuota) +
+                              " OR NOT EXISTS(SELECT 1 FROM account_deletions d WHERE d.user_id=u.id AND d.state=1 AND d.reason=1)) AND (q.used_nodes<>(SELECT count(*) FROM nodes n WHERE n.space_id=s.id) "
+                              "OR q.used_bytes<>(SELECT coalesce(sum(b.size),0) FROM nodes n JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=s.id)))))");
     if (!invalid) return invalid.error();
     if (invalid.value()) return ErrorCode::IntegrityError;
     auto unreachable = scalar(c,
-        "WITH RECURSIVE active(space,id,depth) AS (SELECT s.id,s.root_node_id,0 FROM spaces s JOIN users u ON u.id=s.owner_id WHERE u.lifecycle=1 "
-        "UNION ALL SELECT a.space,n.id,a.depth+1 FROM active a JOIN nodes n ON n.parent_id=a.id AND n.space_id=a.space WHERE n.trashed=0 AND a.depth<128) "
-        "SELECT EXISTS(SELECT 1 FROM spaces s JOIN users u ON u.id=s.owner_id WHERE u.lifecycle=1 AND "
-        "(SELECT count(*) FROM active a WHERE a.space=s.id)<>(SELECT count(*) FROM nodes n WHERE n.space_id=s.id AND n.trashed=0))");
+                              "WITH RECURSIVE active(space,id,depth) AS (SELECT s.id,s.root_node_id,0 FROM spaces s JOIN users u ON u.id=s.owner_id WHERE u.lifecycle=1 "
+                              "UNION ALL SELECT a.space,n.id,a.depth+1 FROM active a JOIN nodes n ON n.parent_id=a.id AND n.space_id=a.space WHERE n.trashed=0 AND a.depth<128) "
+                              "SELECT EXISTS(SELECT 1 FROM spaces s JOIN users u ON u.id=s.owner_id WHERE u.lifecycle=1 AND "
+                              "(SELECT count(*) FROM active a WHERE a.space=s.id)<>(SELECT count(*) FROM nodes n WHERE n.space_id=s.id AND n.trashed=0))");
     if (!unreachable) return unreachable.error();
     return unreachable.value() ? Result<void>(ErrorCode::IntegrityError) : Result<void>{};
 }
@@ -226,10 +237,12 @@ Result<void> verifySqliteDeletionEvidence(SqliteConnection& c) { return checkDel
 
 Result<void> createSqliteDatabase(const std::filesystem::path& path, SqliteOptions options) {
     const auto name = path.string();
-    if (name.empty() || name == ":memory:" || name.find('\0') != name.npos || options.busyTimeoutMs < 0 || options.busyTimeoutMs > 5000) return ErrorCode::InvalidArgument;
+    if (name.empty() || name == ":memory:" || name.find('\0') != name.npos || options.busyTimeoutMs < 0 ||
+        options.busyTimeoutMs > 5000)
+        return ErrorCode::InvalidArgument;
     // 缺失主库不代表伴随文件可以被重用；保留孤立 WAL/journal 等现场。
     for (const char* suffix : { "-wal", "-shm", "-journal" }) {
-        struct stat companion{};
+        struct stat companion {};
         if (::lstat((name + suffix).c_str(), &companion) == 0) return ErrorCode::Conflict;
         if (errno != ENOENT) return ErrorCode::InternalError;
     }
@@ -245,9 +258,11 @@ Result<void> createSqliteDatabase(const std::filesystem::path& path, SqliteOptio
         int fd;
         ~CloseFd() { ::close(fd); }
     } held{ fd };
-    struct stat status{};
+    struct stat status {};
     if (::fstat(fd, &status) != 0) return ErrorCode::InternalError;
-    if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || status.st_nlink != 1 || (status.st_mode & 07777) != 0600) return ErrorCode::IntegrityError;
+    if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || status.st_nlink != 1 ||
+        (status.st_mode & 07777) != 0600)
+        return ErrorCode::IntegrityError;
     auto connection = SqliteConnection::open(path, options);
     if (!connection) return connection.error();
     return createSqliteSchema(*connection.value());

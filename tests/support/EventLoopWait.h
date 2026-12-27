@@ -1,3 +1,5 @@
+// 在测试事件循环中区分条件满足与等待到期。
+
 #pragma once
 
 #include <muduox/net/EventLoop.h>
@@ -11,19 +13,21 @@
 
 namespace anof::test {
 namespace detail {
+/// 记录等待进度，区分谓词成功、超时、外部退出和谓词异常。
 enum class WaitOutcome { Pending,
                          Completed,
                          TimedOut,
                          Interrupted,
                          Failed };
 
-// 首个被观察到的终态胜出；cancel/quit 不撤回同批回调，因此所有入口都检查终态。
+/// 首个被观察到的终态胜出；cancel/quit 不撤回同批回调，因此所有入口都检查终态。
 struct WaitState {
     std::function<bool()> predicate;
     WaitTrace trace;
     WaitOutcome outcome = WaitOutcome::Pending;
     std::exception_ptr exception;
 
+    /// 只在等待尚未结束时检查条件，避免重复执行有副作用的谓词。
     void poll() {
         if (outcome != WaitOutcome::Pending) return;
         try {
@@ -37,6 +41,8 @@ struct WaitState {
             trace.event("predicate_failed");
         }
     }
+
+    /// 记录到期结果，保留同一批中已经确定的完成状态。
     void expire() {
         trace.event("deadline", outcome == WaitOutcome::Completed);
         if (outcome == WaitOutcome::Pending) outcome = WaitOutcome::TimedOut;
@@ -44,8 +50,8 @@ struct WaitState {
 };
 }  // namespace detail
 
-// 测试专用：所属 loop 的非回调栈内调用，不支持嵌套 loop。
-// 默认仍为 1ms 轮询和 3s 截止；返回时不再次执行可能读 socket 的 predicate。
+/// 测试专用：所属 loop 的非回调栈内调用，不支持嵌套 loop。
+/// 默认仍为 1ms 轮询和 3s 截止；返回时不再次执行可能读 socket 的 predicate。
 inline bool waitFor(muduox::net::EventLoop& loop, const std::function<bool()>& predicate,
                     double seconds = 3, const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
     loop.assertInLoopThread();

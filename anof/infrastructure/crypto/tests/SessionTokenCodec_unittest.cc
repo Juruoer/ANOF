@@ -1,3 +1,5 @@
+// 逐字节检查会话编码的规范性及摘要错误分类。
+
 #define BOOST_TEST_MODULE SessionTokenCodec
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
@@ -13,6 +15,7 @@ using namespace anof::infrastructure::crypto;
 
 namespace {
 
+/// 将规范文本和已知的解码字节摘要配对。
 struct Vector {
     const char* token;
     const char* digest;
@@ -54,6 +57,7 @@ int forbiddenHash(unsigned char*, const unsigned char*, unsigned long long) {
 
 }  // namespace
 
+// 首次初始化和重复初始化均成功，负值报告失败。
 BOOST_AUTO_TEST_CASE(initialization_status_classification) {
     BOOST_CHECK(detail::initializeSodiumWith(firstInitialization));
     BOOST_CHECK(detail::initializeSodiumWith(priorInitialization));
@@ -64,6 +68,7 @@ BOOST_AUTO_TEST_CASE(initialization_status_classification) {
     }
 }
 
+// 生产工厂可在同一进程反复创建。
 BOOST_AUTO_TEST_CASE(repeated_production_construction) {
     // 不重置进程全局状态；首次/重复状态的分类由上一个测试独立覆盖。
     for (int i = 0; i < 3; ++i) {
@@ -74,6 +79,7 @@ BOOST_AUTO_TEST_CASE(repeated_production_construction) {
     }
 }
 
+// 用已知结果区分随机字节摘要与编码文本摘要。
 BOOST_AUTO_TEST_CASE(decoded_byte_known_answers) {
     auto codec = makeSodiumSessionTokenCodec();
     BOOST_REQUIRE(codec);
@@ -84,6 +90,7 @@ BOOST_AUTO_TEST_CASE(decoded_byte_known_answers) {
     }
 }
 
+// 规范令牌解码后的摘要应与原始字节一致。
 BOOST_AUTO_TEST_CASE(canonical_round_trips) {
     auto codec = makeSodiumSessionTokenCodec();
     BOOST_REQUIRE(codec);
@@ -102,6 +109,7 @@ BOOST_AUTO_TEST_CASE(canonical_round_trips) {
     }
 }
 
+// 长度、填充、认证方案和尾随内容不能被宽松忽略。
 BOOST_AUTO_TEST_CASE(wrong_lengths_padding_scheme_and_trailing_input) {
     auto codec = makeSodiumSessionTokenCodec();
     BOOST_REQUIRE(codec);
@@ -116,6 +124,7 @@ BOOST_AUTO_TEST_CASE(wrong_lengths_padding_scheme_and_trailing_input) {
     BOOST_CHECK(codec.value()->digestBearer(std::string_view(surrounded.data() + 1, 43)));
 }
 
+// 每个位置都必须拒绝字母表以外的字节。
 BOOST_AUTO_TEST_CASE(all_invalid_alphabet_bytes_at_each_position) {
     auto codec = makeSodiumSessionTokenCodec();
     BOOST_REQUIRE(codec);
@@ -131,6 +140,7 @@ BOOST_AUTO_TEST_CASE(all_invalid_alphabet_bytes_at_each_position) {
     }
 }
 
+// 即使解码结果相同也拒绝非法尾位和普通 Base64 符号。
 BOOST_AUTO_TEST_CASE(terminal_bits_and_urlsafe_alphabet) {
     auto codec = makeSodiumSessionTokenCodec();
     BOOST_REQUIRE(codec);
@@ -150,6 +160,7 @@ BOOST_AUTO_TEST_CASE(terminal_bits_and_urlsafe_alphabet) {
     }
 }
 
+// 无效输入不调用哈希函数，合法输入的计算失败单独报告。
 BOOST_AUTO_TEST_CASE(hash_failure_and_validation_order) {
     BOOST_REQUIRE(detail::initializeSodium());
     for (auto hash : { failedHash, static_cast<detail::Sha256>(nullptr) }) {

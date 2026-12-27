@@ -55,11 +55,15 @@ bool token(std::string_view s, bool route = false) {
     return true;
 }
 }  // namespace
+
+/// 多生产者共享固定大小的环形队列，只有消费者直接写出日志。
 struct LogSink::Impl {
     struct Item {
         std::array<char, 4096> bytes{};
         std::size_t size = 0;
     };
+
+    /// 序号同时标识槽位所属轮次与发布状态，避免回绕后读到上一轮的数据。
     struct Cell {
         std::atomic<std::size_t> sequence{ 0 };
         Item item;
@@ -98,6 +102,8 @@ struct LogSink::Impl {
         std::lock_guard<std::mutex> lock(mutex);
         return stopping && std::chrono::steady_clock::now() >= deadline;
     }
+
+    /// 处理部分写入和暂时不可写，开始停机后受刷新期限约束。
     bool write(std::string_view bytes) {
         while (!bytes.empty()) {
             if (expired()) return false;
@@ -116,6 +122,8 @@ struct LogSink::Impl {
         }
         return true;
     }
+
+    /// 输出失败时仅报告丢弃数量，避免将原始记录再送入同一队列。
     void fallback(std::uint64_t lost) {
         char b[160];
         auto n = std::snprintf(b, sizeof b, "{\"event\":\"log_write_failed\",\"dropped\":\"%llu\"}\n", static_cast<unsigned long long>(lost));
@@ -124,6 +132,8 @@ struct LogSink::Impl {
             (void)ignored;
         }
     }
+
+    /// 消费者取得已发布的数据副本后才允许生产者复用槽位。
     bool pop(Item& outItem) {
         auto& cell = queue[dequeue % queue.size()];
         if (cell.sequence.load(std::memory_order_acquire) != dequeue + 1) return false;
@@ -132,6 +142,8 @@ struct LogSink::Impl {
         ++dequeue;
         return true;
     }
+
+    /// 限制抢占槽位的尝试次数，队列满或竞争激烈时允许丢弃。
     bool push(std::string_view line) {
         if (stopping.load()) return false;
         auto pos = enqueue.load(std::memory_order_relaxed);
@@ -146,6 +158,7 @@ struct LogSink::Impl {
             if (enqueue.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                 cell.item.size = line.size();
                 std::memcpy(cell.item.bytes.data(), line.data(), line.size());
+                // 取得队列位置只代表写入权，复制完成后才向消费者发布这一轮的序号。
                 cell.sequence.store(pos + 1, std::memory_order_release);
                 ++accepted;
                 cv.notify_one();
@@ -157,6 +170,7 @@ struct LogSink::Impl {
     void consume() noexcept {
         sigset_t blocked;
         ::sigemptyset(&blocked);
+        // 读端关闭应计为日志写入失败，不能让断管信号终止整个服务。
         ::sigaddset(&blocked, SIGPIPE);
         if (::pthread_sigmask(SIG_BLOCK, &blocked, nullptr) != 0) {
             ++failures;

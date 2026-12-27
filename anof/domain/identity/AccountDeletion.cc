@@ -2,6 +2,7 @@
 
 namespace anof {
 namespace {
+/// 检查注销阶段能否衔接，阻塞解除时只能回到原阶段，不能跳过未完成的责任。
 bool canAdvance(const DeletionProgress& current, const DeletionProgress& next) {
     const auto* running = std::get_if<ProcessingDeletion>(&current);
     const auto* resumed = std::get_if<ProcessingDeletion>(&next);

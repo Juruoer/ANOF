@@ -1,5 +1,5 @@
-#include <apps/anof/RuntimeDependencies.h>
 #include <anof/build/DependencyPolicy.h>
+#include <apps/anof/RuntimeDependencies.h>
 #include <sqlite3.h>
 
 namespace anof::app {

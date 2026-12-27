@@ -1,3 +1,5 @@
+// 通过共享后端检查管理员资源用例的授权与更新行为。
+
 #include <anof/application/identity/AdminResourceService.h>
 #include <anof/application/identity/IdentityService.h>
 #include <tests/integration/UnknownCommitStore.h>
@@ -76,7 +78,7 @@ struct Scenario {
     SetQuotaDefaults update() {
         auto before = checked(run(admin, GetQuotaDefaults{}));
         auto next = checked(QuotaDefaults::from({ ByteCount{}, checked(NodeCount::from(1)) },
-                                               { checked(ByteCount::from(99)), checked(NodeCount::from(5)) }));
+                                                { checked(ByteCount::from(99)), checked(NodeCount::from(5)) }));
         return { before.tag, next };
     }
 
@@ -95,6 +97,7 @@ struct Scenario {
     }
 };
 
+// 新注册读取成对提交的默认值，既有成员额度不变。
 BOOST_AUTO_TEST_CASE(registration_observes_committed_pair_and_existing_members_keep_their_limits) {
     Scenario s;
     auto cookie = s.session(s.backend->administrator(), 2, CredentialMode::Cookie);
@@ -144,6 +147,7 @@ BOOST_AUTO_TEST_CASE(registration_observes_committed_pair_and_existing_members_k
     BOOST_CHECK(std::get<QuotaDefaultsChanged>(events.front().action).actor == s.backend->administrator());
 }
 
+// 复查过期和审计失败时验证回滚，再通过重连核实提交结果。
 BOOST_AUTO_TEST_CASE(recheck_expiry_and_audit_failure_roll_back_before_unknown_commit_reopen) {
     Scenario s;
     auto command = s.update();

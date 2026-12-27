@@ -3,10 +3,12 @@
 namespace anof {
 namespace {
 
+/// 同时把已用和预留计入限额，只增加传入的第一笔占用。申请预留时调用方交换两笔的次序。
 template <typename T>
 Result<T> charge(T limit, T used, T reserved, T delta) {
     auto occupied = used.add(reserved.value());
     if (!occupied) return occupied.error();
+    // 既有占用已经超限意味着账目异常，只有本次新增导致的超限才能向用户报告额度不足。
     if (occupied.value().value() > limit.value()) return ErrorCode::IntegrityError;
     auto total = occupied.value().add(delta.value());
     if (!total) return total.error();
@@ -35,7 +37,10 @@ Result<QuotaState> releaseQuotaReservation(const QuotaState& state, QuotaDelta d
     if (!state.used.bytes.add(state.reserved.bytes.value()) || !state.used.nodes.add(state.reserved.nodes.value()) ||
         delta.bytes.value() > state.reserved.bytes.value() || delta.nodes.value() > state.reserved.nodes.value())
         return ErrorCode::IntegrityError;
-    return QuotaState{ state.limit, state.used, { ByteCount::from(state.reserved.bytes.value() - delta.bytes.value()).value(), NodeCount::from(state.reserved.nodes.value() - delta.nodes.value()).value() } };
+    return QuotaState{ state.limit,
+                       state.used,
+                       { ByteCount::from(state.reserved.bytes.value() - delta.bytes.value()).value(),
+                         NodeCount::from(state.reserved.nodes.value() - delta.nodes.value()).value() } };
 }
 Result<QuotaState> commitQuotaReservation(const QuotaState& state, QuotaDelta delta) {
     auto released = releaseQuotaReservation(state, delta);

@@ -1,28 +1,28 @@
+#include <anof/application/identity/InviteBinding.h>
+#include <anof/application/transfer/ContentTransfer.h>
+#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
+#include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
+#include <anof/infrastructure/crypto/SodiumIdentityIdGenerator.h>
+#include <anof/infrastructure/crypto/SodiumInviteTokenCodec.h>
+#include <anof/infrastructure/crypto/SodiumNodeIdGenerator.h>
+#include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
+#include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/storage/local/LocalContentFileStore.h>
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
-#include <anof/application/transfer/ContentTransfer.h>
-#include <anof/runtime/InstanceIdentity.h>
-#include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteContent.h>
-#include <anof/application/identity/InviteBinding.h>
 #include <anof/infrastructure/system/LinuxInviteKeyStore.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
-#include <anof/runtime/InstancePasswordPolicy.h>
-#include <anof/infrastructure/crypto/SodiumNodeIdGenerator.h>
-#include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
-#include <anof/infrastructure/crypto/SodiumIdentityIdGenerator.h>
-#include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
-#include <anof/infrastructure/crypto/SodiumInviteTokenCodec.h>
-#include <anof/infrastructure/crypto/SodiumPasswordHasher.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/system/SystemClock.h>
+#include <anof/runtime/InstanceIdentity.h>
+#include <anof/runtime/InstancePasswordPolicy.h>
 
 namespace anof::runtime {
 static Result<MetadataWorkerResources> resourcesFor(
     std::function<Result<std::unique_ptr<TransferMetadataStore>>()> reopen, std::unique_ptr<AuditRetention> retention);
 Result<MetadataWorkerResources> makeInstanceMetadataResources(const std::filesystem::path& database) {
     auto reopen = [database]() -> Result<std::unique_ptr<TransferMetadataStore>> {
-        auto store = infrastructure::sqlite::openSqliteDeletionListingStore(database, {instancePasswordPolicy().verification, {}});
+        auto store = infrastructure::sqlite::openSqliteDeletionListingStore(database, { instancePasswordPolicy().verification, {} });
         if (!store) return store.error();
         return std::unique_ptr<TransferMetadataStore>(std::move(store).value());
     };
@@ -51,13 +51,15 @@ static Result<MetadataWorkerResources> resourcesFor(
     if (!driveIds) return driveIds.error();
     auto contentIds = infrastructure::crypto::makeSodiumContentIdGenerator();
     if (!contentIds) return contentIds.error();
-    MetadataWorkerResources resources{std::move(store).value(), std::move(clock).value(), std::move(nodes).value(),
-        std::make_unique<IdentityMetadataResources>(IdentityMetadataResources{
-            std::move(ids).value(), std::move(issuer).value(), std::move(invites).value()}),
-        std::move(transfers).value(), std::move(reopen), std::move(driveIds).value(), std::move(retention)};
+    MetadataWorkerResources resources{ std::move(store).value(), std::move(clock).value(), std::move(nodes).value(),
+                                       std::make_unique<IdentityMetadataResources>(IdentityMetadataResources{
+                                           std::move(ids).value(), std::move(issuer).value(), std::move(invites).value() }),
+                                       std::move(transfers).value(), std::move(reopen), std::move(driveIds).value(), std::move(retention) };
     resources.contentIds = std::move(contentIds).value();
     return resources;
 }
+
+/// 按数据库绑定核对实例邀请密钥，空邀请表也不能跳过。
 static Result<MetadataWorkerResources> bindInvites(const InstanceLease& lease, Result<MetadataWorkerResources> resources) {
     if (!resources) return resources.error();
     auto read = resources.value().metadata->beginRead();
@@ -65,6 +67,7 @@ static Result<MetadataWorkerResources> bindInvites(const InstanceLease& lease, R
     if (!read.value()) return ErrorCode::InternalError;
     auto binding = readInviteBinding(*read.value());
     if (!binding) return binding.error();
+    // 绑定已复制到本地，读取密钥文件时无需继续占用数据库快照。
     read.value().reset();
 
     auto keys = infrastructure::system::makeLinuxInviteKeyStore();
@@ -113,6 +116,6 @@ Result<PasswordWorkerResources> makeInstancePasswordResources() {
     if (!input) return input.error();
     auto dummy = hasher.value()->hash(input.value());
     if (!dummy) return dummy.error();
-    return PasswordWorkerResources{std::move(hasher).value(), std::move(dummy).value()};
+    return PasswordWorkerResources{ std::move(hasher).value(), std::move(dummy).value() };
 }
-} // namespace anof::runtime
+}  // namespace anof::runtime

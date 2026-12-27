@@ -24,6 +24,7 @@ T take(Result<T> result) {
     return std::move(result).value();
 }
 
+/// 固定设置初始版本并允许在单次审计时注入失败。
 class Backend final : public TestAdminResourceBackend {
 public:
     explicit Backend(Revision revision = {}) {
@@ -44,6 +45,7 @@ public:
 
     UserId administrator() const override { return bootstrapId<UserId>(2); }
 
+    /// 在新连接注册本后端的故障钩子，后端须覆盖连接寿命。
     std::unique_ptr<MetadataStore> connect() override {
         auto db = take(SqliteConnection::open(path, {}, SqliteOpenMode::Inspect));
         BOOST_REQUIRE(verifySqliteSchema(*db));
@@ -62,8 +64,10 @@ public:
         return std::make_unique<infrastructure::sqlite::detail::MetadataStoreImpl>(std::move(db), bootstrapBudget);
     }
 
+    /// 只让下一次默认额度审计失败，事务回滚不重置触发次数。
     void failNextQuotaDefaultsAudit() override { failAudit_ = true; }
 
+    /// 用独立读取结果核对完整的额度事件。
     std::vector<IdentityEvent> quotaDefaultsAudit() override {
         auto db = take(SqliteConnection::open(path));
         auto q = take(SqliteStatement::prepare(*db,
@@ -77,6 +81,7 @@ public:
         return events;
     }
 
+    /// 通过离线事务修改与默认额度共用版本的用户数上限。
     Result<void> setOfflineUserLimit(UserLimit limit) override {
         auto db = SqliteConnection::open(path);
         if (!db) return db.error();
@@ -98,6 +103,7 @@ std::unique_ptr<TestAdminResourceBackend> makeTestAdminResourceBackend(Revision 
     return std::make_unique<Backend>(initialRevision);
 }
 
+// 当前结构应通过校验，审计关联到错误目标时拒绝写入。
 BOOST_AUTO_TEST_CASE(current_schema_opens_and_rejects_wrong_audit_targets) {
     Backend backend;
     BOOST_REQUIRE(openSqliteMetadataStore(backend.path, { bootstrapBudget, {} }));
@@ -126,6 +132,7 @@ BOOST_AUTO_TEST_CASE(current_schema_opens_and_rejects_wrong_audit_targets) {
     BOOST_CHECK_EQUAL(backend.quotaDefaultsAudit().size(), 1U);
 }
 
+// 设置单例缺失不能被归为调用者版本过时。
 BOOST_AUTO_TEST_CASE(missing_settings_is_not_a_stale_tag) {
     Backend backend;
     auto db = take(SqliteConnection::open(backend.path));
@@ -140,6 +147,7 @@ BOOST_AUTO_TEST_CASE(missing_settings_is_not_a_stale_tag) {
     BOOST_CHECK(!tx->commit());
 }
 
+// 日志同步故障后重新打开，同时核对两组默认值和审计。
 BOOST_AUTO_TEST_CASE(wal_sync_failure_requires_reopening_to_resolve_defaults_and_audit_together) {
     using infrastructure::sqlite::testing::SqliteFaultVfs;
     SqliteFaultVfs vfs;
@@ -170,6 +178,7 @@ BOOST_AUTO_TEST_CASE(wal_sync_failure_requires_reopening_to_resolve_defaults_and
     BOOST_CHECK(saved.value == (events.empty() ? initial : next));
 }
 
+// 并发设置请求只能提交一整组匹配的额度及其事件。
 BOOST_AUTO_TEST_CASE(concurrent_writers_commit_one_complete_pair_and_its_audit) {
     Backend backend;
     const auto seed = bootstrapSeed();

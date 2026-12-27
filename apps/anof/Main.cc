@@ -1,11 +1,13 @@
-#include <apps/anof/Serve.h>
-#include <apps/anof/RuntimeDependencies.h>
-#include <apps/anof/OfflineCommands.h>
-#include <csignal>
-#include <apps/anof/Init.h>
-#include <CLI/CLI.hpp>
-#include <anof/build/Version.h>
+// 组织本地管理子命令，在执行前检查依赖并处理版本输出。
 
+#include <anof/build/Version.h>
+#include <apps/anof/Init.h>
+#include <apps/anof/OfflineCommands.h>
+#include <apps/anof/RuntimeDependencies.h>
+#include <apps/anof/Serve.h>
+
+#include <CLI/CLI.hpp>
+#include <csignal>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -18,7 +20,7 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGPIPE, SIG_IGN);
     try {
-        CLI::App application{"ANOF personal/family cloud drive"};
+        CLI::App application{ "ANOF personal/family cloud drive" };
         const std::string version = std::string("ANOF ") + anof::build::version;
         application.set_version_flag("--version", version);
         application.require_subcommand(1, 1);
@@ -34,8 +36,8 @@ int main(int argc, char** argv) {
         std::vector<CLI::Option*> initialOptions;
         initialOptions.push_back(init->add_option("--admin-login", inputs.login));
         initialOptions.push_back(init->add_option("--admin-display-name", inputs.displayName));
-        const std::array<const char*, 6> quotaNames{"--private-bytes", "--private-nodes", "--public-bytes",
-            "--public-nodes", "--contribution-bytes", "--contribution-nodes"};
+        const std::array<const char*, 6> quotaNames{ "--private-bytes", "--private-nodes", "--public-bytes",
+                                                     "--public-nodes", "--contribution-bytes", "--contribution-nodes" };
         for (std::size_t i = 0; i < quotaNames.size(); ++i)
             initialOptions.push_back(init->add_option(quotaNames[i], inputs.quotas[i], "Explicit nonnegative decimal quota"));
         initialOptions.push_back(init->add_option("--max-users", inputs.maxUsers, "Total user limit, default 10"));
@@ -66,10 +68,11 @@ int main(int argc, char** argv) {
         }
         if (*init) {
             if (finish) {
-                for (auto* option : initialOptions) if (option->count()) {
-                    std::fputs("--finish accepts only --root.\n", stderr);
-                    return 2;
-                }
+                for (auto* option : initialOptions)
+                    if (option->count()) {
+                        std::fputs("--finish accepts only --root.\n", stderr);
+                        return 2;
+                    }
                 return anof::app::finish(inputs.root);
             }
             if (keyOption->count()) inputs.contentKeyFile = keyFile;

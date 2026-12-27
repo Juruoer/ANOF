@@ -1,3 +1,5 @@
+// 验证事件循环等待辅助工具的结束条件和超时行为。
+
 #define BOOST_TEST_MODULE EventLoopWait
 #include <tests/support/EventLoopWait.h>
 
@@ -6,6 +8,7 @@
 using namespace anof::test;
 using namespace muduox::net;
 
+// 同批定时器中已完成的结果不能被稍后的超时覆盖。
 BOOST_AUTO_TEST_CASE(completion_survives_deadline_in_same_collected_batch) {
     EventLoop loop;
     int calls = 0, callbacks = 0;
@@ -23,6 +26,7 @@ BOOST_AUTO_TEST_CASE(completion_survives_deadline_in_same_collected_batch) {
     BOOST_CHECK(state.outcome == detail::WaitOutcome::Completed);
 }
 
+// 同批定时器中先触发的超时不能被随后完成覆盖。
 BOOST_AUTO_TEST_CASE(deadline_wins_before_later_completion_in_same_batch) {
     EventLoop loop;
     int calls = 0, callbacks = 0;
@@ -35,6 +39,7 @@ BOOST_AUTO_TEST_CASE(deadline_wins_before_later_completion_in_same_batch) {
     BOOST_CHECK(state.outcome == detail::WaitOutcome::TimedOut);
 }
 
+// 有副作用的谓词成功后不得再次执行。
 BOOST_AUTO_TEST_CASE(side_effecting_predicate_is_not_rechecked_after_success) {
     EventLoop loop;
     int calls = 0;
@@ -47,6 +52,7 @@ BOOST_AUTO_TEST_CASE(side_effecting_predicate_is_not_rechecked_after_success) {
     BOOST_CHECK_EQUAL(calls, 2);  // 再次驱动 loop，上一轮定时器不能继续调用谓词。
 }
 
+// 外部退出不视为成功且不再调用谓词。
 BOOST_AUTO_TEST_CASE(external_quit_is_not_success_and_does_not_recheck_predicate) {
     EventLoop loop;
     bool done = false;
@@ -59,6 +65,7 @@ BOOST_AUTO_TEST_CASE(external_quit_is_not_success_and_does_not_recheck_predicate
     BOOST_CHECK_EQUAL(calls, observed);
 }
 
+// 清理定时器后再抛出谓词异常。
 BOOST_AUTO_TEST_CASE(predicate_exception_is_rethrown_after_timer_cleanup) {
     EventLoop loop;
     int calls = 0;

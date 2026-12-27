@@ -1,5 +1,7 @@
-#include "PlainUploadFixture.h"
+// 核对各类列表的排序续页、授权预算和回收站路径证据。
+
 #include "PlainContentFixture.h"
+#include "PlainUploadFixture.h"
 #define BOOST_TEST_MODULE SqliteBrowse
 #include <anof/infrastructure/persistence/sqlite/SqliteBrowseSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -21,28 +23,37 @@ void errorIs(const Result<T>& r, ErrorCode code) {
     BOOST_CHECK(r.error().code == code);
 }
 void fileNode(BrowseFixture&, unsigned, std::int64_t);
+/// 混合活动与终态上传，供状态排序和历史隐藏测试使用。
 void uploads(BrowseFixture& f) {
     for (unsigned i = 1; i <= 9; ++i) {
         // 终态种子保留完整原始目标；生产插入仍只接受Creating。
         const int state = i <= 5 ? static_cast<int>(i - 1) : i == 6 ? 6
                                                          : i == 7   ? 7
                                                                     : 8;
-        f.sql(std::string("BEGIN;") +
+        f.sql(
+            std::string("BEGIN;") +
             "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,"
             "parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after)"
             " VALUES('" +
-            browseId<UploadId>(i).toString() + "','" + browseActor().userId.toString() + "','" + browseId<OperationId>(i).toString() + "','" +
-            bootstrapId<SpaceId>(3).toString() + "','" + bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0,'" +
+            browseId<UploadId>(i).toString() + "','" + browseActor().userId.toString() + "','" +
+            browseId<OperationId>(i).toString() + "','" + bootstrapId<SpaceId>(3).toString() + "','" +
+            bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0,'" +
             bootstrapId<NodeId>(5).toString() + "','name" + std::to_string(i % 3) + "',0," + std::to_string(state) + ",1," +
-            (state == 3 || state == 4 ? "'" + std::string(64, 'a') + "'" : "NULL") + "," + (state == 4 ? "'" + browseId<BlobId>(90).toString() + "'" : "NULL") +
-            ",0,200,200," + std::to_string(uploadExpiry(browseTime(200), browseTime(200)).value().time_since_epoch().count()) + "," + (state >= 5 ? "300" : "NULL") + "," + (i == 4 ? "0" : "NULL") + ",0," + (state >= 6 ? "1" : "0") + ",7,2592000000200," + (state >= 5 ? "604800000300" : "NULL") + ");" + plainUploadOwners + "COMMIT");
+            (state == 3 || state == 4 ? "'" + std::string(64, 'a') + "'" : "NULL") + "," +
+            (state == 4 ? "'" + browseId<BlobId>(90).toString() + "'" : "NULL") + ",0,200,200," +
+            std::to_string(uploadExpiry(browseTime(200), browseTime(200)).value().time_since_epoch().count()) + "," +
+            (state >= 5 ? "300" : "NULL") + "," + (i == 4 ? "0" : "NULL") + ",0," + (state >= 6 ? "1" : "0") +
+            ",7,2592000000200," + (state >= 5 ? "604800000300" : "NULL") + ");" + plainUploadOwners + "COMMIT");
     }
     fileNode(f, 10, 0);
     f.sql(
         "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,result_node_id,created_at,last_progress_at,expires_at,terminal_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after) "
         "SELECT '" +
-        browseId<UploadId>(10).toString() + "',user_id,'" + browseId<OperationId>(10).toString() + "',space_id,original_parent_id,original_name,0,parent_id,'completed',0,5,1,'" +
-        std::string(64, 'a') + "','" + browseId<BlobId>(10).toString() + "',1,'" + browseId<NodeId>(10).toString() + "',created_at,last_progress_at,expires_at,350,0,0,idle_days,absolute_deadline,604800000350 FROM uploads WHERE id='" + browseId<UploadId>(6).toString() + "'");
+        browseId<UploadId>(10).toString() + "',user_id,'" + browseId<OperationId>(10).toString() +
+        "',space_id,original_parent_id,original_name,0,parent_id,'completed',0,5,1,'" + std::string(64, 'a') + "','" +
+        browseId<BlobId>(10).toString() + "',1,'" + browseId<NodeId>(10).toString() +
+        "',created_at,last_progress_at,expires_at,350,0,0,idle_days,absolute_deadline,604800000350 FROM uploads WHERE id='" +
+        browseId<UploadId>(6).toString() + "'");
 }
 void nodes(BrowseFixture& f) {
     for (unsigned i = 1; i <= 6; ++i) {
@@ -53,12 +64,15 @@ void nodes(BrowseFixture& f) {
     }
 }
 void fileNode(BrowseFixture& f, unsigned i, std::int64_t size) {
-    f.sql(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" +
-          browseId<BlobId>(i).toString() + "',0,'" + browseId<BlobId>(i).toString() + "'," + std::to_string(size) + ",X'" + std::string(64, 'a') + "',0,200,200,1," + std::to_string(size) + ")"));
+    f.sql(plainBlobs(
+        "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" +
+        browseId<BlobId>(i).toString() + "',0,'" + browseId<BlobId>(i).toString() + "'," + std::to_string(size) + ",X'" +
+        std::string(64, 'a') + "',0,200,200,1," + std::to_string(size) + ")"));
     f.sql("INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" +
           browseId<NodeId>(i).toString() + "','" + bootstrapId<SpaceId>(3).toString() + "','" + bootstrapId<NodeId>(5).toString() +
           "','node" + std::to_string(i) + "',1,'" + browseActor().userId.toString() + "','" + browseId<BlobId>(i).toString() + "',1,0,200,210)");
 }
+/// 按独立排序得到期望序列，用小页逐项检查相同键和空值的续查顺序。
 template <class Field, class Id, class Item, class Fetch, class Key, class Identity>
 void allPages(const std::vector<Item>& input, Field first, Field last, Fetch fetch, Key key, Identity identity, bool infinity = false) {
     for (int field = static_cast<int>(first); field <= static_cast<int>(last); ++field)
@@ -91,6 +105,7 @@ void allPages(const std::vector<Item>& input, Field first, Field last, Fetch fet
         }
 }
 }  // namespace
+// 旧布局即使可读也不得通过改写版本号冒充当前格式。
 BOOST_AUTO_TEST_CASE(schema_cutover_is_explicit_and_existing_format_is_not_relabelled) {
     BrowseFixture f;
     BOOST_TEST(f.scalar("PRAGMA user_version") == kSqliteSchemaVersion);
@@ -106,13 +121,18 @@ BOOST_AUTO_TEST_CASE(schema_cutover_is_explicit_and_existing_format_is_not_relab
     errorIs(openSqliteBrowseMetadataStore(f.root / "db", { bootstrapBudget, {} }), ErrorCode::IntegrityError);
     BOOST_TEST(f.scalar("SELECT version FROM schema_info") == 11);
 }
+// 直接子项与名称搜索各排序字段的双向续页均应完整。
 BOOST_AUTO_TEST_CASE(children_and_search_sort_every_field_both_directions_over_pages) {
     BrowseFixture f;
     nodes(f);
     fileNode(f, 7, 0);
     fileNode(f, 8, 4);
     auto snapshot = f.read();
-    auto first = snapshot->listings().children({ browseActor(), bootstrapId<SpaceId>(3), bootstrapId<NodeId>(5), { kNodeOrder, PageSize::from(20).value(), {} }, {} });
+    auto first = snapshot->listings().children({ browseActor(),
+                                                 bootstrapId<SpaceId>(3),
+                                                 bootstrapId<NodeId>(5),
+                                                 { kNodeOrder, PageSize::from(20).value(), {} },
+                                                 {} });
     BOOST_REQUIRE(first);
     BOOST_TEST(first.value().items.size() == 8);
     auto key = [](NodeSort field, const NodeDetails& n) -> ListingKey {
@@ -132,9 +152,21 @@ BOOST_AUTO_TEST_CASE(children_and_search_sort_every_field_both_directions_over_p
         return {};
     };
     const auto id = [](const NodeDetails& n) { return n.metadata.id; };
-    allPages<NodeSort, NodeId>(first.value().items, NodeSort::Name, NodeSort::UpdatedAt, [&](NodeWindow w) { return snapshot->listings().children({ browseActor(), bootstrapId<SpaceId>(3), bootstrapId<NodeId>(5), w, {} }); }, key, id, true);
-    allPages<NodeSort, NodeId>(first.value().items, NodeSort::Name, NodeSort::UpdatedAt, [&](NodeWindow w) { return snapshot->listings().search({ browseActor(), bootstrapId<SpaceId>(3), SearchText::parse("node").value(), w, {} }); }, key, id, true);
+    allPages<NodeSort, NodeId>(
+        first.value().items, NodeSort::Name, NodeSort::UpdatedAt,
+        [&](NodeWindow w) {
+            return snapshot->listings().children({ browseActor(), bootstrapId<SpaceId>(3), bootstrapId<NodeId>(5), w, {} });
+        },
+        key, id, true);
+    allPages<NodeSort, NodeId>(
+        first.value().items, NodeSort::Name, NodeSort::UpdatedAt,
+        [&](NodeWindow w) {
+            return snapshot->listings().search(
+                { browseActor(), bootstrapId<SpaceId>(3), SearchText::parse("node").value(), w, {} });
+        },
+        key, id, true);
 }
+// 上传历史排序和个人可见性不能改变权威查询，隐藏须同时审计。
 BOOST_AUTO_TEST_CASE(upload_fields_visibility_authoritative_lookup_and_atomic_audit) {
     BrowseFixture f;
     uploads(f);
@@ -166,31 +198,53 @@ BOOST_AUTO_TEST_CASE(upload_fields_visibility_authoritative_lookup_and_atomic_au
     auto first = snapshot->listings().uploads({ browseActor(), { kUploadOrder, PageSize::from(20).value(), {} }, {} });
     BOOST_REQUIRE(first);
     BOOST_TEST(first.value().items.size() == 9);
-    allPages<UploadSort, UploadId>(first.value().items, UploadSort::Name, UploadSort::CompletedAt, [&](UploadWindow w) { return snapshot->listings().uploads({ browseActor(), w, {} }); }, [](UploadSort field, const Upload& u) -> ListingKey {
-        switch(field){
-        case UploadSort::Name:return u.target.name;
-        case UploadSort::Size:return u.original.length.value();
-        case UploadSort::Status:return std::int64_t(uploadStatusRank(u.state,bool(u.lastError)).value());
-        case UploadSort::CreatedAt:return u.createdAt.time_since_epoch().count();
-        case UploadSort::CompletedAt:if(u.state==UploadState::Completed)return u.terminalAt->time_since_epoch().count();return {};
-        }return {}; }, [](const Upload& u) { return u.id; });
+    allPages<UploadSort, UploadId>(
+        first.value().items, UploadSort::Name, UploadSort::CompletedAt,
+        [&](UploadWindow w) { return snapshot->listings().uploads({ browseActor(), w, {} }); },
+        [](UploadSort field, const Upload& u) -> ListingKey {
+            switch (field) {
+            case UploadSort::Name:
+                return u.target.name;
+            case UploadSort::Size:
+                return u.original.length.value();
+            case UploadSort::Status:
+                return std::int64_t(uploadStatusRank(u.state, bool(u.lastError)).value());
+            case UploadSort::CreatedAt:
+                return u.createdAt.time_since_epoch().count();
+            case UploadSort::CompletedAt:
+                if (u.state == UploadState::Completed) return u.terminalAt->time_since_epoch().count();
+                return {};
+            }
+            return {};
+        },
+        [](const Upload& u) { return u.id; });
 }
+// 拒绝隐藏他人记录、活动上传或终态时间之前的记录。
 BOOST_AUTO_TEST_CASE(hide_rejects_other_owner_live_state_and_time_before_terminal) {
     BrowseFixture f;
     uploads(f);
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         auto tx = f.write();
         if (scenario == 0) errorIs(tx->uploadHistory().hide(browseId<UserId>(99), browseId<UploadId>(6), browseTime(400)), ErrorCode::NotFound);
-        if (scenario == 1) errorIs(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(4), browseTime(400)), ErrorCode::UploadStateConflict);
-        if (scenario == 2) errorIs(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(299)), ErrorCode::InvalidArgument);
+        if (scenario == 1)
+            errorIs(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(4), browseTime(400)),
+                    ErrorCode::UploadStateConflict);
+        if (scenario == 2)
+            errorIs(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(299)),
+                    ErrorCode::InvalidArgument);
         BOOST_CHECK(!tx->commit());
     }
 }
+// 列表读取共用快照，查询预算和进度回调不能影响后续事务。
 BOOST_AUTO_TEST_CASE(snapshot_single_transaction_budget_and_handler_cleanup) {
     BrowseFixture f;
     nodes(f);
     auto snap = f.read();
-    auto first = snap->listings().children({ browseActor(), bootstrapId<SpaceId>(3), bootstrapId<NodeId>(5), { kNodeOrder, PageSize::from(20).value(), {} }, {} });
+    auto first = snap->listings().children({ browseActor(),
+                                             bootstrapId<SpaceId>(3),
+                                             bootstrapId<NodeId>(5),
+                                             { kNodeOrder, PageSize::from(20).value(), {} },
+                                             {} });
     BOOST_REQUIRE(first);
     BOOST_CHECK(!f.store->beginBrowseWrite());
     f.sql("UPDATE nodes SET name='changed' WHERE id='" + browseId<NodeId>(1).toString() + "'");
@@ -199,19 +253,41 @@ BOOST_AUTO_TEST_CASE(snapshot_single_transaction_budget_and_handler_cleanup) {
     BOOST_TEST(again.value()->metadata.name == "node1");
     QueryBudget budget;
     budget.candidates = 2;
-    errorIs(snap->listings().search({ browseActor(), bootstrapId<SpaceId>(3), SearchText::parse("absent").value(), { kNodeOrder, PageSize::from(2).value(), {} }, budget }), ErrorCode::QueryLimitExceeded);
+    errorIs(snap->listings().search({ browseActor(),
+                                      bootstrapId<SpaceId>(3),
+                                      SearchText::parse("absent").value(),
+                                      { kNodeOrder, PageSize::from(2).value(), {} },
+                                      budget }),
+            ErrorCode::QueryLimitExceeded);
     snap.reset();
     auto next = f.read();
-    BOOST_REQUIRE(next->listings().children({ browseActor(), bootstrapId<SpaceId>(3), bootstrapId<NodeId>(5), { kNodeOrder, PageSize::from(20).value(), {} }, {} }));
+    BOOST_REQUIRE(next->listings().children({ browseActor(),
+                                              bootstrapId<SpaceId>(3),
+                                              bootstrapId<NodeId>(5),
+                                              { kNodeOrder, PageSize::from(20).value(), {} },
+                                              {} }));
 }
 
+// 用固定时点核对账户和邀请各字段的等级、空值与排序。
 BOOST_AUTO_TEST_CASE(user_and_invite_all_fields_ranks_nulls_and_fixed_time) {
     BrowseFixture f;
     for (unsigned i = 1; i <= 5; ++i) {
         auto tx = f.write();
-        auto hash = EncodedPasswordHash::parse("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", bootstrapBudget);
+        auto hash = EncodedPasswordHash::parse(
+            "$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            bootstrapBudget);
         BOOST_REQUIRE(hash);
-        BOOST_REQUIRE(tx->users().insert({ { browseId<UserId>(i), LoginName::parse("user" + std::to_string(i)).value(), DisplayName::parse("name" + std::to_string(i % 2)).value(), UserRole::Member, true, {}, {}, browseTime(200 + i % 2), browseTime(200 + i % 2) }, std::move(hash).value(), {} }));
+        BOOST_REQUIRE(tx->users().insert({ { browseId<UserId>(i),
+                                             LoginName::parse("user" + std::to_string(i)).value(),
+                                             DisplayName::parse("name" + std::to_string(i % 2)).value(),
+                                             UserRole::Member,
+                                             true,
+                                             {},
+                                             {},
+                                             browseTime(200 + i % 2),
+                                             browseTime(200 + i % 2) },
+                                           std::move(hash).value(),
+                                           {} }));
         BOOST_REQUIRE(tx->commit());
     }
     f.sql("UPDATE users SET enabled=0 WHERE id='" + browseId<UserId>(2).toString() + "'");
@@ -226,30 +302,55 @@ BOOST_AUTO_TEST_CASE(user_and_invite_all_fields_ranks_nulls_and_fixed_time) {
     auto snap = f.read();
     auto users = snap->listings().users({ browseActor(), { kUserOrder, PageSize::from(20).value(), {} }, {} });
     BOOST_REQUIRE(users);
-    allPages<UserSort, UserId>(users.value().items, UserSort::Login, UserSort::CreatedAt, [&](UserWindow w) { return snap->listings().users({ browseActor(), w, {} }); }, [](UserSort field, const UserProfile& u) -> ListingKey {
-        switch(field){
-        case UserSort::Login:return u.login.value();
-        case UserSort::DisplayName:return u.displayName.value();
-        case UserSort::Role:return userRoleRank(u.role).value();
-        case UserSort::Status:return userStatusRank(u.enabled);
-        case UserSort::CreatedAt:return u.createdAt.time_since_epoch().count();
-        }return {}; }, [](const UserProfile& u) { return u.id; });
+    allPages<UserSort, UserId>(
+        users.value().items, UserSort::Login, UserSort::CreatedAt,
+        [&](UserWindow w) { return snap->listings().users({ browseActor(), w, {} }); },
+        [](UserSort field, const UserProfile& u) -> ListingKey {
+            switch (field) {
+            case UserSort::Login:
+                return u.login.value();
+            case UserSort::DisplayName:
+                return u.displayName.value();
+            case UserSort::Role:
+                return userRoleRank(u.role).value();
+            case UserSort::Status:
+                return userStatusRank(u.enabled);
+            case UserSort::CreatedAt:
+                return u.createdAt.time_since_epoch().count();
+            }
+            return {};
+        },
+        [](const UserProfile& u) { return u.id; });
     for (auto time : { browseTime(299), browseTime(300), browseTime(301) }) {
         auto first = snap->listings().invites({ browseActor(), { kInviteOrder, PageSize::from(20).value(), {} }, time, {} });
         BOOST_REQUIRE(first);
         BOOST_REQUIRE_EQUAL(first.value().items.size(), 5U);
         for (const auto& item : first.value().items) BOOST_CHECK(item.id != browseId<InviteId>(3));
-        allPages<InviteSort, InviteId>(first.value().items, InviteSort::Status, InviteSort::RevokedAt, [&](InviteWindow w) { return snap->listings().invites({ browseActor(), w, time, {} }); }, [&](InviteSort field, const InviteInfo& i) -> ListingKey {
-            switch(field){
-            case InviteSort::Status:return std::int64_t(inviteStatusRank(i,time));
-            case InviteSort::UsedCount:return i.usedCount.value();
-            case InviteSort::MaxUses:return i.maxUses.value();
-            case InviteSort::CreatedAt:return i.createdAt.time_since_epoch().count();
-            case InviteSort::ExpiresAt:return i.expiresAt.time_since_epoch().count();
-            case InviteSort::RevokedAt:if(i.revokedAt)return i.revokedAt->time_since_epoch().count();return {};
-            }return {}; }, [](const InviteInfo& i) { return i.id; });
+        allPages<InviteSort, InviteId>(
+            first.value().items, InviteSort::Status, InviteSort::RevokedAt,
+            [&](InviteWindow w) { return snap->listings().invites({ browseActor(), w, time, {} }); },
+            [&](InviteSort field, const InviteInfo& i) -> ListingKey {
+                switch (field) {
+                case InviteSort::Status:
+                    return std::int64_t(inviteStatusRank(i, time));
+                case InviteSort::UsedCount:
+                    return i.usedCount.value();
+                case InviteSort::MaxUses:
+                    return i.maxUses.value();
+                case InviteSort::CreatedAt:
+                    return i.createdAt.time_since_epoch().count();
+                case InviteSort::ExpiresAt:
+                    return i.expiresAt.time_since_epoch().count();
+                case InviteSort::RevokedAt:
+                    if (i.revokedAt) return i.revokedAt->time_since_epoch().count();
+                    return {};
+                }
+                return {};
+            },
+            [](const InviteInfo& i) { return i.id; });
     }
 }
+// 原路径只写一次，缺失证据时回收站事务不能提交。
 BOOST_AUTO_TEST_CASE(trash_paths_are_immutable_transactional_and_required_before_commit) {
     BrowseFixture f;
     nodes(f);
@@ -258,7 +359,19 @@ BOOST_AUTO_TEST_CASE(trash_paths_are_immutable_transactional_and_required_before
         auto tree = tx->tree().activeSubtree(browseId<NodeId>(i), {});
         BOOST_REQUIRE(tree);
         auto n = tree.value().members.front().node.metadata;
-        TrashEntry entry{ browseId<TrashId>(i), n.spaceId, n.id, *n.parentId, n.name, NodeKind::Directory, browseActor().userId, browseTime(400), trashExpiry(browseTime(400)).value(), {}, NodeCount::from(1).value(), {}, browseActor().userId };
+        TrashEntry entry{ browseId<TrashId>(i),
+                          n.spaceId,
+                          n.id,
+                          *n.parentId,
+                          n.name,
+                          NodeKind::Directory,
+                          browseActor().userId,
+                          browseTime(400),
+                          trashExpiry(browseTime(400)).value(),
+                          {},
+                          NodeCount::from(1).value(),
+                          {},
+                          browseActor().userId };
         BOOST_REQUIRE(tx->trash().insert(entry));
         BOOST_REQUIRE(tx->tree().detach(tree.value(), { n.id, n.revision }, entry));
         if (i == 1) {
@@ -278,14 +391,25 @@ BOOST_AUTO_TEST_CASE(trash_paths_are_immutable_transactional_and_required_before
         BOOST_TEST(path.value().segments().front() == "ancestor");
         auto first = snap->listings().trash({ browseActor(), bootstrapId<SpaceId>(3), {}, { kTrashOrder, PageSize::from(20).value(), {} }, {} });
         BOOST_REQUIRE(first);
-        allPages<TrashSort, TrashId>(first.value().items, TrashSort::Name, TrashSort::ExpiresAt, [&](TrashWindow w) { return snap->listings().trash({ browseActor(), bootstrapId<SpaceId>(3), {}, w, {} }); }, [](TrashSort field, const TrashEntry& e) -> ListingKey {
-            switch(field){
-            case TrashSort::Name:return e.originalName;
-            case TrashSort::Kind:return std::int64_t(e.kind);
-            case TrashSort::Size:return e.logicalBytes.value();
-            case TrashSort::DeletedAt:return e.deletedAt.time_since_epoch().count();
-            case TrashSort::ExpiresAt:return e.expiresAt.time_since_epoch().count();
-            }return {}; }, [](const TrashEntry& e) { return e.id; });
+        allPages<TrashSort, TrashId>(
+            first.value().items, TrashSort::Name, TrashSort::ExpiresAt,
+            [&](TrashWindow w) { return snap->listings().trash({ browseActor(), bootstrapId<SpaceId>(3), {}, w, {} }); },
+            [](TrashSort field, const TrashEntry& e) -> ListingKey {
+                switch (field) {
+                case TrashSort::Name:
+                    return e.originalName;
+                case TrashSort::Kind:
+                    return std::int64_t(e.kind);
+                case TrashSort::Size:
+                    return e.logicalBytes.value();
+                case TrashSort::DeletedAt:
+                    return e.deletedAt.time_since_epoch().count();
+                case TrashSort::ExpiresAt:
+                    return e.expiresAt.time_since_epoch().count();
+                }
+                return {};
+            },
+            [](const TrashEntry& e) { return e.id; });
     }
     {
         auto tx = f.write();
@@ -300,6 +424,7 @@ BOOST_AUTO_TEST_CASE(trash_paths_are_immutable_transactional_and_required_before
     errorIs(snap->trashPaths().originalPath(browseId<TrashId>(1)), ErrorCode::IntegrityError);
 }
 
+// 隐藏不删除上传，保留期与清理条件满足后才级联删除可见性。
 BOOST_AUTO_TEST_CASE(visibility_cascades_after_retention_and_cleanup_not_after_hide) {
     BrowseFixture f;
     uploads(f);
@@ -326,13 +451,15 @@ BOOST_AUTO_TEST_CASE(visibility_cascades_after_retention_and_cleanup_not_after_h
     }
     {
         auto tx = f.write();
-        BOOST_REQUIRE(tx->uploads().eraseTerminal(browseId<UploadId>(6), UploadGeneration::from(2).value(), browseTime(300 + 8LL * 86400 * 1000000)));
+        BOOST_REQUIRE(tx->uploads().eraseTerminal(browseId<UploadId>(6), UploadGeneration::from(2).value(),
+                                                  browseTime(300 + 8LL * 86400 * 1000000)));
         BOOST_REQUIRE(tx->commit());
     }
     BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == 0);
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
     BOOST_CHECK(!f.db->execute("INSERT INTO upload_history_visibility VALUES('" + browseId<UploadId>(99).toString() + "',400)"));
 }
+// 按名称排序的计划应实际命中活动名称索引。
 BOOST_AUTO_TEST_CASE(sorted_query_plan_uses_name_index) {
     BrowseFixture f;
     nodes(f);
@@ -352,12 +479,18 @@ BOOST_AUTO_TEST_CASE(sorted_query_plan_uses_name_index) {
     }
     BOOST_TEST(index);
 }
+// 越权主体不能借私有空间和管理列表读取数据。
 BOOST_AUTO_TEST_CASE(private_space_and_admin_lists_reject_unauthorized_principals) {
     BrowseFixture f;
     const Principal other{ browseId<UserId>(90), UserRole::Member, {} };
     {
         auto snap = f.read();
-        errorIs(snap->listings().children({ other, bootstrapId<SpaceId>(4), bootstrapId<NodeId>(6), { kNodeOrder, PageSize::from(2).value(), {} }, {} }), ErrorCode::NotFound);
+        errorIs(snap->listings().children({ other,
+                                            bootstrapId<SpaceId>(4),
+                                            bootstrapId<NodeId>(6),
+                                            { kNodeOrder, PageSize::from(2).value(), {} },
+                                            {} }),
+                ErrorCode::NotFound);
     }
     {
         auto snap = f.read();
@@ -369,6 +502,7 @@ BOOST_AUTO_TEST_CASE(private_space_and_admin_lists_reject_unauthorized_principal
     }
 }
 
+// 提交结果未知后重开，历史隐藏与审计仍是同一结果。
 BOOST_AUTO_TEST_CASE(hide_and_audit_remain_atomic_after_uncertain_wal_commit) {
     for (auto failure : { SqliteFaultVfs::Failure::WalWrite, SqliteFaultVfs::Failure::WalSync }) {
         SqliteFaultVfs vfs;
@@ -388,6 +522,7 @@ BOOST_AUTO_TEST_CASE(hide_and_audit_remain_atomic_after_uncertain_wal_commit) {
         BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == f.scalar("SELECT count(*) FROM browse_audit_events"));
     }
 }
+// 恢复路径检查必须识别同名文件阻挡，并拒绝重复名称。
 BOOST_AUTO_TEST_CASE(active_child_includes_file_blockers_and_duplicate_names_fail) {
     BrowseFixture f;
     nodes(f);
@@ -402,6 +537,7 @@ BOOST_AUTO_TEST_CASE(active_child_includes_file_blockers_and_duplicate_names_fai
     }
     BOOST_CHECK(!f.db->execute("UPDATE nodes SET name='node7' WHERE id='" + browseId<NodeId>(1).toString() + "'"));
 }
+// 数据库副本应保留历史可见性，同时拒绝已损坏的关联证据。
 BOOST_AUTO_TEST_CASE(snapshot_database_copy_preserves_visibility_and_rejects_corrupt_evidence) {
     BrowseFixture f;
     uploads(f);
@@ -422,6 +558,7 @@ BOOST_AUTO_TEST_CASE(snapshot_database_copy_preserves_visibility_and_rejects_cor
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
 }
 
+// 指令预算耗尽中断查询后必须移除进度回调。
 BOOST_AUTO_TEST_CASE(instruction_budget_interrupt_removes_progress_handler) {
     BrowseFixture f;
     nodes(f);
@@ -429,12 +566,22 @@ BOOST_AUTO_TEST_CASE(instruction_budget_interrupt_removes_progress_handler) {
     budget.instructions = 1;
     {
         auto snap = f.read();
-        errorIs(snap->listings().search({ browseActor(), bootstrapId<SpaceId>(3), SearchText::parse("node").value(), { kNodeOrder, PageSize::from(2).value(), {} }, budget }), ErrorCode::QueryLimitExceeded);
+        errorIs(snap->listings().search({ browseActor(),
+                                          bootstrapId<SpaceId>(3),
+                                          SearchText::parse("node").value(),
+                                          { kNodeOrder, PageSize::from(2).value(), {} },
+                                          budget }),
+                ErrorCode::QueryLimitExceeded);
     }
     auto snap = f.read();
-    BOOST_REQUIRE(snap->listings().search({ browseActor(), bootstrapId<SpaceId>(3), SearchText::parse("node").value(), { kNodeOrder, PageSize::from(2).value(), {} }, {} }));
+    BOOST_REQUIRE(snap->listings().search({ browseActor(),
+                                            bootstrapId<SpaceId>(3),
+                                            SearchText::parse("node").value(),
+                                            { kNodeOrder, PageSize::from(2).value(), {} },
+                                            {} }));
 }
 
+// 祖先改名不能改变原路径，恢复完成后路径随条目清除。
 BOOST_AUTO_TEST_CASE(ancestor_rename_does_not_change_evidence_and_restore_cascades_paths) {
     BrowseFixture f;
     nodes(f);
@@ -444,7 +591,19 @@ BOOST_AUTO_TEST_CASE(ancestor_rename_does_not_change_evidence_and_restore_cascad
         auto tree = tx->tree().activeSubtree(browseId<NodeId>(2), {});
         BOOST_REQUIRE(tree);
         const auto& n = tree.value().members.front().node.metadata;
-        TrashEntry e{ browseId<TrashId>(2), n.spaceId, n.id, *n.parentId, n.name, NodeKind::Directory, browseActor().userId, browseTime(400), trashExpiry(browseTime(400)).value(), {}, NodeCount::from(1).value(), {}, browseActor().userId };
+        TrashEntry e{ browseId<TrashId>(2),
+                      n.spaceId,
+                      n.id,
+                      *n.parentId,
+                      n.name,
+                      NodeKind::Directory,
+                      browseActor().userId,
+                      browseTime(400),
+                      trashExpiry(browseTime(400)).value(),
+                      {},
+                      NodeCount::from(1).value(),
+                      {},
+                      browseActor().userId };
         BOOST_REQUIRE(tx->trash().insert(e));
         BOOST_REQUIRE(tx->trashPaths().insert(e.id, SpacePath::parse({ "node1", "node2" }).value()));
         BOOST_REQUIRE(tx->tree().detach(tree.value(), { n.id, n.revision }, e));
@@ -459,7 +618,9 @@ BOOST_AUTO_TEST_CASE(ancestor_rename_does_not_change_evidence_and_restore_cascad
         auto tree = tx->tree().trashSubtree(browseId<TrashId>(2), {});
         BOOST_REQUIRE(tree);
         const auto& n = tree.value().members.front().node.metadata;
-        BOOST_REQUIRE(tx->tree().restore({ tree.value(), { n.id, n.revision }, bootstrapId<NodeId>(5), "node2", browseTime(500) }, { browseId<TrashId>(2), {} }));
+        BOOST_REQUIRE(
+            tx->tree().restore({ tree.value(), { n.id, n.revision }, bootstrapId<NodeId>(5), "node2", browseTime(500) },
+                               { browseId<TrashId>(2), {} }));
         BOOST_REQUIRE(tx->trash().erase({ browseId<TrashId>(2), {} }));
         BOOST_REQUIRE(tx->commit());
     }

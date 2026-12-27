@@ -1,6 +1,9 @@
+// 验证内容检查点、物理计量、维护证据和追加提交后清理尾槽的约束。
+
 #define BOOST_TEST_MODULE ContentContract
 #include <anof/domain/transfer/ContentEncoding.h>
 #include <tests/support/ContentFixture.h>
+
 #include <boost/test/unit_test.hpp>
 
 using namespace anof;
@@ -12,8 +15,9 @@ UploadOffset offset(std::int64_t n) { return UploadOffset::from(n).value(); }
 Sha256 digest() { return Sha256::parse(std::string(64, 'a')).value(); }
 template <typename T>
 T id() { return T::parse("00112233-4455-6677-8899-aabbccddeeff").value(); }
-}
+}  // namespace
 
+// 同一份已同步数据在提交成功和未提交时对应不同的有效前缀。
 BOOST_AUTO_TEST_CASE(prefix_checkpoint_and_two_commit_outcomes) {
     ContentFixture f;
     const auto prefix = contentPrefix(f.point.content);
@@ -40,6 +44,7 @@ BOOST_AUTO_TEST_CASE(prefix_checkpoint_and_two_commit_outcomes) {
     BOOST_CHECK(!contentLayout(old.point));
 }
 
+// 限制追加和范围读取涉及的版本窗口，包括非对齐的首尾块。
 BOOST_AUTO_TEST_CASE(patch_and_range_windows_are_bounded) {
     ContentFixture f(sampleContent(kMaxFileBytes));
     BOOST_REQUIRE(f.commit(f.candidate(1, TailSlot::A, 1)));
@@ -76,8 +81,11 @@ BOOST_AUTO_TEST_CASE(patch_and_range_windows_are_bounded) {
     BOOST_CHECK_EQUAL(contentRange(plain.point, {}, 17).value().count, 0U);
     BOOST_CHECK(!contentPrefix(plain.point.content));
 }
+// 实例预留要覆盖存储开销，不能直接套用成员的原文额度。
 BOOST_AUTO_TEST_CASE(physical_reservation_is_distinct_from_logical_quota) {
-    struct Example { std::int64_t n, file, index, reserved; };
+    struct Example {
+        std::int64_t n, file, index, reserved;
+    };
     for (auto row : { Example{ 0, 176, 0, 176 }, Example{ 1, 217, 24, 241 }, Example{ 32768, 32984, 24, 65815 },
                       Example{ 32769, 33025, 48, 65880 }, Example{ kMaxFileBytes, 1100853805232LL, 805306368, 1101659144407LL } }) {
         auto content = sampleContent(row.n);
@@ -102,21 +110,21 @@ BOOST_AUTO_TEST_CASE(physical_reservation_is_distinct_from_logical_quota) {
     BOOST_CHECK(!contentCharge(static_cast<ContentFormat>(9), {}));
 }
 
+// 备份清单和异常对象的证据必须符合内容绑定。
 BOOST_AUTO_TEST_CASE(binding_manifest_and_damaged_objects) {
     ContentBinding binding{ cipher, digest() };
     BOOST_REQUIRE(binding.valid());
     const auto c = sampleContent(1);
     Blob blob{ id<BlobId>(), c.length, digest(), cipher, c.id };
     BackupContent object{ blob, { bytes(217), digest() } };
-    BackupManifest m{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat,
-                      id<BackupId>(), id<InstanceId>(), {}, { bytes(4096), digest() }, { bytes(64), digest() },
-                      { { bytes(200), digest() }, NodeCount::from(1).value(), bytes(1) }, {}, binding, bytes(217), bytes(24) };
+    BackupManifest m{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(), id<InstanceId>(), {}, { bytes(4096), digest() }, { bytes(64), digest() }, { { bytes(200), digest() }, NodeCount::from(1).value(), bytes(1) }, {}, binding, bytes(217), bytes(24) };
     ContentIndexValidator index(binding);
     BOOST_REQUIRE(index.append(object));
     BOOST_CHECK(!index.append(object));
     BOOST_REQUIRE(index.finish(m));
-    if (kBackupFormat != kContentBackupFormat) BOOST_CHECK(!validateBackupManifest(m));
+    BOOST_CHECK(validateBackupManifest(m));
     m.physicalBytes = bytes(1);
+    BOOST_CHECK(!validateBackupManifest(m));
     BOOST_CHECK(!index.finish(m));
     m.physicalBytes = bytes(217);
     m.content.keyId.reset();
@@ -132,17 +140,16 @@ BOOST_AUTO_TEST_CASE(binding_manifest_and_damaged_objects) {
     row.unavailable->file->size = bytes(INT64_MAX);
     BOOST_CHECK(!validateBlobRecord(row));
 }
+// 修复证据须对应当前确认点和正在使用的尾槽。
 BOOST_AUTO_TEST_CASE(repair_requires_matching_checkpoint_and_active_slot) {
     ContentFixture f;
     BOOST_REQUIRE(f.commit(f.candidate(17, TailSlot::A, 1)));
     FileEvidence main{ 1, 2, bytes(104), 3, 4 }, a{ 1, 3, bytes(57), 3, 4 }, b{ 1, 4, bytes(80), 3, 4 };
     TruncateUnconfirmedTail tail{ id<UploadId>(), f.generation, offset(17), main, f.point, digest(), a, b };
-    MaintenancePlan p{ id<MaintenancePlanId>(), id<InstanceId>(), kContentSchemaVersion, kContentInstanceFormat,
-                       kContentPlanFormat, { digest(), digest() }, InspectionMode::Full, {},
-                       { { id<MaintenanceActionId>(), tail, digest() } } };
+    MaintenancePlan p{ id<MaintenancePlanId>(), id<InstanceId>(), kContentSchemaVersion, kContentInstanceFormat, kContentPlanFormat, { digest(), digest() }, InspectionMode::Full, {}, { { id<MaintenanceActionId>(), tail, digest() } } };
     p.inspection.content = { cipher, digest() };
     BOOST_REQUIRE(validateContentPlan(p));
-    if (kMaintenancePlanFormat != kContentPlanFormat) BOOST_CHECK(!validateMaintenancePlan(p));
+    BOOST_CHECK(validateMaintenancePlan(p));
     auto& t = std::get<TruncateUnconfirmedTail>(p.actions.front().payload);
     MaintenanceEvidenceBinding binding{ p.instance, id<MaintenanceRunId>(), p.id, digest(), p.actions.front().id, {} };
     MaintenanceActionEvidence result{ binding, MaintenanceEvidenceQuality::Durable, { { t.id, main, {} } }, digest() };
@@ -150,6 +157,7 @@ BOOST_AUTO_TEST_CASE(repair_requires_matching_checkpoint_and_active_slot) {
     result.files.front().file->size = bytes(17);
     BOOST_CHECK(!validateMaintenanceEvidence(binding, p.actions.front(), result));
     t.slotB.reset();
+    BOOST_CHECK(!validateMaintenancePlan(p));
     BOOST_CHECK(!validateContentPlan(p));
     t.slotB = b;
     t.slotA.reset();
@@ -159,6 +167,7 @@ BOOST_AUTO_TEST_CASE(repair_requires_matching_checkpoint_and_active_slot) {
     BOOST_CHECK(!validateContentPlan(p));
 }
 
+// 仅接受绑定一致的实例，解锁前必须先销毁内容保护对象。
 BOOST_AUTO_TEST_CASE(open_requires_a_matching_binding_and_destroys_protection_before_unlock) {
     ContentKeysFixture keys;
     InstanceConfiguration config;
@@ -193,6 +202,7 @@ BOOST_AUTO_TEST_CASE(open_requires_a_matching_binding_and_destroys_protection_be
     BOOST_CHECK(std::holds_alternative<ProtectedInstance>(open()));
 }
 
+// 每类记录的认证数据都要绑定用途、位置和实际长度。
 BOOST_AUTO_TEST_CASE(authenticated_fields_bind_purpose_position_and_actual_length) {
     const auto content = sampleContent(32769);
     auto full = contentAssociatedData(content, ContentRecord::Main, 0, 32768);
@@ -212,9 +222,12 @@ BOOST_AUTO_TEST_CASE(authenticated_fields_bind_purpose_position_and_actual_lengt
     BOOST_CHECK(!contentAssociatedData(empty, ContentRecord::Main, 0, 1));
 }
 
+// 追加确认后只回收旧尾槽，无需重读已完成的前缀。
 BOOST_AUTO_TEST_CASE(committed_append_rotates_only_the_old_tail_without_reading_the_prefix) {
     ContentFixture db(sampleContent(100000));
     const auto upload = id<UploadId>();
+    // 主文件有 104 字节文件头和两条 32768 + 40 字节的整块记录。
+    // 尾槽另计 40 字节封装，所以续写一字节后，两个槽分别占 41 和 42 字节。
     FileEvidence main{ 1, 1, bytes(65720), 1, 2 };
     FileEvidence a{ 1, 2, bytes(41), 3, 4 }, b{ 1, 3, bytes(42), 5, 6 };
     auto append = [&](std::int64_t end, TailSlot next, ContentObservation observation) {
@@ -240,6 +253,7 @@ BOOST_AUTO_TEST_CASE(committed_append_rotates_only_the_old_tail_without_reading_
     a = { 1, 4, bytes(43), 7, 8 };
     append(65539, TailSlot::A, { main, a, b });
     main.size = bytes(98528);
+    // 对齐到第三块末尾时不再需要尾槽。随后再写一个字节，应从 A 槽重新开始。
     append(98304, TailSlot::None, { main, a, {} });
     b = { 1, 5, bytes(41), 9, 10 };
     append(98305, TailSlot::A, { main, b, {} });
@@ -249,6 +263,7 @@ BOOST_AUTO_TEST_CASE(committed_append_rotates_only_the_old_tail_without_reading_
     append(41, TailSlot::None, { { 1, 6, bytes(41), 11, 12 } });
 }
 
+// 回执只能用于同步时的原句柄，文件证据改变后不得清理。
 BOOST_AUTO_TEST_CASE(cleanup_is_bound_to_the_synced_handle_receipt_and_physical_evidence) {
     ContentFixture db;
     BOOST_REQUIRE(db.commit(db.candidate(17, TailSlot::A, 1)));
@@ -256,9 +271,9 @@ BOOST_AUTO_TEST_CASE(cleanup_is_bound_to_the_synced_handle_receipt_and_physical_
     auto before = db.point;
     auto change = db.candidate(40, TailSlot::B, 2);
     BOOST_REQUIRE(db.commit(change));
-    ContentObservation synced{ { 1, 1, bytes(104), 1, 2 }, FileEvidence{ 1, 2, bytes(57), 3, 4 },
-                               FileEvidence{ 1, 3, bytes(80), 5, 6 } };
+    ContentObservation synced{ { 1, 1, bytes(104), 1, 2 }, FileEvidence{ 1, 2, bytes(57), 3, 4 }, FileEvidence{ 1, 3, bytes(80), 5, 6 } };
     CommittedContentPatch receipt{ upload, db.generation, db.point, change.changed };
+    // 每种破坏都用新句柄，避免前一次失败已消耗清理机会，导致后面的检查无条件被拒绝。
     auto reject = [&](auto corrupt) {
         AppendCleanupFixture file(upload, before, change, synced);
         BOOST_REQUIRE(std::holds_alternative<ContentPatch>(file.syncPatch(change.expected)));

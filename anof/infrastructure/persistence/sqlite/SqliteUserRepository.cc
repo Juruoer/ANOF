@@ -1,10 +1,11 @@
-#include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
 
 namespace anof::infrastructure::sqlite {
 namespace {
 constexpr std::string_view fields = "id,login,display_name,role,enabled,auth_epoch,revision,created_at,updated_at";
+/// 解码公开账户字段，拒绝未知角色和非法状态。
 Result<UserProfile> profile(SqliteStatement& s) {
     auto id = readId<UserId>(s, 0);
     auto login = s.boundedTextView(1, 32);
@@ -19,11 +20,22 @@ Result<UserProfile> profile(SqliteStatement& s) {
     auto parsedLogin = LoginName::parse(login.value());
     auto parsedName = DisplayName::parse(name.value());
     if (!parsedLogin || parsedLogin.value().value() != login.value() || !parsedName ||
-    (role.value() == UserRole::Administrator && !enabled.value())) return ErrorCode::IntegrityError;
-    return UserProfile{ id.value(), std::move(parsedLogin).value(), std::move(parsedName).value(), role.value(), enabled.value(), epoch.value(), revision.value(), created.value(), updated.value() };
+        (role.value() == UserRole::Administrator && !enabled.value())) return ErrorCode::IntegrityError;
+    return UserProfile{ id.value(),
+                        std::move(parsedLogin).value(),
+                        std::move(parsedName).value(),
+                        role.value(),
+                        enabled.value(),
+                        epoch.value(),
+                        revision.value(),
+                        created.value(),
+                        updated.value() };
 }
+/// 按配置预算检查存量编码，不执行口令计算。
 bool validHash(const EncodedPasswordHash& hash, PasswordHashLimits limits) {
-    if (limits.maxMemoryKiB < 8 || limits.maxMemoryKiB > 262144 || !limits.maxIterations || limits.maxIterations > 10 || limits.maxParallelism != 1) return false;
+    if (limits.maxMemoryKiB < 8 || limits.maxMemoryKiB > 262144 || !limits.maxIterations || limits.maxIterations > 10 ||
+        limits.maxParallelism != 1)
+        return false;
     auto checked = EncodedPasswordHash::parse(hash.view(), limits);
     const auto text = hash.view();
     const auto saltStart = text.find('$', 16);
@@ -34,20 +46,24 @@ bool validHash(const EncodedPasswordHash& hash, PasswordHashLimits limits) {
 }  // namespace
 
 Result<std::optional<UserProfile>> SqliteUserRepository::find(UserId id) {
-    auto q = detail::query(context_, "SELECT "+std::string(fields)+" FROM users WHERE lifecycle=0 AND id=?1", {id.toString() });
+    auto q = detail::query(context_, "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 AND id=?1", { id.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
     if (!row.value()) return std::optional<UserProfile>{};
     auto value = profile(*q.value());
     if (!value) return context_.fail(value.error());
-    return std::optional<UserProfile>{std::move(value).value() };
+    return std::optional<UserProfile>{ std::move(value).value() };
 }
 
 Result<Page<UserProfile, UserListPosition>> SqliteUserRepository::list(PageSize size, std::optional<UserListPosition> after) {
-    auto q = after
-        ? detail::query(context_, "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 AND id>?1 ORDER BY id LIMIT ?2", { after->id.toString(), size.value() + 1 })
-        : detail::query(context_, "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 ORDER BY id LIMIT ?1", { size.value() + 1 });
+    auto q = after ? detail::query(
+                         context_,
+                         "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 AND id>?1 ORDER BY id LIMIT ?2",
+                         { after->id.toString(), size.value() + 1 })
+                   : detail::query(context_,
+                                   "SELECT " + std::string(fields) + " FROM users WHERE lifecycle=0 ORDER BY id LIMIT ?1",
+                                   { size.value() + 1 });
     if (!q) return q.error();
     Page<UserProfile, UserListPosition> page;
     for (;;) {
@@ -65,9 +81,15 @@ Result<Page<UserProfile, UserListPosition>> SqliteUserRepository::list(PageSize 
 }
 
 Result<std::optional<PasswordSnapshot>> SqliteUserRepository::password(std::string_view field, std::string_view key) {
-    if (limits_.maxMemoryKiB < 8 || limits_.maxMemoryKiB > 262144 || !limits_.maxIterations || limits_.maxIterations > 10 || limits_.maxParallelism != 1) return context_.fail(ErrorCode::InvalidArgument);
+    if (limits_.maxMemoryKiB < 8 || limits_.maxMemoryKiB > 262144 || !limits_.maxIterations || limits_.maxIterations > 10 ||
+        limits_.maxParallelism != 1)
+        return context_.fail(ErrorCode::InvalidArgument);
     // field 仅由两个内部入口选择，外部输入始终绑定；秘密不经过普通 string 副本。
-    auto q = detail::query(context_, "SELECT id,password_hash,password_version,auth_epoch,revision,enabled FROM users WHERE lifecycle=0 AND "+std::string(field)+"=?1", {key });
+    auto q = detail::query(
+        context_,
+        "SELECT id,password_hash,password_version,auth_epoch,revision,enabled FROM users WHERE lifecycle=0 AND " +
+            std::string(field) + "=?1",
+        { key });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
@@ -82,7 +104,8 @@ Result<std::optional<PasswordSnapshot>> SqliteUserRepository::password(std::stri
     if (!id || !text || !version || !epoch || !revision || !enabled) return context_.fail(ErrorCode::IntegrityError);
     auto hash = EncodedPasswordHash::parse(text.value(), limits_);
     if (!hash || !validHash(hash.value(), limits_)) return context_.fail(ErrorCode::IntegrityError);
-    return std::optional<PasswordSnapshot>{PasswordSnapshot{ id.value(), std::move(hash).value(), version.value(), epoch.value(), revision.value(), enabled.value() } };
+    return std::optional<PasswordSnapshot>{ PasswordSnapshot{ id.value(), std::move(hash).value(), version.value(),
+                                                              epoch.value(), revision.value(), enabled.value() } };
 }
 
 Result<std::optional<PasswordSnapshot>> SqliteUserRepository::findPassword(LoginName login) {
@@ -108,22 +131,28 @@ Result<void> SqliteUserRepository::insert(const NewUser& user) {
     auto ready = context_.requireOpen();
     if (!ready) return ready.error();
     const auto& u = user.profile;
-    if (u.revision.value() != 1 || u.authEpoch.value() != 0 || user.passwordVersion.value() != 1 || !u.enabled || u.createdAt != u.updatedAt || !validHash(user.encodedHash, limits_) ||
-    (u.role != UserRole::Member && u.role != UserRole::Administrator)) return context_.fail(ErrorCode::InvalidArgument);
+    if (u.revision.value() != 1 || u.authEpoch.value() != 0 || user.passwordVersion.value() != 1 || !u.enabled ||
+        u.createdAt != u.updatedAt || !validHash(user.encodedHash, limits_) ||
+        (u.role != UserRole::Member && u.role != UserRole::Administrator))
+        return context_.fail(ErrorCode::InvalidArgument);
     // ID 碰撞不能误报为登录名冲突。
     auto existing = find(u.id);
     if (!existing) return existing.error();
     if (existing.value()) return context_.fail(ErrorCode::IntegrityError);
-    auto name = detail::query(context_, "SELECT 1 FROM users WHERE login=?1", {u.login.value() });
+    auto name = detail::query(context_, "SELECT 1 FROM users WHERE login=?1", { u.login.value() });
     if (!name) return name.error();
     auto row = name.value()->step();
     if (!row) return context_.fail(row.error());
     if (row.value()) return context_.fail(ErrorCode::LoginConflict);
     name.value().reset();
-    return detail::one(context_, detail::write(context_,
-    "INSERT INTO users(id,login,display_name,role,enabled,auth_epoch,password_hash,password_version,revision,created_at,updated_at) VALUES(?1,?2,?3,?4,1,0,?5,1,1,?6,?6)",
-    {
-        u.id.toString(), u.login.value(), u.displayName.value(), std::int64_t(u.role == UserRole::Administrator ? 1:0), user.encodedHash.view(), u.createdAt.time_since_epoch().count() }));
+    return detail::one(
+        context_,
+        detail::write(
+            context_,
+            "INSERT INTO users(id,login,display_name,role,enabled,auth_epoch,password_hash,password_version,revision,created_at,updated_at) VALUES(?1,?2,?3,?4,1,0,?5,1,1,?6,?6)",
+            { u.id.toString(), u.login.value(), u.displayName.value(),
+              std::int64_t(u.role == UserRole::Administrator ? 1 : 0), user.encodedHash.view(),
+              u.createdAt.time_since_epoch().count() }));
 }
 
 Result<UserProfile> SqliteUserRepository::setDisplayName(UserId id, Revision expected, DisplayName name, UtcTime now) {
@@ -136,7 +165,11 @@ Result<UserProfile> SqliteUserRepository::setDisplayName(UserId id, Revision exp
     auto next = user.revision.add(1);
     if (!next) return context_.fail(next.error());
     now = nondecreasingEventTime(now, user.createdAt, user.updatedAt);
-    auto changed = detail::one(context_, detail::write(context_, "UPDATE users SET display_name=?1,revision=?2,updated_at=?3 WHERE id=?4 AND revision=?5", {name.value(), next.value().value(), now.time_since_epoch().count(), id.toString(), expected.value() }));
+    auto changed = detail::one(
+        context_,
+        detail::write(
+            context_, "UPDATE users SET display_name=?1,revision=?2,updated_at=?3 WHERE id=?4 AND revision=?5",
+            { name.value(), next.value().value(), now.time_since_epoch().count(), id.toString(), expected.value() }));
     if (!changed) return changed.error();
     user.displayName = std::move(name);
     user.revision = next.value();
@@ -153,10 +186,16 @@ Result<UserProfile> SqliteUserRepository::setEnabled(UserId id, Revision expecte
     if (user.role == UserRole::Administrator && !enabled) return context_.fail(ErrorCode::Forbidden);
     if (user.enabled == enabled) return user;
     auto next = user.revision.add(1);
-    auto epoch = user.authEpoch.add(enabled ? 0:1);
+    // 停用时使全部旧代次失效，重新启用时沿用新代次，不能让停用前的会话重新有效。
+    auto epoch = user.authEpoch.add(enabled ? 0 : 1);
     if (!next || !epoch) return context_.fail(ErrorCode::IntegrityError);
     now = nondecreasingEventTime(now, user.createdAt, user.updatedAt);
-    auto changed = detail::one(context_, detail::write(context_, "UPDATE users SET enabled=?1,auth_epoch=?2,revision=?3,updated_at=?4 WHERE id=?5 AND revision=?6", {std::int64_t(enabled ? 1:0), epoch.value().value(), next.value().value(), now.time_since_epoch().count(), id.toString(), expected.value() }));
+    auto changed = detail::one(
+        context_,
+        detail::write(context_,
+                      "UPDATE users SET enabled=?1,auth_epoch=?2,revision=?3,updated_at=?4 WHERE id=?5 AND revision=?6",
+                      { std::int64_t(enabled ? 1 : 0), epoch.value().value(), next.value().value(),
+                        now.time_since_epoch().count(), id.toString(), expected.value() }));
     if (!changed) return changed.error();
     user.enabled = enabled;
     user.authEpoch = epoch.value();
@@ -165,12 +204,15 @@ Result<UserProfile> SqliteUserRepository::setEnabled(UserId id, Revision expecte
     return user;
 }
 
-Result<UserProfile> SqliteUserRepository::replacePassword(UserId id, const PasswordExpectation& expected, const EncodedPasswordHash& hash, UtcTime now) {
+Result<UserProfile> SqliteUserRepository::replacePassword(UserId id, const PasswordExpectation& expected,
+                                                          const EncodedPasswordHash& hash, UtcTime now) {
     auto value = findPasswordById(id);
     if (!value) return value.error();
     if (!value.value()) return context_.fail(ErrorCode::NotFound);
     const auto& snapshot = *value.value();
-    if (!snapshot.enabled || snapshot.passwordVersion != expected.passwordVersion || snapshot.authEpoch != expected.authEpoch || snapshot.userRevision != expected.userRevision) return context_.fail(ErrorCode::PreconditionFailed);
+    if (!snapshot.enabled || snapshot.passwordVersion != expected.passwordVersion ||
+        snapshot.authEpoch != expected.authEpoch || snapshot.userRevision != expected.userRevision)
+        return context_.fail(ErrorCode::PreconditionFailed);
     if (!validHash(hash, limits_)) return context_.fail(ErrorCode::InvalidArgument);
     auto pv = snapshot.passwordVersion.add(1);
     auto epoch = snapshot.authEpoch.add(1);
@@ -180,9 +222,14 @@ Result<UserProfile> SqliteUserRepository::replacePassword(UserId id, const Passw
     if (!previous) return previous.error();
     if (!previous.value()) return context_.fail(ErrorCode::IntegrityError);
     now = nondecreasingEventTime(now, previous.value()->createdAt, previous.value()->updatedAt);
-    auto changed = detail::one(context_, detail::write(context_, "UPDATE users SET password_hash=?1,password_version=?2,auth_epoch=?3,revision=?4,updated_at=?5 WHERE id=?6 AND password_version=?7 AND auth_epoch=?8 AND revision=?9 AND enabled=1",
-    {
-        hash.view(), pv.value().value(), epoch.value().value(), rev.value().value(), now.time_since_epoch().count(), id.toString(), expected.passwordVersion.value(), expected.authEpoch.value(), expected.userRevision.value() }));
+    auto changed = detail::one(
+        context_,
+        detail::write(
+            context_,
+            "UPDATE users SET password_hash=?1,password_version=?2,auth_epoch=?3,revision=?4,updated_at=?5 WHERE id=?6 AND password_version=?7 AND auth_epoch=?8 AND revision=?9 AND enabled=1",
+            { hash.view(), pv.value().value(), epoch.value().value(), rev.value().value(), now.time_since_epoch().count(),
+              id.toString(), expected.passwordVersion.value(), expected.authEpoch.value(),
+              expected.userRevision.value() }));
     if (!changed) return changed.error();
     auto user = find(id);
     if (!user) return user.error();

@@ -8,6 +8,7 @@
 
 namespace anof {
 namespace {
+/// 逐码点检查编码，拒绝截断、过长编码、代理项和空字符，按调用方要求限制控制字符。
 bool validUtf8(std::string_view text, bool rejectControls) {
     for (std::size_t i = 0; i < text.size();) {
         auto first = static_cast<unsigned char>(text[i++]);
@@ -38,6 +39,8 @@ bool validUtf8(std::string_view text, bool rejectControls) {
     }
     return true;
 }
+
+/// 检查输入使用的编码字母表与长度，区分 URL 安全文本和普通编码。
 bool base64(std::string_view text, bool url) {
     if (text.empty() || text.size() % 4 == 1) return false;
     int last = 0;
@@ -57,10 +60,16 @@ bool base64(std::string_view text, bool url) {
     }
     return (text.size() % 4 != 2 || (last & 15) == 0) && (text.size() % 4 != 3 || (last & 3) == 0);
 }
+
+/// 按会话凭据的格式检查文本，不查询会话状态。
 bool sessionText(std::string_view text) { return text.size() == 43 && base64(text, true); }
+
+/// 按邀请码的格式检查文本，兑换次数与期限在事务内核实。
 bool inviteText(std::string_view text) {
     return text.size() == 55 && text.substr(0, 12) == "anof_invite_" && sessionText(text.substr(12));
 }
+
+/// 从密码编码参数中读取受限整数，异常输入不能截断为较小的计算成本。
 bool number(std::string_view text, std::uint32_t& result) {
     if (text.empty() || text.front() == '0') return false;
     result = 0;

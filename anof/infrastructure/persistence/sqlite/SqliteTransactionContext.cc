@@ -5,6 +5,7 @@ namespace anof::infrastructure::sqlite {
 
 SqliteTransactionContext::~SqliteTransactionContext() {
     if (!open_) return;
+    // 析构没有错误返回通道，底层无法恢复连接状态时会禁止复用。
     if (readOnly_)
         (void)connection_.endRead();
     else
@@ -51,6 +52,7 @@ Result<void> SqliteTransactionContext::commit(const std::function<Result<void>()
     if (!open_ || readOnly_) return ErrorCode::InvalidArgument;
     auto ready = requireOpen();
     if (ready) ready = verifyDriveMembership(connection_);
+    // 即使成员检查失败也要执行清理回调，撤销进度处理器对本次维护上下文的借用。
     if (beforeCommit) {
         auto allowed = beforeCommit();
         if (ready && !allowed) ready = allowed.error();

@@ -1,8 +1,9 @@
 #include <anof/domain/identity/PublicOrigin.h>
 #include <arpa/inet.h>
+
 #include <algorithm>
-#include <charconv>
 #include <array>
+#include <charconv>
 
 namespace anof {
 bool isTrustedLoopbackProxy(std::string_view s) noexcept { return s == "127.0.0.1" || s == "::1"; }
@@ -19,24 +20,31 @@ Result<PublicOrigin> PublicOrigin::parse(std::string_view input) {
         auto end = authority.find(']');
         if (end == std::string::npos) return ErrorCode::InvalidArgument;
         auto literal = authority.substr(1, end - 1);
-        in6_addr address{}; std::array<char, INET6_ADDRSTRLEN> text{};
+        in6_addr address{};
+        std::array<char, INET6_ADDRSTRLEN> text{};
         if (inet_pton(AF_INET6, literal.c_str(), &address) != 1 ||
             !inet_ntop(AF_INET6, &address, text.data(), text.size())) return ErrorCode::InvalidArgument;
         host = "[" + std::string(text.data()) + "]";
         if (end + 1 < authority.size()) {
             if (authority[end + 1] != ':') return ErrorCode::InvalidArgument;
-            hasPort = true; port = authority.substr(end + 2);
+            hasPort = true;
+            port = authority.substr(end + 2);
         }
     } else {
         auto colon = authority.find(':');
         host = authority.substr(0, colon);
-        if (colon != std::string::npos) { hasPort = true; port = authority.substr(colon + 1); }
+        if (colon != std::string::npos) {
+            hasPort = true;
+            port = authority.substr(colon + 1);
+        }
         if (host.empty() || host.size() > 253 || host.back() == '.') return ErrorCode::InvalidArgument;
         std::transform(host.begin(), host.end(), host.begin(), [](unsigned char c) {
             return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
         });
+        // 全数字和点组成的主机只接受规范 IPv4，避免缩写地址在浏览器和服务端得到不同解释。
         if (std::all_of(host.begin(), host.end(), [](char c) { return (c >= '0' && c <= '9') || c == '.'; })) {
-            in_addr address{}; std::array<char, INET_ADDRSTRLEN> text{};
+            in_addr address{};
+            std::array<char, INET_ADDRSTRLEN> text{};
             if (inet_pton(AF_INET, host.c_str(), &address) != 1 ||
                 !inet_ntop(AF_INET, &address, text.data(), text.size()) || host != text.data()) return ErrorCode::InvalidArgument;
         } else {
@@ -49,8 +57,9 @@ Result<PublicOrigin> PublicOrigin::parse(std::string_view input) {
                  }))) return ErrorCode::InvalidArgument;
             std::size_t start = 0;
             while (start < host.size()) {
-                auto end = host.find('.', start); if (end == std::string::npos) end = host.size();
-                if (end == start || end - start > 63 || host[start] == '-' || host[end-1] == '-') return ErrorCode::InvalidArgument;
+                auto end = host.find('.', start);
+                if (end == std::string::npos) end = host.size();
+                if (end == start || end - start > 63 || host[start] == '-' || host[end - 1] == '-') return ErrorCode::InvalidArgument;
                 for (auto i = start; i < end; ++i)
                     if (!(host[i] >= 'a' && host[i] <= 'z') && !(host[i] >= '0' && host[i] <= '9') && host[i] != '-')
                         return ErrorCode::InvalidArgument;

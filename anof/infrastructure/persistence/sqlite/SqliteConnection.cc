@@ -1,8 +1,6 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteConnection.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
-
 #include <anof/infrastructure/persistence/sqlite/SqliteFunctions.h>
-
+#include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
 #include <sqlite3.h>
 
 #include <string>
@@ -10,6 +8,7 @@
 namespace anof::infrastructure::sqlite {
 namespace {
 
+/// 要求设置查询返回预期整数，不能假设设置语句一定生效。
 Result<void> checkInteger(SqliteConnection& connection, std::string_view sql, std::int64_t expected) {
     auto prepared = SqliteStatement::prepare(connection, sql);
     if (!prepared) return prepared.error();
@@ -70,8 +69,8 @@ Result<void> SqliteConnection::configure(SqliteOptions options, SqliteOpenMode m
     if (!functions) return functions.error();
     maintenanceCopy_ = mode == SqliteOpenMode::MaintenanceCopy || mode == SqliteOpenMode::BackupRead;
     auto configured = execute((mode == SqliteOpenMode::Inspect || mode == SqliteOpenMode::OnlineRead || maintenanceCopy_)
-        ? "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-        : "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+                                  ? "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
+                                  : "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     if (!configured) return configured.error();
     return verifySettings();
 }
@@ -120,6 +119,7 @@ Result<void> SqliteConnection::beginRead() {
     if (inTransaction()) return ErrorCode::InvalidArgument;
     auto settings = verifySettings();
     if (!settings) return settings.error();
+    // 连接也服务后续写入。只读限制必须在退出或启动失败时解除，解除失败则不可继续借出。
     auto restricted = execute("PRAGMA query_only=ON");
     if (!restricted) return restricted.error();
     auto begun = execute("BEGIN");

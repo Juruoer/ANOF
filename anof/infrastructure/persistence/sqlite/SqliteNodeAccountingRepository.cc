@@ -17,13 +17,19 @@ Result<NodeAccounting> SqliteNodeAccountingRepository::get() {
     return n;
 }
 namespace {
-Result<void> change(SqliteTransactionContext& c, Result<NodeAccounting> before, NodeCount count, Result<NodeAccounting> (*fn)(NodeAccounting, NodeCount)) {
+/// 同步调用计量函数，仅在版本改变时按旧版本条件更新单例账本。
+Result<void> change(SqliteTransactionContext& c, Result<NodeAccounting> before, NodeCount count,
+                    Result<NodeAccounting> (*fn)(NodeAccounting, NodeCount)) {
     if (!before) return before.error();
     auto after = fn(before.value(), count);
     if (!after) return c.fail(after.error());
     if (after.value().revision == before.value().revision) return {};
     auto n = after.value();
-    return detail::one(c, detail::write(c, "UPDATE node_accounting SET used_nodes=?1,reserved_nodes=?2,revision=?3 WHERE singleton=1 AND revision=?4", { n.used.value(), n.reserved.value(), n.revision.value(), before.value().revision.value() }));
+    return detail::one(
+        c,
+        detail::write(
+            c, "UPDATE node_accounting SET used_nodes=?1,reserved_nodes=?2,revision=?3 WHERE singleton=1 AND revision=?4",
+            { n.used.value(), n.reserved.value(), n.revision.value(), before.value().revision.value() }));
 }
 }  // namespace
 Result<void> SqliteNodeAccountingRepository::chargeUsed(NodeCount n) { return change(context_, get(), n, chargeNodes); }

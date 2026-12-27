@@ -1,7 +1,7 @@
+#include <anof/application/ports/DriveMetadataStore.h>
 #include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/PolicyService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
-#include <anof/application/ports/DriveMetadataStore.h>
 namespace anof {
 Result<DownloadGrant> prepareDownload(TransferMetadataStore& store, Clock& clock, const RequestContext& context, NodeId id, const TransferPolicySettings& cfg) {
     auto opened = store.beginTransferRead();

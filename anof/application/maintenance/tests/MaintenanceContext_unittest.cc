@@ -1,3 +1,5 @@
+// 验证不同维护调用之间的身份、取消信号和失败信息互不干扰。
+
 #define BOOST_TEST_MODULE AnofMaintenanceContext
 #include <anof/application/ports/MaintenanceFileStore.h>
 #include <anof/application/ports/MetadataInspection.h>
@@ -50,6 +52,7 @@ static_assert(std::is_same_v<decltype(&MaintenanceBackupSource::manifest),
                              const BackupManifest& (MaintenanceBackupSource::*)() const noexcept>);
 }  // namespace
 
+// 即使已取消也先核对操作绑定，失败信息须对应本次调用。
 BOOST_AUTO_TEST_CASE(operation_binding_precedes_cancellation_and_reports_call_identity) {
     const std::atomic<bool> cancelled{ true };
     MaintenanceContext call{ operation(true), cancelled };
@@ -64,6 +67,7 @@ BOOST_AUTO_TEST_CASE(operation_binding_precedes_cancellation_and_reports_call_id
     BOOST_CHECK(!result.error().action);
 }
 
+// 两次维护调用的取消标记不能互相影响。
 BOOST_AUTO_TEST_CASE(each_call_uses_its_own_cancellation_flag) {
     const auto bound = operation();
     {
@@ -84,6 +88,7 @@ BOOST_AUTO_TEST_CASE(each_call_uses_its_own_cancellation_flag) {
     BOOST_CHECK(result.error().stage == MaintenanceStage::Inspect);
 }
 
+// 调用上下文销毁后仍能读取返回的失败信息。
 BOOST_AUTO_TEST_CASE(returned_failure_owns_its_values_after_context_destruction) {
     const auto failure = [] {
         const std::atomic<bool> cancelled{ true };

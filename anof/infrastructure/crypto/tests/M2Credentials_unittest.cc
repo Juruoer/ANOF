@@ -1,3 +1,5 @@
+// 核对凭据签发与摘要互通、敏感值所有权和身份类型。
+
 #define BOOST_TEST_MODULE AnofM2Credentials
 #include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
 #include <anof/infrastructure/crypto/SodiumIdentityIdGenerator.h>
@@ -28,6 +30,7 @@ void uuid(const T& id) {
 }
 }  // namespace
 
+// 签发结果能被相应解码器读取，摘要只覆盖随机字节。
 BOOST_AUTO_TEST_CASE(issued_credentials_round_trip_and_hash_only_random_bytes) {
     auto issuer = makeSodiumCredentialIssuer();
     auto sessions = makeSodiumSessionTokenCodec();
@@ -52,8 +55,8 @@ BOOST_AUTO_TEST_CASE(issued_credentials_round_trip_and_hash_only_random_bytes) {
         detail::SecretBuffer<unsigned char, 32> decoded, expected;
         auto payload = invite.value().text.view().substr(12);
         std::size_t size = 0;
-        BOOST_REQUIRE_EQUAL(sodium_base642bin(decoded.bytes.data(), decoded.bytes.size(), payload.data(), payload.size(), nullptr, &size, nullptr,
-                                              sodium_base64_VARIANT_URLSAFE_NO_PADDING),
+        BOOST_REQUIRE_EQUAL(sodium_base642bin(decoded.bytes.data(), decoded.bytes.size(), payload.data(), payload.size(),
+                                              nullptr, &size, nullptr, sodium_base64_VARIANT_URLSAFE_NO_PADDING),
                             0);
         BOOST_CHECK_EQUAL(size, 32);
         BOOST_REQUIRE_EQUAL(crypto_hash_sha256(expected.bytes.data(), decoded.bytes.data(), size), 0);
@@ -62,6 +65,7 @@ BOOST_AUTO_TEST_CASE(issued_credentials_round_trip_and_hash_only_random_bytes) {
     }
 }
 
+// 用固定向量确认邀请前缀不参与摘要，类型与会话隔离。
 BOOST_AUTO_TEST_CASE(invite_fixed_digest_excludes_prefix_and_digest_types_are_distinct) {
     static_assert(!std::is_same_v<InviteDigest, SessionDigest>);
     static_assert(!std::is_convertible_v<InviteDigest, SessionDigest>);
@@ -78,6 +82,7 @@ BOOST_AUTO_TEST_CASE(invite_fixed_digest_excludes_prefix_and_digest_types_are_di
     BOOST_CHECK(digest.value().bytes() == expected);
 }
 
+// 拒绝非规范邀请和已被移走的秘密值。
 BOOST_AUTO_TEST_CASE(invite_canonical_boundaries_and_moved_from_value) {
     auto codec = makeSodiumInviteTokenCodec();
     BOOST_REQUIRE(codec);
@@ -110,6 +115,7 @@ BOOST_AUTO_TEST_CASE(invite_canonical_boundaries_and_moved_from_value) {
     BOOST_REQUIRE(codec.value()->digest(moved));
 }
 
+// 签发器销毁后凭据仍有效，所有权只能移动。
 BOOST_AUTO_TEST_CASE(secret_outputs_survive_issuer_and_are_move_only) {
     auto issuer = makeSodiumCredentialIssuer();
     BOOST_REQUIRE(issuer);
@@ -125,6 +131,7 @@ BOOST_AUTO_TEST_CASE(secret_outputs_survive_issuer_and_are_move_only) {
     BOOST_CHECK(codec.value()->digest(parsed.value()).value() == token.value().digest);
 }
 
+// 各种身份生成结果能按自身类型解析且采用独立随机值。
 BOOST_AUTO_TEST_CASE(identity_ids_are_typed_fresh_uuid_v4_values) {
     auto generator = makeSodiumIdentityIdGenerator();
     BOOST_REQUIRE(generator && generator.value());
@@ -144,6 +151,7 @@ BOOST_AUTO_TEST_CASE(identity_ids_are_typed_fresh_uuid_v4_values) {
     }
 }
 
+// 固定输入下各身份类型只能改动规定的版本与变体位。
 BOOST_AUTO_TEST_CASE(shared_uuid_formatter_preserves_random_bits_for_identity_types) {
     std::array<unsigned char, 16> bytes{};
     bytes.fill(0xff);

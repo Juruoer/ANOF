@@ -1,4 +1,5 @@
 #include <anof/transport/http/internal/FlatJson.h>
+
 #include <limits>
 
 namespace anof::http::internal {
@@ -12,7 +13,10 @@ FlatJson::~FlatJson() {
 }
 std::optional<ProtocolError> FlatJson::parse(std::string_view body, std::size_t limit) {
     if (body.size() > limit) return ProtocolError::RequestTooLarge;
-    if (body.find('\0') != std::string_view::npos || !nlohmann::json::sax_parse(body.begin(), body.end(), this) || !ended_) return ProtocolError::InvalidArgument;
+    // 先拒绝原始 NUL，避免解析器把它当成输入终点而忽略尾随内容。
+    if (body.find('\0') != std::string_view::npos || !nlohmann::json::sax_parse(body.begin(), body.end(), this) ||
+        !ended_)
+        return ProtocolError::InvalidArgument;
     for (const auto& field : fields_) {
         if (field.required && !field.seen) return ProtocolError::InvalidArgument;
     }

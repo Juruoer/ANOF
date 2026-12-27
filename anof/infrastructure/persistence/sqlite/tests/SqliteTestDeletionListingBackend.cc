@@ -1,6 +1,6 @@
+#include <anof/application/ports/TransferPolicyRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAccountDeletionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
-#include <anof/application/ports/TransferPolicyRepository.h>
 #include <anof/infrastructure/persistence/sqlite/tests/DeletionFixture.h>
 #include <tests/persistence_contract/TestDeletionListingBackend.h>
 
@@ -18,10 +18,10 @@ T take(Result<T> result) {
     return std::move(result).value();
 }
 
+/// 在当前事务内建立独立成员和所属空间。
 UserProfile addMember(AccountDeletionTransaction& tx, unsigned n, const char* login, UtcTime at) {
     auto seed = bootstrapSeed();
-    UserProfile member{ bootstrapId<UserId>(n), take(LoginName::parse(login)), take(DisplayName::parse("Member")),
-                        UserRole::Member, true, {}, {}, at, at };
+    UserProfile member{ bootstrapId<UserId>(n), take(LoginName::parse(login)), take(DisplayName::parse("Member")), UserRole::Member, true, {}, {}, at, at };
     const auto space = bootstrapId<SpaceId>(n);
     const auto root = bootstrapId<NodeId>(n);
     const QuotaSnapshot quota{ { seed.quotas.privateSpace, { {}, take(NodeCount::from(1)) }, {} }, {} };
@@ -34,6 +34,7 @@ UserProfile addMember(AccountDeletionTransaction& tx, unsigned n, const char* lo
     return member;
 }
 
+/// 准备不同阶段的任务，使列表续页能够跨越分组边界。
 DeletionListingFixture seedListing(const DeletionFixture& fixture) {
     auto store = take(openSqliteDeletionListingStore(fixture.database(), { bootstrapBudget, {} }));
     auto tx = take(store->beginDeletionWrite());
@@ -55,11 +56,11 @@ DeletionListingFixture seedListing(const DeletionFixture& fixture) {
     auto blockedTask = accept(blocked, later);
     take(repo.block({ blocked.id, blockedTask.revision }, DeletionBlockReason::IntegrityError, later));
     BOOST_REQUIRE(tx->commit());
-    return { std::move(store), { accounts.administrator, UserRole::Administrator, {} }, { replacement.id, UserRole::Member, {} },
-             processing.id, blocked.id, oldId, processing.login, blocked.login };
+    return { std::move(store), { accounts.administrator, UserRole::Administrator, {} }, { replacement.id, UserRole::Member, {} }, processing.id, blocked.id, oldId, processing.login, blocked.login };
 }
 }  // namespace
 
+/// 给共享列表用例提供真实连接与固定任务位置。
 DeletionListingFixture makeDeletionListingFixture() {
     // 公共夹具只持有 Store；临时目录的寿命覆盖该测试进程中的所有连接。
     static std::vector<std::unique_ptr<DeletionFixture>> directories;
@@ -67,23 +68,24 @@ DeletionListingFixture makeDeletionListingFixture() {
     return seedListing(*directories.back());
 }
 
+// 复用登录名的新用户从默认策略开始，旧审计仍归原身份。
 BOOST_AUTO_TEST_CASE(reused_login_has_fresh_transfer_policy_and_keeps_old_audit_owner) {
     DeletionFixture fixture;
-    auto store = take(openSqliteDeletionListingStore(fixture.database(), {bootstrapBudget,{}}));
+    auto store = take(openSqliteDeletionListingStore(fixture.database(), { bootstrapBudget, {} }));
     const auto& account = fixture.accounts;
     const auto oldId = account.member.id;
-    PolicyChangeActor actor{account.administrator,bootstrapId<RequestId>(1),account.now};
+    PolicyChangeActor actor{ account.administrator, bootstrapId<RequestId>(1), account.now };
     auto tx = take(store->beginDeletionWrite());
     auto& policies = dynamic_cast<TransferPolicyRepository&>(*tx);
     take(dynamic_cast<DownloadConcurrencyRepository&>(*tx).setDownloadLimit(oldId, {}, take(TransferCount::from(5)), actor));
     take(policies.setUploadLimit(oldId, {}, take(TransferCount::from(16)), actor));
-    take(policies.setUserRates(oldId, {}, {TransferRate{},{}}, actor));
+    take(policies.setUserRates(oldId, {}, { TransferRate{}, {} }, actor));
     auto& repo = tx->deletions();
-    auto task = take(repo.accept({oldId,{},actor.administrator,actor.request,account.now}));
-    task = take(repo.finishTransfers({oldId,task.revision},account.now));
-    task = take(repo.purgePrivateBatch({oldId,task.revision},account.now));
-    take(repo.finalize({oldId,task.revision},account.now));
-    auto replacement = addMember(*tx,13,"member",account.now);
+    auto task = take(repo.accept({ oldId, {}, actor.administrator, actor.request, account.now }));
+    task = take(repo.finishTransfers({ oldId, task.revision }, account.now));
+    task = take(repo.purgePrivateBatch({ oldId, task.revision }, account.now));
+    take(repo.finalize({ oldId, task.revision }, account.now));
+    auto replacement = addMember(*tx, 13, "member", account.now);
     BOOST_REQUIRE(tx->commit());
     tx.reset();
     auto read = take(store->beginDeletionListingRead());
@@ -96,20 +98,23 @@ BOOST_AUTO_TEST_CASE(reused_login_has_fresh_transfer_policy_and_keeps_old_audit_
     BOOST_CHECK(!rates.value.upload && !rates.value.download && rates.revision == Revision{});
     read.reset();
     auto db = take(openSqliteDatabase(fixture.database()));
-    auto query = take(SqliteStatement::prepare(*db,"SELECT (SELECT count(*) FROM transfer_policy WHERE user_id=?1),"
-                                                   "(SELECT count(*) FROM transfer_policy_audit_events WHERE user_id=?1)"));
-    BOOST_REQUIRE(query->bindText(1,oldId.toString()));
+    auto query = take(SqliteStatement::prepare(*db,
+                                               "SELECT (SELECT count(*) FROM transfer_policy WHERE user_id=?1),"
+                                               "(SELECT count(*) FROM transfer_policy_audit_events WHERE user_id=?1)"));
+    BOOST_REQUIRE(query->bindText(1, oldId.toString()));
     BOOST_REQUIRE(take(query->step()));
-    BOOST_CHECK_EQUAL(take(query->integer(0)),0);
-    BOOST_CHECK_EQUAL(take(query->integer(1)),3);
+    BOOST_CHECK_EQUAL(take(query->integer(0)), 0);
+    BOOST_CHECK_EQUAL(take(query->integer(1)), 3);
 }
 
+// 两段游标范围都应使用索引续查，避免额外排序。
 BOOST_AUTO_TEST_CASE(listing_seeks_both_cursor_ranges_without_sorting) {
     DeletionFixture fixture;
     auto db = take(openSqliteDatabase(fixture.database()));
     for (bool filtered : { false, true }) {
         for (bool after : { false, true }) {
-            auto q = take(SqliteStatement::prepare(*db, "EXPLAIN QUERY PLAN " + infrastructure::sqlite::detail::deletionListingSql(filtered, after)));
+            auto q = take(SqliteStatement::prepare(
+                *db, "EXPLAIN QUERY PLAN " + infrastructure::sqlite::detail::deletionListingSql(filtered, after)));
             std::string plan;
             while (take(q->step())) plan += take(q->text(3)) + "\n";
             BOOST_TEST_CONTEXT(plan) {
@@ -125,6 +130,7 @@ BOOST_AUTO_TEST_CASE(listing_seeks_both_cursor_ranges_without_sorting) {
     }
 }
 
+// 阶段更新不得改变已有列表视图，预算限制仍须生效。
 BOOST_AUTO_TEST_CASE(listing_keeps_snapshot_across_phase_change_and_enforces_budgets) {
     DeletionFixture fixture;
     auto f = seedListing(fixture);
@@ -150,8 +156,10 @@ BOOST_AUTO_TEST_CASE(listing_keeps_snapshot_across_phase_change_and_enforces_bud
         read.reset();
         read = take(f.store->beginDeletionListingRead());
         query.budget = {};
-        if (instructions) query.budget.instructions = 1;
-        else query.budget.candidates = 1;
+        if (instructions)
+            query.budget.instructions = 1;
+        else
+            query.budget.candidates = 1;
         auto limited = read->listDeletions(query);
         BOOST_REQUIRE(!limited);
         BOOST_CHECK(limited.error().code == ErrorCode::QueryLimitExceeded);

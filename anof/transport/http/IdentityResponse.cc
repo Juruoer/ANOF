@@ -11,9 +11,11 @@ using Json = nlohmann::json;
 using internal::quotaJson;
 using internal::userJson;
 using internal::userTag;
+/// 将节点身份和版本绑定为强条件。
 std::string nodeTag(const DirectorySnapshot& node) {
     return "\"node-" + node.id.toString() + "-" + std::to_string(node.revision.value()) + "\"";
 }
+/// 校验邀请时间和计数，仅保留非秘密元信息。
 Result<Json> inviteJsonValue(const InviteInfo& invite) {
     auto created = formatUtcTimestamp(invite.createdAt);
     auto expires = formatUtcTimestamp(invite.expiresAt);
@@ -24,8 +26,15 @@ Result<Json> inviteJsonValue(const InviteInfo& invite) {
         if (!time) return ErrorCode::InternalError;
         revoked = time.value();
     }
-    return Json{ { "id", invite.id.toString() }, { "created_by", invite.createdBy.toString() }, { "created_at", created.value() }, { "expires_at", expires.value() }, { "max_uses", invite.maxUses.value() }, { "used_count", invite.usedCount.value() }, { "revoked_at", std::move(revoked) } };
+    return Json{ { "id", invite.id.toString() },
+                 { "created_by", invite.createdBy.toString() },
+                 { "created_at", created.value() },
+                 { "expires_at", expires.value() },
+                 { "max_uses", invite.maxUses.value() },
+                 { "used_count", invite.usedCount.value() },
+                 { "revoked_at", std::move(revoked) } };
 }
+/// 根据节点类型验证文件专属字段后生成详情。
 Result<Json> nodeJsonValue(const NodeDetails& node) {
     const auto& metadata = node.metadata;
     const auto* file = std::get_if<FileContentMetadata>(&node.content);
@@ -33,7 +42,15 @@ Result<Json> nodeJsonValue(const NodeDetails& node) {
     auto created = formatUtcTimestamp(metadata.createdAt);
     auto updated = formatUtcTimestamp(metadata.updatedAt);
     if (!created || !updated) return ErrorCode::InternalError;
-    Json json{ { "id", metadata.id.toString() }, { "space_id", metadata.spaceId.toString() }, { "parent_id", metadata.parentId ? Json(metadata.parentId->toString()) : Json(nullptr) }, { "name", metadata.name }, { "created_by", metadata.createdBy.toString() }, { "created_at", created.value() }, { "updated_at", updated.value() }, { "etag", nodeTag(metadata) }, { "kind", file ? "file" : "directory" } };
+    Json json{ { "id", metadata.id.toString() },
+               { "space_id", metadata.spaceId.toString() },
+               { "parent_id", metadata.parentId ? Json(metadata.parentId->toString()) : Json(nullptr) },
+               { "name", metadata.name },
+               { "created_by", metadata.createdBy.toString() },
+               { "created_at", created.value() },
+               { "updated_at", updated.value() },
+               { "etag", nodeTag(metadata) },
+               { "kind", file ? "file" : "directory" } };
     if (file) {
         constexpr char digits[] = "0123456789abcdef";
         std::string hash;
@@ -47,11 +64,12 @@ Result<Json> nodeJsonValue(const NodeDetails& node) {
     }
     return json;
 }
+/// 为身份表示应用独立的响应容量上限。
 JsonResponse response(int status, RequestId id, const Json& json) {
     return internal::jsonResponse(status, status == 201 ? "Created" : "OK", id, json, kMaxIdentityResponseBytes);
 }
-// token 已按领域类型验证为 ASCII base64url（邀请带固定前缀），无需 JSON 转义。
-// 所有非秘密字段先完成校验/序列化，预留容量后直接追加，避免把 token 放入 DOM。
+/// 将会话令牌或邀请码追加到已序列化的响应对象，避免将秘密放入 JSON 树。
+/// 调用方须先验证其他字段，传入固定键名和领域已验证、无需 JSON 转义的令牌。
 void appendSecret(JsonResponse& output, std::string_view key, std::string_view token) {
     output.body.reserve(output.body.size() + key.size() + token.size() + 6);
     output.body.pop_back();
@@ -110,6 +128,7 @@ Result<JsonResponse> loginResponse(LoginResult result, RequestId id) {
     return output;
 }
 namespace {
+/// 创建和回看共用令牌编码，调用方提供对应的成功状态。
 Result<JsonResponse> inviteWithToken(const InviteInfo& info, const SecretToken& token, int status, RequestId id) {
     auto invite = inviteJsonValue(info);
     if (!invite || !SecretToken::invite(token.view())) return ErrorCode::InternalError;
@@ -138,7 +157,8 @@ JsonResponse noContentResponse(RequestId id) {
     return output;
 }
 Result<JsonResponse> spacesResponse(const std::vector<SpaceView>& spaces, RequestId id) {
-    if (spaces.size() != 2 || spaces[0].space.id == spaces[1].space.id || spaces[0].space.kind == spaces[1].space.kind) return ErrorCode::InternalError;
+    if (spaces.size() != 2 || spaces[0].space.id == spaces[1].space.id || spaces[0].space.kind == spaces[1].space.kind)
+        return ErrorCode::InternalError;
     const SpaceView* ordered[] = { &spaces[0], &spaces[1] };
     if (ordered[1]->space.id < ordered[0]->space.id) std::swap(ordered[0], ordered[1]);
     Json items = Json::array();
@@ -156,7 +176,13 @@ Result<JsonResponse> spacesResponse(const std::vector<SpaceView>& spaces, Reques
             break;
         }
         if (!kind) return ErrorCode::InternalError;
-        items.push_back({ { "id", space.id.toString() }, { "kind", kind }, { "owner_id", space.ownerId ? Json(space.ownerId->toString()) : Json(nullptr) }, { "root_node_id", space.rootNodeId.toString() }, { "quota", quotaJson(item->quota) }, { "my_contribution_quota", item->myContribution ? quotaJson(*item->myContribution) : Json(nullptr) } });
+        items.push_back(
+            { { "id", space.id.toString() },
+              { "kind", kind },
+              { "owner_id", space.ownerId ? Json(space.ownerId->toString()) : Json(nullptr) },
+              { "root_node_id", space.rootNodeId.toString() },
+              { "quota", quotaJson(item->quota) },
+              { "my_contribution_quota", item->myContribution ? quotaJson(*item->myContribution) : Json(nullptr) } });
     }
     return response(200, id, { { "items", std::move(items) } });
 }

@@ -1,6 +1,5 @@
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
 #include <anof/infrastructure/crypto/internal/RequestIdDerivation.h>
-
 #include <sodium.h>
 
 #include <new>
@@ -8,6 +7,7 @@
 namespace anof::infrastructure::crypto {
 namespace {
 
+/// 用连接和请求序号派生请求标识。种子只在本次启动期间复用，析构时清理。
 class SodiumRequestIdentity final : public RequestIdentity {
 public:
     // 只在完成 libsodium 初始化后构造；无固定种子生产入口。

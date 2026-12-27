@@ -1,6 +1,5 @@
-#include <anof/runtime/internal/ShutdownTrace.h>
 #include <anof/runtime/CompletionPump.h>
-
+#include <anof/runtime/internal/ShutdownTrace.h>
 #include <muduox/net/EventLoop.h>
 #include <muduox/net/TimerId.h>
 
@@ -11,6 +10,7 @@
 
 namespace anof::runtime {
 
+/// 多个线程可请求唤醒，只有所属循环能消费结果；外部回调期间不能持有状态锁。
 struct CompletionPump::State : std::enable_shared_from_this<State> {
     muduox::net::EventLoop& loop;
     Drain drain;
@@ -56,6 +56,7 @@ struct CompletionPump::State : std::enable_shared_from_this<State> {
         loop.assertInLoopThread();
         {
             std::lock_guard<std::mutex> lock(mutex);
+            // 在消费之前清除旧通知，消费期间到达的新通知才能留给下一轮。
             dirty = false;
             draining = true;
         }
@@ -65,11 +66,14 @@ struct CompletionPump::State : std::enable_shared_from_this<State> {
         {
             std::lock_guard<std::mutex> lock(mutex);
             draining = false;
+            // 清空队列与检查通知之间可能有新结果，不能只依赖本轮返回值。
             again = more || dirty;
             scheduled = again;
         }
-        if (again) enqueue();
-        else onIdle();
+        if (again)
+            enqueue();
+        else
+            onIdle();
     }
 
     void recover() noexcept {
@@ -88,8 +92,10 @@ struct CompletionPump::State : std::enable_shared_from_this<State> {
             recovery = false;
             isIdle = !scheduled && !draining;
         }
-        if (retry) run();
-        else if (isIdle) onIdle();  // 也用于观察真正的 thread-exit future，不阻塞 loop join。
+        if (retry)
+            run();
+        else if (isIdle)
+            onIdle();  // 也用于观察真正的 thread-exit future，不阻塞 loop join。
     }
 };
 

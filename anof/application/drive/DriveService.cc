@@ -2,15 +2,15 @@
 #include <anof/application/drive/DriveService.h>
 #include <anof/application/drive/PurgeTree.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
-#include <anof/domain/drive/DirectoryPolicy.h>
-
 #include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/domain/drive/DirectoryPolicy.h>
 
 #include <algorithm>
 #include <map>
 
 namespace anof {
 namespace {
+/// 加载空间并检查当前操作者能否在其中进行节点操作。
 Result<Space> accessible(SpaceReader& spaces, const Principal& actor, SpaceId id) {
     auto space = spaces.find(id);
     if (!space) return space.error();
@@ -19,6 +19,8 @@ Result<Space> accessible(SpaceReader& spaces, const Principal& actor, SpaceId id
     if (!allowed) return allowed.error();
     return *space.value();
 }
+
+/// 先按节点定位空间，再核对其访问权限，不能只检查目标父目录。
 Result<NodeDetails> visible(NodeReader& nodes, SpaceReader& spaces, const Principal& actor, NodeId id) {
     auto node = nodes.find(id);
     if (!node) return node.error();
@@ -27,6 +29,8 @@ Result<NodeDetails> visible(NodeReader& nodes, SpaceReader& spaces, const Princi
     if (!space) return space.error();
     return *node.value();
 }
+
+/// 公共空间的普通成员只可见整棵子树均归自己创建的回收项。
 Result<TrashEntry> visible(TrashReader& trash, SpaceReader& spaces, const Principal& actor, TrashId id) {
     auto entry = trash.find(id);
     if (!entry) return entry.error();
@@ -43,6 +47,8 @@ Result<InstanceId> instance(SettingsReader& settings) {
     if (!value.value()) return ErrorCode::IntegrityError;
     return value.value()->instanceId;
 }
+
+/// 用提交时的时钟再检查会话，并确认执行期间操作者和权限未变化。
 Result<void> finish(DriveTransaction& tx, const RequestContext& ctx, const Principal& actor, Clock& clock) {
     auto final = tx.authorization().requireActiveSession(ctx.credential, clock.now());
     if (!final) return final.error();
@@ -50,16 +56,22 @@ Result<void> finish(DriveTransaction& tx, const RequestContext& ctx, const Princ
         return ErrorCode::Unauthenticated;
     return tx.commit();
 }
+
+/// 核对节点标识和版本，不能用回收记录的版本代替。
 Result<void> condition(const DriveCondition& value, const NodeDetails& n) {
     const auto* c = std::get_if<NodeCondition>(&value);
     if (!c || c->id != n.metadata.id || c->revision != n.metadata.revision) return ErrorCode::PreconditionFailed;
     return {};
 }
+
+/// 核对回收项本身的版本，原节点可能已经历多次删除与恢复。
 Result<void> condition(const DriveCondition& value, const TrashEntry& t) {
     const auto* c = std::get_if<TrashCondition>(&value);
     if (!c || c->id != t.id || c->revision != t.revision) return ErrorCode::PreconditionFailed;
     return {};
 }
+
+/// 用当前请求和已验证的操作者记录文件变更，由调用方统一提交。
 Result<void> event(DriveTransaction& tx, const RequestContext& ctx, const Principal& actor, Clock& clock, DriveAction action) {
     return tx.driveAudit().append({ ctx.requestId, clock.now(), actor.userId, std::move(action) });
 }
@@ -136,13 +148,14 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
             const auto& meta = member.node.metadata;
             if (meta.id != c.id) children.emplace(*meta.parentId, meta.id);
         }
-        std::vector<NodeId> order{c.id};
+        // 仓储返回的子树不保证父节点在前。按层分配新标识，使每个后代都能解析到已映射的父目录。
+        std::vector<NodeId> order{ c.id };
         std::vector<CopyNodeMapping> mapping;
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto current = order[n];
             auto fresh = nodes_.next();
             if (!fresh) return fresh.error();
-            mapping.push_back({current, fresh.value()});
+            mapping.push_back({ current, fresh.value() });
             auto range = children.equal_range(current);
             for (auto it = range.first; it != range.second; ++it) order.push_back(it->second);
         }
@@ -154,9 +167,7 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
         }
         valid = tx.nodeAccounting().chargeUsed(summary.value().total.nodes);
         if (!valid) return valid.error();
-        DirectoryCopyPlan plan{std::move(tree).value(), std::get<NodeCondition>(c.condition), c.space,
-                               {c.parent, path.value().back().revision}, c.name, actor.value().userId,
-                               clock_.now(), std::move(mapping)};
+        DirectoryCopyPlan plan{ std::move(tree).value(), std::get<NodeCondition>(c.condition), c.space, { c.parent, path.value().back().revision }, c.name, actor.value().userId, clock_.now(), std::move(mapping) };
         auto copied = copies->copyDirectory(plan, ctx.requestId);
         if (!copied) return copied.error();
         valid = finish(tx, ctx, actor.value(), clock_);
@@ -223,7 +234,20 @@ Result<TrashView> DriveService::execute(const RequestContext& ctx, const TrashNo
     if (!identity) return identity.error();
     const auto& n = node.value().metadata;
     if (!n.parentId) return ErrorCode::Forbidden;
-    TrashEntry entry{ id.value(), n.spaceId, c.id, *n.parentId, n.name, std::holds_alternative<DirectoryContent>(node.value().content) ? NodeKind::Directory : NodeKind::File, actor.value().userId, at, expiry.value(), {}, summary.value().total.nodes, summary.value().total.bytes, summary.value().soleCreator };
+    TrashEntry entry{ id.value(),
+                      n.spaceId,
+                      c.id,
+                      *n.parentId,
+                      n.name,
+                      std::holds_alternative<DirectoryContent>(node.value().content) ? NodeKind::Directory
+                                                                                     : NodeKind::File,
+                      actor.value().userId,
+                      at,
+                      expiry.value(),
+                      {},
+                      summary.value().total.nodes,
+                      summary.value().total.bytes,
+                      summary.value().soleCreator };
     auto parentPath = tx.nodes().findActiveDirectoryPath(n.spaceId, *n.parentId);
     if (!parentPath) return parentPath.error();
     std::vector<std::string> segments;

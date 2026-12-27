@@ -2,8 +2,8 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeAccountingRepository.h>
-#include <anof/infrastructure/persistence/sqlite/SqliteQuotaRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteQueryBudget.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteQuotaRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSpaceRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTrashRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTreeRepository.h>
@@ -17,6 +17,7 @@ namespace anof::infrastructure::sqlite {
 namespace {
 using detail::query;
 using detail::write;
+/// 读取单个真假判断，语句失败须阻止当前事务提交。
 Result<bool> truth(SqliteTransactionContext& c, std::string_view sql, UserId id) {
     auto q = query(c, sql, { id.toString() });
     if (!q) return q.error();
@@ -27,6 +28,7 @@ Result<bool> truth(SqliteTransactionContext& c, std::string_view sql, UserId id)
     if (!b) return c.fail(b.error());
     return b;
 }
+/// 按状态、阶段与原因还原任务，拒绝相互矛盾的字段。
 Result<AccountDeletionTask> task(SqliteStatement& q) {
     auto user = readId<UserId>(q, 0);
     auto actor = readId<UserId>(q, 1);
@@ -37,7 +39,9 @@ Result<AccountDeletionTask> task(SqliteStatement& q) {
     auto phase = q.integer(6);
     auto reasonNull = q.isNull(7);
     auto rev = readQuantity<Revision>(q, 8);
-    if (!user || !actor || !request || !accepted || !updated || !state || !phase || !reasonNull || !rev || updated.value() < accepted.value()) return ErrorCode::IntegrityError;
+    if (!user || !actor || !request || !accepted || !updated || !state || !phase || !reasonNull || !rev ||
+        updated.value() < accepted.value())
+        return ErrorCode::IntegrityError;
     DeletionProgress progress = CompletedDeletion{};
     if (state.value() == 2) {
         if (phase.value() != 3 || !reasonNull.value()) return ErrorCode::IntegrityError;
@@ -56,15 +60,19 @@ Result<AccountDeletionTask> task(SqliteStatement& q) {
     return AccountDeletionTask{ { user.value(), progress, accepted.value(), updated.value() }, actor.value(), request.value(), rev.value() };
 }
 constexpr auto fields = "user_id,actor_id,request_id,accepted_at,updated_at,state,phase,reason,revision";
+/// 为注销状态变化记录同一事务内的审计证据。
 Result<void> audit(SqliteTransactionContext& c, const AccountDeletionTask& t, std::int64_t kind) {
-    auto w = write(c, "INSERT INTO deletion_audit_events(user_id,actor_id,request_id,kind,occurred_at) VALUES(?1,?2,?3,?4,?5)",
-                   { t.status.userId.toString(), t.actor.toString(), t.request.toString(), kind, t.status.updatedAt.time_since_epoch().count() });
+    auto w =
+        write(c, "INSERT INTO deletion_audit_events(user_id,actor_id,request_id,kind,occurred_at) VALUES(?1,?2,?3,?4,?5)",
+              { t.status.userId.toString(), t.actor.toString(), t.request.toString(), kind,
+                t.status.updatedAt.time_since_epoch().count() });
     return detail::one(c, w);
 }
 }  // namespace
 std::string detail::deletionListingSql(bool filtered, bool after) {
-    std::string select = "SELECT d.user_id,d.actor_id,d.request_id,d.accepted_at,d.updated_at,d.state,d.phase,d.reason,d.revision,u.login "
-                         "FROM account_deletions d JOIN users u ON u.id=d.user_id";
+    std::string select =
+        "SELECT d.user_id,d.actor_id,d.request_id,d.accepted_at,d.updated_at,d.state,d.phase,d.reason,d.revision,u.login "
+        "FROM account_deletions d JOIN users u ON u.id=d.user_id";
     if (filtered) select += " WHERE d.state=?2";
     std::string sql = select;
     if (after) {
@@ -82,8 +90,12 @@ Result<DeletionListPage> SqliteAccountDeletionRepository::listDeletions(const De
     const auto sql = detail::deletionListingSql(input.state.has_value(), input.after.has_value());
     const auto limit = input.size.value() + 1;
     const auto state = static_cast<std::int64_t>(input.state.value_or(DeletionState::Processing));
-    auto q = input.after ? query(context_, sql, { limit, state, input.after->acceptedAt.time_since_epoch().count(), input.after->userId.toString() })
-                         : input.state ? query(context_, sql, { limit, state }) : query(context_, sql, { limit });
+    auto q =
+        input.after
+            ? query(context_, sql,
+                    { limit, state, input.after->acceptedAt.time_since_epoch().count(), input.after->userId.toString() })
+        : input.state ? query(context_, sql, { limit, state })
+                      : query(context_, sql, { limit });
     if (!q) return context_.fail(guard.error(q.error()));
 
     DeletionListPage page;
@@ -134,7 +146,10 @@ Result<std::optional<AccountDeletionTask>> SqliteAccountDeletionRepository::find
     return std::optional<AccountDeletionTask>{ t.value() };
 }
 Result<Page<AccountDeletionTask, UserId>> SqliteAccountDeletionRepository::unfinished(PageSize size, std::optional<UserId> after) {
-    auto q = query(context_, std::string("SELECT ") + fields + " FROM account_deletions WHERE state<>2 AND user_id>?1 ORDER BY user_id LIMIT ?2", { after ? after->toString() : "", size.value() + 1 });
+    auto q = query(
+        context_,
+        std::string("SELECT ") + fields + " FROM account_deletions WHERE state<>2 AND user_id>?1 ORDER BY user_id LIMIT ?2",
+        { after ? after->toString() : "", size.value() + 1 });
     if (!q) return q.error();
     Page<AccountDeletionTask, UserId> out;
     for (;;) {
@@ -151,8 +166,12 @@ Result<Page<AccountDeletionTask, UserId>> SqliteAccountDeletionRepository::unfin
     }
     return out;
 }
-Result<Page<Upload, UploadId>> SqliteAccountDeletionRepository::transferResponsibilities(UserId user, PageSize size, std::optional<UploadId> after) {
-    auto q = query(context_, "SELECT id FROM uploads WHERE user_id=?1 AND (state<5 OR cleanup_pending=1) AND id>?2 ORDER BY id LIMIT ?3", { user.toString(), after ? after->toString() : "", size.value() + 1 });
+Result<Page<Upload, UploadId>> SqliteAccountDeletionRepository::transferResponsibilities(UserId user, PageSize size,
+                                                                                         std::optional<UploadId> after) {
+    auto q =
+        query(context_,
+              "SELECT id FROM uploads WHERE user_id=?1 AND (state<5 OR cleanup_pending=1) AND id>?2 ORDER BY id LIMIT ?3",
+              { user.toString(), after ? after->toString() : "", size.value() + 1 });
     if (!q) return q.error();
     Page<Upload, UploadId> out;
     SqliteUploadRepository uploads(context_);
@@ -176,7 +195,10 @@ Result<Page<Upload, UploadId>> SqliteAccountDeletionRepository::transferResponsi
 Result<AccountDeletionTask> SqliteAccountDeletionRepository::expected(DeletionCondition c, bool blocked) {
     auto t = findTask(c.user);
     if (!t) return t.error();
-    if (!t.value() || t.value()->revision != c.revision || (blocked ? !std::holds_alternative<BlockedDeletion>(t.value()->status.progress) : !std::holds_alternative<ProcessingDeletion>(t.value()->status.progress))) return context_.fail(ErrorCode::PreconditionFailed);
+    if (!t.value() || t.value()->revision != c.revision ||
+        (blocked ? !std::holds_alternative<BlockedDeletion>(t.value()->status.progress)
+                 : !std::holds_alternative<ProcessingDeletion>(t.value()->status.progress)))
+        return context_.fail(ErrorCode::PreconditionFailed);
     auto identity = lifecycle(c.user);
     if (!identity) return identity.error();
     if (identity.value() != AccountLifecycle::Deleting) return context_.fail(ErrorCode::IntegrityError);
@@ -196,7 +218,13 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::save(const AccountD
         phase = static_cast<std::int64_t>(p->phase);
         reason = detail::Parameter(static_cast<std::int64_t>(p->reason));
     }
-    auto w = detail::one(context_, write(context_, "UPDATE account_deletions SET state=?1,phase=?2,reason=?3,updated_at=?4,revision=?5 WHERE user_id=?6 AND revision=?7", { state, phase, reason, next.value().status.updatedAt.time_since_epoch().count(), next.value().revision.value(), old.status.userId.toString(), old.revision.value() }));
+    auto w = detail::one(
+        context_,
+        write(
+            context_,
+            "UPDATE account_deletions SET state=?1,phase=?2,reason=?3,updated_at=?4,revision=?5 WHERE user_id=?6 AND revision=?7",
+            { state, phase, reason, next.value().status.updatedAt.time_since_epoch().count(), next.value().revision.value(),
+              old.status.userId.toString(), old.revision.value() }));
     if (!w) return w.error();
     return next;
 }
@@ -222,18 +250,26 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::accept(const Accept
     if (!nr || !ne) return context_.fail(ErrorCode::IntegrityError);
     auto at = nondecreasingEventTime(in.now, created.value(), updated.value());
     q.value().reset();
-    auto w = detail::one(context_, write(context_, "UPDATE users SET lifecycle=1,enabled=0,auth_epoch=?1,revision=?2,updated_at=?3 WHERE id=?4 AND revision=?5", { ne.value().value(), nr.value().value(), at.time_since_epoch().count(), in.target.toString(), rev.value().value() }));
+    auto w = detail::one(
+        context_,
+        write(context_,
+              "UPDATE users SET lifecycle=1,enabled=0,auth_epoch=?1,revision=?2,updated_at=?3 WHERE id=?4 AND revision=?5",
+              { ne.value().value(), nr.value().value(), at.time_since_epoch().count(), in.target.toString(),
+                rev.value().value() }));
     if (!w) return w.error();
     auto sessions = write(context_, "UPDATE sessions SET revoked=1 WHERE user_id=?1", { in.target.toString() });
     if (!sessions) return sessions.error();
     AccountDeletionTask t{ { in.target, ProcessingDeletion{ DeletionPhase::Transfers }, at, at }, in.actor, in.request, {} };
-    w = detail::one(context_, write(context_, "INSERT INTO account_deletions VALUES(?1,?2,?3,?4,?4,0,0,NULL,1)", { in.target.toString(), in.actor.toString(), in.request.toString(), at.time_since_epoch().count() }));
+    w = detail::one(context_, write(context_, "INSERT INTO account_deletions VALUES(?1,?2,?3,?4,?4,0,0,NULL,1)",
+                                    { in.target.toString(), in.actor.toString(), in.request.toString(),
+                                      at.time_since_epoch().count() }));
     if (!w) return w.error();
     w = audit(context_, t, 0);
     if (!w) return w.error();
     return t;
 }
 // 在阶段边界核对目标账户的两个额度账本。普通批次按删除结果扣账。
+/// 只核对目标账户的额度与现存责任，避免遍历其他注销中的私有树。
 static Result<void> verifyTargetQuotas(SqliteTransactionContext& context, UserId user) {
     auto valid = truth(context, R"SQL(SELECT
       EXISTS(SELECT 1 FROM spaces s JOIN space_quotas q ON q.space_id=s.id
@@ -246,7 +282,8 @@ static Result<void> verifyTargetQuotas(SqliteTransactionContext& context, UserId
         AND q.used_nodes=(SELECT count(*) FROM nodes WHERE space_id=q.space_id AND created_by=?1)
         AND q.used_bytes=(SELECT coalesce(sum(b.size),0) FROM nodes n JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=q.space_id AND n.created_by=?1)
         AND q.reserved_nodes=(SELECT count(*) FROM uploads WHERE space_id=q.space_id AND user_id=?1 AND state<5)
-        AND q.reserved_bytes=(SELECT coalesce(sum(length),0) FROM uploads WHERE space_id=q.space_id AND user_id=?1 AND state<5)))SQL", user);
+        AND q.reserved_bytes=(SELECT coalesce(sum(length),0) FROM uploads WHERE space_id=q.space_id AND user_id=?1 AND state<5)))SQL",
+                       user);
     if (!valid) return valid.error();
     if (!valid.value()) return context.fail(ErrorCode::IntegrityError);
     return {};
@@ -255,11 +292,16 @@ Result<void> SqliteAccountDeletionRepository::transfersClear(UserId id) {
     auto clear = truth(context_, "SELECT NOT EXISTS(SELECT 1 FROM uploads WHERE user_id=?1 AND (state<5 OR cleanup_pending=1))", id);
     if (!clear) return clear.error();
     if (!clear.value()) return context_.fail(ErrorCode::UploadBusy);
-    auto released = truth(context_, "SELECT NOT EXISTS(SELECT 1 FROM space_quotas q JOIN spaces s ON s.id=q.space_id WHERE s.owner_id=?1 AND (q.reserved_bytes<>0 OR q.reserved_nodes<>0)) AND NOT EXISTS(SELECT 1 FROM public_contribution_quotas WHERE user_id=?1 AND (reserved_bytes<>0 OR reserved_nodes<>0))", id);
+    // 到这里已没有上传负责释放预留。剩余占用表示账目矛盾，继续等待上传无法消除它。
+    auto released = truth(
+        context_,
+        "SELECT NOT EXISTS(SELECT 1 FROM space_quotas q JOIN spaces s ON s.id=q.space_id WHERE s.owner_id=?1 AND (q.reserved_bytes<>0 OR q.reserved_nodes<>0)) AND NOT EXISTS(SELECT 1 FROM public_contribution_quotas WHERE user_id=?1 AND (reserved_bytes<>0 OR reserved_nodes<>0))",
+        id);
     if (!released) return released.error();
     if (!released.value()) return context_.fail(ErrorCode::IntegrityError);
     return {};
 }
+/// 核对任务仍存在，并用全实例上传及内容归属复算节点和物理预留。
 static Result<void> verifyTransferReservations(SqliteTransactionContext& context, UserId user) {
     auto reservations = truth(context,
                               "SELECT EXISTS(SELECT 1 FROM account_deletions WHERE user_id=?1) "
@@ -274,7 +316,8 @@ static Result<void> verifyTransferReservations(SqliteTransactionContext& context
 Result<AccountDeletionTask> SqliteAccountDeletionRepository::finishTransfers(DeletionCondition c, UtcTime now) {
     auto t = expected(c);
     if (!t) return t.error();
-    if (std::get<ProcessingDeletion>(t.value().status.progress).phase != DeletionPhase::Transfers) return context_.fail(ErrorCode::PreconditionFailed);
+    if (std::get<ProcessingDeletion>(t.value().status.progress).phase != DeletionPhase::Transfers)
+        return context_.fail(ErrorCode::PreconditionFailed);
     auto ready = transfersClear(c.user);
     if (!ready) return ready.error();
     auto accounting = verifyTargetQuotas(context_, c.user);
@@ -286,7 +329,10 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::finishTransfers(Del
 Result<void> SqliteAccountDeletionRepository::finalizable(UserId id) {
     auto clear = transfersClear(id);
     if (!clear) return clear;
-    auto valid = truth(context_, "SELECT EXISTS(SELECT 1 FROM spaces s JOIN space_quotas q ON q.space_id=s.id JOIN nodes n ON n.id=s.root_node_id WHERE s.owner_id=?1 AND s.kind=0 AND n.space_id=s.id AND n.kind=0 AND n.parent_id IS NULL AND n.trashed=0 AND q.used_nodes=1 AND q.used_bytes=0 AND q.reserved_nodes=0 AND q.reserved_bytes=0 AND NOT EXISTS(SELECT 1 FROM nodes other WHERE other.space_id=s.id AND other.id<>s.root_node_id) AND NOT EXISTS(SELECT 1 FROM trash_entries WHERE space_id=s.id))", id);
+    auto valid = truth(
+        context_,
+        "SELECT EXISTS(SELECT 1 FROM spaces s JOIN space_quotas q ON q.space_id=s.id JOIN nodes n ON n.id=s.root_node_id WHERE s.owner_id=?1 AND s.kind=0 AND n.space_id=s.id AND n.kind=0 AND n.parent_id IS NULL AND n.trashed=0 AND q.used_nodes=1 AND q.used_bytes=0 AND q.reserved_nodes=0 AND q.reserved_bytes=0 AND NOT EXISTS(SELECT 1 FROM nodes other WHERE other.space_id=s.id AND other.id<>s.root_node_id) AND NOT EXISTS(SELECT 1 FROM trash_entries WHERE space_id=s.id))",
+        id);
     if (!valid) return valid.error();
     if (!valid.value()) return context_.fail(ErrorCode::IntegrityError);
     return {};
@@ -294,7 +340,8 @@ Result<void> SqliteAccountDeletionRepository::finalizable(UserId id) {
 Result<AccountDeletionTask> SqliteAccountDeletionRepository::purgePrivateBatch(DeletionCondition c, UtcTime now) {
     auto t = expected(c);
     if (!t) return t.error();
-    if (std::get<ProcessingDeletion>(t.value().status.progress).phase != DeletionPhase::PrivateTree) return context_.fail(ErrorCode::PreconditionFailed);
+    if (std::get<ProcessingDeletion>(t.value().status.progress).phase != DeletionPhase::PrivateTree)
+        return context_.fail(ErrorCode::PreconditionFailed);
     auto clear = transfersClear(c.user);
     if (!clear) return clear.error();
     SqliteSpaceRepository spaces(context_);
@@ -310,8 +357,10 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::purgePrivateBatch(D
     SqliteNodeAccountingRepository accounting(context_);
     SqliteBlobRepository blobs(context_);
     std::vector<NodeId> ids;
+    // 逻辑用量按节点累加，物理对象可能被多个节点共享。批末按对象去重并重查其他空间的引用。
     std::set<BlobId> touched;
     QuotaDelta delta{};
+    // 回收站汇总必须与成员同时移除。先完整处理一条已删除子树，再在后续批次处理活动叶节点。
     auto q = query(context_, "SELECT id FROM trash_entries WHERE space_id=?1 ORDER BY id LIMIT 1", { sid.toString() });
     if (!q) return q.error();
     auto r = q.value()->step();
@@ -343,7 +392,10 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::purgePrivateBatch(D
         q.value().reset();
         // 每次从当前叶节点选取；删除后重新读取，不用 OFFSET，也不加载整个空间。
         for (std::size_t i = 0; i < kTreeOperationLimit; ++i) {
-            auto leaf = query(context_, "SELECT n.id,n.parent_id,n.blob_id,coalesce(b.size,0),n.updated_at FROM nodes n LEFT JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=?1 AND n.parent_id IS NOT NULL AND n.trashed=0 AND NOT EXISTS(SELECT 1 FROM nodes child WHERE child.parent_id=n.id) ORDER BY n.id LIMIT 1", { sid.toString() });
+            auto leaf = query(
+                context_,
+                "SELECT n.id,n.parent_id,n.blob_id,coalesce(b.size,0),n.updated_at FROM nodes n LEFT JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=?1 AND n.parent_id IS NOT NULL AND n.trashed=0 AND NOT EXISTS(SELECT 1 FROM nodes child WHERE child.parent_id=n.id) ORDER BY n.id LIMIT 1",
+                { sid.toString() });
             if (!leaf) return leaf.error();
             auto row = leaf.value()->step();
             if (!row) return context_.fail(row.error());
@@ -369,7 +421,10 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::purgePrivateBatch(D
             if (!marked) return marked.error();
             auto w = detail::one(context_, write(context_, "DELETE FROM nodes WHERE id=?1", { id.value().toString() }));
             if (!w) return w.error();
-            w = detail::one(context_, write(context_, "UPDATE nodes SET revision=revision+1,updated_at=max(updated_at,created_at,?1) WHERE id=?2", { at.time_since_epoch().count(), parent.value().toString() }));
+            w = detail::one(
+                context_,
+                write(context_, "UPDATE nodes SET revision=revision+1,updated_at=max(updated_at,created_at,?1) WHERE id=?2",
+                      { at.time_since_epoch().count(), parent.value().toString() }));
             if (!w) return w.error();
         }
     }
@@ -389,7 +444,10 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::purgePrivateBatch(D
             if (!unreferenced) return unreferenced.error();
         }
     }
-    auto onlyRoot = truth(context_, "SELECT NOT EXISTS(SELECT 1 FROM spaces s JOIN nodes n ON n.space_id=s.id WHERE s.owner_id=?1 AND n.id<>s.root_node_id) AND NOT EXISTS(SELECT 1 FROM trash_entries t JOIN spaces s ON s.id=t.space_id WHERE s.owner_id=?1)", c.user);
+    auto onlyRoot = truth(
+        context_,
+        "SELECT NOT EXISTS(SELECT 1 FROM spaces s JOIN nodes n ON n.space_id=s.id WHERE s.owner_id=?1 AND n.id<>s.root_node_id) AND NOT EXISTS(SELECT 1 FROM trash_entries t JOIN spaces s ON s.id=t.space_id WHERE s.owner_id=?1)",
+        c.user);
     if (!onlyRoot) return onlyRoot.error();
     if (onlyRoot.value()) {
         auto valid = finalizable(c.user);
@@ -402,10 +460,13 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::purgePrivateBatch(D
 Result<AccountDeletionTask> SqliteAccountDeletionRepository::finalize(DeletionCondition c, UtcTime now) {
     auto t = expected(c);
     if (!t) return t.error();
-    if (std::get<ProcessingDeletion>(t.value().status.progress).phase != DeletionPhase::Finalize) return context_.fail(ErrorCode::PreconditionFailed);
+    if (std::get<ProcessingDeletion>(t.value().status.progress).phase != DeletionPhase::Finalize)
+        return context_.fail(ErrorCode::PreconditionFailed);
     auto ready = finalizable(c.user);
     if (!ready) return ready.error();
-    for (auto sql : { "DELETE FROM nodes WHERE id=(SELECT root_node_id FROM spaces WHERE owner_id=?1 AND kind=0)", "DELETE FROM space_quotas WHERE space_id IN (SELECT id FROM spaces WHERE owner_id=?1 AND kind=0)", "DELETE FROM spaces WHERE owner_id=?1 AND kind=0" }) {
+    for (auto sql : { "DELETE FROM nodes WHERE id=(SELECT root_node_id FROM spaces WHERE owner_id=?1 AND kind=0)",
+                      "DELETE FROM space_quotas WHERE space_id IN (SELECT id FROM spaces WHERE owner_id=?1 AND kind=0)",
+                      "DELETE FROM spaces WHERE owner_id=?1 AND kind=0" }) {
         auto w = detail::one(context_, write(context_, sql, { c.user.toString() }));
         if (!w) return w.error();
     }
@@ -414,7 +475,12 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::finalize(DeletionCo
     if (!released) return released.error();
     auto next = save(t.value(), CompletedDeletion{}, now);
     if (!next) return next.error();
-    auto w = detail::one(context_, write(context_, "UPDATE users SET lifecycle=2,login=NULL,display_name=NULL,password_hash=NULL,revision=revision+1,updated_at=max(updated_at,?1) WHERE id=?2 AND lifecycle=1", { next.value().status.updatedAt.time_since_epoch().count(), c.user.toString() }));
+    auto w = detail::one(
+        context_,
+        write(
+            context_,
+            "UPDATE users SET lifecycle=2,login=NULL,display_name=NULL,password_hash=NULL,revision=revision+1,updated_at=max(updated_at,?1) WHERE id=?2 AND lifecycle=1",
+            { next.value().status.updatedAt.time_since_epoch().count(), c.user.toString() }));
     if (!w) return w.error();
     auto sessions = write(context_, "DELETE FROM sessions WHERE user_id=?1", { c.user.toString() });
     if (!sessions) return sessions.error();
@@ -423,6 +489,7 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::finalize(DeletionCo
     return next;
 }
 Result<AccountDeletionTask> SqliteAccountDeletionRepository::block(DeletionCondition c, DeletionBlockReason reason, UtcTime now) {
+    // 账目损坏也需要保存受阻原因，此处仅核对任务身份、阶段和版本。
     auto t = expected(c);
     if (!t) return t.error();
     return save(t.value(), BlockedDeletion{ std::get<ProcessingDeletion>(t.value().status.progress).phase, reason }, now);
@@ -433,6 +500,7 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::resume(DeletionCond
     auto accounting = verifyTargetQuotas(context_, c.user);
     if (!accounting) return context_.fail(accounting.error());
     auto phase = std::get<BlockedDeletion>(t.value().status.progress).phase;
+    // 恢复前重新检查原阶段的阻塞条件，不能只清掉原因标记。
     if (phase == DeletionPhase::Transfers) {
         auto reservations = verifyTransferReservations(context_, c.user);
         if (!reservations) return reservations.error();

@@ -1,3 +1,5 @@
+// 核对游标认证域、载荷边界和独立密钥之间的隔离。
+
 #define BOOST_TEST_MODULE AnofCursorAuthenticator
 #include <anof/infrastructure/crypto/SodiumCursorAuthenticator.h>
 #include <anof/infrastructure/crypto/internal/CursorAuthentication.h>
@@ -6,6 +8,7 @@
 #include <boost/test/unit_test.hpp>
 
 namespace anof::infrastructure::crypto {
+// 修改载荷、标签或更换认证器均不能通过原签名。
 BOOST_AUTO_TEST_CASE(round_trip_tampering_and_independent_instances) {
     auto a = makeSodiumCursorAuthenticator();
     auto b = makeSodiumCursorAuthenticator();
@@ -22,6 +25,7 @@ BOOST_AUTO_TEST_CASE(round_trip_tampering_and_independent_instances) {
         byte ^= 1;
     }
 }
+// 认证域末尾的空字节和载荷内的零字节都必须参与计算。
 BOOST_AUTO_TEST_CASE(exact_domain_includes_nul_and_raw_payload_bytes) {
     BOOST_REQUIRE(makeSodiumCursorAuthenticator());
     std::array<unsigned char, kCursorKeyBytes> key{};
@@ -41,6 +45,7 @@ BOOST_AUTO_TEST_CASE(exact_domain_includes_nul_and_raw_payload_bytes) {
                         0);
     BOOST_TEST(tag.value() != reference);
 }
+// 签名与验证必须接受相同的长度范围。
 BOOST_AUTO_TEST_CASE(payload_bounds_apply_to_sign_and_verify) {
     auto a = makeSodiumCursorAuthenticator();
     BOOST_REQUIRE(a);

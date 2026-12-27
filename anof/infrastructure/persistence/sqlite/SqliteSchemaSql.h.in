@@ -1,4 +1,7 @@
+// 构建时将当前建库脚本原样嵌入常量，建库和参考结构校验共用这份文本。
+
 #pragma once
 namespace anof::infrastructure::sqlite {
+/// 占位符由构建系统替换为完整脚本，保留原始字符串中的换行。
 inline constexpr char kSchemaSql[] = R"anof_sql(@ANOF_SQLITE_SCHEMA@)anof_sql";
 }

@@ -18,12 +18,15 @@
 namespace anof::infrastructure::sqlite::detail {
 namespace {
 using Context = SqliteTransactionContext;
+// 一个版本页可容纳的块数。局部更新必须保留同页未覆盖的前缀。
 constexpr std::int64_t width = 128;
+/// 移出成功值，失败交给外层 run 标记当前事务。
 template <class T>
 T get(Result<T> r) {
     if (!r) throw r.error();
     return std::move(r).value();
 }
+/// 在活动上下文中同步执行，将内部异常转换为事务失败。
 template <class T, class Work>
 Result<T> run(Context& ctx, Work work) {
     try {
@@ -35,14 +38,17 @@ Result<T> run(Context& ctx, Work work) {
         return ctx.fail(ErrorCode::InternalError);
     }
 }
+/// 证据不一致默认按完整性错误处理，竞争条件由调用方指定。
 void expect(bool condition, ErrorCode code = ErrorCode::IntegrityError) {
     if (!condition) throw Error{ code };
 }
+/// 取查询的首行供即时解码，缺行表示证据不完整。
 std::unique_ptr<SqliteStatement> single(Context& ctx, std::string_view sql, std::initializer_list<Parameter> args = {}) {
     auto s = get(query(ctx, sql, args));
     expect(get(s->step()));
     return s;
 }
+/// 还原内容描述、确认偏移、尾槽和可选封口。
 ContentCheckpoint point(Context& ctx, const char* field, const std::string& id) {
     auto s = single(ctx, std::string("SELECT id,format,length,confirmed,slot,seal FROM contents WHERE ") + field + "=?1", { id });
     auto format = get(s->integer(1)), slot = get(s->integer(4));
@@ -60,17 +66,20 @@ ContentCheckpoint point(Context& ctx, const char* field, const std::string& id) 
     get(contentLayout(p));
     return p;
 }
+/// 要求上传存在，供条件变更复核当前代次和状态。
 Upload upload(Context& ctx, UploadId id) {
     auto u = get(SqliteUploadRepository(ctx).find(id));
     expect(u.has_value(), ErrorCode::NotFound);
     return *u;
 }
+/// 读取指定内容的一页原始块版本。
 std::vector<unsigned char> page(Context& ctx, ContentId id, std::int64_t index, std::int64_t count) {
     auto row = single(ctx, "SELECT versions FROM content_versions WHERE content_id=?1 AND page=?2", { id.toString(), index });
     auto data = get(row->blob(0));
     expect(static_cast<std::int64_t>(data.size()) == std::min(width, count - index * width) * kContentVersionBytes);
     return data;
 }
+/// 按增量改写涉及的版本页，保留旧确认点中无需替换的版本。
 void updatePages(Context& ctx, const VersionWindow& delta, std::int64_t oldCount) {
     auto at = delta.first;
     auto it = delta.versions.begin();
@@ -78,6 +87,7 @@ void updatePages(Context& ctx, const VersionWindow& delta, std::int64_t oldCount
         auto index = at / width;
         bool existing = index * width < oldCount;
         auto data = existing ? page(ctx, delta.id, index, oldCount) : std::vector<unsigned char>{};
+        // 首次写入可能从页内旧尾块开始。只保留它之前的版本，再依次追加新尾块和跨页增量。
         data.resize(static_cast<std::size_t>(at % width * kContentVersionBytes));
         do {
             data.insert(data.end(), it->begin(), it->end());
@@ -91,15 +101,18 @@ void updatePages(Context& ctx, const VersionWindow& delta, std::int64_t oldCount
 }
 
 // 完成历史不再持有内容。发布改名后、元数据提交前仍由上传持有。
+/// 按临时文件、发布中候选或正式对象定位同一内容。
 ContentCheckpoint resolve(Context& ctx, ContentRows& rows, const TransferFileKey& key) {
     std::optional<UploadId> owner;
     if (auto* temp = std::get_if<TemporaryFile>(&key)) {
         owner = temp->id;
     } else {
         auto id = std::get<ObjectFile>(key).id;
-        auto q = single(ctx, "SELECT NULL FROM blobs WHERE id=?1 UNION ALL "
-                             "SELECT id FROM uploads WHERE pending_blob_id=?1 AND content_owner IS NOT NULL LIMIT 2",
+        auto q = single(ctx,
+                        "SELECT NULL FROM blobs WHERE id=?1 UNION ALL "
+                        "SELECT id FROM uploads WHERE pending_blob_id=?1 AND content_owner IS NOT NULL LIMIT 2",
                         { id.toString() });
+        // 空列表示正式对象，非空列表示发布中的上传。再取一行是为了拒绝同一对象名同时属于两者。
         if (!get(q->isNull(0))) owner = get(readId<UploadId>(*q, 0));
         expect(!get(q->step()));
         if (!owner) return get(rows.checkpoint(id));
@@ -112,8 +125,9 @@ ContentCheckpoint resolve(Context& ctx, ContentRows& rows, const TransferFileKey
     } else {
         expect(u.location == StagingLocation::Temporary || u.state == UploadState::Committing);
         if (u.pendingBlobId) {
-            auto conflicts = single(ctx, "SELECT EXISTS(SELECT 1 FROM blobs WHERE id=?1) OR "
-                                         "EXISTS(SELECT 1 FROM uploads WHERE pending_blob_id=?1 AND id<>?2 AND content_owner IS NOT NULL)",
+            auto conflicts = single(ctx,
+                                    "SELECT EXISTS(SELECT 1 FROM blobs WHERE id=?1) OR "
+                                    "EXISTS(SELECT 1 FROM uploads WHERE pending_blob_id=?1 AND id<>?2 AND content_owner IS NOT NULL)",
                                     { u.pendingBlobId->toString(), owner->toString() });
             expect(!get(conflicts->integer(0)));
         }
@@ -128,11 +142,14 @@ ContentCheckpoint resolve(Context& ctx, ContentRows& rows, const TransferFileKey
     return p;
 }
 
+/// 在磁盘线程上查询已提交的内容确认点和块版本。每个索引独占一条只读连接。
+/// 每次读取用独立快照核对实例绑定并复制结果，调用之间不保留读事务。
 class DiskIndex final : public ContentIndex {
     std::unique_ptr<SqliteConnection> db_;
     const ContentBinding binding_;
     const std::thread::id owner_ = std::this_thread::get_id();
 
+    /// 在新快照中核对绑定并执行读取。回调只在当前线程运行，结果不得借用行或事务。
     template <class T, class Work>
     Result<T> read(Work work) {
         if (owner_ != std::this_thread::get_id()) return ErrorCode::InvalidArgument;
@@ -149,6 +166,7 @@ class DiskIndex final : public ContentIndex {
             });
         };
         auto result = snapshot();
+        // 快照退出后才检查连接状态，清理失败时丢弃连接而非复用旧视图。
         if (!db_->usable() || db_->inTransaction()) {
             db_.reset();
             return ErrorCode::InternalError;
@@ -167,8 +185,10 @@ public:
     }
     Result<VersionWindow> versions(ContentId id, VersionRange range) override {
         return read<VersionWindow>([&](Context& ctx, ContentRows& rows) {
-            auto q = single(ctx, "SELECT c.upload_id,c.blob_id,u.pending_blob_id FROM contents c "
-                                 "LEFT JOIN uploads u ON u.id=c.upload_id WHERE c.id=?1", { id.toString() });
+            auto q = single(ctx,
+                            "SELECT c.upload_id,c.blob_id,u.pending_blob_id FROM contents c "
+                            "LEFT JOIN uploads u ON u.id=c.upload_id WHERE c.id=?1",
+                            { id.toString() });
             auto key = [&]() -> TransferFileKey {
                 if (!get(q->isNull(1))) return ObjectFile{ get(readId<BlobId>(*q, 1)) };
                 if (!get(q->isNull(2))) return ObjectFile{ get(readId<BlobId>(*q, 2)) };
@@ -256,8 +276,12 @@ Result<void> ContentRows::registerContent(UploadId id, const ContentDescriptor& 
         expect(u.state == UploadState::Creating && !u.durableOffset.value() && u.original.length == c.length &&
                get(contentBinding()).format == c.format);
         auto charge = get(contentCharge(c.format, c.length));
-        return one(ctx_, write(ctx_, "INSERT INTO contents(id,format,length,confirmed,slot,upload_id,reserved) VALUES(?1,?2,?3,0,0,?4,?5)",
-                               { c.id.toString(), static_cast<std::int64_t>(c.format), c.length.value(), id.toString(), charge.reservation.value() }));
+        return one(
+            ctx_,
+            write(ctx_,
+                  "INSERT INTO contents(id,format,length,confirmed,slot,upload_id,reserved) VALUES(?1,?2,?3,0,0,?4,?5)",
+                  { c.id.toString(), static_cast<std::int64_t>(c.format), c.length.value(), id.toString(),
+                    charge.reservation.value() }));
     });
 }
 Result<void> ContentRows::confirmPatch(UploadId id, const ContentPatch& patch) {
@@ -266,6 +290,7 @@ Result<void> ContentRows::confirmPatch(UploadId id, const ContentPatch& patch) {
         expect(u.state == UploadState::Open && !u.cancelRequested, ErrorCode::Conflict);
         auto old = get(checkpoint(id));
         auto next = get(confirmContentPatch(old, u.generation, patch));
+        // 版本页与确认点必须随上传进度一起提交，任一条件失败都要回滚整批。
         updatePages(ctx_, patch.changed, get(contentLayout(old)).versions);
         return one(ctx_, write(ctx_, "UPDATE contents SET confirmed=?1,slot=?2 WHERE upload_id=?3 AND id=?4 AND confirmed=?5 AND slot=?6",
                                { next.confirmed.value(), static_cast<std::int64_t>(next.slot), id.toString(), old.content.id.toString(),
@@ -293,6 +318,7 @@ Result<void> ContentRows::publishContent(UploadId id, UploadGeneration generatio
         auto b = get(SqliteBlobRepository(ctx_).record(blob));
         expect(b && b->state == BlobState::Available && b->content.contentId == p.content.id && p.seal == u.actualSha256 &&
                p.seal == b->content.sha256 && b->content.size == p.content.length && b->content.format == p.content.format);
+        // 发布只转移归属，保留原内容身份及所有已认证块的版本。
         return one(ctx_, write(ctx_, "UPDATE contents SET upload_id=NULL,blob_id=?1 WHERE upload_id=?2", { blob.toString(), id.toString() }));
     });
 }
@@ -326,12 +352,13 @@ Result<void> verifyContentRows(Context& ctx) {
 }  // namespace anof::infrastructure::sqlite::detail
 
 namespace anof::infrastructure::sqlite::detail {
-Result<std::unique_ptr<OfflineContent>> OfflineContent::open(const std::filesystem::path& root, ContentBinding binding, const BackupManifest* manifest, bool restored) {
+Result<std::unique_ptr<OfflineContent>> OfflineContent::open(const std::filesystem::path& root, ContentBinding binding,
+                                                             const BackupManifest* manifest, bool restored) {
     auto dir = system::detail::openInstanceRoot(root);
     if (!dir) return dir.error();
     // 这里可能和修复会话共用同一进程。不能另开再关闭主库 fd，避免释放 SQLite 的 POSIX 锁。
     for (auto name : { "metadata.sqlite3", "metadata.sqlite3-wal", "metadata.sqlite3-shm", "metadata.sqlite3-journal" }) {
-        struct stat status{};
+        struct stat status {};
         const bool main = std::string_view(name) == "metadata.sqlite3";
         if (::fstatat(dir.value().rootFd.get(), name, &status, AT_SYMLINK_NOFOLLOW)) {
             if (!main && errno == ENOENT) continue;
@@ -345,13 +372,17 @@ Result<std::unique_ptr<OfflineContent>> OfflineContent::open(const std::filesyst
     if (manifest) {
         if (!verifySqliteSchema(*db.value())) return ErrorCode::IntegrityError;
     } else {
-        auto marker = SqliteStatement::prepare(*db.value(), "SELECT version, (SELECT user_version FROM pragma_user_version) FROM schema_info WHERE singleton=1");
+        auto marker = SqliteStatement::prepare(
+            *db.value(),
+            "SELECT version, (SELECT user_version FROM pragma_user_version) FROM schema_info WHERE singleton=1");
         if (!marker) return marker.error();
         auto row = marker.value()->step();
         if (!row || !row.value()) return ErrorCode::IntegrityError;
         auto version = marker.value()->integer(0);
         auto userVersion = marker.value()->integer(1);
-        if (!version || !userVersion || version.value() != kSqliteSchemaVersion || userVersion.value() != kSqliteSchemaVersion) return ErrorCode::IntegrityError;
+        if (!version || !userVersion || version.value() != kSqliteSchemaVersion ||
+            userVersion.value() != kSqliteSchemaVersion)
+            return ErrorCode::IntegrityError;
     }
     auto result = std::make_unique<OfflineContent>(std::move(db).value());
     SqliteTransactionContext ctx(*result->db_, result->active_);
@@ -379,7 +410,10 @@ Result<ContentCheckpoint> OfflineContent::checkpoint(const TransferFileKey& key)
     if (!ctx.beginRead()) return ErrorCode::IntegrityError;
     if (auto* t = std::get_if<TemporaryFile>(&key)) return ContentRows(ctx).checkpoint(t->id);
     auto b = std::get<ObjectFile>(key).id;
-    auto q = query(ctx, "SELECT upload_id FROM contents c JOIN uploads u ON u.id=c.upload_id WHERE u.pending_blob_id=?1 AND u.state IN (3,4)", { b.toString() });
+    auto q = query(
+        ctx,
+        "SELECT upload_id FROM contents c JOIN uploads u ON u.id=c.upload_id WHERE u.pending_blob_id=?1 AND u.state IN (3,4)",
+        { b.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return row.error();
@@ -411,14 +445,21 @@ Result<void> OfflineContent::quarantineIntent(const QuarantineEntry& entry) {
     SqliteTransactionContext ctx(*db_, active_);
     if (!ctx.beginRead()) return ErrorCode::IntegrityError;
     auto source = std::visit([](auto id) { return id.toString(); }, entry.source);
-    auto sql = std::string(
-                   "SELECT 1 FROM quarantine_entries q JOIN maintenance_runs r ON r.plan_id=q.plan_id "
-                   "JOIN maintenance_actions a ON a.run_id=r.id AND a.id=q.action_id "
-                   "WHERE q.id=?1 AND q.source_area=?2 AND q.source_id=?3 AND q.evidence=?4 AND q.sha256=?5 AND q.charged_bytes=?6 "
-                   "AND q.state=0 AND q.plan_id=?7 AND q.action_id=?8 AND q.revision=?9 AND r.completed=0 AND a.state=0 AND a.payload=?10 AND ") +
-               (entry.source.index() == 0 ? "NOT EXISTS(SELECT 1 FROM blobs WHERE id=?3) AND NOT EXISTS(SELECT 1 FROM uploads WHERE pending_blob_id=?3)" : "NOT EXISTS(SELECT 1 FROM uploads WHERE id=?3)");
+    auto sql =
+        std::string(
+            "SELECT 1 FROM quarantine_entries q JOIN maintenance_runs r ON r.plan_id=q.plan_id "
+            "JOIN maintenance_actions a ON a.run_id=r.id AND a.id=q.action_id "
+            "WHERE q.id=?1 AND q.source_area=?2 AND q.source_id=?3 AND q.evidence=?4 AND q.sha256=?5 AND q.charged_bytes=?6 "
+            "AND q.state=0 AND q.plan_id=?7 AND q.action_id=?8 AND q.revision=?9 AND r.completed=0 AND a.state=0 AND a.payload=?10 AND ") +
+        (entry.source.index() == 0
+             ? "NOT EXISTS(SELECT 1 FROM blobs WHERE id=?3) AND NOT EXISTS(SELECT 1 FROM uploads WHERE pending_blob_id=?3)"
+             : "NOT EXISTS(SELECT 1 FROM uploads WHERE id=?3)");
     QuarantineOrphan action{ entry.source, entry.id, entry.evidence, entry.sha256 };
-    auto q = query(ctx, sql, { entry.id.toString(), static_cast<std::int64_t>(entry.source.index()), source, maintenance::encode(entry.evidence).dump(), entry.sha256.toString(), entry.chargedBytes.value(), entry.plan.toString(), entry.action.toString(), entry.revision.value(), maintenance::encode(MaintenanceActionPayload{ action }).dump() });
+    auto q = query(ctx, sql,
+                   { entry.id.toString(), static_cast<std::int64_t>(entry.source.index()), source,
+                     maintenance::encode(entry.evidence).dump(), entry.sha256.toString(), entry.chargedBytes.value(),
+                     entry.plan.toString(), entry.action.toString(), entry.revision.value(),
+                     maintenance::encode(MaintenanceActionPayload{ action }).dump() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row || !row.value()) return ErrorCode::IntegrityError;
@@ -430,11 +471,13 @@ Result<void> OfflineContent::intent(const TruncateUnconfirmedTail& t, const Main
         t.checkpoint->confirmed != t.confirmed) return ErrorCode::IntegrityError;
     auto u = SqliteUploadRepository(ctx).find(t.id);
     if (!u || !u.value() || u.value()->generation != t.generation || u.value()->durableOffset != t.confirmed ||
-        u.value()->location != StagingLocation::Temporary || u.value()->cancelRequested || u.value()->cleanupPending) return ErrorCode::IntegrityError;
+        u.value()->location != StagingLocation::Temporary || u.value()->cancelRequested || u.value()->cleanupPending)
+        return ErrorCode::IntegrityError;
     auto q = query(ctx,
                    "SELECT r.id,a.id FROM maintenance_runs r JOIN maintenance_actions a ON a.run_id=r.id "
                    "WHERE (a.id=?2 OR (?2 IS NULL AND r.completed=0 AND a.state=0)) AND a.kind=1 AND a.payload=?1",
-                   { maintenance::encode(MaintenanceActionPayload{ t }).dump(), binding ? Parameter(binding->action.toString()) : Parameter(nullptr) });
+                   { maintenance::encode(MaintenanceActionPayload{ t }).dump(),
+                     binding ? Parameter(binding->action.toString()) : Parameter(nullptr) });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row || !row.value()) return ErrorCode::IntegrityError;
@@ -443,9 +486,13 @@ Result<void> OfflineContent::intent(const TruncateUnconfirmedTail& t, const Main
     if (!rid || !aid) return ErrorCode::IntegrityError;
     auto run = maintenance::readRun(ctx, rid.value());
     auto action = maintenance::readAction(ctx, rid.value(), aid.value());
-    if (!run || !run.value() || !action || !action.value() || action.value()->action.expectedPostcondition != tailPostcondition(t)) return ErrorCode::IntegrityError;
-    if (binding && (binding->instance != run.value()->instance || binding->run != rid.value() || binding->plan != run.value()->plan ||
-                    binding->planDigest != run.value()->planDigest || binding->action != aid.value() || binding->actionRevision != action.value()->revision))
+    if (!run || !run.value() || !action || !action.value() ||
+        action.value()->action.expectedPostcondition != tailPostcondition(t))
+        return ErrorCode::IntegrityError;
+    // 有回执时还要匹配原运行和动作版本，载荷相同不足以证明它是本次修复的结果。
+    if (binding && (binding->instance != run.value()->instance || binding->run != rid.value() ||
+                    binding->plan != run.value()->plan || binding->planDigest != run.value()->planDigest ||
+                    binding->action != aid.value() || binding->actionRevision != action.value()->revision))
         return ErrorCode::IntegrityError;
     return {};
 }

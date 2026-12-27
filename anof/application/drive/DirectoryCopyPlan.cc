@@ -22,6 +22,7 @@ Result<TreeSummary> validateDirectoryCopyPlan(const DirectoryCopyPlan& plan) {
     if (!std::holds_alternative<DirectoryContent>(root.content)) return ErrorCode::InvalidArgument;
     if (members.count(plan.destinationParent.id)) return ErrorCode::DirectoryCycle;
 
+    // 按映射顺序验证父节点是否已出现，同时要求每个源节点只复制一次且目标标识互不冲突。
     std::set<NodeId> visited;
     std::set<NodeId> generated;
     for (const auto& entry : plan.mapping) {

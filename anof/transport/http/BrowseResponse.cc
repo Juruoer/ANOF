@@ -8,14 +8,17 @@
 namespace anof::http {
 namespace {
 using Json = nlohmann::json;
+/// 将整页结果编码为成功响应，超限时返回内部错误，不截断页面。
 Result<JsonResponse> response(const Json& j, RequestId id) {
     // 超限不能返回部分页，也不能把尚未返回项的游标交给客户端。
     if (j.dump().size() > kMaxIdentityResponseBytes) return ErrorCode::InternalError;
     return internal::jsonResponse(200, "OK", id, j, kMaxIdentityResponseBytes);
 }
+/// 把历史条目及原路径交给回收站共用编码器。
 Result<Json> trashJson(const HistoricalTrashView& v) {
     return internal::trashJson(TrashView{ v.instance, v.entry, v.originalPath });
 }
+/// 从同一历史快照恢复原始目标、隐藏时间和路径。
 Result<Json> uploadJson(const UploadHistoryView& v) {
     const auto& u = v.upload;
     if (v.visibility.id != u.id) return ErrorCode::InternalError;
@@ -25,7 +28,7 @@ Result<Json> uploadJson(const UploadHistoryView& v) {
                      UploadPresentation{ u.original.target, v.visibility.hiddenAt, v.targetPath }, u.resultDeletedAt };
     return internal::uploadJson(view);
 }
-// 只核对应用提供的末项位置，不在transport重排、截页或推导替代游标。
+/// 核对应用提供的末项节点与游标的位置及目录或搜索范围，不重排页面或推导替代游标。
 bool matches(const NodeDetails& v, const BoundListingCursor<NodeSort, NodeId>& c) {
     if (c.binding.space != v.metadata.spaceId || !v.metadata.parentId ||
         (c.binding.scope == ListingScope::Children && c.binding.parent != v.metadata.parentId)) return false;
@@ -49,6 +52,7 @@ bool matches(const NodeDetails& v, const BoundListingCursor<NodeSort, NodeId>& c
     }
     return key == c.position.key;
 }
+/// 核对回收站末项的排序位置。
 bool matches(const HistoricalTrashView& v, const BoundListingCursor<TrashSort, TrashId>& c) {
     const auto& e = v.entry;
     if (c.binding.instance != v.instance || c.binding.space != e.spaceId || (c.binding.root && *c.binding.root != e.rootNodeId)) return false;
@@ -72,6 +76,7 @@ bool matches(const HistoricalTrashView& v, const BoundListingCursor<TrashSort, T
     }
     return key == c.position.key;
 }
+/// 按用户排序字段复算末项的键。
 bool matches(const UserProfile& v, const BoundListingCursor<UserSort, UserId>& c) {
     ListingKey key;
     switch (c.order.field) {
@@ -96,6 +101,7 @@ bool matches(const UserProfile& v, const BoundListingCursor<UserSort, UserId>& c
     }
     return key == c.position.key;
 }
+/// 按邀请排序字段核对末项位置。
 bool matches(const InviteInfo& v, const BoundListingCursor<InviteSort, InviteId>& c) {
     if (!c.binding.inviteAsOf) return false;
     ListingKey key;
@@ -121,6 +127,7 @@ bool matches(const InviteInfo& v, const BoundListingCursor<InviteSort, InviteId>
     }
     return key == c.position.key;
 }
+/// 核对上传末项的键，保留未完成时间的空值语义。
 bool matches(const UploadHistoryView& v, const BoundListingCursor<UploadSort, UploadId>& c) {
     if (c.binding.instance != v.instance || c.binding.user != v.upload.userId) return false;
     const auto& u = v.upload;
@@ -147,6 +154,7 @@ bool matches(const UploadHistoryView& v, const BoundListingCursor<UploadSort, Up
     }
     return key == c.position.key;
 }
+/// 按传入的条目转换器编码并核对最后一个 ID，整页有效后才可返回游标。
 template <class Page, class Formatter, class GetId>
 Result<Json> pageJson(const Page& page, const CursorAuthenticator& a, Formatter format, GetId getId) {
     if (page.items.size() > 200 || (page.items.empty() && page.next)) return ErrorCode::InternalError;
@@ -156,6 +164,7 @@ Result<Json> pageJson(const Page& page, const CursorAuthenticator& a, Formatter 
         if (!j) return j.error();
         items.push_back(std::move(j).value());
     }
+    // 空页没有可签发的位置，前面的形状检查保证此处可以访问末项。
     if (page.next) {
         if (getId(page.items.back()) != page.next->position.id || !matches(page.items.back(), *page.next)) return ErrorCode::InternalError;
         auto cursor = encodeListingCursor(*page.next, a);

@@ -1,9 +1,13 @@
+// 验证初始化参数错误先于密码读取和实例创建被拒绝。
+
 #define BOOST_TEST_MODULE InitCommand
 #include <apps/anof/Init.h>
 
 #include <boost/test/unit_test.hpp>
 using namespace anof;
 using namespace anof::app;
+
+// 额度参数错误应在询问口令或创建目录之前返回。
 BOOST_AUTO_TEST_CASE(explicit_quota_input_is_checked_before_password_or_disk) {
     InitArguments args;
     args.root = "/test/instance";
@@ -35,6 +39,7 @@ BOOST_AUTO_TEST_CASE(explicit_quota_input_is_checked_before_password_or_disk) {
     BOOST_CHECK(!parseInitOptions(bad));
 }
 
+// 检查显式内容预算及磁盘保护参数的输入边界。
 BOOST_AUTO_TEST_CASE(transfer_budget_and_safety_are_explicit_checked_values) {
     InitArguments args;
     args.root = "/test/instance";
@@ -70,6 +75,7 @@ BOOST_AUTO_TEST_CASE(transfer_budget_and_safety_are_explicit_checked_values) {
     BOOST_CHECK(!parseInitOptions(args));
 }
 
+// 内容密钥选项只接受实例目录外的文件路径。
 BOOST_AUTO_TEST_CASE(content_key_option_is_an_external_path_only) {
     InitArguments args;
     args.root = "/test/instance";

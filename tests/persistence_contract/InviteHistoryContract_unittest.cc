@@ -1,6 +1,9 @@
+// 验证邀请码回看、隐藏及审计的持久化语义。
+
 #define BOOST_TEST_MODULE AnofInviteHistoryContract
 #include <tests/persistence_contract/TestMetadataBackend.h>
 #include <tests/support/InviteHistoryFixture.h>
+
 #include <boost/test/unit_test.hpp>
 
 namespace anof::testing {
@@ -51,6 +54,7 @@ struct Scenario : InviteSample {
 };
 }  // namespace
 
+// 隐藏回滚后可重试，成功后只清除密文且重复操作幂等。
 BOOST_FIXTURE_TEST_CASE(hide_rolls_back_then_erases_only_ciphertext_and_is_idempotent, Scenario) {
     const auto when = row.info.expiresAt;
     {
@@ -86,6 +90,7 @@ BOOST_FIXTURE_TEST_CASE(hide_rolls_back_then_erases_only_ciphertext_and_is_idemp
     }
 }
 
+// 仅已耗尽或已撤销的邀请可提前隐藏。
 BOOST_FIXTURE_TEST_CASE(only_final_consumption_or_revocation_allows_early_hide, Scenario) {
     for (int i = 0; i < 2; ++i) {
         {
@@ -102,6 +107,7 @@ BOOST_FIXTURE_TEST_CASE(only_final_consumption_or_revocation_allows_early_hide, 
     BOOST_CHECK_EQUAL(read().info.usedCount.value(), 2);
 }
 
+// 回看审计不消耗次数，隐藏后撤销保留原时间。
 BOOST_FIXTURE_TEST_CASE(reveal_audit_does_not_consume_and_hidden_revocation_keeps_time, Scenario) {
     {
         auto tx = write();

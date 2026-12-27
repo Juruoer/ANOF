@@ -3,6 +3,7 @@
 #include <type_traits>
 namespace anof {
 namespace {
+/// 将各字段写入稳定的字节序列。变长文本先写长度，避免不同的字段组合产生相同拼接结果。
 struct Encode {
     std::string bytes;
     void put(std::string_view s) {

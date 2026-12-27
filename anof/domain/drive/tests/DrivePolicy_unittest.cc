@@ -1,3 +1,5 @@
+// 验证子树操作、节点计量、回收与内容清理的前置条件。
+
 #define BOOST_TEST_MODULE AnofDrivePolicy
 #include <anof/application/drive/DriveCommands.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
@@ -25,6 +27,7 @@ TreeMember directory(int n, std::optional<NodeId> parent, int user = 1) {
 TreeSnapshot tree() { return { id<NodeId>(2), { directory(2, id<NodeId>(1)), directory(3, id<NodeId>(2)) } }; }
 }  // namespace
 static_assert(!std::is_convertible_v<TrashId, NodeId>);
+// 节点增减必须整体合法，零变化不能推进账本版本。
 BOOST_AUTO_TEST_CASE(node_capacity_transitions_are_atomic_checked_and_zero_is_noop) {
     NodeAccounting n{ count(99999), {}, {} };
     auto reserved = reserveNodes(n, count(1));
@@ -45,6 +48,7 @@ BOOST_AUTO_TEST_CASE(node_capacity_transitions_are_atomic_checked_and_zero_is_no
     BOOST_CHECK(!chargeNodes(n, count(1)));
     BOOST_CHECK(!releaseReservedNodes({ count(100001), {}, {} }, count(0)));
 }
+// 按字面搜索并限制输入长度，续页时不能更换查询条件。
 BOOST_AUTO_TEST_CASE(search_is_literal_utf8_bounded_and_cursor_bound) {
     BOOST_CHECK(validateQueryBudget(QueryBudget{}));
     QueryBudget unlimited;
@@ -55,6 +59,7 @@ BOOST_AUTO_TEST_CASE(search_is_literal_utf8_bounded_and_cursor_bound) {
         BOOST_CHECK(!SearchText::parse(text));
     BOOST_CHECK(!validateDriveCommand(UpdateNodeCommand{ id<NodeId>(), NodeCondition{ id<NodeId>(), {} }, {}, {} }));
 }
+// 同时核对子树结构、操作者权限、目标位置及规模上限。
 BOOST_AUTO_TEST_CASE(tree_integrity_permissions_destination_and_limits) {
     auto t = tree();
     auto summary = summarizeTree(t);
@@ -87,8 +92,21 @@ BOOST_AUTO_TEST_CASE(tree_integrity_permissions_destination_and_limits) {
     BOOST_REQUIRE(!tooBig);
     BOOST_CHECK(tooBig.error().code == ErrorCode::TreeLimitExceeded);
 }
+// 检查保留期和清理证据的顺序，仍有引用时不得回收。
 BOOST_AUTO_TEST_CASE(retention_and_gc_require_ordered_evidence_and_no_references) {
-    TrashEntry e{ id<TrashId>(), id<SpaceId>(), id<NodeId>(2), id<NodeId>(1), "x", NodeKind::File, id<UserId>(), time(10), trashExpiry(time(10)).value(), {}, count(1), bytes(3), id<UserId>() };
+    TrashEntry e{ id<TrashId>(),
+                  id<SpaceId>(),
+                  id<NodeId>(2),
+                  id<NodeId>(1),
+                  "x",
+                  NodeKind::File,
+                  id<UserId>(),
+                  time(10),
+                  trashExpiry(time(10)).value(),
+                  {},
+                  count(1),
+                  bytes(3),
+                  id<UserId>() };
     BOOST_REQUIRE(validateTrashEntry(e));
     BOOST_CHECK(!trashExpired(e, time(9)));
     BOOST_CHECK(trashExpired(e, e.expiresAt));
@@ -117,6 +135,7 @@ BOOST_AUTO_TEST_CASE(retention_and_gc_require_ordered_evidence_and_no_references
     BOOST_CHECK(!blobGcEligible(b, due, false, false));
     BOOST_CHECK(!blobGcDeadline(time(INT64_MAX)));
 }
+// 释放节点的逻辑用量不代表底层内容已经删除。
 BOOST_AUTO_TEST_CASE(logical_and_physical_release_are_distinct) {
     QuotaState q{ { bytes(10), count(10) }, { bytes(3), count(2) }, { bytes(2), count(1) } };
     auto released = releaseUsedQuota(q, { bytes(3), count(2) });
@@ -130,9 +149,30 @@ BOOST_AUTO_TEST_CASE(logical_and_physical_release_are_distinct) {
     BOOST_CHECK_EQUAL(gc.value().reserved.value(), 2);
     BOOST_CHECK(!releaseRetainedStorage(gc.value(), bytes(3)));
 }
+// 已登记结果节点删除的完成记录不能抹去删除证据。
 BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_irreversible) {
     UploadTarget target{ id<NodeId>(), "f" };
-    Upload u{ id<UploadId>(), id<UserId>(), id<OperationId>(), { id<SpaceId>(), target, FileLength::from(0).value(), {} }, target, {}, UploadState::Completed, {}, Sha256::parse(std::string(64, 'a')).value(), id<BlobId>(), StagingLocation::Object, id<NodeId>(2), time(1), time(1), uploadExpiry(time(1), time(1)).value(), time(2), {}, false, false, {}, makeUploadDeadline(time(1), {}).value(),
+    Upload u{ id<UploadId>(),
+              id<UserId>(),
+              id<OperationId>(),
+              { id<SpaceId>(), target, FileLength::from(0).value(), {} },
+              target,
+              {},
+              UploadState::Completed,
+              {},
+              Sha256::parse(std::string(64, 'a')).value(),
+              id<BlobId>(),
+              StagingLocation::Object,
+              id<NodeId>(2),
+              time(1),
+              time(1),
+              uploadExpiry(time(1), time(1)).value(),
+              time(2),
+              {},
+              false,
+              false,
+              {},
+              makeUploadDeadline(time(1), {}).value(),
               earliestForgetTime(time(2), UploadDays::from(7).value()).value() };
     BOOST_REQUIRE(validateUpload(u));
     auto after = u;
@@ -147,6 +187,7 @@ BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_irreversible) {
     BOOST_CHECK(!validateUpload(after));
 }
 
+// 目标深度要计入整棵子树，共享内容的每个节点都占逻辑额度。
 BOOST_AUTO_TEST_CASE(destination_depth_counts_subtree_and_shared_content_counts_each_node) {
     TreeSnapshot t{ id<NodeId>(500), { directory(500, id<NodeId>(1)) } };
     DirectoryPath path;
@@ -173,10 +214,9 @@ BOOST_AUTO_TEST_CASE(destination_depth_counts_subtree_and_shared_content_counts_
     BOOST_CHECK(!sum.value().soleCreator);
 }
 
+// 复制计划必须分配新标识并在子节点之前列出父节点。
 BOOST_AUTO_TEST_CASE(copy_plan_requires_fresh_ids_and_parent_first_members) {
-    DirectoryCopyPlan plan{ tree(), { id<NodeId>(2), {} }, id<SpaceId>(9), { id<NodeId>(4), {} },
-                            "copy", id<UserId>(3), time(3),
-                            { { id<NodeId>(2), id<NodeId>(5) }, { id<NodeId>(3), id<NodeId>(6) } } };
+    DirectoryCopyPlan plan{ tree(), { id<NodeId>(2), {} }, id<SpaceId>(9), { id<NodeId>(4), {} }, "copy", id<UserId>(3), time(3), { { id<NodeId>(2), id<NodeId>(5) }, { id<NodeId>(3), id<NodeId>(6) } } };
     BOOST_REQUIRE(validateDirectoryCopyPlan(plan));
     auto bad = plan;
     bad.mapping.pop_back();

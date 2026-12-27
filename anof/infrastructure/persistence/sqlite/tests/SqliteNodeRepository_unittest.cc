@@ -1,13 +1,16 @@
-#include "PlainContentFixture.h"
+// 检查目录路径、活动名称与节点条件更新的边界及故障回滚。
+
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteTestStore.h>
+
+#include "PlainContentFixture.h"
 #define BOOST_TEST_MODULE AnofSqliteNodeRepository
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
+#include <sqlite3.h>
 
 #include <boost/test/unit_test.hpp>
-#include <sqlite3.h>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -42,6 +45,7 @@ const UtcTime kNow{ std::chrono::microseconds{ 1234567 } };
 template <typename T>
 std::string quoted(T value) { return "'" + value.toString() + "'"; }
 
+/// 同时保留真实目录树和可注入约束异常的数据库入口。
 struct Database {
     Database() {
         char pattern[] = "/tmp/anof-sqlite-node-XXXXXX";
@@ -53,9 +57,15 @@ struct Database {
         BOOST_REQUIRE(opened);
         connection = std::move(opened).value();
         BOOST_REQUIRE(connection->beginWrite());
-        sql("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" + quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" + std::string("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") + "', 1, 1, 0, 0)");
+        sql("INSERT INTO users(id,role,enabled,auth_epoch,login,display_name,password_hash,password_version,revision,created_at,updated_at) VALUES (" +
+            quoted(kUser) + ", 1, 1, 0, 'admin', 'Administrator', '" +
+            std::string(
+                "$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") +
+            "', 1, 1, 0, 0)");
         sql(plainSettings);
-        sql(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" + quoted(kBlob) + ", 0," + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)"));
+        sql(plainBlobs(
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES (" +
+            quoted(kBlob) + ", 0," + quoted(kBlob) + ", 0, zeroblob(32),0,0,0,1,0)"));
         sql("INSERT INTO spaces VALUES (" + quoted(kSpace) + ", 1, NULL, " + quoted(kRoot) + ")");
         sql("INSERT INTO spaces VALUES (" + quoted(kOtherSpace) + ", 0, " + quoted(kUser) + ", " + quoted(kOtherRoot) + ")");
         node(kRoot, std::nullopt, "");
@@ -79,6 +89,7 @@ struct Database {
         BOOST_REQUIRE(value);
         return value.value();
     }
+    /// 按指定父项和状态构造节点，供异常路径和深度测试使用。
     void node(NodeId nodeId, std::optional<NodeId> parent, std::string_view name,
               bool fileNode = false, bool trashed = false, SpaceId space = kSpace) {
         auto statement = SqliteStatement::prepare(*connection,
@@ -124,6 +135,7 @@ struct Database {
 
 }  // namespace
 
+// 活动名称检查应使用完整唯一索引并传播查询失败。
 BOOST_AUTO_TEST_CASE(active_name_uses_the_complete_unique_index_and_propagates_query_failure) {
     Database db;
     db.node(id<NodeId>(10), kRoot, "child");
@@ -161,6 +173,7 @@ BOOST_AUTO_TEST_CASE(active_name_uses_the_complete_unique_index_and_propagates_q
     BOOST_CHECK(!db.transaction->commit());
 }
 
+// 创建返回的目录快照应与重开后路径中的末项一致。
 BOOST_AUTO_TEST_CASE(insert_returns_exact_snapshot_and_path_persists_after_reopen) {
     Database db;
     auto command = db.command(10, " 家庭资料 ");
@@ -197,6 +210,7 @@ BOOST_AUTO_TEST_CASE(insert_returns_exact_snapshot_and_path_persists_after_reope
     errorIs(nodes.advanceRevision(kRoot, Revision{}, kNow), ErrorCode::InvalidArgument);
 }
 
+// 放弃提交或写入失败时目录及父版本一并撤销。
 BOOST_AUTO_TEST_CASE(insert_and_revision_roll_back_together_on_abandonment_and_failure) {
     for (bool conflict : { false, true }) {
         Database db;
@@ -216,6 +230,7 @@ BOOST_AUTO_TEST_CASE(insert_and_revision_roll_back_together_on_abandonment_and_f
     }
 }
 
+// 按原始编码检查名称字节和控制字符，不做规范化改写。
 BOOST_AUTO_TEST_CASE(directory_names_validate_utf8_bytes_and_controls_without_normalization) {
     Database db;
     const std::string invalid[] = { "", ".", "..", "a/b", "a\\b", std::string("a\0b", 3), std::string(256, 'x'),
@@ -232,6 +247,7 @@ BOOST_AUTO_TEST_CASE(directory_names_validate_utf8_bytes_and_controls_without_no
     BOOST_REQUIRE(db.transaction->commit());
 }
 
+// 同名文件占用目录名称，身份和外键冲突不应误报为重名。
 BOOST_AUTO_TEST_CASE(name_conflicts_include_files_but_id_and_foreign_key_failures_are_integrity_errors) {
     for (bool file : { false, true }) {
         Database db;
@@ -247,6 +263,7 @@ BOOST_AUTO_TEST_CASE(name_conflicts_include_files_but_id_and_foreign_key_failure
     }
 }
 
+// 缺失、跨空间以及文件作为父项应按各自条件拒绝。
 BOOST_AUTO_TEST_CASE(missing_cross_space_and_file_parents_have_precise_errors) {
     Database db;
     db.node(id<NodeId>(10), kRoot, "file", true);
@@ -268,6 +285,7 @@ BOOST_AUTO_TEST_CASE(missing_cross_space_and_file_parents_have_precise_errors) {
     }
 }
 
+// 已删除祖先同时隐藏目录和文件，不能通过错误类型泄露目标。
 BOOST_AUTO_TEST_CASE(trashed_ancestor_hides_both_directory_and_file_targets) {
     Database db;
     db.node(id<NodeId>(10), kRoot, "child");
@@ -276,7 +294,19 @@ BOOST_AUTO_TEST_CASE(trashed_ancestor_hides_both_directory_and_file_targets) {
     db.start();
     auto tree = db.transaction->tree().activeSubtree(id<NodeId>(10), {}).value();
     auto summary = summarizeTree(tree).value();
-    TrashEntry entry{ id<TrashId>(10), kSpace, id<NodeId>(10), kRoot, "child", NodeKind::Directory, kUser, kNow, trashExpiry(kNow).value(), {}, summary.total.nodes, summary.total.bytes, kUser };
+    TrashEntry entry{ id<TrashId>(10),
+                      kSpace,
+                      id<NodeId>(10),
+                      kRoot,
+                      "child",
+                      NodeKind::Directory,
+                      kUser,
+                      kNow,
+                      trashExpiry(kNow).value(),
+                      {},
+                      summary.total.nodes,
+                      summary.total.bytes,
+                      kUser };
     BOOST_REQUIRE(db.transaction->trash().insert(entry));
     BOOST_REQUIRE(db.transaction->trashPaths().insert(entry.id, SpacePath::parse({ "child" }).value()));
     BOOST_REQUIRE(db.transaction->tree().detach(tree, { id<NodeId>(10), {} }, entry));
@@ -289,6 +319,7 @@ BOOST_AUTO_TEST_CASE(trashed_ancestor_hides_both_directory_and_file_targets) {
     BOOST_REQUIRE(db.transaction->commit());
 }
 
+// 深度达到上限的目录仍能读取但不能继续创建后代。
 BOOST_AUTO_TEST_CASE(depth_128_is_readable_but_cannot_have_a_child) {
     Database db;
     BOOST_REQUIRE(db.connection->beginWrite());
@@ -310,6 +341,7 @@ BOOST_AUTO_TEST_CASE(depth_128_is_readable_but_cannot_have_a_child) {
     errorIs(db.start().findActiveDirectoryPath(kSpace, id<NodeId>(501)), ErrorCode::IntegrityError);
 }
 
+// 遇到父链环、断链或错误根时有界终止并报告损坏。
 BOOST_AUTO_TEST_CASE(cycles_broken_links_and_invalid_roots_terminate_with_integrity_error) {
     const std::string changes[] = {
         "UPDATE nodes SET parent_id=" + quoted(id<NodeId>(11)) + " WHERE id=" + quoted(id<NodeId>(10)),
@@ -326,7 +358,8 @@ BOOST_AUTO_TEST_CASE(cycles_broken_links_and_invalid_roots_terminate_with_integr
         db.node(id<NodeId>(10), kRoot, "a");
         db.node(id<NodeId>(11), id<NodeId>(10), "b");
         // 仅测试夹具绕过约束构造损坏库，实际迁移与生产写接口不放宽。
-        db.sql("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; DROP TRIGGER nodes_shape_update; DROP TRIGGER nodes_identity_update; DROP TRIGGER nodes_blob_update; DROP INDEX nodes_active_root");
+        db.sql(
+            "PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; DROP TRIGGER nodes_shape_update; DROP TRIGGER nodes_identity_update; DROP TRIGGER nodes_blob_update; DROP INDEX nodes_active_root");
         db.sql(change);
         db.sql("PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=OFF");
         errorIs(db.start().findActiveDirectoryPath(kSpace, id<NodeId>(11)), ErrorCode::IntegrityError);
@@ -334,6 +367,7 @@ BOOST_AUTO_TEST_CASE(cycles_broken_links_and_invalid_roots_terminate_with_integr
     }
 }
 
+// 版本比较、递增和时间取值在整数边界仍须准确。
 BOOST_AUTO_TEST_CASE(revision_compare_increment_and_time_are_checked_at_integer_boundaries) {
     Database db;
     for (std::int64_t initial : { 1LL, 2147483647LL, 4294967295LL, 9223372036854775806LL }) {
@@ -346,12 +380,14 @@ BOOST_AUTO_TEST_CASE(revision_compare_increment_and_time_are_checked_at_integer_
         BOOST_TEST(db.scalar("SELECT updated_at FROM nodes WHERE id=" + quoted(kRoot)) == kNow.time_since_epoch().count());
     }
     errorIs(db.start().advanceRevision(kRoot, Revision{}, kNow), ErrorCode::Conflict);
-    errorIs(db.start().advanceRevision(kRoot, Revision::from(std::numeric_limits<std::int64_t>::max()).value(), kNow), ErrorCode::IntegrityError);
+    errorIs(db.start().advanceRevision(kRoot, Revision::from(std::numeric_limits<std::int64_t>::max()).value(), kNow),
+            ErrorCode::IntegrityError);
     errorIs(db.start().advanceRevision(id<NodeId>(99), Revision{}, kNow), ErrorCode::NotFound);
     db.transaction.reset();
     BOOST_TEST(db.scalar("SELECT revision FROM nodes WHERE id=" + quoted(kRoot)) == std::numeric_limits<std::int64_t>::max());
 }
 
+// 两个仓储竞争同名目录时不得覆盖先提交的结果。
 BOOST_AUTO_TEST_CASE(two_stores_compete_for_same_name_without_overwrite) {
     Database db;
     auto first = db.store();
@@ -369,6 +405,7 @@ BOOST_AUTO_TEST_CASE(two_stores_compete_for_same_name_without_overwrite) {
     BOOST_TEST(db.scalar("SELECT revision FROM nodes WHERE id=" + quoted(kRoot)) == 1);
 }
 
+// 触发器吞掉更新后不能把零行变更当作成功。
 BOOST_AUTO_TEST_CASE(writes_detect_zero_affected_rows_and_do_not_return_success) {
     Database db;
     // 条件更新影响零行也必须报告冲突；触发器仅属于测试注入。
@@ -382,6 +419,7 @@ BOOST_AUTO_TEST_CASE(writes_detect_zero_affected_rows_and_do_not_return_success)
     BOOST_TEST(db.scalar("SELECT count(*) FROM nodes") == 2);
 }
 
+// 事件时间不得早于节点已经持久化的时间下界。
 BOOST_AUTO_TEST_CASE(node_event_time_uses_persistent_lower_bound) {
     Database db;
     db.sql("UPDATE nodes SET created_at=100,updated_at=100");

@@ -1,11 +1,14 @@
+// 在传输测试中注入提交和后续读取故障。
+
 #pragma once
-#include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
-#include <anof/application/ports/TransferPolicyRepository.h>
+#include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/application/ports/TransferPolicyRepository.h>
 
 #include <atomic>
 namespace anof::test {
+/// 在提交前或提交后注入故障，跨线程统计命中次数。
 struct CommitFault {
     std::atomic<bool> armed{ false };
     bool afterCommit = true;
@@ -13,7 +16,10 @@ struct CommitFault {
     std::atomic<bool> failBrowseReads{ false };
     std::atomic<bool> failBrowseAfterCommit{ false };
 };
+
+/// 包装真实连接，让读取和提交故障可独立控制。
 class TransferFaultStore final : public BrowseMetadataStore {
+    /// 所有仓储共用底层事务，故障只改变指定阶段的可观察结果。
     struct Transaction final : BrowseTransaction, ContentRepository, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository {
         std::unique_ptr<BrowseTransaction> tx;
         CommitFault& fault;
@@ -41,7 +47,7 @@ class TransferFaultStore final : public BrowseMetadataStore {
             return dynamic_cast<DownloadConcurrencyRepository&>(*tx).downloadLimit(user);
         }
         Result<ConcurrencyLimitSetting> setDownloadLimit(UserId user, Revision revision, std::optional<TransferCount> limit,
-                                                        PolicyChangeActor actor) override {
+                                                         PolicyChangeActor actor) override {
             return dynamic_cast<DownloadConcurrencyRepository&>(*tx).setDownloadLimit(user, revision, limit, actor);
         }
         Result<UploadLimitSetting> uploadLimit(UserId user) override { return policies().uploadLimit(user); }
@@ -80,6 +86,8 @@ class TransferFaultStore final : public BrowseMetadataStore {
         LifecycleBlobRepository& blobs() override { return tx->blobs(); }
         DriveStorageRepository& storage() override { return tx->storage(); }
         TransferAuditRepository& transferAudit() override { return tx->transferAudit(); }
+
+        /// 按注入时机决定是否执行真实提交，以模拟丢失回执。
         Result<void> commit() override {
             if (!fault.armed.exchange(false)) {
                 auto result = tx->commit();

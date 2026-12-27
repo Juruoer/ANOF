@@ -1,5 +1,4 @@
 #include <anof/runtime/AnofRuntime.h>
-
 #include <muduox/net/EventLoop.h>
 
 #include <exception>
@@ -16,18 +15,16 @@ AnofRuntime::~AnofRuntime() {
 }
 
 Result<void> AnofRuntime::start(MetadataExecutor::Factory factory, MetadataExecutor::Started callback,
-                               MetadataExecutor::Stopped stopped) {
+                                MetadataExecutor::Stopped stopped) {
     loop_.assertInLoopThread();
     if (started_ || state_ != RuntimeState::Starting) return ErrorCode::InvalidArgument;
     onStopped_ = std::move(stopped);
     auto result = metadata_.start(std::move(factory), [this, callback = std::move(callback)](Result<void> initialized) {
         metadataReady_ = static_cast<bool>(initialized);
         if (!initialized) requestStop();
-        if (callback) callback(initialized);
-    }, [this] {
+        if (callback) callback(initialized); }, [this] {
         metadataStopped_ = true;
-        finishIfStopped();
-    });
+        finishIfStopped(); });
     if (!result) {
         // 同步启动失败没有 HTTP 或已接受任务，不伪造异步回调。
         metadata_.requestStop();
@@ -70,8 +67,11 @@ void AnofRuntime::finishIfStopped() {
     state_ = RuntimeState::Stopped;
     auto callback = std::move(onStopped_);
     // 调用方不应抛异常；从 HTTP stop 路径进入时也须与 metadata 完成路径一样隔离。
-    try { if (callback) callback(); }
-    catch (...) { ++notificationExceptions_; }
+    try {
+        if (callback) callback();
+    } catch (...) {
+        ++notificationExceptions_;
+    }
 }
 
 RuntimeState AnofRuntime::state() const {

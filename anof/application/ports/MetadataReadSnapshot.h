@@ -1,3 +1,5 @@
+// 将授权和业务仓储绑定到同一只读快照。
+
 #pragma once
 
 #include <anof/application/ports/AuthorizationReader.h>
@@ -10,7 +12,8 @@
 #include <anof/application/ports/UserRepository.h>
 
 namespace anof {
-// 仓储引用仅在本快照生存期有效；不可复制/跨线程，析构结束读事务。
+/// 让授权和业务查询通过一组只读仓储看到同一版本的数据。
+/// 仓储引用仅在本快照生存期有效；不可复制/跨线程，析构结束读事务。
 class MetadataReadSnapshot {
 public:
     MetadataReadSnapshot() = default;

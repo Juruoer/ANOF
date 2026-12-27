@@ -1,3 +1,5 @@
+// 集中定义实例和数据库格式，以及备份、检查报告和修复计划的格式版本。
+
 #pragma once
 #include <cstdint>
 

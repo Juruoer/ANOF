@@ -1,3 +1,5 @@
+// 验证日志字段筛选、管道异常和阻塞输出下的有限停机。
+
 #define BOOST_TEST_MODULE LogSink
 #include <anof/runtime/LogSink.h>
 #include <fcntl.h>
@@ -9,6 +11,7 @@
 #include <sstream>
 using namespace anof::runtime;
 namespace {
+/// 分离日志消费者和读取端，便于独立模拟管道写满及读端提前退出。
 struct Pipe {
     int fd[2];
     Pipe() { BOOST_REQUIRE_EQUAL(pipe2(fd, O_NONBLOCK | O_CLOEXEC), 0); }
@@ -28,6 +31,8 @@ std::string readAll(int fd) {
     return s;
 }
 }  // namespace
+
+// 只写出符合约定的结构化记录，拒绝可能携带秘密的自由文本。
 BOOST_AUTO_TEST_CASE(structured_record_and_secret_bearing_invalid_fields_are_not_emitted) {
     Pipe out, err;
     LogSink sink(out.fd[1], err.fd[1]);
@@ -45,6 +50,8 @@ BOOST_AUTO_TEST_CASE(structured_record_and_secret_bearing_invalid_fields_are_not
     BOOST_CHECK_EQUAL(j.at("route"), "unmatched");
     BOOST_CHECK_EQUAL(sink.snapshot().written, 1);
 }
+
+// 输出管道写满后队列仍有上限，停止时不能遗留后台写线程。
 BOOST_AUTO_TEST_CASE(full_pipe_has_bounded_queue_and_shutdown_without_detached_writer) {
     Pipe out, err;
     char bytes[4096]{};
@@ -65,6 +72,7 @@ BOOST_AUTO_TEST_CASE(full_pipe_has_bounded_queue_and_shutdown_without_detached_w
     BOOST_CHECK(!readAll(err.fd[0]).empty());
 }
 
+// 读端关闭后记录写入失败，进程不能因 SIGPIPE 退出。
 BOOST_AUTO_TEST_CASE(broken_output_pipe_reports_failure_without_process_sigpipe) {
     Pipe out, err;
     ::close(out.fd[0]);

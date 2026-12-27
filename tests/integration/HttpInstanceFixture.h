@@ -1,7 +1,9 @@
+// 为真实 HTTP 测试管理临时实例、连接、账户和请求收发。
+
 #pragma once
 #include <anof/application/identity/IdentityService.h>
-#include <anof/application/ports/InviteHistoryRepository.h>
 #include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/InviteHistoryRepository.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
@@ -31,6 +33,7 @@ bool drive(muduox::net::EventLoop& loop, const std::function<bool()>& done,
            const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
     return anof::test::waitFor(loop, done, 5, file, line);
 }
+/// 保留未消费的响应数据，供测试分段发送和观察对端关闭。
 struct Client {
     int fd;
     std::string bytes;
@@ -76,6 +79,7 @@ std::string request(std::string method, std::string path, const Json& body = nul
 }
 Json loginBody(std::string name = "administrator") { return { { "login", name }, { "password", "fixture-password-only" }, { "credential_mode", "bearer" } }; }
 Json registration(std::string name, std::string token) { return { { "login", name }, { "display_name", name }, { "password", "fixture-password-only" }, { "invite_token", token } }; }
+/// 由测试显式放行被阻塞的工作，避免依靠固定延时构造竞争。
 struct Gate {
     std::mutex mutex;
     std::condition_variable cv;
@@ -89,6 +93,7 @@ struct Gate {
         cv.notify_all();
     }
 };
+/// 在真实验密流程中插入可控等待点。
 struct Hasher final : PasswordHasher {
     std::unique_ptr<PasswordHasher> inner;
     Gate& gate;
@@ -102,7 +107,7 @@ struct Hasher final : PasswordHasher {
         return inner->verify(input, encoded);
     }
 };
-// 只对发生身份或文件管理审计写入的事务注入“已提交但确认丢失”，清理事务保持真实结果。
+/// 记录身份审计是否经过当前事务。
 struct AuditProbe final : IdentityAuditRepository {
     IdentityAuditRepository& inner;
     bool wrote = false;
@@ -112,6 +117,7 @@ struct AuditProbe final : IdentityAuditRepository {
         return inner.append(event);
     }
 };
+/// 标记触发文件管理审计的事务。
 struct DriveAuditProbe final : DriveAuditRepository {
     DriveAuditRepository& inner;
     bool wrote = false;
@@ -121,6 +127,7 @@ struct DriveAuditProbe final : DriveAuditRepository {
         return inner.append(event);
     }
 };
+/// 跟踪邀请相关写入，供提交边界注入故障。
 struct InviteAuditProbe final : InviteRepository, InviteHistoryRepository {
     InviteRepository& inner;
     InviteHistoryRepository& historyRepo;
@@ -139,18 +146,22 @@ struct InviteAuditProbe final : InviteRepository, InviteHistoryRepository {
         return historyRepo.appendAccess(event);
     }
 };
+/// 转发真实事务，按命中的写入类型模拟提交回执丢失。
 struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, TransferPolicyRepository, DownloadConcurrencyRepository {
     std::unique_ptr<MetadataTransaction> inner;
     AuditProbe audit;
     DriveAuditProbe driveAuditProbe;
     InviteAuditProbe inviteProbe{ inner->invites() };
-    explicit UncertainTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)), audit(inner->identityAudit()), driveAuditProbe(dynamic_cast<DriveTransaction&>(*inner).driveAudit()) {}
+    explicit UncertainTransaction(std::unique_ptr<MetadataTransaction> value)
+        : inner(std::move(value)),
+          audit(inner->identityAudit()),
+          driveAuditProbe(dynamic_cast<DriveTransaction&>(*inner).driveAudit()) {}
     TransferPolicyRepository& policies() { return dynamic_cast<TransferPolicyRepository&>(*inner); }
     Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override {
         return dynamic_cast<DownloadConcurrencyRepository&>(*inner).downloadLimit(id);
     }
     Result<ConcurrencyLimitSetting> setDownloadLimit(UserId id, Revision revision, std::optional<TransferCount> limit,
-                                                    PolicyChangeActor actor) override {
+                                                     PolicyChangeActor actor) override {
         return dynamic_cast<DownloadConcurrencyRepository&>(*inner).setDownloadLimit(id, revision, limit, actor);
     }
     Result<UploadLimitSetting> uploadLimit(UserId id) override { return policies().uploadLimit(id); }
@@ -193,6 +204,7 @@ struct UncertainTransaction final : DriveTransaction, DirectoryCopyRepository, T
         return result && (audit.wrote || driveAuditProbe.wrote || inviteProbe.wrote) ? Result<void>{ ErrorCode::CommitOutcomeUnknown } : result;
     }
 };
+/// 在实例使用的连接外包装故障注入，保留真实仓储行为。
 struct UncertainStore final : DriveMetadataStore {
     std::unique_ptr<MetadataStore> inner;
     explicit UncertainStore(std::unique_ptr<MetadataStore> value) : inner(std::move(value)) {}
@@ -217,12 +229,13 @@ struct UncertainStore final : DriveMetadataStore {
         return std::unique_ptr<MetadataTransaction>(new UncertainTransaction(std::move(result).value()));
     }
 };
-// 测试线程设置读数，metadata worker 读取；不调整系统时钟。
+/// 测试线程设置读数，元数据线程读取，不调整系统时钟。
 struct ControlledClock final : Clock {
     std::shared_ptr<std::atomic<std::int64_t>> micros;
     explicit ControlledClock(std::shared_ptr<std::atomic<std::int64_t>> value) : micros(std::move(value)) {}
     UtcTime now() const override { return UtcTime{ std::chrono::microseconds{ micros->load() } }; }
 };
+/// 管理真实监听、请求凭据和临时实例，允许重启后观察同一份数据。
 struct Fixture {
     std::filesystem::path root;
     muduox::net::EventLoop loop;
@@ -233,7 +246,9 @@ struct Fixture {
     std::unique_ptr<InstanceServer> server;
     const InstanceLease* activeLease = nullptr;
     const ContentProtection* activeKeys = nullptr;
-    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1", std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue, TransferPolicySettings policy = {}, ContentConfiguration content = {}) {
+    explicit Fixture(std::int64_t budget = 1048576, bool browser = false, std::string listenAddress = "127.0.0.1",
+                     std::size_t metadataQueue = InstanceConfiguration{}.metadataQueue,
+                     TransferPolicySettings policy = {}, ContentConfiguration content = {}) {
         char pattern[] = "/tmp/anof-http-identity-XXXXXX";
         auto* path = ::mkdtemp(pattern);
         BOOST_REQUIRE(path);
@@ -269,6 +284,7 @@ struct Fixture {
         activeLease = nullptr;
         activeKeys = nullptr;
     }
+    /// 按场景注入密码线程、事务故障或停机宽限期，启动真实服务。
     void start(IdentityExecutor::Factory password = {}, bool uncertain = false, bool transferFaults = false, double grace = 0) {
         auto prepared = prepareContentInstance(root);
         BOOST_REQUIRE(prepared);
@@ -285,7 +301,9 @@ struct Fixture {
             BOOST_REQUIRE(codec && ids);
             auto* lease = prepared.value().lease.get();
             auto* keys = prepared.value().protection.get();
-            server = std::make_unique<InstanceServer>(loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() }, [this, uncertain, transferFaults, lease, keys]() -> Result<MetadataWorkerResources> {
+            server = std::make_unique<InstanceServer>(
+                loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() },
+                [this, uncertain, transferFaults, lease, keys]() -> Result<MetadataWorkerResources> {
                     auto resources = makeInstanceMetadataResources(*lease, *keys);
                     if (!resources) return resources.error();
                     if (configureMetadata) configureMetadata(resources.value());
@@ -297,8 +315,12 @@ struct Fixture {
                         resources.value().metadata = std::make_unique<anof::test::TransferFaultStore>(
                             std::unique_ptr<TransferMetadataStore>(store), transferFault);
                     }
-                    if (uncertain) resources.value().metadata = std::make_unique<UncertainStore>(std::move(resources.value().metadata));
-                    return std::move(resources).value(); }, password ? std::move(password) : IdentityExecutor::Factory{ makeInstancePasswordResources });
+                    if (uncertain)
+                        resources.value().metadata =
+                            std::make_unique<UncertainStore>(std::move(resources.value().metadata));
+                    return std::move(resources).value();
+                },
+                password ? std::move(password) : IdentityExecutor::Factory{ makeInstancePasswordResources });
         }
         bool ready = false;
         BOOST_REQUIRE(server->start([&](Result<void> result) { BOOST_REQUIRE(result); ready = true; }));
@@ -327,6 +349,7 @@ struct Fixture {
         return Json::parse(payload);
     }
     std::string login(std::string name = "administrator") { return call("POST", "/api/v1/auth/sessions", 201, loginBody(name))["access_token"]; }
+    /// 从另一入口检查实例锁仍受保护。
     void locked() {
         auto locks = system::makeLinuxInstanceLockProvider();
         BOOST_REQUIRE(locks);

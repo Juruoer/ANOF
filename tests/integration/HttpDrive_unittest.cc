@@ -1,7 +1,9 @@
+// 验证文件管理和批量操作的 HTTP 回执与持久状态一致。
+
 #define BOOST_TEST_MODULE HttpDriveIntegration
 #include <anof/application/drive/MaintenanceService.h>
-#include <tests/integration/DownloadFixture.h>
 #include <tests/integration/ContentRuntimeFixture.h>
+#include <tests/integration/DownloadFixture.h>
 namespace {
 std::string url(const Json& n) { return "/api/v1/nodes/" + n.at("id").get<std::string>(); }
 std::string trashUrl(const Json& n) { return "/api/v1/trash/" + n.at("id").get<std::string>(); }
@@ -40,6 +42,8 @@ std::string wrongKind(const Json& n, bool trash = false) {
     return "If-Match: " + tag + "\r\n";
 }
 }  // namespace
+
+// 文件管理回执应与实际内容、账目和已删除的历史结果一致。
 BOOST_AUTO_TEST_CASE(real_file_management_preserves_content_accounting_and_deleted_history) {
     for (bool encrypted : { false, true }) {
         ContentFixture f(encrypted);
@@ -135,6 +139,8 @@ BOOST_AUTO_TEST_CASE(real_file_management_preserves_content_accounting_and_delet
             BOOST_CHECK_EQUAL(storage.at(field).get<std::string>(), "0");
     }
 }
+
+// 按删除时的原路径恢复并重建缺失父目录。
 BOOST_AUTO_TEST_CASE(restore_recreates_missing_parent_using_the_original_path) {
     Fixture f;
     f.start();
@@ -153,6 +159,7 @@ BOOST_AUTO_TEST_CASE(restore_recreates_missing_parent_using_the_original_path) {
     BOOST_CHECK(parent.at("id") != dir.at("id"));
 }
 
+// 检查权限、条件种类、字面搜索与游标绑定。
 BOOST_AUTO_TEST_CASE(real_permissions_wrong_kind_conditions_literal_search_and_bound_cursors) {
     Fixture f;
     f.start();
@@ -203,6 +210,7 @@ BOOST_AUTO_TEST_CASE(real_permissions_wrong_kind_conditions_literal_search_and_b
     f.call("DELETE", trashUrl(t2), 204, nullptr, alice, match(t2));
 }
 
+// 提交结果未知时 HTTP 如实报告，重启后核对实际树状态。
 BOOST_AUTO_TEST_CASE(uncertain_drive_commit_is_reported_and_reconciled_after_restart) {
     Fixture f;
     f.start();
@@ -225,6 +233,7 @@ BOOST_AUTO_TEST_CASE(uncertain_drive_commit_is_reported_and_reconciled_after_res
     BOOST_CHECK(nodeView(f, token, n)["etag"] == updated["etag"]);
 }
 
+// 单名额过载时拒绝新查询，保留已经接纳的任务。
 BOOST_AUTO_TEST_CASE(browse_http_capacity_one_rejects_without_losing_accepted_tasks) {
     Gate gate;
     std::atomic_bool armed{ false };
@@ -270,6 +279,7 @@ BOOST_AUTO_TEST_CASE(browse_http_capacity_one_rejects_without_losing_accepted_ta
     f.call("GET", path, 200, nullptr, token);
 }
 
+// 批量回执逐项对应活动节点、回收记录和对象账目。
 BOOST_AUTO_TEST_CASE(batch_tree_receipts_match_live_nodes_trash_and_blob_accounting) {
     Fixture f;
     f.start();
@@ -281,25 +291,25 @@ BOOST_AUTO_TEST_CASE(batch_tree_receipts_match_live_nodes_trash_and_blob_account
     const auto upload = publish(f, token);
     auto file = f.call("GET", "/api/v1/nodes/" + node(upload).toString(), 200, nullptr, token);
     auto target = [](const Json& resource, const char* key = "node_id") -> Json {
-        return {{key, resource.at("id")}, {"if_match", resource.at("etag")}};
+        return { { key, resource.at("id") }, { "if_match", resource.at("etag") } };
     };
     auto batch = [&](const char* path, const Json& data) {
         return f.call("POST", std::string("/api/v1/") + path, 200, data, token).at("items");
     };
-    auto moved = batch("nodes/batch/move", {{"parent_id", parent.at("id")}, {"items", {target(conflict), target(file)}}});
+    auto moved = batch("nodes/batch/move", { { "parent_id", parent.at("id") }, { "items", { target(conflict), target(file) } } });
     BOOST_CHECK(moved.at(0).at("code") == "NAME_CONFLICT");
     BOOST_CHECK(moved.at(1).at("outcome") == "SUCCEEDED");
     file = nodeView(f, token, file);
     BOOST_CHECK(file.at("parent_id") == parent.at("id"));
     auto remove = [&] {
-        auto rows = batch("nodes/batch/trash", {{"items", {target(nodeView(f, token, parent)), target(file)}}});
+        auto rows = batch("nodes/batch/trash", { { "items", { target(nodeView(f, token, parent)), target(file) } } });
         BOOST_CHECK(rows.at(1).at("code") == "NOT_FOUND");
         content(f, token, file, 404);
         return f.call("GET", "/api/v1/trash/" + rows.at(0).at("trash_id").get<std::string>(), 200, nullptr, token);
     };
     auto trash = remove();
     BOOST_CHECK(trash.at("node_count") == "3");
-    auto entries = [&](const Json& t) -> Json { return {{"items", Json::array({target(t, "trash_id")})}}; };
+    auto entries = [&](const Json& t) -> Json { return { { "items", Json::array({ target(t, "trash_id") }) } }; };
     auto restored = batch("trash/batch/restore", entries(trash));
     BOOST_CHECK(restored.at(0).at("node_id") == parent.at("id"));
     content(f, token, file, 200);

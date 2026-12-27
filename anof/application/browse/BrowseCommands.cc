@@ -2,14 +2,20 @@
 
 namespace anof {
 namespace {
+/// 检查查询种类允许携带的字段，避免把含有多余约束的游标当成另一种查询使用。
 bool validShape(const ListingBinding& b) {
     switch (b.scope) {
-        case ListingScope::Children: return b.space && b.parent && !b.root && !b.search && !b.inviteAsOf;
-        case ListingScope::Search: return b.space && !b.parent && !b.root && b.search && !b.inviteAsOf;
-        case ListingScope::Trash: return b.space && !b.parent && !b.search && !b.inviteAsOf;
-        case ListingScope::Users: case ListingScope::Uploads:
-            return !b.space && !b.parent && !b.root && !b.search && !b.inviteAsOf;
-        case ListingScope::Invites: return !b.space && !b.parent && !b.root && !b.search && b.inviteAsOf;
+    case ListingScope::Children:
+        return b.space && b.parent && !b.root && !b.search && !b.inviteAsOf;
+    case ListingScope::Search:
+        return b.space && !b.parent && !b.root && b.search && !b.inviteAsOf;
+    case ListingScope::Trash:
+        return b.space && !b.parent && !b.search && !b.inviteAsOf;
+    case ListingScope::Users:
+    case ListingScope::Uploads:
+        return !b.space && !b.parent && !b.root && !b.search && !b.inviteAsOf;
+    case ListingScope::Invites:
+        return !b.space && !b.parent && !b.root && !b.search && b.inviteAsOf;
     }
     return false;
 }

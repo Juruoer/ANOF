@@ -1,8 +1,8 @@
-#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/crypto/internal/InviteProtection.h>
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
-#include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
+#include <anof/infrastructure/system/internal/InitializationFiles.h>
+#include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -15,12 +15,13 @@ Result<std::unique_ptr<InviteProtection>> detail::loadInviteKey(int directory, I
     crypto::detail::InviteKey key;
     std::size_t offset = 0;
     while (offset < key.bytes.size()) {
-        auto n = ::read(file.value().get(), key.bytes.data()+offset, key.bytes.size()-offset);
+        auto n = ::read(file.value().get(), key.bytes.data() + offset, key.bytes.size() - offset);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return ErrorCode::IntegrityError;
         offset += static_cast<std::size_t>(n);
     }
-    struct stat held{}, named{};
+    struct stat held {
+    }, named{};
     if (::fstat(file.value().get(), &held) || held.st_size != 32 ||
         ::fstatat(directory, "invite.key", &named, AT_SYMLINK_NOFOLLOW) ||
         held.st_dev != named.st_dev || held.st_ino != named.st_ino || !validatePrivateFile(file.value().get(), true))
@@ -43,11 +44,12 @@ Result<std::unique_ptr<InviteProtection>> detail::instanceProtection(const Insta
 }
 
 namespace {
+/// 独占写入随机密钥，发布后从正式路径重新加载确认。
 Result<InviteKeyId> generate(int directory, InstanceId instance) {
     crypto::detail::InviteKey key;
     randombytes_buf(key.bytes.data(), key.bytes.size());
     constexpr auto temporary = "invite.key.pending";
-    detail::OwnedFd file(::openat(directory, temporary, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600));
+    detail::OwnedFd file(::openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (file.get() < 0) return detail::filesystemError(errno);
     if (!detail::validatePrivateFile(file.get(), true)) return ErrorCode::IntegrityError;
     auto written = maintenance::writeAll(file.get(), key.bytes.data(), key.bytes.size());
@@ -61,16 +63,19 @@ Result<InviteKeyId> generate(int directory, InstanceId instance) {
     return id;
 }
 
+/// 管理实例邀请密钥的创建和加载。新建时由租约授予一次创建资格，恢复时依赖已核验的清单。
+/// 密钥文件保存在目标目录，数据库中的绑定由调用方另行提交。
 class Store final : public InviteKeyStore {
 public:
+    /// 为新实例创建邀请密钥并返回绑定标识。写文件前即消费资格，失败后不能靠同一租约重新生成。
     InitResult<InviteKeyId> create(const InitializationLease& init) override {
         constexpr auto stage = InitStage::WritePending;
         auto directory = detail::instanceDirectory(init.lease());
         if (!directory || !detail::validateInstanceLease(init.lease()) || !detail::takeFreshKeySlot(init))
-            return InitFailure{InitError::InvalidInput, stage};
+            return InitFailure{ InitError::InvalidInput, stage };
         auto result = generate(directory.value(), init.identity().instanceId);
         if (result) return result.value();
-        if (result.error().code == ErrorCode::CommitOutcomeUnknown) return InitFailure{InitError::PublicationOutcomeUnknown, stage};
+        if (result.error().code == ErrorCode::CommitOutcomeUnknown) return InitFailure{ InitError::PublicationOutcomeUnknown, stage };
         return detail::initializationError(result.error().code, stage);
     }
 
@@ -80,11 +85,13 @@ public:
         return detail::loadInviteKey(directory.value(), id);
     }
 
+    /// 恢复使用全新邀请密钥，不能继承源实例的邀请凭据。
     MaintenanceResult<InviteKeyId> createForRestore(const MaintenanceContext& call,
                                                     const MaintenanceDestination& destination, InstanceId id) override {
         constexpr auto stage = MaintenanceStage::Verify;
         if (call.cancelled.load()) return maintenance::failure(call, stage, MaintenanceError::Cancelled);
         auto dest = maintenance::destination(destination);
+        // 恢复目录和数据库来自同一份已核验清单才允许创建密钥，不能用路径存在代替验证。
         if (!dest || dest.value()->sealed || dest.value()->failed || dest.value()->restoreKey ||
             !dest.value()->restoreManifest || dest.value()->restoreManifest->instance != id)
             return maintenance::failure(call, stage, MaintenanceError::IntegrityError);

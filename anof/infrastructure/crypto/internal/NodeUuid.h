@@ -1,3 +1,5 @@
+// 分离节点标识的随机采样和确定性编码。
+
 #pragma once
 
 #include <anof/core/Id.h>
@@ -6,7 +8,7 @@
 
 namespace anof::infrastructure::crypto::detail {
 
-// 纯格式化接缝；生产生成器始终提供新鲜随机字节，不开放固定输入工厂。
+/// 将随机字节编码为节点标识。生产生成器每次提供新鲜随机字节。
 Result<NodeId> nodeIdFromRandomBytes(std::array<unsigned char, 16> bytes);
 
 }  // namespace anof::infrastructure::crypto::detail

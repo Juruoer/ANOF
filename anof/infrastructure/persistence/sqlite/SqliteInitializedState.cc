@@ -9,7 +9,8 @@
 namespace anof::infrastructure::sqlite {
 namespace detail {
 // 业务 Store 的数据库完整性门禁；文件发布和实例配置匹配由维护入口负责。
-Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHashLimits limits, bool initial, bool reopenDeletion, InviteBinding binding) {
+Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHashLimits limits, bool initial,
+                                      bool reopenDeletion, InviteBinding binding) {
     bool active = false;
     SqliteTransactionContext context(connection, active);
     auto begun = context.beginRead();
@@ -20,20 +21,22 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
     auto stored = settings.get();
     if (!stored) return stored.error();
     if (!stored.value()) return ErrorCode::NotFound;
-    auto check = detail::query(context,
-                               "SELECT EXISTS(SELECT 1 FROM node_accounting WHERE singleton=1 AND used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)) "
-                               "AND (SELECT count(*) FROM invite_key)=?3 "
-                               "AND (SELECT count(*) FROM users WHERE role=1 AND enabled=1)=1 "
-                               "AND (SELECT count(*) FROM spaces WHERE kind=1)=1 "
-                               "AND (SELECT count(*) FROM users WHERE lifecycle=0)<=?1 "
-                               "AND NOT EXISTS(SELECT 1 FROM users u WHERE u.lifecycle<>2 AND NOT EXISTS(SELECT 1 FROM spaces s WHERE s.kind=0 AND s.owner_id=u.id)) "
-                               "AND NOT EXISTS(SELECT 1 FROM spaces s LEFT JOIN nodes n ON n.id=s.root_node_id LEFT JOIN space_quotas q ON q.space_id=s.id "
-                               "WHERE n.id IS NULL OR n.space_id<>s.id OR n.parent_id IS NOT NULL OR n.name<>'' OR n.kind<>0 OR n.trashed<>0 OR n.blob_id IS NOT NULL "
-                               "OR q.space_id IS NULL OR (q.used_nodes<1 AND NOT (?2 AND s.kind=0 AND EXISTS(SELECT 1 FROM account_deletions d WHERE d.user_id=s.owner_id AND d.state=1 AND d.reason=1))) OR (s.kind=0 AND n.created_by<>s.owner_id) "
-                               "OR (s.kind=1 AND n.created_by<>(SELECT id FROM users WHERE role=1))) "
-                               "AND NOT EXISTS(SELECT 1 FROM users u CROSS JOIN spaces s LEFT JOIN public_contribution_quotas q ON q.space_id=s.id AND q.user_id=u.id "
-                               "WHERE s.kind=1 AND (q.user_id IS NULL OR (u.role=1 AND q.used_nodes<1)))",
-                               { stored.value()->maxUsers.value(), std::int64_t(reopenDeletion), std::int64_t(binding == InviteBinding::Instance) });
+    auto check = detail::query(
+        context,
+        "SELECT EXISTS(SELECT 1 FROM node_accounting WHERE singleton=1 AND used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)) "
+        "AND (SELECT count(*) FROM invite_key)=?3 "
+        "AND (SELECT count(*) FROM users WHERE role=1 AND enabled=1)=1 "
+        "AND (SELECT count(*) FROM spaces WHERE kind=1)=1 "
+        "AND (SELECT count(*) FROM users WHERE lifecycle=0)<=?1 "
+        "AND NOT EXISTS(SELECT 1 FROM users u WHERE u.lifecycle<>2 AND NOT EXISTS(SELECT 1 FROM spaces s WHERE s.kind=0 AND s.owner_id=u.id)) "
+        "AND NOT EXISTS(SELECT 1 FROM spaces s LEFT JOIN nodes n ON n.id=s.root_node_id LEFT JOIN space_quotas q ON q.space_id=s.id "
+        "WHERE n.id IS NULL OR n.space_id<>s.id OR n.parent_id IS NOT NULL OR n.name<>'' OR n.kind<>0 OR n.trashed<>0 OR n.blob_id IS NOT NULL "
+        "OR q.space_id IS NULL OR (q.used_nodes<1 AND NOT (?2 AND s.kind=0 AND EXISTS(SELECT 1 FROM account_deletions d WHERE d.user_id=s.owner_id AND d.state=1 AND d.reason=1))) OR (s.kind=0 AND n.created_by<>s.owner_id) "
+        "OR (s.kind=1 AND n.created_by<>(SELECT id FROM users WHERE role=1))) "
+        "AND NOT EXISTS(SELECT 1 FROM users u CROSS JOIN spaces s LEFT JOIN public_contribution_quotas q ON q.space_id=s.id AND q.user_id=u.id "
+        "WHERE s.kind=1 AND (q.user_id IS NULL OR (u.role=1 AND q.used_nodes<1)))",
+        { stored.value()->maxUsers.value(), std::int64_t(reopenDeletion),
+          std::int64_t(binding == InviteBinding::Instance) });
     if (!check) return check.error();
     auto row = check.value()->step();
     if (!row) return row.error();
@@ -53,12 +56,14 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
         if (!password) return password.error();
         if (!password.value()) return ErrorCode::IntegrityError;
     }
-    auto receipt = detail::query(context,
-                                 "SELECT u.id,p.id,s.id FROM users u JOIN spaces p ON p.kind=1 JOIN spaces s ON s.kind=0 AND s.owner_id=u.id "
-                                 "WHERE u.role=1 AND (?3=0 OR ((SELECT count(*) FROM identity_audit_events a WHERE a.action='instance_initialized')=1 "
-                                 "AND EXISTS(SELECT 1 FROM identity_audit_events a WHERE a.action='instance_initialized' AND a.subject_user_id=u.id "
-                                 "AND a.instance_id=?1 AND a.occurred_at=?2)))",
-                                 { stored.value()->instanceId.toString(), stored.value()->initializedAt.time_since_epoch().count(), std::int64_t(initial) });
+    auto receipt = detail::query(
+        context,
+        "SELECT u.id,p.id,s.id FROM users u JOIN spaces p ON p.kind=1 JOIN spaces s ON s.kind=0 AND s.owner_id=u.id "
+        "WHERE u.role=1 AND (?3=0 OR ((SELECT count(*) FROM identity_audit_events a WHERE a.action='instance_initialized')=1 "
+        "AND EXISTS(SELECT 1 FROM identity_audit_events a WHERE a.action='instance_initialized' AND a.subject_user_id=u.id "
+        "AND a.instance_id=?1 AND a.occurred_at=?2)))",
+        { stored.value()->instanceId.toString(), stored.value()->initializedAt.time_since_epoch().count(),
+          std::int64_t(initial) });
     if (!receipt) return receipt.error();
     row = receipt.value()->step();
     if (!row) return row.error();
@@ -82,6 +87,7 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
     SqliteStorageRepository storage(context);
     auto accounting = storage.get();
     if (!accounting) return accounting.error();
+    // 初次收尾需要精确的初始账目。普通启动允许已有用户、传输和目录变更，不能复用初始数量断言。
     if (initial) {
         auto exact = detail::query(context,
                                    "SELECT NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM maintenance_actions) AND NOT EXISTS(SELECT 1 FROM maintenance_audit_events) AND NOT EXISTS(SELECT 1 FROM trash_entries) AND NOT EXISTS(SELECT 1 FROM drive_audit_events) AND EXISTS(SELECT 1 FROM node_accounting WHERE used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=0 AND revision=1) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM transfer_audit_events) "
@@ -117,7 +123,10 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
         content = found.value();
         if (auto rows = verifyContentRows(context); !rows) return rows.error();
     }
-    return InitReceipt{ { stored.value()->instanceId, stored.value()->bootstrapOperationId, content }, admin.value(), common.value(), personal.value() };
+    return InitReceipt{ { stored.value()->instanceId, stored.value()->bootstrapOperationId, content },
+                        admin.value(),
+                        common.value(),
+                        personal.value() };
 }
 }  // namespace detail
 

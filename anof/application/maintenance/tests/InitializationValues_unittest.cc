@@ -1,3 +1,5 @@
+// 验证引导值之间的约束和初始化失败的分类。
+
 #define BOOST_TEST_MODULE AnofInitializationValues
 #include <anof/application/identity/IdentityCommands.h>
 #include <anof/application/maintenance/Initialization.h>
@@ -15,6 +17,7 @@ static_assert(std::is_abstract_v<MetadataReadSnapshot>);
 static_assert(std::is_abstract_v<InstanceInitializer>);
 static_assert(!std::is_base_of_v<UserRepository, UserReader>);
 
+// 三组初始额度都必须容得下对应的根节点。
 BOOST_AUTO_TEST_CASE(root_nodes_must_fit_all_three_quotas) {
     const QuotaDelta root{ ByteCount{}, NodeCount::from(1).value() };
     InitialQuotas quotas{ root, root, root };
@@ -28,6 +31,7 @@ BOOST_AUTO_TEST_CASE(root_nodes_must_fit_all_three_quotas) {
     quotas.privateSpace.nodes = NodeCount{};
     BOOST_CHECK(!validateInitialQuotas(quotas));
 }
+// 区分数据库提交未知与文件发布未知，避免选错恢复入口。
 BOOST_AUTO_TEST_CASE(initialization_distinguishes_uncertain_outcomes) {
     InitResult<void> success;
     BOOST_CHECK(success);
@@ -41,6 +45,7 @@ BOOST_AUTO_TEST_CASE(initialization_distinguishes_uncertain_outcomes) {
     BOOST_CHECK_THROW(success.error(), std::bad_variant_access);
 }
 
+// 拒绝根标识冲突及已移走密码编码的引导数据。
 BOOST_AUTO_TEST_CASE(bootstrap_rejects_colliding_roots_and_moved_secret) {
     const std::string first = "00000000-0000-4000-8000-000000000001";
     const std::string second = "00000000-0000-4000-8000-000000000002";

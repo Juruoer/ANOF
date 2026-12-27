@@ -1,3 +1,5 @@
+// 验证管理员资源接口使用的类型和条件约束。
+
 #define BOOST_TEST_MODULE AnofAdminResource
 #include <tests/support/AdminResourceDispatcherFixture.h>
 
@@ -17,6 +19,7 @@ InstanceSettings settings() {
              UtcTime{}, UserLimit::from(8).value(), amount(10, 2), amount(20, 3), Revision{} };
 }
 
+// 默认额度要求两个范围都有节点限制并能区分损坏数据。
 BOOST_AUTO_TEST_CASE(defaults_require_nodes_in_both_scopes_and_distinguish_bad_storage) {
     const auto limit = std::numeric_limits<std::int64_t>::max();
     BOOST_CHECK(QuotaDefaults::from(amount(0, 1), amount(limit, limit)));
@@ -32,6 +35,7 @@ BOOST_AUTO_TEST_CASE(defaults_require_nodes_in_both_scopes_and_distinguish_bad_s
     }
 }
 
+// 相等判断前先核对条件，只有实际修改才需要新版本。
 BOOST_AUTO_TEST_CASE(conditions_precede_equality_and_only_changes_need_a_new_revision) {
     auto row = settings();
     const auto initial = quotaDefaultsView(row).value();
@@ -68,6 +72,7 @@ BOOST_AUTO_TEST_CASE(conditions_precede_equality_and_only_changes_need_a_new_rev
     BOOST_CHECK(overflow.error().code == ErrorCode::IntegrityError);
 }
 
+// 快照独立保存全部十三项加载值，不裁剪也不借用输入。
 BOOST_AUTO_TEST_CASE(snapshot_keeps_thirteen_loaded_values_without_clipping_or_borrowing) {
     static_assert(!std::is_default_constructible_v<InstanceTransferLimits>);
     TransferPolicySettings policy;
@@ -102,6 +107,7 @@ BOOST_AUTO_TEST_CASE(snapshot_keeps_thirteen_loaded_values_without_clipping_or_b
     BOOST_CHECK(!InstanceTransferLimits::from(policy, uploads));
 }
 
+// 调度保留类型化条件、上下文和拒绝原因。
 BOOST_AUTO_TEST_CASE(dispatcher_preserves_typed_condition_context_and_rejection) {
     AdminResourceDispatcherFixture fixture;
     AdminResourceDispatcher& dispatcher = fixture;

@@ -1,11 +1,13 @@
+// 将连接对端转换为统一的认证来源，供不同地址表示共享限流规则。
+
 #pragma once
 #include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace anof {
-// 可信入口从 socket peer 地址构造；不接受 JSON、X-Forwarded-For 或客户端自报来源。
-// IPv4 统一为 IPv4-mapped IPv6，避免相同来源使用两种表示绕过限流。
+/// 可信入口从 socket peer 地址构造；不接受 JSON、X-Forwarded-For 或客户端自报来源。
+/// IPv4 统一为 IPv4-mapped IPv6，避免相同来源使用两种表示绕过限流。
 class AuthenticationSource {
 public:
     static AuthenticationSource ipv4(std::array<std::uint8_t, 4> bytes) {

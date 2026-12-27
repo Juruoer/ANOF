@@ -1,3 +1,5 @@
+// 检查账户输入、凭据编码、秘密值所有权和受限数量的边界。
+
 #define BOOST_TEST_MODULE AnofIdentityValues
 #include <anof/core/Page.h>
 #include <anof/domain/identity/IdentityValues.h>
@@ -15,6 +17,7 @@ static_assert(!std::is_copy_constructible_v<EncodedPasswordHash>);
 static_assert(!std::is_convertible_v<SessionDigest, SessionCredential>);
 static_assert(!std::is_convertible_v<InviteDigest, SessionDigest>);
 
+// 登录名与显示名分别遵守各自的输入限制。
 BOOST_AUTO_TEST_CASE(login_and_display_validation) {
     BOOST_REQUIRE(LoginName::parse("Admin_01"));
     BOOST_CHECK_EQUAL(LoginName::parse("Admin_01").value().value(), "admin_01");
@@ -29,6 +32,7 @@ BOOST_AUTO_TEST_CASE(login_and_display_validation) {
                                      std::string("\xc0\xaf"), std::string("\xed\xa0\x80"), std::string("\xf4\x90\x80\x80"),
                                      std::string("\xe4\xb8"), std::string("\xc2\x85") }) BOOST_CHECK(!DisplayName::parse(value));
 }
+// 密码按字节校验，移动后只有接收方持有原始数据。
 BOOST_AUTO_TEST_CASE(password_bytes_and_move_ownership) {
     BOOST_CHECK(!PasswordInput::parse(std::string(7, 'x')));
     BOOST_CHECK(PasswordInput::parse(std::string(64, 'x')));
@@ -57,6 +61,7 @@ BOOST_AUTO_TEST_CASE(password_bytes_and_move_ownership) {
     BOOST_CHECK(second.view().empty());
     BOOST_CHECK(third.view().data() == original);
 }
+// 只接受规范凭据，区分会话令牌和邀请码。
 BOOST_AUTO_TEST_CASE(credentials_are_canonical_and_distinct) {
     const std::string raw(43, 'A');
     BOOST_CHECK(SecretToken::session(raw));
@@ -68,6 +73,7 @@ BOOST_AUTO_TEST_CASE(credentials_are_canonical_and_distinct) {
     BOOST_CHECK(!InviteTokenText::parse(raw));
     BOOST_CHECK(!SecretToken::session("anof_invite_" + raw));
 }
+// 在调用密码算法前拒绝超出限制的编码参数。
 BOOST_AUTO_TEST_CASE(password_encoding_is_bounded_before_crypto) {
     const std::string suffix = "$" + std::string(22, 'A') + "$" + std::string(43, 'A');
     const PasswordHashLimits limits{ 65536, 3, 1 };
@@ -83,6 +89,7 @@ BOOST_AUTO_TEST_CASE(password_encoding_is_bounded_before_crypto) {
     BOOST_CHECK(!EncodedPasswordHash::parse(std::string(hash.value().view()) + "=", limits));
     BOOST_CHECK(!EncodedPasswordHash::parse(std::string(513, 'A'), limits));
 }
+// 数量构造和递增都必须遵守领域上下界。
 BOOST_AUTO_TEST_CASE(quantities_enforce_bounds_and_checked_arithmetic) {
     BOOST_CHECK(!PageSize::from(0));
     BOOST_CHECK(PageSize::from(200));

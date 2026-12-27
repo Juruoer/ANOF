@@ -1,17 +1,21 @@
-#include <anof/domain/drive/TreePolicy.h>
-#include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/domain/drive/Blob.h>
+#include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/domain/drive/NodeAccounting.h>
+#include <anof/domain/drive/TreePolicy.h>
+
 #include <limits>
 #include <set>
 
 namespace anof {
 namespace {
+/// 将固定的保留秒数加到事件时刻，防止回收期限越过时间类型的上界。
 Result<UtcTime> deadline(UtcTime time, std::int64_t seconds) {
     const auto delta = seconds * 1000000;
     if (time.time_since_epoch().count() > INT64_MAX - delta) return ErrorCode::IntegrityError;
-    return time + std::chrono::microseconds{delta};
+    return time + std::chrono::microseconds{ delta };
 }
+
+/// 区分原账本损坏与本次申请超限。未改变占用时沿用原版本。
 Result<NodeAccounting> changeNodes(NodeAccounting value, NodeCount used, NodeCount reserved) {
     if (!validateNodeAccounting(value)) return ErrorCode::IntegrityError;
     if (used.value() > kInstanceNodeLimit || reserved.value() > kInstanceNodeLimit - used.value())
@@ -19,9 +23,9 @@ Result<NodeAccounting> changeNodes(NodeAccounting value, NodeCount used, NodeCou
     if (value.used == used && value.reserved == reserved) return value;
     auto revision = value.revision.add(1);
     if (!revision) return revision.error();
-    return NodeAccounting{used, reserved, revision.value()};
+    return NodeAccounting{ used, reserved, revision.value() };
 }
-}
+}  // namespace
 Result<UtcTime> trashExpiry(UtcTime time) { return deadline(time, kTrashRetentionSeconds); }
 Result<UtcTime> blobGcDeadline(UtcTime time) { return deadline(time, kBlobGraceSeconds); }
 Result<void> validateTrashEntry(const TrashEntry& entry) {
@@ -38,13 +42,14 @@ Result<void> validateUnavailableEvidence(const UnavailableEvidence& e, const Blo
     auto charge = contentCharge(b.format, b.size);
     if (!charge || (b.format != ContentFormat::Plain && !b.contentId)) return ErrorCode::IntegrityError;
     if (e.reason == UnavailableReason::Missing)
-        return !e.file && !e.sha256 ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
+        return !e.file && !e.sha256 ? Result<void>{} : Result<void>{ ErrorCode::IntegrityError };
     if (!e.file) return ErrorCode::IntegrityError;
     if (e.reason == UnavailableReason::Length)
-        return e.file->size != charge.value().file && !e.sha256 ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
+        return e.file->size != charge.value().file && !e.sha256 ? Result<void>{} : Result<void>{ ErrorCode::IntegrityError };
     if (e.reason == UnavailableReason::Hash)
         return e.file->size == charge.value().file && e.sha256 && *e.sha256 != b.sha256
-            ? Result<void>{} : Result<void>{ErrorCode::IntegrityError};
+                   ? Result<void>{}
+                   : Result<void>{ ErrorCode::IntegrityError };
     return ErrorCode::IntegrityError;
 }
 Result<ByteCount> unavailableCharge(const Blob& b, const UnavailableEvidence& e) {
@@ -63,13 +68,14 @@ Result<void> validateBlobRecord(const BlobRecord& b) {
             (b.content.format != ContentFormat::Plain && !b.content.contentId)) return ErrorCode::IntegrityError;
     }
     if (b.updatedAt < b.createdAt || (b.unreferencedAt && (*b.unreferencedAt < b.createdAt ||
-        *b.unreferencedAt > b.updatedAt || !blobGcDeadline(*b.unreferencedAt)))) return ErrorCode::IntegrityError;
+                                                           *b.unreferencedAt > b.updatedAt || !blobGcDeadline(*b.unreferencedAt)))) return ErrorCode::IntegrityError;
     if (b.state == BlobState::Available) {
         if (b.deleteStartedAt) return ErrorCode::IntegrityError;
     } else if (b.state == BlobState::Deleting) {
         if (!b.unreferencedAt || !b.deleteStartedAt || *b.deleteStartedAt < *b.unreferencedAt ||
             *b.deleteStartedAt > b.updatedAt || *b.deleteStartedAt < blobGcDeadline(*b.unreferencedAt).value()) return ErrorCode::IntegrityError;
-    } else if (b.state != BlobState::Unavailable) return ErrorCode::IntegrityError;
+    } else if (b.state != BlobState::Unavailable)
+        return ErrorCode::IntegrityError;
     return {};
 }
 bool blobGcEligible(const BlobRecord& b, UtcTime now, bool nodeRef, bool uploadRef) noexcept {
@@ -78,6 +84,7 @@ bool blobGcEligible(const BlobRecord& b, UtcTime now, bool nodeRef, bool uploadR
     return due && now >= due.value();
 }
 Result<void> validateStorageStatistics(const GcStatistics& s, ByteCount retained) {
+    // 删除中的对象仍占用磁盘，已经包含在待回收统计中，下面计算保留量时不能再次累加。
     if (s.deletingBytes.value() > s.pendingBytes.value() || s.deletingObjects.value() > s.pendingObjects.value())
         return ErrorCode::IntegrityError;
     auto sum = s.pendingBytes.add(s.quarantinedBytes.value());
@@ -121,7 +128,7 @@ Result<NodeAccounting> releaseReservedNodes(NodeAccounting n, NodeCount count) {
     return changeNodes(n, n.used, NodeCount::from(n.reserved.value() - count.value()).value());
 }
 Result<void> validateQueryBudget(const QueryBudget& b) {
-    if (b.elapsed.count() <= 0 || b.elapsed > std::chrono::milliseconds{100} || b.instructions == 0 ||
+    if (b.elapsed.count() <= 0 || b.elapsed > std::chrono::milliseconds{ 100 } || b.instructions == 0 ||
         b.instructions > 10000000 || b.candidates == 0 || b.candidates > kSearchCandidateLimit)
         return ErrorCode::InvalidArgument;
     return {};
@@ -130,7 +137,8 @@ Result<SearchText> SearchText::parse(std::string_view text) {
     if (text.empty() || text.size() > 128) return ErrorCode::InvalidArgument;
     // 复用名称的UTF-8/Cc校验，但搜索允许点、路径符号及通配符的字面值。
     std::string check(text);
-    for (auto& c : check) if (c == '/' || c == '\\') c = 'x';
+    for (auto& c : check)
+        if (c == '/' || c == '\\') c = 'x';
     if (check == "." || check == "..") check.assign(check.size(), 'x');
     if (!validateDirectoryName(check)) return ErrorCode::InvalidArgument;
     return SearchText(std::string(text));
@@ -138,12 +146,14 @@ Result<SearchText> SearchText::parse(std::string_view text) {
 Result<TreeSummary> summarizeTree(const TreeSnapshot& tree) {
     if (tree.members.size() > kTreeOperationLimit) return ErrorCode::TreeLimitExceeded;
     if (tree.members.empty()) return ErrorCode::IntegrityError;
+    // 仓储返回的成员未必按父子顺序排列。先按标识建索引，避免把尚未遍历的父目录误判为缺失。
     std::map<NodeId, const TreeMember*> nodes;
-    for (const auto& m : tree.members) if (!nodes.emplace(m.node.metadata.id, &m).second) return ErrorCode::IntegrityError;
+    for (const auto& m : tree.members)
+        if (!nodes.emplace(m.node.metadata.id, &m).second) return ErrorCode::IntegrityError;
     auto root = nodes.find(tree.root);
     if (root == nodes.end()) return ErrorCode::IntegrityError;
     const auto& base = root->second->node.metadata;
-    TreeSummary result{{}, {}, base.createdBy, 0, base.updatedAt};
+    TreeSummary result{ {}, {}, base.createdBy, 0, base.updatedAt };
     for (const auto& m : tree.members) {
         const auto& n = m.node.metadata;
         if (n.spaceId != base.spaceId || n.updatedAt < n.createdAt || !validateDirectoryName(n.name)) return ErrorCode::IntegrityError;
@@ -158,7 +168,9 @@ Result<TreeSummary> summarizeTree(const TreeSnapshot& tree) {
         auto count = contributor.nodes.add(1);
         if (!total || !owned || !count) return ErrorCode::IntegrityError;
         result.total.bytes = total.value();
-        contributor = {owned.value(), count.value()};
+        contributor = { owned.value(), count.value() };
+        // 从每个成员沿父链走到指定根，同时计算子树高度。只验证父标识存在会漏掉与根分离的环。
+        // 不同成员可以共享祖先，所以访问记录只在当前链内有效。
         std::set<NodeId> visited;
         const auto* current = &m;
         std::size_t depth = 0;
@@ -171,6 +183,7 @@ Result<TreeSummary> summarizeTree(const TreeSnapshot& tree) {
         }
         result.height = std::max(result.height, depth);
     }
+    // 上面的回溯在根处停止，根本身指回子树的情况必须另查。
     if (base.parentId && nodes.count(*base.parentId)) return ErrorCode::IntegrityError;
     result.total.nodes = NodeCount::from(static_cast<std::int64_t>(tree.members.size())).value();
     return result;
@@ -195,7 +208,7 @@ Result<void> validateTreeDestination(const TreeSnapshot& tree, const DirectoryPa
     for (std::size_t i = 0; i < path.size(); ++i) {
         const auto& n = path[i];
         if (n.spaceId != space) return ErrorCode::CrossSpaceMove;
-        if (!seen.insert(n.id).second || (i == 0 ? bool(n.parentId) : (!n.parentId || *n.parentId != path[i-1].id)))
+        if (!seen.insert(n.id).second || (i == 0 ? bool(n.parentId) : (!n.parentId || *n.parentId != path[i - 1].id)))
             return ErrorCode::IntegrityError;
         if (n.id == tree.root) return ErrorCode::DirectoryCycle;
     }

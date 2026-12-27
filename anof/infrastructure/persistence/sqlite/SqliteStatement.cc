@@ -1,5 +1,4 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
-
 #include <sqlite3.h>
 
 #include <limits>
@@ -46,6 +45,7 @@ Result<void> SqliteStatement::bindText(int index, std::string_view value) {
 
 Result<void> SqliteStatement::bindBlob(int index, const void* data, std::size_t size) {
     if (started_ || !connection_.usable() || (!data && size != 0)) return ErrorCode::InvalidArgument;
+    // 空缓冲区也要传非空地址，否则 SQLite 会将零长度二进制值解释为 NULL。
     return bound(sqlite3_bind_blob64(statement_, index, size == 0 ? "" : data, size, SQLITE_TRANSIENT));
 }
 
@@ -59,7 +59,11 @@ Result<bool> SqliteStatement::step() {
     started_ = true;
     row_ = false;
     const int code = sqlite3_step(statement_);
-    if (code == SQLITE_ROW) { row_ = true; return true; }
+    if (code == SQLITE_ROW) {
+        row_ = true;
+        return true;
+    }
+    // 错误也是终态，禁止下一次调用让数据库隐式重置并重新执行写语句。
     finished_ = true;
     if (code == SQLITE_DONE) return false;
     return connection_.recordError(code, SqliteOperation::Step);

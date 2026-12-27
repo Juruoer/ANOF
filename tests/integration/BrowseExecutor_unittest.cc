@@ -1,3 +1,5 @@
+// 检查浏览任务的准入、取消及写入异常后的完成通知。
+
 #define BOOST_TEST_MODULE BrowseExecutorIntegration
 #include <anof/runtime/BrowseExecutor.h>
 #include <muduox/net/EventLoop.h>
@@ -45,6 +47,8 @@ struct Runtime : Fixture {
         return std::move(*result);
     }
 };
+
+/// 阻塞工作线程，让测试在浏览任务仍排队时发出取消。
 struct Gate {
     std::promise<void> release;
     std::shared_future<void> future = release.get_future().share();
@@ -63,6 +67,8 @@ struct ReleaseGate {
     ~ReleaseGate() { gate.open(); }
 };
 }  // namespace
+
+// 所有浏览命令共用元数据线程，停机须等已接纳任务完成。
 BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     Runtime f;
     auto upload = f.publish(f.createUpload(f.personal->rootNodeId, "source"));
@@ -83,6 +89,8 @@ BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     BOOST_CHECK(restored.metadata.id == file.metadata.id);
     BOOST_CHECK_EQUAL(f.drive.outstanding(), 0);
 }
+
+// 取消和回调异常不能绕过容量上限或遗失任务名额。
 BOOST_AUTO_TEST_CASE(capacity_cancel_and_callback_exception_keep_retirement_bounded) {
     Gate gate;
     Runtime f;
@@ -119,6 +127,8 @@ BOOST_AUTO_TEST_CASE(capacity_cancel_and_callback_exception_keep_retirement_boun
     BOOST_CHECK(f.drive.stopped());
     BOOST_CHECK_EQUAL(f.metadata.snapshot().callbackExceptions, 1);
 }
+
+// 写入异常按提交未知交付，处理后仍可复用名额。
 BOOST_AUTO_TEST_CASE(write_exception_is_unknown_and_does_not_leak_capacity) {
     Runtime f;
     auto parent = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "parent");
@@ -133,6 +143,7 @@ BOOST_AUTO_TEST_CASE(write_exception_is_unknown_and_does_not_leak_capacity) {
     BOOST_CHECK_EQUAL(f.drive.outstanding(), 0);
 }
 
+// 正在执行的写事务拒绝取消，停止期间仍须交付结果。
 BOOST_AUTO_TEST_CASE(running_write_rejects_cancellation_and_finishes_during_stop) {
     Gate gate;
     Runtime f;

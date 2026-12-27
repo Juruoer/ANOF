@@ -1,16 +1,16 @@
 #include <anof/application/identity/AccountDeletionCleanup.h>
-#include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/ContentTransfer.h>
+#include <anof/application/transfer/DownloadService.h>
+#include <anof/application/transfer/PolicyService.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/transfer/UploadService.h>
-#include <anof/runtime/UploadExecutor.h>
 #include <anof/runtime/TransferRateBucket.h>
-#include <anof/application/transfer/PolicyService.h>
+#include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 
 #include <atomic>
-#include <cstdio>
 #include <chrono>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <utility>
@@ -87,6 +87,8 @@ void watchProgress(muduox::net::EventLoop& loop, std::weak_ptr<State> weak, std:
     });
 }
 // 已退出账户的文件恢复由持久注销任务负责，保留原分页位置以便继续遍历其他用户。
+
+/// 注销中的上传由注销任务接管，只允许跳过已请求取消或正在清理的记录。
 Result<void> selectRegularRecovery(TransferReadSnapshot& read, std::vector<Upload>& rows) {
     auto* view = dynamic_cast<AccountDeletionReadSnapshot*>(&read);
     if (!view) return {};
@@ -95,7 +97,8 @@ Result<void> selectRegularRecovery(TransferReadSnapshot& read, std::vector<Uploa
         auto owner = view->deletions().lifecycle(row.userId);
         if (!owner) return owner.error();
         if (!owner.value()) return ErrorCode::IntegrityError;
-        if (*owner.value() == AccountLifecycle::Registered) regular.push_back(std::move(row));
+        if (*owner.value() == AccountLifecycle::Registered)
+            regular.push_back(std::move(row));
         else if (*owner.value() != AccountLifecycle::Deleting || (!row.cancelRequested && !row.cleanupPending))
             return ErrorCode::IntegrityError;
     }
@@ -108,6 +111,7 @@ Result<UploadService> service(MetadataWorkerResources& r, TransferPolicySettings
     return UploadService(*store, *r.clock, *r.transferIds, *r.nodeIds, *r.contentIds, cfg, uploads);
 }
 }  // namespace
+/// 由所属事件循环管理传输名额和活动任务，工作回调持有状态直到最后一次清理结束。
 struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     muduox::net::EventLoop& loop;
     MetadataExecutor& metadata;
@@ -128,15 +132,25 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     std::map<std::uint64_t, std::shared_ptr<Read>> reads;
     std::uint64_t nextRead = 1;
     std::size_t readSlots = 0;
+
+    /// 统计该账户仍持有的下载名额。
     std::size_t userReads(UserId) const;
+
+    /// 同账户同方向复用预算，单条连接不能通过重连重新获得一份额度。
     std::shared_ptr<RateStream> streamBudget(UserId, TransferRate, bool upload);
+    /// 把已确认的速率变更应用到活动桶，未指定用户时更新所有账户的默认速率。
     void updateRates(std::optional<UserId>, TransferRates, TransferRateOverrides);
+    /// 策略提交结果不明时取消受影响的读写流，避免按过期速率继续传输。
     void invalidateRates(std::optional<UserId>);
+    /// 确认禁用后取消下载，结果不明时先复查受影响的读取资格。
     void disableReads(UserId, bool);
     struct Patch;
     std::map<UploadId, std::shared_ptr<Patch>> patches;
     std::map<UploadId, bool> busy;
+    // 无法确认数据库与文件是否一致时停止自动推进，保留证据供恢复使用。
     std::set<UploadId> frozen;
+
+    /// 将本页处理进度与下一页游标一起保存，清理名额用尽时可从中间继续。
     struct SweepPage {
         std::optional<UploadPosition> activeAfter, cleanupAfter;
         std::vector<Upload> rows;
@@ -144,12 +158,15 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
         std::size_t index = 0;
     };
     std::optional<UploadPosition> activeAfter, cleanupAfter;
+    /// 按可用清理容量推进当前页，不能一次把整页塞进磁盘队列。
     void drainSweep(std::shared_ptr<SweepPage>);
     Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg, UploadSettings options)
         : loop(l), metadata(m), disk(d), safety(s), settings(cfg), uploads(options), access(l) {
         if (cfg.totalRates.upload.value()) uploadBudget = std::make_shared<TransferRateBucket>(l, cfg.totalRates.upload);
         if (cfg.totalRates.download.value()) downloadBudget = std::make_shared<TransferRateBucket>(l, cfg.totalRates.download);
     }
+
+    /// 只有前台命令、后台任务和两类流都退出后才能报告停止。
     void finish() {
         if (!stopping || finished || commands || backgrounds || !patches.empty() || !reads.empty()) return;
         finished = true;
@@ -168,6 +185,8 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
                 loop.queueInLoop([cb = std::move(cb)] { cb(ErrorCode::Retryable); });
         }
     }
+
+    /// 队列满时延后重试，始终保留原来的工作线程选择和清理优先级。
     void io(DiskExecutor::Operation operation, std::function<void(Result<void>)> cb, bool cleanup = false,
             std::size_t lane = 0) {
         auto self = shared_from_this();
@@ -181,6 +200,8 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
                 loop.queueInLoop([cb = std::move(cb)] { cb(ErrorCode::Retryable); });
         }
     }
+
+    /// 在元数据线程借用服务，将类型化结果带回所属循环。
     template <class T, class F>
     void use(F work, std::function<void(Result<T>)> cb) {
         auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
@@ -197,7 +218,9 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
                 cb(done ? std::move(*result) : Result<T>{ done.error() });
             });
     }
-    template<class T, class C>
+
+    /// 策略写入在元数据线程执行，确认结果后回到所属循环调整正在传输的流。
+    template <class T, class C>
     TaskSubmission policy(RequestContext ctx, C cmd, Completion<T> callback) {
         auto self = shared_from_this();
         return command<T>(std::move(callback), [self, ctx, cmd](auto done) {
@@ -211,8 +234,7 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
                 *result = PolicyService(*store, *r.clock, cfg, options).execute(ctx, cmd);
                 if constexpr (writes)
                     r.needsFreshConnection = !*result && result->error().code == ErrorCode::CommitOutcomeUnknown;
-                return {};
-            }, [self, cmd, result, done](auto status) {
+                return {}; }, [self, cmd, result, done](auto status) {
                 if (!status) *result = status.error();
                 if constexpr (std::is_same_v<C, SetUserRates>) {
                     if (*result) self->updateRates(cmd.target, result->value().defaults, result->value().overrides);
@@ -222,10 +244,11 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
                     if (*result) self->updateRates({}, result->value().effective, {});
                     else if (result->error().code == ErrorCode::CommitOutcomeUnknown) self->invalidateRates({});
                 }
-                done(std::move(*result));
-            });
+                done(std::move(*result)); });
         });
     }
+
+    /// 接纳时占用控制名额，取消请求也须等待完成回调返回才释放名额。
     template <class T, class F>
     TaskSubmission command(Completion<T> callback, F work, std::function<void()> onCancel = {}) {
         loop.assertInLoopThread();
@@ -277,6 +300,8 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
         --backgrounds;
         finish();
     }
+
+    /// 只接手已登记的清理责任，删除并同步成功后才能确认容量释放。
     void clean(Upload u) {
         // 超出窗口的清理责任仍在数据库中，由后续巡检重新接纳。
         if (finished || !u.cleanupPending || busy.count(u.id) || frozen.count(u.id) || cleaning >= cleanupWindow) return;
@@ -301,22 +326,38 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
            },
            true);
     }
+    /// 按持久状态选择下一阶段，重入时不重复已确认的步骤。
     void advance(Upload u, RequestId request);
+    /// 推进候选文件发布，磁盘移动与元数据确认分开处理。
     void publish(Upload u, RequestId request);
+    /// 通过新连接核查不确定结果，无法核实时冻结该上传。
     void resolve(UploadId);
+    /// 分段读取已确认内容，校验结束后再推进状态。
     void hash(Upload u, RequestId request);
+    /// 停止准入并登记排空回调，仍需等待在途清理。
     void stop(std::function<void()> cb);
     NodeCount quarantineSeen, unavailableSeen;
+    /// 以数据库确认的范围为准整理文件，不能用文件长度推断提交结果。
     void reconcile(Upload, std::function<void(Result<void>)>);
+    /// 启动时核对持久记录、磁盘清单和容量，完成通知决定是否可监听。
     void recover(std::function<void(Result<void>)>);
+    /// 按单条记录的状态恢复未完成工作，证据不足时保留现场。
     void recoverOne(Upload, std::function<void(Result<void>)>);
+    /// 检查目标长度并按需比对散列。
     void verifyFile(TransferFileKey, FileLength, std::optional<Sha256>, std::function<void(Result<void>)>);
+    /// 按游标核对磁盘清单，不能自动删除来源不明的文件。
     void inventory(InventoryArea, std::optional<InventoryCursor>, std::function<void(Result<void>)>);
+    /// 逐页恢复指定类别的任务，现行登记上限不能截断旧记录。
     void recoverPage(UploadScan, std::optional<UploadPosition>, std::function<void(Result<void>)>);
+    /// 从上一对象之后继续核对已发布内容。
     void checkBlobs(std::optional<BlobId>, std::function<void(Result<void>)>);
+    /// 触发一轮有界巡检，保留后续扫描所需的位置。
     void sweep();
+    /// 为容量查询补充磁盘侧观测，不能跨磁盘等待持有事务。
     void sampleStorage(Result<StorageView>, std::function<void(Result<StorageView>)>);
+    /// 安排下一轮巡检，停止后不再续约。
     void periodic();
+    /// 按批推进账户注销所需的传输清理。
     void runDeletionBatch();
     std::optional<UserId> deletionAfter;
     bool firstDeletionScan = true;
@@ -329,6 +370,7 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
         std::fputs("account_deletion: background operation failed\n", stderr);
     }
 };
+/// 持有单次分段的文件、确认凭据与租约，断连后仍要等在途操作返回。
 struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
     std::shared_ptr<Impl> owner;
     RequestContext context;
@@ -349,6 +391,7 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
         if (current && current->cleanupPending) owner->clean(*current);
         owner->finish();
     }
+    /// 关闭结果未确定的分段，重新核实确认点后才允许整理尾部。
     void close(std::function<void(Result<void>)> cb = {}) {
         auto self = shared_from_this();
         inFlight = true;
@@ -380,11 +423,13 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
                         };
                         if (result && !current->value().cleanupPending)
                             self->owner->reconcile(current->value(), finish);
-                        else finish(result);
+                        else
+                            finish(result);
                     },
                     true);
             });
     }
+    /// 仅在提交已确认时按回执清理尾槽，清理失败须冻结上传而不能回退偏移。
     void committed(std::function<void(Result<void>)> cb) {
         auto self = shared_from_this();
         owner->io(
@@ -400,7 +445,8 @@ struct UploadExecutor::Impl::Patch : std::enable_shared_from_this<Patch> {
                 self->inFlight = false;
                 self->retire();
                 cb(result);
-            }, true);
+            },
+            true);
     }
     void cancel() {
         cancelled = true;
@@ -431,6 +477,7 @@ public:
     ~Stream() override { s_->cancel(); }
     UploadGeneration generation() const noexcept override { return s_->patch.upload.generation; }
     void cancel() noexcept override { s_->cancel(); }
+    /// 接纳后由异步任务保管数据块，完成时通过回调归还。
     TaskSubmission feed(OwnedTransferBlock& block, Completion<OwnedTransferBlock> cb) override {
         auto s = s_;
         if (s->cancelled || s->finishing || s->retired) return SubmitError::Stopping;
@@ -473,6 +520,7 @@ public:
         }
         return submitted;
     }
+    /// 先同步内容再确认进度，返回的偏移反映持久化结果。
     TaskSubmission finish(Completion<UploadOffset> cb) override {
         auto s = s_;
         if (s->cancelled || s->finishing || s->retired) return SubmitError::Stopping;
@@ -488,8 +536,7 @@ public:
                                      s->patch.synced = std::move(change).value();
                                      return {};
                                  }
-                                 return ErrorCode::IntegrityError;
-                             },
+                                 return ErrorCode::IntegrityError; },
                              [s, done](auto synced) {
                                  if (!synced || s->cancelled) {
                                      s->close([done, synced](auto) {
@@ -505,8 +552,10 @@ public:
                                              return;
                                          }
                                          s->committed([s, done](auto closed) {
-                                             if (!closed) done(closed.error());
-                                             else done(s->patch.end);
+                                             if (!closed)
+                                                 done(closed.error());
+                                             else
+                                                 done(s->patch.end);
                                          });
                                      });
                              });
@@ -538,6 +587,8 @@ void UploadExecutor::Impl::hash(Upload u, RequestId request) {
     verification = true;
     busy.emplace(u.id, true);
     ++backgrounds;
+
+    /// 跨分块读取保存校验进度，不要求整个文件同时驻留内存。
     struct HashJob {
         OwnedTransferFile file;
         OwnedTransferHash hash;
@@ -694,6 +745,7 @@ void UploadExecutor::Impl::resolve(UploadId id) {
                 self->release(id);
                 return;
             }
+            // 完成记录已经证明发布成功，不能再次移动文件或重复计费。
             if (row->value().state == UploadState::Completed) {
                 self->release(id);
                 return;
@@ -798,8 +850,7 @@ void UploadExecutor::Impl::reconcile(Upload u, std::function<void(Result<void>)>
                 scan->at = scan->at.add(n).value();
             }
             if (scan->at == u.durableOffset) return status(fs.truncateAndSync(*scan->file, scan->at));
-            return {};
-        }, [self, scan, next, u, cb](auto result) {
+            return {}; }, [self, scan, next, u, cb](auto result) {
             if (result && scan->at != u.durableOffset) {
                 auto invoke = *next;
                 invoke();
@@ -809,8 +860,7 @@ void UploadExecutor::Impl::reconcile(Upload u, std::function<void(Result<void>)>
             self->io([scan](auto&) -> Result<void> {
                 scan->file.reset();
                 return {};
-            }, [cb, result](auto closed) { cb(result ? closed : result); }, true);
-        }, true);
+            }, [cb, result](auto closed) { cb(result ? closed : result); }, true); }, true);
     };
     auto invoke = *next;
     invoke();
@@ -1045,7 +1095,8 @@ void UploadExecutor::Impl::checkBlobs(std::optional<BlobId> after, std::function
                 if (row.value()->state == BlobState::Unavailable) {
                     if (!validateBlobRecord(*row.value()) || !row.value()->unavailable) return ErrorCode::IntegrityError;
                     if (row.value()->unavailable->file && --*remaining < 0) return ErrorCode::IntegrityError;
-                } else if (row.value()->state != BlobState::Deleting) available.push_back(*row.value());
+                } else if (row.value()->state != BlobState::Deleting)
+                    available.push_back(*row.value());
             }
             if (!listed.value().next && *remaining != 0) return ErrorCode::IntegrityError;
             *page = Page<BlobRecord, BlobId>{ std::move(available), listed.value().next };
@@ -1407,8 +1458,7 @@ void UploadExecutor::Impl::runDeletionBatch() {
         auto owned = read.value()->deletions().transferResponsibilities((*task)->status.userId, PageSize{}, {});
         if (!owned) return owned.error();
         if (!owned.value().items.empty()) *upload = std::move(owned.value().items.front());
-        return {};
-    }, [self, task, upload, retryIntegrity, next](auto selected) {
+        return {}; }, [self, task, upload, retryIntegrity, next](auto selected) {
         if (self->stopping) { next(0); return; }
         if (!selected && !*task) { self->warnDeletionFailure(); next(5); return; }
         if (!*task) {
@@ -1468,8 +1518,7 @@ void UploadExecutor::Impl::runDeletionBatch() {
                 if (isTerminal(current.value().state) && !current.value().cleanupPending) { done({}); return; }
                 if (!current.value().cleanupPending && !current.value().cancelRequested) { done(ErrorCode::IntegrityError); return; }
                 self->recoverOne(current.value(), done);
-            });
-    });
+            }); });
 }
 void UploadExecutor::Impl::periodic() {
     auto weak = weak_from_this();
@@ -1599,6 +1648,7 @@ void UploadExecutor::Impl::drainSweep(std::shared_ptr<SweepPage> batch) {
     --backgrounds;
     finish();
 }
+/// 下载读资格覆盖文件操作和清理，不能因请求端提前离开就允许回收对象。
 struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     std::shared_ptr<Impl> owner;
     std::shared_ptr<RateStream> rate;
@@ -1674,9 +1724,11 @@ void UploadExecutor::Impl::updateRates(std::optional<UserId> target, TransferRat
     for (auto& [id, r] : reads) update(r->grant.user, r->grant.policy, r->rate, false);
 }
 void UploadExecutor::Impl::invalidateRates(std::optional<UserId> target) {
-    for (auto& [id, p] : patches) if (!target || p->patch.upload.userId == *target) p->cancel();
+    for (auto& [id, p] : patches)
+        if (!target || p->patch.upload.userId == *target) p->cancel();
     std::vector<std::shared_ptr<Read>> affected;
-    for (auto& [id, r] : reads) if (!target || r->grant.user == *target) affected.push_back(r);
+    for (auto& [id, r] : reads)
+        if (!target || r->grant.user == *target) affected.push_back(r);
     for (auto& r : affected) r->cancel();
 }
 std::size_t UploadExecutor::Impl::userReads(UserId user) const {
@@ -1716,6 +1768,7 @@ void UploadExecutor::Impl::disableReads(UserId user, bool confirmed) {
         });
 }
 namespace {
+/// 请求端只持有读取入口，取消后的关闭工作仍由共享状态跟踪。
 template <class State>
 class ReadStream final : public DownloadStream {
     std::shared_ptr<State> state_;
@@ -1732,6 +1785,7 @@ public:
         }
         state_->onCancelled = std::move(cb);
     }
+    /// 按写端实际接纳的字节推进消费状态，部分写入不能算作整块完成。
     void consumed(std::size_t bytes) noexcept override {
         auto& s = *state_;
         s.owner->loop.assertInLoopThread();
@@ -1742,6 +1796,7 @@ public:
         s.pendingBytes -= bytes;
         if (bytes) s.progress = std::chrono::steady_clock::now();
     }
+    /// 在指定范围内异步填充一个数据块，读取结果交回所属循环。
     TaskSubmission pull(UploadOffset offset, std::size_t count, OwnedTransferBlock& block,
                         Completion<OwnedTransferBlock> cb) override {
         auto s = state_;

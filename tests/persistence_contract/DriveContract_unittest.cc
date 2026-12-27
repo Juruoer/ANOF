@@ -1,5 +1,7 @@
-#include <anof/application/ports/ContentStore.h>
+// 验证文件树仓储在复制、回收和引用变更时的事务约束。
+
 #include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/ContentStore.h>
 #define BOOST_TEST_MODULE AnofDriveContract
 #include <tests/persistence_contract/TestDriveBackend.h>
 
@@ -21,6 +23,8 @@ DriveSeed seed() {
     return { { m, { bytes(100), {}, {}, {} }, {} }, {}, {}, {}, { nodes(1), {}, {} } };
 }
 }  // namespace
+
+// 同一事务内各文件视图一致，节点预留随事务回滚。
 BOOST_AUTO_TEST_CASE(drive_views_share_transaction_and_rollback_node_reservations) {
     auto backend = makeTestDriveBackend();
     BOOST_REQUIRE(backend);
@@ -47,6 +51,8 @@ BOOST_AUTO_TEST_CASE(drive_views_share_transaction_and_rollback_node_reservation
     BOOST_CHECK_EQUAL(persisted.value().reserved.value(), 0);
     BOOST_CHECK_EQUAL(persisted.value().revision.value(), 1);
 }
+
+// 回收意图重连后可见，物理容量只释放一次。
 BOOST_AUTO_TEST_CASE(gc_intent_survives_reopen_and_physical_release_is_exactly_once) {
     auto s = seed();
     auto digest = Sha256::parse(std::string(64, 'a')).value();
@@ -105,6 +111,8 @@ BOOST_AUTO_TEST_CASE(gc_intent_survives_reopen_and_physical_release_is_exactly_o
     BOOST_REQUIRE(storage);
     BOOST_CHECK_EQUAL(storage.value().retained.value(), 0);
 }
+
+// 回收站可见性和恢复条件随事务一起回滚。
 BOOST_AUTO_TEST_CASE(trash_visibility_restore_conditions_and_transaction_rollback) {
     auto s = seed();
     auto fileId = NodeId::parse("22222222-2222-4222-8222-222222222222").value();
@@ -116,7 +124,7 @@ BOOST_AUTO_TEST_CASE(trash_visibility_restore_conditions_and_transaction_rollbac
     s.blobRecords.push_back({ { id<BlobId>(), FileLength::from(7).value(), digest }, BlobState::Available, now, now, {}, {}, {}, bytes(7), {} });
     s.transfer.metadata.nodes.push_back({ { fileId, id<SpaceId>(), {}, "saved", owner, {}, now, now }, id<BlobId>(), true });
     s.memberships.emplace_back(fileId, id<TrashId>());
-    s.trashPaths.emplace_back(id<TrashId>(), SpacePath::parse({"saved"}).value());
+    s.trashPaths.emplace_back(id<TrashId>(), SpacePath::parse({ "saved" }).value());
     s.trashEntries.push_back({ id<TrashId>(), id<SpaceId>(), fileId, id<NodeId>(), "saved", NodeKind::File, owner, now, trashExpiry(now).value(), {}, nodes(1), bytes(7), owner });
     s.transfer.metadata.quotas[0].state.used = { bytes(7), nodes(2) };
     s.transfer.storage.retained = bytes(7);
@@ -129,13 +137,13 @@ BOOST_AUTO_TEST_CASE(trash_visibility_restore_conditions_and_transaction_rollbac
     {
         auto tx = dynamic_cast<BrowseMetadataStore&>(*store.value()).beginBrowseRead();
         BOOST_REQUIRE(tx);
-        auto page = tx.value()->listings().trash({ { owner, UserRole::Member, {} }, id<SpaceId>(), {}, {kTrashOrder, PageSize{}, {}}, {} });
+        auto page = tx.value()->listings().trash({ { owner, UserRole::Member, {} }, id<SpaceId>(), {}, { kTrashOrder, PageSize{}, {} }, {} });
         BOOST_REQUIRE(page);
         BOOST_REQUIRE_EQUAL(page.value().items.size(), 1);
-        auto hidden = tx.value()->listings().trash({ { other, UserRole::Member, {} }, id<SpaceId>(), {}, {kTrashOrder, PageSize{}, {}}, {} });
+        auto hidden = tx.value()->listings().trash({ { other, UserRole::Member, {} }, id<SpaceId>(), {}, { kTrashOrder, PageSize{}, {} }, {} });
         BOOST_REQUIRE(hidden);
         BOOST_CHECK(hidden.value().items.empty());
-        auto search = tx.value()->listings().search({ { owner, UserRole::Member, {} }, id<SpaceId>(), SearchText::parse("saved").value(), {kNodeOrder, {}, {}}, {} });
+        auto search = tx.value()->listings().search({ { owner, UserRole::Member, {} }, id<SpaceId>(), SearchText::parse("saved").value(), { kNodeOrder, {}, {} }, {} });
         BOOST_REQUIRE(search);
         BOOST_CHECK(search.value().items.empty());
     }
@@ -171,6 +179,7 @@ BOOST_AUTO_TEST_CASE(trash_visibility_restore_conditions_and_transaction_rollbac
     BOOST_CHECK_EQUAL(total.value().used.value(), 2);
 }
 
+// 清空整棵子树保留审计且仅释放逻辑用量。
 BOOST_AUTO_TEST_CASE(whole_tree_purge_preserves_audit_and_releases_only_logical_accounting) {
     auto s = seed();
     const auto directory = NodeId::parse("22222222-2222-4222-8222-222222222222").value();
@@ -188,7 +197,19 @@ BOOST_AUTO_TEST_CASE(whole_tree_purge_preserves_audit_and_releases_only_logical_
     BOOST_REQUIRE(backend->reset(s));
     auto store = backend->connect();
     BOOST_REQUIRE(store);
-    const TrashEntry entry{ id<TrashId>(), id<SpaceId>(), directory, id<NodeId>(), "folder", NodeKind::Directory, id<UserId>(), now, trashExpiry(now).value(), {}, nodes(2), bytes(7), id<UserId>() };
+    const TrashEntry entry{ id<TrashId>(),
+                            id<SpaceId>(),
+                            directory,
+                            id<NodeId>(),
+                            "folder",
+                            NodeKind::Directory,
+                            id<UserId>(),
+                            now,
+                            trashExpiry(now).value(),
+                            {},
+                            nodes(2),
+                            bytes(7),
+                            id<UserId>() };
     {
         auto tx = store.value()->beginDriveWrite();
         BOOST_REQUIRE(tx);
@@ -199,7 +220,7 @@ BOOST_AUTO_TEST_CASE(whole_tree_purge_preserves_audit_and_releases_only_logical_
         BOOST_REQUIRE(tx.value()->trash().insert(entry));
         auto* browse = dynamic_cast<BrowseTransaction*>(tx.value().get());
         BOOST_REQUIRE(browse);
-        BOOST_REQUIRE(browse->trashPaths().insert(entry.id, SpacePath::parse({"folder"}).value()));
+        BOOST_REQUIRE(browse->trashPaths().insert(entry.id, SpacePath::parse({ "folder" }).value()));
         BOOST_REQUIRE(tx.value()->tree().detach(tree.value(), { directory, {} }, entry));
         BOOST_REQUIRE(tx.value()->driveAudit().append({ id<RequestId>(), now, id<UserId>(), TreeTrashed{ id<TrashId>(), directory } }));
         BOOST_REQUIRE(tx.value()->commit());
@@ -252,6 +273,7 @@ BOOST_AUTO_TEST_CASE(whole_tree_purge_preserves_audit_and_releases_only_logical_
     BOOST_CHECK(std::holds_alternative<TreePurged>(audit.value()[1].action));
 }
 
+// 新增对象不能预置失去引用后的生命周期状态。
 BOOST_AUTO_TEST_CASE(new_blob_insert_rejects_preexisting_unreferenced_lifecycle) {
     auto backend = makeTestDriveBackend();
     BOOST_REQUIRE(backend);

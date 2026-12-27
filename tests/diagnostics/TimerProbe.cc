@@ -1,3 +1,5 @@
+// 记录事件循环定时器的实际触发时间，供时钟偏差诊断。
+
 #include <muduox/net/EventLoop.h>
 
 #include <chrono>

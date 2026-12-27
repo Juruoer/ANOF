@@ -1,3 +1,5 @@
+// 保存会话与账户的绑定、有效期和失效依据。
+
 #pragma once
 
 #include <anof/core/Clock.h>
@@ -7,6 +9,8 @@
 
 namespace anof {
 inline constexpr std::int64_t kMaxActiveSessions = 32;
+
+/// 描述需要持久化的会话，凭据只保存摘要。
 struct NewSession {
     SessionDigest digest;
     UserId userId;
@@ -15,10 +19,14 @@ struct NewSession {
     UtcTime createdAt;
     UtcTime expiresAt;
 };
+
+/// 将会话明文交付给调用者，持久化使用其配套摘要。
 struct IssuedSessionToken {
     SecretToken text;
     SessionDigest digest;
 };
+
+/// 将可兑换的邀请码和用于查找邀请的摘要一起交付。
 struct IssuedInviteToken {
     SecretToken text;
     InviteDigest digest;

@@ -1,6 +1,8 @@
+// 检查本人、空间、节点和子列表的路由、分页及迟到响应。
+
 #include <tests/support/BatchDispatcherFixture.h>
-#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
+#include <tests/support/InviteHistoryFixture.h>
 #define BOOST_TEST_MODULE HttpReads
 #include <anof/transport/http/IdentityResponse.h>
 #include <muduox/net/EventLoop.h>
@@ -31,7 +33,9 @@ const std::string childrenPath = "/api/v1/nodes/" + parent.toString() + "/childr
 const std::vector<std::string> paths{ "/api/v1/users/me", "/api/v1/spaces", nodePath, childrenPath };
 const std::string auth = "Authorization: Bearer test-token\r\n";
 CurrentUserView user() {
-    return { { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member, true, AuthEpoch::from(1).value(), Revision::from(9).value(), UtcTime{}, UtcTime{} }, InstanceId::parse("70000000-0000-4000-8000-000000000001").value() };
+    return { { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member, true,
+               AuthEpoch::from(1).value(), Revision::from(9).value(), UtcTime{}, UtcTime{} },
+             InstanceId::parse("70000000-0000-4000-8000-000000000001").value() };
 }
 NodeDetails node() { return { { nid, sid, parent, "家庭", uid, Revision::from(3).value(), UtcTime{}, UtcTime{} }, DirectoryContent{} }; }
 std::vector<SpaceView> spaces() {
@@ -43,7 +47,8 @@ std::vector<SpaceView> spaces() {
              { { sid, SpaceKind::Public, std::nullopt, nid }, quota, quota } };
 }
 std::string request(const std::string& path, const std::string& headers = auth, const std::string& method = "GET", bool close = true) {
-    return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: untrusted\r\n" + headers + (close ? "Connection: close\r\n" : "") + "\r\n";
+    return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: untrusted\r\n" + headers +
+           (close ? "Connection: close\r\n" : "") + "\r\n";
 }
 void status(const std::string& wire, const char* value) { BOOST_CHECK(wire.find(std::string("HTTP/1.1 ") + value + "\r\n") == 0); }
 Json body(const std::string& wire) { return Json::parse(wire.substr(wire.find("\r\n\r\n") + 4)); }
@@ -54,6 +59,7 @@ void common(const std::string& wire, RequestId id) {
     BOOST_CHECK(wire.find("untrusted") == std::string::npos);
     BOOST_CHECK(wire.find("set-cookie:") == std::string::npos);
 }
+/// 在相同连接环境中分别驱动身份和浏览读取。
 class Fixture {
 public:
     EventLoop loop;
@@ -73,8 +79,15 @@ public:
     HttpServer server{ &loop, InetAddress(0, true), "http-read-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
-        : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Read routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+        : api(
+              codec, identity, [this] { return ready; },
+              [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
+                  BOOST_ERROR("Read routed to mkdir");
+                  return {};
+              },
+              dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
+              batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(),
+              { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -99,6 +112,7 @@ public:
         until([&] { client.read(); return client.eof; });
         return client.bytes;
     }
+    /// 核对已投递的命令类型，注入读取结果后取回完整响应。
     template <typename Job, typename Value>
     std::string success(const std::string& input, Value value) {
         const auto index = dispatcher.jobs.size();
@@ -114,6 +128,7 @@ public:
 };
 }  // namespace
 
+// 本人查询等待类型化结果，响应关联服务端请求 ID。
 BOOST_AUTO_TEST_CASE(meUsesDeferredTypedDispatchAndServerIdentity) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -136,6 +151,7 @@ BOOST_AUTO_TEST_CASE(meUsesDeferredTypedDispatchAndServerIdentity) {
     BOOST_REQUIRE_EQUAL(fixture.finished.size(), 1);
     BOOST_CHECK(fixture.finished[0].requestId == job->context.requestId);
 }
+// 空间按契约排序，分别呈现空间和个人贡献额度。
 BOOST_AUTO_TEST_CASE(spacesExposeSortedIndependentQuotas) {
     Fixture fixture;
     const auto wire = fixture.success<SpacesJob>(request(paths[1]), spaces());
@@ -152,6 +168,7 @@ BOOST_AUTO_TEST_CASE(spacesExposeSortedIndependentQuotas) {
     BOOST_CHECK_EQUAL(json["items"][0]["quota"]["revision"].get<std::string>(), "2");
     BOOST_CHECK(wire.find("etag:") == std::string::npos);
 }
+// 区分根目录、普通目录与文件的专属字段。
 BOOST_AUTO_TEST_CASE(nodeDirectoryRootAndFileRepresentations) {
     Fixture fixture;
     for (int kind = 0; kind < 3; ++kind) {
@@ -179,6 +196,7 @@ BOOST_AUTO_TEST_CASE(nodeDirectoryRootAndFileRepresentations) {
             BOOST_CHECK(!json.contains("size") && !json.contains("sha256"));
     }
 }
+// 子项续页使用原位置，空末页不能继续签发游标。
 BOOST_AUTO_TEST_CASE(childrenBoundCursorRoundTripAndEmptyLastPage) {
     Fixture fixture;
     auto next = listingCursor(uid, ListingScope::Children, kNodeOrder, std::string("家庭"), nid, sid, parent);
@@ -205,11 +223,16 @@ BOOST_AUTO_TEST_CASE(childrenBoundCursorRoundTripAndEmptyLastPage) {
     BOOST_CHECK(body(client.bytes)["items"].empty());
     BOOST_CHECK(body(client.bytes)["next_cursor"].is_null());
 }
+// 保留合法的用户和实例绑定，由应用区分授权及业务错误。
 BOOST_AUTO_TEST_CASE(childrenBindingIsPassedToApplicationBeforeBusinessErrors) {
     Fixture fixture;
-    const auto different = listingCursor(UserId::parse("40000000-0000-4000-8000-000000000002").value(), ListingScope::Children, kNodeOrder, std::string("x"), nid, sid, parent);
+    const auto different = listingCursor(UserId::parse("40000000-0000-4000-8000-000000000002").value(),
+                                         ListingScope::Children, kNodeOrder, std::string("x"), nid, sid, parent);
     const auto cursor = encodeListingCursor(different, fixture.cursors).value();
-    const std::pair<ErrorCode, const char*> cases[]{ { ErrorCode::Unauthenticated, "401 Unauthorized" }, { ErrorCode::NotFound, "404 Not Found" }, { ErrorCode::InvalidArgument, "400 Bad Request" }, { ErrorCode::ParentNotDirectory, "409 Conflict" } };
+    const std::pair<ErrorCode, const char*> cases[]{ { ErrorCode::Unauthenticated, "401 Unauthorized" },
+                                                     { ErrorCode::NotFound, "404 Not Found" },
+                                                     { ErrorCode::InvalidArgument, "400 Bad Request" },
+                                                     { ErrorCode::ParentNotDirectory, "409 Conflict" } };
     for (const auto& item : cases) {
         const auto index = fixture.dispatcher.jobs.size();
         Client client(fixture.server.listenAddress());
@@ -224,9 +247,11 @@ BOOST_AUTO_TEST_CASE(childrenBindingIsPassedToApplicationBeforeBusinessErrors) {
         fixture.until([&] { client.read(); return client.eof; });
         status(client.bytes, item.second);
         BOOST_CHECK(body(client.bytes)["error"]["details"].empty());
-        if (item.first == ErrorCode::ParentNotDirectory) BOOST_CHECK_EQUAL(body(client.bytes)["error"]["code"].get<std::string>(), "PARENT_NOT_DIRECTORY");
+        if (item.first == ErrorCode::ParentNotDirectory)
+            BOOST_CHECK_EQUAL(body(client.bytes)["error"]["code"].get<std::string>(), "PARENT_NOT_DIRECTORY");
     }
 }
+// 逐项拒绝缺失、格式错误或有歧义的读取凭据。
 BOOST_AUTO_TEST_CASE(allReadsRejectMissingMalformedAndCookieCredentials) {
     Fixture fixture;
     for (const auto& path : paths) {
@@ -241,10 +266,12 @@ BOOST_AUTO_TEST_CASE(allReadsRejectMissingMalformedAndCookieCredentials) {
     status(fixture.exchange(request("/api/v1/nodes/bad/children?limit=bad", "")), "401 Unauthorized");
     BOOST_CHECK(fixture.dispatcher.jobs.empty());
 }
+// 发现正文定界不合法时不发送继续许可也不投递。
 BOOST_AUTO_TEST_CASE(noBodyFramingRejectsBeforeContinueOrSubmission) {
     Fixture fixture;
     for (const auto& path : paths) {
-        for (const auto& framing : { "Content-Length: 1\r\n", "Transfer-Encoding: chunked\r\n", "Content-Length: 0\r\nTrailer: X-Test\r\n" }) {
+        for (const auto& framing : { "Content-Length: 1\r\n", "Transfer-Encoding: chunked\r\n",
+                                     "Content-Length: 0\r\nTrailer: X-Test\r\n" }) {
             const auto wire = fixture.exchange(request(path, auth + framing + "Expect: 100-continue\r\n"));
             // 某些 Expect/定界组合可先被框架拒绝；应用处理的非零正文返回 400。
             BOOST_CHECK(wire.find("HTTP/1.1 4") == 0);
@@ -255,12 +282,20 @@ BOOST_AUTO_TEST_CASE(noBodyFramingRejectsBeforeContinueOrSubmission) {
     const auto wire = fixture.success<MeJob>(request(paths[0], auth + "Content-Length: 0\r\n"), user());
     status(wire, "200 OK");
 }
+// 错误路径或查询无法构成读取命令。
 BOOST_AUTO_TEST_CASE(pathAndQueryValidationNeverDispatchesInvalidCommands) {
     Fixture fixture;
-    for (const auto& path : { std::string("/api/v1/nodes/bad"), std::string("/api/v1/nodes/00000000-0000-0000-0000-000000000000"), std::string("/api/v1/nodes/bad/children"), paths[0] + "?limit=1", paths[1] + "?cursor=x", nodePath + "?unknown=1" }) status(fixture.exchange(request(path)), "400 Bad Request");
-    for (const auto& query : { "limit=0", "limit=201", "limit=01", "limit=+1", "limit=1.0", "limit=1&limit=2", "limit=1&%6cimit=2", "cursor=", "cursor=bad", "cursor=x&cursor=x", "unknown=1" }) status(fixture.exchange(request(childrenPath + "?" + query)), "400 Bad Request");
+    for (const auto& path :
+         { std::string("/api/v1/nodes/bad"), std::string("/api/v1/nodes/00000000-0000-0000-0000-000000000000"),
+           std::string("/api/v1/nodes/bad/children"), paths[0] + "?limit=1", paths[1] + "?cursor=x",
+           nodePath + "?unknown=1" })
+        status(fixture.exchange(request(path)), "400 Bad Request");
+    for (const auto& query : { "limit=0", "limit=201", "limit=01", "limit=+1", "limit=1.0", "limit=1&limit=2",
+                               "limit=1&%6cimit=2", "cursor=", "cursor=bad", "cursor=x&cursor=x", "unknown=1" })
+        status(fixture.exchange(request(childrenPath + "?" + query)), "400 Bad Request");
     BOOST_CHECK(fixture.dispatcher.jobs.empty());
 }
+// 读取只支持显式方法，元数据请求不自动使用条件缓存。
 BOOST_AUTO_TEST_CASE(readMethodsRemainExplicitAndDoNotEnableConditionalGet) {
     Fixture fixture;
     for (const auto& path : paths)
@@ -281,19 +316,26 @@ BOOST_AUTO_TEST_CASE(readMethodsRemainExplicitAndDoNotEnableConditionalGet) {
     const auto wire = fixture.success<NodeJob>(request(nodePath, auth + "If-None-Match: *\r\n"), node());
     status(wire, "200 OK");
 }
+// 对各读取入口模拟同步拒绝，确认没有异步回调。
 BOOST_AUTO_TEST_CASE(allReadRoutesMapSubmissionRejectionsWithoutCompletion) {
     Fixture fixture;
     for (const auto& path : paths)
-        for (const auto& item : { std::pair{ SubmitError::RateLimited, "429 Too Many Requests" }, std::pair{ SubmitError::QueueFull, "503 Service Unavailable" }, std::pair{ SubmitError::Stopping, "503 Service Unavailable" }, std::pair{ SubmitError::InternalError, "500 Internal Server Error" } }) {
+        for (const auto& item : { std::pair{ SubmitError::RateLimited, "429 Too Many Requests" },
+                                  std::pair{ SubmitError::QueueFull, "503 Service Unavailable" },
+                                  std::pair{ SubmitError::Stopping, "503 Service Unavailable" },
+                                  std::pair{ SubmitError::InternalError, "500 Internal Server Error" } }) {
             fixture.dispatcher.rejection = item.first;
             const auto wire = fixture.exchange(request(path));
             status(wire, item.second);
-            BOOST_CHECK_EQUAL(body(wire)["error"]["code"].get<std::string>(), item.first == SubmitError::RateLimited ? "RATE_LIMITED" : item.first == SubmitError::InternalError ? "INTERNAL_ERROR"
-                                                                                                                                                                                 : "TEMPORARILY_UNAVAILABLE");
+            BOOST_CHECK_EQUAL(body(wire)["error"]["code"].get<std::string>(),
+                              item.first == SubmitError::RateLimited     ? "RATE_LIMITED"
+                              : item.first == SubmitError::InternalError ? "INTERNAL_ERROR"
+                                                                         : "TEMPORARILY_UNAVAILABLE");
         }
     BOOST_CHECK(fixture.dispatcher.jobs.empty());
     BOOST_CHECK_EQUAL(fixture.dispatcher.deliveries, 0);
 }
+// 节点不可见与应用结果不合法要返回不同错误。
 BOOST_AUTO_TEST_CASE(nodeNotFoundAndInvalidOutputRemainErrors) {
     Fixture fixture;
     const auto missing = fixture.success<NodeJob>(request(nodePath), Result<NodeDetails>(ErrorCode::NotFound));
@@ -305,6 +347,7 @@ BOOST_AUTO_TEST_CASE(nodeNotFoundAndInvalidOutputRemainErrors) {
     status(bad, "500 Internal Server Error");
     BOOST_CHECK(!body(bad).contains("id"));
 }
+// 子项页大于单次可写长度时仍能完整接收。
 BOOST_AUTO_TEST_CASE(realChildrenPageExceedsSingleWriteWithoutTruncation) {
     Fixture fixture;
     BrowseNodePage page;
@@ -327,6 +370,7 @@ BOOST_AUTO_TEST_CASE(realChildrenPageExceedsSingleWriteWithoutTruncation) {
     const auto cursor = decodeListingCursor<NodeSort, NodeId>(json["next_cursor"].get<std::string>(), fixture.cursors).value();
     BOOST_CHECK(cursor.position.id == last.id);
 }
+// 读取超时后交付旧结果，不得影响下一次请求。
 BOOST_AUTO_TEST_CASE(readTimeoutCancellationAndLateResultDoNotAffectNextRequest) {
     Fixture fixture({ 128, 15, 0.03 });
     Client first(fixture.server.listenAddress());
@@ -348,6 +392,7 @@ BOOST_AUTO_TEST_CASE(readTimeoutCancellationAndLateResultDoNotAffectNextRequest)
     common(next.bytes, active->context.requestId);
     BOOST_CHECK(next.bytes.find(job->context.requestId.toString()) == std::string::npos);
 }
+// 健康和读取请求共享准入限制，同连接仍按交换关联。
 BOOST_AUTO_TEST_CASE(readsShareAdmissionAndKeepAliveIdentityWithHealth) {
     Fixture fixture({ 1, 15, 30 });
     Client client(fixture.server.listenAddress());
@@ -368,6 +413,7 @@ BOOST_AUTO_TEST_CASE(readsShareAdmissionAndKeepAliveIdentityWithHealth) {
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 1);
 }
 
+// 输入消失后仍能检查命令持有的节点 ID 和页大小。
 BOOST_AUTO_TEST_CASE(ownedIdsAndPageLimitsReachTypedCommands) {
     Fixture fixture;
     const std::string upper = "AAAAAAAA-0000-4000-8000-000000000001";

@@ -15,7 +15,8 @@ Result<void> validateContentConfiguration(const ContentConfiguration& c, const s
     if (c.format != ContentFormat::XChaCha20Poly1305V1 || !path.is_absolute() || !path.has_filename() ||
         raw.size() >= 4096 || raw != path.lexically_normal().native() || raw.find("//") != std::string::npos)
         return ErrorCode::InvalidArgument;
-    for (unsigned char ch : raw) if (ch < 32 || ch == 127) return ErrorCode::InvalidArgument;
+    for (unsigned char ch : raw)
+        if (ch < 32 || ch == 127) return ErrorCode::InvalidArgument;
     if (!root.empty()) {
         auto relative = path.lexically_relative(root.lexically_normal());
         if (relative.empty() || *relative.begin() != "..") return ErrorCode::InvalidArgument;

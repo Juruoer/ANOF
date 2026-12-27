@@ -1,6 +1,5 @@
-#include <anof/runtime/AdminResourceExecutor.h>
-
 #include <anof/application/identity/AdminResourceService.h>
+#include <anof/runtime/AdminResourceExecutor.h>
 #include <muduox/net/EventLoop.h>
 
 #include <type_traits>

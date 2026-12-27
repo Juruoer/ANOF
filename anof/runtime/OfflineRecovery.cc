@@ -1,13 +1,13 @@
 #include <anof/application/drive/MaintenanceService.h>
 #include <anof/application/maintenance/internal/FsckSupport.h>
-#include <anof/application/transfer/UploadService.h>
-#include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/transfer/ContentTransfer.h>
-#include <sodium.h>
+#include <anof/application/transfer/UploadService.h>
+#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
+#include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/OfflineRecovery.h>
-#include <anof/infrastructure/config/TomlInstanceConfiguration.h>
-#include <anof/application/ports/AccountDeletionStore.h>
+#include <sodium.h>
 namespace anof::runtime {
 namespace {
 using namespace maintenance;
@@ -38,13 +38,15 @@ T file(const MaintenanceContext& c, FileResult<T> r) {
     }
     return std::move(std::get<T>(r));
 }
+
+/// 只校验已经确认的前缀，不能将未提交的尾部并入恢复依据。
 Sha256 readPrefix(const MaintenanceContext& c, ContentTransfer& fs, TransferFileHandle& handle, UploadOffset end) {
     auto hash = file(c, fs.beginHash());
     TransferBlock block;
     struct Wipe {
         TransferBlock& block;
         ~Wipe() { sodium_memzero(&block, sizeof(block)); }
-    } wipe{block};
+    } wipe{ block };
     for (std::int64_t at = 0; at < end.value();) {
         check(c, MaintenanceStage::Recover);
         auto count = static_cast<std::size_t>(std::min<std::int64_t>(kTransferBlockBytes, end.value() - at));
@@ -55,11 +57,16 @@ Sha256 readPrefix(const MaintenanceContext& c, ContentTransfer& fs, TransferFile
     }
     return file(c, fs.finishHash(std::move(hash)));
 }
+
+/// 在实例独占期间执行计划列出的恢复动作，不启动在线调度器。
 class Recovery final : public MaintenanceRecovery {
 public:
     explicit Recovery(const ContentProtection& keys) : keys_(keys) {}
+
 private:
     const ContentProtection& keys_;
+
+    /// 按计划指定的上传及现场证据继续未完成的阶段。
     MaintenanceResult<void> resume(const MaintenanceContext& c, const InstanceLease& lease, const ResumeUpload& p) override {
         bool effects = false;
         try {
@@ -87,7 +94,7 @@ private:
             auto& content = dynamic_cast<ContentTransfer&>(*fs);
             auto verified = [&](MaintenanceFileKey key) {
                 auto object = std::get_if<BlobId>(&key);
-                auto location = object ? TransferFileKey{ObjectFile{*object}} : TransferFileKey{TemporaryFile{u.id}};
+                auto location = object ? TransferFileKey{ ObjectFile{ *object } } : TransferFileKey{ TemporaryFile{ u.id } };
                 const bool sealing = u.state == UploadState::Verifying;
                 auto handle = file(c, content.openFor(location, sealing ? ContentAccess::Verify : ContentAccess::Read));
                 auto digest = readPrefix(c, content, *handle, u.durableOffset);
@@ -121,7 +128,9 @@ private:
                         auto committed = service.commitPublish(u.id, u.generation, request);
                         if (!committed) {
                             const auto code = committed.error().code;
-                            if (code != ErrorCode::NameConflict && code != ErrorCode::NotFound && code != ErrorCode::ParentNotDirectory && code != ErrorCode::DepthLimitExceeded) value(c, std::move(committed));
+                            if (code != ErrorCode::NameConflict && code != ErrorCode::NotFound &&
+                                code != ErrorCode::ParentNotDirectory && code != ErrorCode::DepthLimitExceeded)
+                                value(c, std::move(committed));
                             const auto reason = code == ErrorCode::NameConflict ? TransferFailure::NameConflict : code == ErrorCode::NotFound         ? TransferFailure::NotFound
                                                                                                               : code == ErrorCode::ParentNotDirectory ? TransferFailure::ParentNotDirectory
                                                                                                                                                       : TransferFailure::DepthLimitExceeded;
@@ -132,7 +141,10 @@ private:
                 }
             } else if (static_cast<int>(u.state) < 5 && (u.cancelRequested || u.expiresAt <= r.clock->now())) {
                 effects = true;
-                u = value(c, service.terminate(u.id, u.generation, u.cancelRequested ? UploadState::Cancelled : UploadState::Expired, u.cancelRequested ? TransferFailure::UserDisabled : TransferFailure::UploadExpired, request));
+                u = value(c, service.terminate(
+                                 u.id, u.generation, u.cancelRequested ? UploadState::Cancelled : UploadState::Expired,
+                                 u.cancelRequested ? TransferFailure::UserDisabled : TransferFailure::UploadExpired,
+                                 request));
             }
             if (u.cleanupPending) {
                 check(c, MaintenanceStage::Recover);
@@ -176,6 +188,8 @@ private:
             return e;
         }
     }
+
+    /// 处理已标记删除对象的磁盘部分，最终账目另行确认。
     MaintenanceResult<void> remove(const MaintenanceContext& c, const InstanceLease& lease, const ResumeDeletingBlob& p) override {
         try {
             check(c, MaintenanceStage::Recover);
@@ -185,7 +199,9 @@ private:
             {
                 auto read = value(c, store->beginDriveRead());
                 auto b = value(c, read->blobLifecycle().record(p.id));
-                if (!b || b->state != BlobState::Deleting || b->revision != p.revision || value(c, read->blobs().hasNodeReference(p.id)) || value(c, read->blobs().hasUploadReference(p.id))) throw failure(c, MaintenanceError::StalePlan);
+                if (!b || b->state != BlobState::Deleting || b->revision != p.revision ||
+                    value(c, read->blobs().hasNodeReference(p.id)) || value(c, read->blobs().hasUploadReference(p.id)))
+                    throw failure(c, MaintenanceError::StalePlan);
             }
             auto fs = value(c, makeInstanceTransferFiles(lease, keys_));
             file(c, fs->removeAndSync(ObjectFile{ p.id }));
@@ -194,6 +210,8 @@ private:
             return e;
         }
     }
+
+    /// 复核删除责任对应的修订号，再结束元数据中的回收记录。
     MaintenanceResult<void> finalize(const MaintenanceContext& c, const InstanceLease& lease, const ResumeDeletingBlob& p) override {
         try {
             check(c, MaintenanceStage::Recover);
@@ -231,7 +249,7 @@ InspectionTools makeInspectionTools(const ContentProtection& keys) {
             for (std::int64_t first = 0; first < layout.value().versions;) {
                 check(c);
                 const auto count = std::min<std::int64_t>(128, layout.value().versions - first);
-                const VersionRange range{first, static_cast<std::size_t>(count)};
+                const VersionRange range{ first, static_cast<std::size_t>(count) };
                 auto page = reader.versions(point.content.id, range);
                 if (!page || !validateVersions(point.content, range, page.value())) return ErrorCode::IntegrityError;
                 for (const auto& version : page.value().versions)

@@ -34,6 +34,7 @@ struct Handle final : TaskHandle {
                                      : CancelBeforeStartResult::AlreadyTerminal;
     }
 };
+/// 任务从排队到交付共用一份控制状态，取消只竞争尚未开始的工作。
 struct Job {
     std::shared_ptr<Control> control;
     DiskExecutor::Operation operation;
@@ -42,6 +43,8 @@ struct Job {
     bool cleanup;
     std::size_t lane;
 };
+
+/// 预先分配的任务环，按工作线程取走匹配项时保持其余任务的相对顺序。
 struct Ring {
     std::vector<std::unique_ptr<Job>> entries;
     std::size_t head = 0, count = 0;
@@ -79,6 +82,8 @@ std::size_t capacity(DiskExecutorOptions options) {
     return options.normalPending + options.cleanupPending + 2;
 }
 }  // namespace
+
+/// 线程共享排队和完成容量，已执行但未交付的任务仍计入在途总数。
 struct DiskExecutor::Impl {
     muduox::net::EventLoop& loop;
     DiskExecutorOptions options;
@@ -104,6 +109,8 @@ struct DiskExecutor::Impl {
           pump(l, [this] { return drain(); }, [this] { finish(); }) {
         for (std::size_t i = 0; i < 2; ++i) exits[i] = promises[i].get_future();
     }
+
+    /// 在线程内创建和销毁文件适配器，初始化结果先交给所属循环汇总。
     void work(std::size_t index, Factory factory) noexcept {
         bool exitRegistered = false;
         try {
@@ -172,6 +179,8 @@ struct DiskExecutor::Impl {
         pump.notify();
         if (!exitRegistered) promises[index].set_value();
     }
+
+    /// 在所属循环分批交付结果，返回是否还需再次唤醒。
     bool drain() noexcept {
         bool report = false;
         Result<void> result;
@@ -207,6 +216,7 @@ struct DiskExecutor::Impl {
             job.reset();
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                // 完成回调也占名额，防止回调中递归提交绕过容量限制。
                 --outstanding;
                 if (!isCleanup) --normalOutstanding;
             }
@@ -214,6 +224,8 @@ struct DiskExecutor::Impl {
         std::lock_guard<std::mutex> lock(mutex);
         return completed.count != 0;
     }
+
+    /// 检查排空条件，回收线程后再通知调用方可以释放依赖。
     void finish() noexcept {
         if (!pump.idle()) return;
         {

@@ -23,6 +23,8 @@ namespace fs = anof::infrastructure::system::detail;
 using maintenance::take;
 MaintenanceFailure failure(const MaintenanceContext& c, MaintenanceError code, MaintenanceStage stage = MaintenanceStage::Report) { return maintenance::failure(c, code, stage); }
 thread_local const std::atomic<bool>* outputCancellation = nullptr;
+
+/// 按实际写入长度推进，标准输出被管道阻塞时仍需响应中断。
 bool writeBytes(int fd, std::string_view bytes) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!bytes.empty()) {
@@ -40,6 +42,8 @@ bool writeBytes(int fd, std::string_view bytes) {
     }
     return true;
 }
+
+/// 临时把输出通道切换为非阻塞，作用域结束时恢复原来的文件状态。
 struct OutputFlags {
     int out = ::fcntl(STDOUT_FILENO, F_GETFL), err = ::fcntl(STDERR_FILENO, F_GETFL);
     bool set() { return out >= 0 && err >= 0 && ::fcntl(STDOUT_FILENO, F_SETFL, out | O_NONBLOCK) == 0 && ::fcntl(STDERR_FILENO, F_SETFL, err | O_NONBLOCK) == 0; }
@@ -48,6 +52,8 @@ struct OutputFlags {
         if (err >= 0) ::fcntl(STDERR_FILENO, F_SETFL, err);
     }
 };
+
+/// 将本次维护的取消信号限定在命令输出期间。
 struct OutputCancellation {
     explicit OutputCancellation(const std::atomic<bool>& flag) { outputCancellation = &flag; }
     ~OutputCancellation() { outputCancellation = nullptr; }
@@ -61,6 +67,8 @@ bool within(const std::filesystem::path& p, const std::filesystem::path& root) {
     }
     return true;
 }
+
+/// 只在受控父目录中排他新建，写入失败也不能覆盖其他命令留下的文件。
 struct OutputFile {
     fs::OwnedFd parent, fd;
     OutputFile(const MaintenanceContext& c, const std::filesystem::path& path) {
@@ -71,10 +79,13 @@ struct OutputFile {
         fd = fs::OwnedFd(::openat(parent.get(), path.filename().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
         if (fd.get() < 0) throw failure(c, errno == EEXIST ? MaintenanceError::AlreadyExists : MaintenanceError::IoError);
     }
+    // 先同步文件内容再同步目录项，任一步失败都不能报告输出已持久化。
     void finish(const MaintenanceContext& c) {
         if (::fsync(fd.get()) || ::fsync(parent.get())) throw failure(c, MaintenanceError::IoError);
     }
 };
+
+/// 从受控目录读取有长度上限的私有文件。
 std::string input(const MaintenanceContext& c, const std::filesystem::path& path, std::size_t limit) {
     if (!validPath(path)) throw failure(c, MaintenanceError::UnsafePath, MaintenanceStage::Validate);
     auto parent = fs::openControlledDirectory(path.parent_path());
@@ -130,6 +141,8 @@ J configurationData(const InstanceConfiguration& v) {
     };
 }
 // finding先写私有临时流；结果返回后才有权声明实例身份/完整状态。不缓存全部finding。
+
+/// 暂存逐项检查结果，取得最终结论后再生成完整输出。
 struct Report {
     struct Close {
         void operator()(FILE* f) const noexcept {
@@ -149,7 +162,11 @@ struct Report {
         return {};
     }
     void output(const MaintenanceContext& c, const FsckResult& r, InspectionMode mode, int fd) {
-        J h = { { "type", "header" }, { "format", kMaintenanceReportFormat }, { "run_id", c.operationId.toString() }, { "instance_id", r.identity.instance ? J(r.identity.instance->toString()) : J(nullptr) }, { "mode", mode == InspectionMode::Full ? "full" : "quick" } };
+        J h = { { "type", "header" },
+                { "format", kMaintenanceReportFormat },
+                { "run_id", c.operationId.toString() },
+                { "instance_id", r.identity.instance ? J(r.identity.instance->toString()) : J(nullptr) },
+                { "mode", mode == InspectionMode::Full ? "full" : "quick" } };
         h["schema"] = r.identity.schemaVersion ? J(*r.identity.schemaVersion) : J(nullptr);
         h["instance_format"] = r.identity.formatVersion ? J(*r.identity.formatVersion) : J(nullptr);
         h["content_format"] = r.identity.content ? J(static_cast<int>(r.identity.content->format)) : J(nullptr);
@@ -167,6 +184,8 @@ struct Report {
     }
 };
 }  // namespace
+
+/// 保存命令树借用的选项和参数，解析和执行期间地址必须稳定。
 struct OfflineCommands::State {
     CLI::App *users, *limitShow, *limitSet;
     std::string maxUsers;
@@ -248,9 +267,20 @@ struct OfflineCommands::State {
                 auto value = take(maintenance.backup(c, { root, output, work, exclude }));
                 outcome = MaintenanceOutcome::Confirmed;
                 const auto& e = value.manifest.exclusions;
-                emit({ { "operation_id", c.operationId.toString() }, { "backup_id", value.manifest.id.toString() },
-                       { "backup_format", value.manifest.backupFormat }, { "physical_bytes", std::to_string(value.manifest.physicalBytes.value()) },
-                       { "version_bytes", std::to_string(value.manifest.versionBytes.value()) }, { "instance_id", value.manifest.instance.toString() }, { "outcome", "confirmed" }, { "artifact", value.artifact.string() }, { "exclusions", { { "quarantine_objects", std::to_string(e.quarantineObjects.value()) }, { "quarantine_bytes", std::to_string(e.quarantineBytes.value()) }, { "unreferenced_objects", std::to_string(e.unreferencedObjects.value()) }, { "unreferenced_bytes", std::to_string(e.unreferencedBytes.value()) }, { "uploads", std::to_string(e.uploads.value()) } } } });
+                emit({ { "operation_id", c.operationId.toString() },
+                       { "backup_id", value.manifest.id.toString() },
+                       { "backup_format", value.manifest.backupFormat },
+                       { "physical_bytes", std::to_string(value.manifest.physicalBytes.value()) },
+                       { "version_bytes", std::to_string(value.manifest.versionBytes.value()) },
+                       { "instance_id", value.manifest.instance.toString() },
+                       { "outcome", "confirmed" },
+                       { "artifact", value.artifact.string() },
+                       { "exclusions",
+                         { { "quarantine_objects", std::to_string(e.quarantineObjects.value()) },
+                           { "quarantine_bytes", std::to_string(e.quarantineBytes.value()) },
+                           { "unreferenced_objects", std::to_string(e.unreferencedObjects.value()) },
+                           { "unreferenced_bytes", std::to_string(e.unreferencedBytes.value()) },
+                           { "uploads", std::to_string(e.uploads.value()) } } } });
                 return 0;
             }
             if (*restore) {
@@ -272,7 +302,14 @@ struct OfflineCommands::State {
             if (!report.empty()) reportFile = std::make_unique<OutputFile>(c, report);
             Report details(c);
             FindingSink sink = [&](const auto& f) { return details.finding(c, f); };
-            FsckResult result = plan ? [&] {auto applied=take(maintenance.apply(c,{root,work,backupDir,confirm},*plan,sink));outcome=MaintenanceOutcome::Confirmed;return std::move(applied.verification); }() : take(maintenance.inspect(c, { root, work, full ? InspectionMode::Full : InspectionMode::Quick, repair }, sink));
+            FsckResult result =
+                plan
+                    ? [&] {
+                          auto applied = take(maintenance.apply(c, { root, work, backupDir, confirm }, *plan, sink));
+                          outcome = MaintenanceOutcome::Confirmed;
+                          return std::move(applied.verification);
+                      }()
+                    : take(maintenance.inspect(c, { root, work, full ? InspectionMode::Full : InspectionMode::Quick, repair }, sink));
             if (!plan) outcome = MaintenanceOutcome::Confirmed;
             if (repair && result.plan) {
                 auto bytes = maintenancePlanData(*result.plan).dump() + "\n";
@@ -300,7 +337,11 @@ struct OfflineCommands::State {
             const bool interruptedOutput = readOnly && c.cancelled.load() && e.code == MaintenanceError::IoError && e.stage == MaintenanceStage::Report;
             if (interruptedOutput) e.code = MaintenanceError::Cancelled;
             if (outcome == MaintenanceOutcome::Confirmed && e.outcome == MaintenanceOutcome::NotStarted) e.outcome = outcome;
-            auto line = json ? maintenanceFailureData(e).dump() + "\n" : std::string("ANOF_MAINTENANCE code=") + maintenanceErrorName(e.code) + " stage=" + maintenanceStageName(e.stage) + " operation_id=" + c.operationId.toString() + " outcome=" + maintenanceOutcomeName(e.outcome) + "\n";
+            auto line = json ? maintenanceFailureData(e).dump() + "\n"
+                             : std::string("ANOF_MAINTENANCE code=") + maintenanceErrorName(e.code) +
+                                   " stage=" + maintenanceStageName(e.stage) +
+                                   " operation_id=" + c.operationId.toString() +
+                                   " outcome=" + maintenanceOutcomeName(e.outcome) + "\n";
             if (!writeBytes(STDERR_FILENO, line)) return e.outcome == MaintenanceOutcome::Unknown ? 6 : 5;
             if (interruptedOutput) return 130;
             return maintenanceExitCode(e);
@@ -331,7 +372,9 @@ int OfflineCommands::run(bool json) {
         s.requested = limit.value();
     }
     if (*s.fsck) {
-        if ((!s.applyPlan.empty() && (s.full || s.repair || !s.planOut.empty() || !s.confirm || s.backupDir.empty())) || (s.applyPlan.empty() && (s.confirm || !s.backupDir.empty())) || (s.repair != !s.planOut.empty())) return 2;
+        if ((!s.applyPlan.empty() && (s.full || s.repair || !s.planOut.empty() || !s.confirm || s.backupDir.empty())) ||
+            (s.applyPlan.empty() && (s.confirm || !s.backupDir.empty())) || (s.repair != !s.planOut.empty()))
+            return 2;
         for (const auto& p : { s.report, s.planOut, s.applyPlan })
             if (!p.empty() && (!validPath(p) || within(p, s.root))) return 2;
         if (!s.planOut.empty() && s.planOut == s.report) return 2;

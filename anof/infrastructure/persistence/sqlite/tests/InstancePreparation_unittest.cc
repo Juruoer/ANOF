@@ -1,3 +1,5 @@
+// 用真实文件和数据库验证准备流程中的验证顺序、锁移交及失败释放。
+
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteTestStore.h>
 #define BOOST_TEST_MODULE RealInstancePreparation
 #include <anof/application/maintenance/PrepareInstance.h>
@@ -39,6 +41,7 @@ std::size_t fdCount() {
 }
 
 // exec 后锁描述符已关闭；探针独立打开同一锁文件，不能靠继承 fd 假装竞争。
+/// 借助独立进程判断准备期间实例锁的实际归属。
 int probe(const fs::path& root, bool success) {
     const std::string path = root.string();
     const pid_t child = ::fork();
@@ -56,6 +59,7 @@ int probe(const fs::path& root, bool success) {
     return waited == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/// 保留真实锁和数据库文件，支持替换配置与重试准备。
 struct Fixture {
     fs::path root;
     std::unique_ptr<InstanceLockProvider> locks;
@@ -109,6 +113,7 @@ struct Fixture {
 };
 
 // 只观测调用边界，实际读取和校验仍委托生产适配器，保留真实 lease 身份。
+/// 在加载或维护边界记录调用并按测试要求返回结果或抛出异常。
 struct Observed : InstanceConfigurationLoader, InstanceMaintenance {
     Fixture& fixture;
     std::vector<int> calls;
@@ -136,11 +141,13 @@ struct Observed : InstanceConfigurationLoader, InstanceMaintenance {
 };
 }  // namespace
 
+// 准备结果接管原锁，元数据线程另开自己的连接。
 BOOST_AUTO_TEST_CASE(real_preparation_transfers_lock_and_worker_opens_its_own_store) {
     Fixture fixture;
     fixture.database();
     fixture.write("instance.lock", "stable-lock-inode");
-    struct stat before{}, after{};
+    struct stat before {
+    }, after{};
     BOOST_REQUIRE(::stat(fixture.path("instance.lock").c_str(), &before) == 0);
     const auto descriptors = fdCount();
     {
@@ -179,6 +186,7 @@ BOOST_AUTO_TEST_CASE(real_preparation_transfers_lock_and_worker_opens_its_own_st
     BOOST_CHECK_EQUAL(fixture.read("instance.lock"), "stable-lock-inode");
 }
 
+// 竞争锁失败后不能继续读取配置或数据库。
 BOOST_AUTO_TEST_CASE(lock_failure_short_circuits_all_file_reading) {
     Fixture fixture;
     auto held = fixture.locks->acquire(fixture.root);
@@ -196,6 +204,7 @@ BOOST_AUTO_TEST_CASE(lock_failure_short_circuits_all_file_reading) {
     errorIs(fixture.prepare(), ErrorCode::InvalidArgument);
 }
 
+// 无效配置应在打开数据库前被拒绝，主库和旁文件保持原状。
 BOOST_AUTO_TEST_CASE(rejected_configuration_does_not_modify_existing_database_or_sidecars) {
     Fixture fixture;
     fixture.database();
@@ -216,6 +225,7 @@ BOOST_AUTO_TEST_CASE(rejected_configuration_does_not_modify_existing_database_or
     }
 }
 
+// 配置文件不可读时归还锁且不创建数据库。
 BOOST_AUTO_TEST_CASE(configuration_file_failures_release_lock_without_creating_database) {
     Fixture fixture;
     const auto descriptors = fdCount();
@@ -234,6 +244,7 @@ BOOST_AUTO_TEST_CASE(configuration_file_failures_release_lock_without_creating_d
     BOOST_CHECK(!fs::exists(fixture.path("metadata.sqlite3-wal")));
 }
 
+// 维护失败保留错误分类，资源释放后允许显式重试。
 BOOST_AUTO_TEST_CASE(maintenance_failures_preserve_categories_release_resources_and_allow_retry) {
     Fixture fixture;
     const auto descriptors = fdCount();
@@ -268,7 +279,9 @@ BOOST_AUTO_TEST_CASE(maintenance_failures_preserve_categories_release_resources_
         // 仅测试夹具显式修复；生产准备流程不得自动修改版本。
         auto connection = SqliteConnection::open(fixture.path("metadata.sqlite3"));
         BOOST_REQUIRE(connection);
-        BOOST_REQUIRE(connection.value()->execute("UPDATE schema_info SET version=" + std::to_string(kSqliteSchemaVersion) + "; CREATE TABLE damaged(value INTEGER CHECK(value>0)); PRAGMA ignore_check_constraints=ON; INSERT INTO damaged VALUES(-1)"));
+        BOOST_REQUIRE(connection.value()->execute(
+            "UPDATE schema_info SET version=" + std::to_string(kSqliteSchemaVersion) +
+            "; CREATE TABLE damaged(value INTEGER CHECK(value>0)); PRAGMA ignore_check_constraints=ON; INSERT INTO damaged VALUES(-1)"));
     }
     reject(ErrorCode::IntegrityError);
     {
@@ -283,6 +296,7 @@ BOOST_AUTO_TEST_CASE(maintenance_failures_preserve_categories_release_resources_
     fixture.released(descriptors);
 }
 
+// 外部加载器返回的配置仍须经过公共校验，失败不能进入维护。
 BOOST_AUTO_TEST_CASE(public_value_revalidation_prevents_maintenance_with_real_lease) {
     Fixture fixture;
     fixture.database();
@@ -296,6 +310,7 @@ BOOST_AUTO_TEST_CASE(public_value_revalidation_prevents_maintenance_with_real_le
     fixture.released(descriptors);
 }
 
+// 加载或维护抛出异常后，真实目录和锁资源必须释放。
 BOOST_AUTO_TEST_CASE(injected_boundary_exceptions_release_real_lease_and_maintenance_resources) {
     Fixture fixture;
     fixture.database();
@@ -313,6 +328,7 @@ BOOST_AUTO_TEST_CASE(injected_boundary_exceptions_release_real_lease_and_mainten
         fixture.released(descriptors);
     }
 }
+// 后端报告的失败按原义传出，准备入口不得自行重试。
 BOOST_AUTO_TEST_CASE(injected_backend_outcomes_are_preserved_without_automatic_retry) {
     Fixture fixture;
     fixture.database();

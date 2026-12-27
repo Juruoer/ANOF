@@ -1,7 +1,10 @@
+// 在配置阶段核对数据库与内容保护依赖的编译及运行条件。
+
 #include <apps/anof/RuntimeDependencies.h>
-#include <sqlite3.h>
-#include <cstdio>
 #include <sodium.h>
+#include <sqlite3.h>
+
+#include <cstdio>
 int main() {
     static_assert(crypto_aead_xchacha20poly1305_ietf_KEYBYTES == 32 &&
                   crypto_aead_xchacha20poly1305_ietf_NPUBBYTES == 24 &&

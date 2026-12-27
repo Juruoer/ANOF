@@ -1,3 +1,5 @@
+// 核对启动时的损坏证据、隔离文件和未完成的维护操作。
+
 #define BOOST_TEST_MODULE MaintenanceStartupIntegration
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/runtime/UploadExecutor.h>
@@ -21,9 +23,7 @@ Result<void> recover(Fixture& f) {
     bool m = false, d = false;
     BOOST_REQUIRE(metadata.start([&] { return makeInstanceMetadataResources(*instance.lease, *instance.protection); },
                                  [&](auto r) {BOOST_REQUIRE(r);m=true; }));
-    BOOST_REQUIRE(disk.start([&]() -> Result<std::unique_ptr<TransferFileStore>> {
-        return makeInstanceTransferFiles(*instance.lease, *instance.protection);
-    }, [&](auto r) {BOOST_REQUIRE(r);d=true; }, {}));
+    BOOST_REQUIRE(disk.start([&]() -> Result<std::unique_ptr<TransferFileStore>> { return makeInstanceTransferFiles(*instance.lease, *instance.protection); }, [&](auto r) {BOOST_REQUIRE(r);d=true; }, {}));
     BOOST_REQUIRE(test::waitFor(loop, [&] { return m && d; }));
     std::optional<Result<void>> result;
     uploads.recover([&](auto r) { result = std::move(r); });
@@ -116,6 +116,8 @@ QuarantineId quarantine(Fixture& f, bool finish) {
     return entry.id;
 }
 }  // namespace
+
+// 仅允许已标记且仍然缺失的内容通过检查。
 BOOST_AUTO_TEST_CASE(known_missing_accepts_but_unmarked_or_reappeared_content_rejects) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "missing", 3));
@@ -125,6 +127,8 @@ BOOST_AUTO_TEST_CASE(known_missing_accepts_but_unmarked_or_reappeared_content_re
     write(object(f, *u.pendingBlobId), "abc");
     rejected(f);
 }
+
+// 长度或散列损坏必须与原有文件证据相符。
 BOOST_AUTO_TEST_CASE(known_length_and_hash_damage_require_unchanged_file_evidence) {
     for (auto reason : { UnavailableReason::Length, UnavailableReason::Hash }) {
         BOOST_TEST_CONTEXT("reason " << static_cast<int>(reason)) {
@@ -143,6 +147,8 @@ BOOST_AUTO_TEST_CASE(known_length_and_hash_damage_require_unchanged_file_evidenc
         }
     }
 }
+
+// 隔离中的文件必须存在且身份与台账一致。
 BOOST_AUTO_TEST_CASE(held_quarantine_requires_ledger_file_identity_and_presence) {
     Fixture f;
     auto id = quarantine(f, true);
@@ -157,6 +163,8 @@ BOOST_AUTO_TEST_CASE(held_quarantine_requires_ledger_file_identity_and_presence)
     write(path, "orphan");
     rejected(f);
 }
+
+// 维护未完成或隔离区有未登记文件时拒绝继续。
 BOOST_AUTO_TEST_CASE(pending_maintenance_and_unregistered_quarantine_fail_closed) {
     {
         Fixture f;

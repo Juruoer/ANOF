@@ -1,5 +1,6 @@
+// 将构建时选定的 SQLite 版本下限传给依赖探针与服务程序。
+
 #pragma once
-// 由同一套CMake依赖政策生成，配置探针和程序启动使用相同门槛。
 namespace anof::app {
 inline constexpr int kMinimumSqliteVersion = @ANOF_MIN_SQLITE_NUMBER@;
 }

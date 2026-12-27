@@ -1,6 +1,8 @@
+// 覆盖管理员用户详情、分页和两种额度查询的调度与响应。
+
 #include <tests/support/BatchDispatcherFixture.h>
-#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
+#include <tests/support/InviteHistoryFixture.h>
 #define BOOST_TEST_MODULE AccountReads
 #include <anof/transport/http/AccountResponse.h>
 #include <muduox/net/EventLoop.h>
@@ -30,7 +32,9 @@ const std::string contributionPath = "/api/v1/admin/spaces/" + sid.toString() + 
 const std::vector<std::string> paths{ usersPath, userPath, quotaPath, contributionPath };
 const std::string auth = "Authorization: Bearer test-token\r\n";
 UserProfile user() {
-    return { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member, false, AuthEpoch::from(1).value(), Revision::from(9).value(), UtcTime{}, UtcTime{} };
+    return { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member,
+             false, AuthEpoch::from(1).value(), Revision::from(9).value(), UtcTime{},
+             UtcTime{} };
 }
 ManagedQuota quota(QuotaScope scope) {
     const QuotaDelta zero{ ByteCount::from(0).value(), NodeCount::from(0).value() };
@@ -38,7 +42,8 @@ ManagedQuota quota(QuotaScope scope) {
     return { scope, { { limit, zero, zero }, Revision::from(3).value() } };
 }
 std::string request(const std::string& path, const std::string& headers = auth, const std::string& method = "GET", bool close = true) {
-    return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: untrusted\r\n" + headers + (close ? "Connection: close\r\n" : "") + "\r\n";
+    return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: untrusted\r\n" + headers +
+           (close ? "Connection: close\r\n" : "") + "\r\n";
 }
 void status(const std::string& wire, const char* value) { BOOST_CHECK(wire.find(std::string("HTTP/1.1 ") + value + "\r\n") == 0); }
 Json body(const std::string& wire) { return Json::parse(wire.substr(wire.find("\r\n\r\n") + 4)); }
@@ -49,6 +54,7 @@ void common(const std::string& wire, RequestId id) {
     BOOST_CHECK(wire.find("untrusted") == std::string::npos);
     BOOST_CHECK(wire.find("set-cookie:") == std::string::npos);
 }
+/// 通过回环请求检查管理读取，保留可控任务队列和游标签名器。
 class Fixture {
 public:
     EventLoop loop;
@@ -68,8 +74,15 @@ public:
     HttpServer server{ &loop, InetAddress(0, true), "account-read-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
-        : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Read routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+        : api(
+              codec, identity, [this] { return ready; },
+              [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
+                  BOOST_ERROR("Read routed to mkdir");
+                  return {};
+              },
+              dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
+              batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(),
+              { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -109,6 +122,7 @@ public:
 };
 }  // namespace
 
+// 详情查询在输入释放后仍应持有正确身份和目标 ID。
 BOOST_AUTO_TEST_CASE(userDetailDefersAndCarriesOwnedIdentityAndId) {
     Fixture f;
     Client client(f.server.listenAddress());
@@ -134,6 +148,7 @@ BOOST_AUTO_TEST_CASE(userDetailDefersAndCarriesOwnedIdentityAndId) {
     BOOST_REQUIRE_EQUAL(f.finished.size(), 1);
     BOOST_CHECK(f.finished.front().requestId == job->context.requestId);
 }
+// 用服务返回的用户游标继续请求，核对原查询绑定。
 BOOST_AUTO_TEST_CASE(userListRoundTripsApplicationBoundCursor) {
     Fixture f;
     const auto caller = UserId::parse("40000000-0000-4000-8000-000000000002").value();
@@ -165,6 +180,7 @@ BOOST_AUTO_TEST_CASE(userListRoundTripsApplicationBoundCursor) {
     BOOST_CHECK(body(next.bytes)["items"].empty());
     BOOST_CHECK(body(next.bytes)["next_cursor"].is_null());
 }
+// 空间和个人贡献必须使用不同范围与对应的返回标签。
 BOOST_AUTO_TEST_CASE(quotaRoutesCarryDistinctScopesAndReturnedEtags) {
     Fixture f;
     for (const auto& path : { quotaPath, contributionPath }) {
@@ -192,6 +208,7 @@ BOOST_AUTO_TEST_CASE(quotaRoutesCarryDistinctScopesAndReturnedEtags) {
             BOOST_CHECK_EQUAL(json["user_id"].get<std::string>(), uid.toString());
     }
 }
+// 逐条核对缺失或非法 Bearer 的挑战及歧义凭据拒绝。
 BOOST_AUTO_TEST_CASE(allAccountReadsRequireBearerAndRejectCookies) {
     Fixture f;
     for (const auto& path : paths) {
@@ -205,6 +222,7 @@ BOOST_AUTO_TEST_CASE(allAccountReadsRequireBearerAndRejectCookies) {
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
+// 查询夹带正文或不支持的参数时不得投递。
 BOOST_AUTO_TEST_CASE(bodyFramingAndUnknownQueriesNeverSubmit) {
     Fixture f;
     for (const auto& path : paths) {
@@ -218,10 +236,12 @@ BOOST_AUTO_TEST_CASE(bodyFramingAndUnknownQueriesNeverSubmit) {
     }
     for (const auto* query : { "?limit=0", "?limit=201", "?limit=01", "?limit=1&limit=2", "?cursor=bad", "?cursor=&cursor=" })
         status(f.exchange(request(usersPath + query)), "400 Bad Request");
-    for (const auto& path : { usersPath + "/bad", std::string("/api/v1/admin/spaces/bad/quota"), "/api/v1/admin/spaces/" + sid.toString() + "/contributions/bad/quota" })
+    for (const auto& path : { usersPath + "/bad", std::string("/api/v1/admin/spaces/bad/quota"),
+                              "/api/v1/admin/spaces/" + sid.toString() + "/contributions/bad/quota" })
         status(f.exchange(request(path)), "400 Bad Request");
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
+// 仅允许注册的方法，条件头不能将管理查询变成 304。
 BOOST_AUTO_TEST_CASE(methodsAreExplicitAndConditionalReadsStillReturnFullRepresentation) {
     Fixture f;
     for (const auto& path : paths) {
@@ -240,16 +260,24 @@ BOOST_AUTO_TEST_CASE(methodsAreExplicitAndConditionalReadsStillReturnFullReprese
     status(f.success<QuotaJob>(request(contributionPath, headers), quota(PublicContributionQuota{ sid, uid })), "200 OK");
     status(f.success<UsersJob>(request(usersPath, headers), BrowseUserPage{}), "200 OK");
 }
+// 投递失败和任务授权失败应映射到各自的状态。
 BOOST_AUTO_TEST_CASE(rejectionsAndApplicationErrorsRemainSeparate) {
     Fixture f;
-    for (const auto& entry : { std::pair{ SubmitError::RateLimited, "429 Too Many Requests" }, { SubmitError::QueueFull, "503 Service Unavailable" }, { SubmitError::Stopping, "503 Service Unavailable" }, { SubmitError::InternalError, "500 Internal Server Error" } }) {
+    for (const auto& entry : { std::pair{ SubmitError::RateLimited, "429 Too Many Requests" },
+                               { SubmitError::QueueFull, "503 Service Unavailable" },
+                               { SubmitError::Stopping, "503 Service Unavailable" },
+                               { SubmitError::InternalError, "500 Internal Server Error" } }) {
         f.dispatcher.rejection = entry.first;
         for (const auto& path : paths) status(f.exchange(request(path)), entry.second);
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
     BOOST_CHECK_EQUAL(f.dispatcher.deliveries, 0);
     f.dispatcher.rejection.reset();
-    for (const auto& entry : { std::pair{ ErrorCode::Unauthenticated, "401 Unauthorized" }, { ErrorCode::Forbidden, "403 Forbidden" }, { ErrorCode::NotFound, "404 Not Found" }, { ErrorCode::IntegrityError, "500 Internal Server Error" }, { ErrorCode::RateLimited, "429 Too Many Requests" } }) {
+    for (const auto& entry : { std::pair{ ErrorCode::Unauthenticated, "401 Unauthorized" },
+                               { ErrorCode::Forbidden, "403 Forbidden" },
+                               { ErrorCode::NotFound, "404 Not Found" },
+                               { ErrorCode::IntegrityError, "500 Internal Server Error" },
+                               { ErrorCode::RateLimited, "429 Too Many Requests" } }) {
         const std::vector<std::string> wires{
             f.success<UsersJob>(request(usersPath), entry.first), f.success<UserJob>(request(userPath), entry.first),
             f.success<QuotaJob>(request(quotaPath), entry.first), f.success<QuotaJob>(request(contributionPath), entry.first)
@@ -262,9 +290,13 @@ BOOST_AUTO_TEST_CASE(rejectionsAndApplicationErrorsRemainSeparate) {
         }
     }
 }
+// 签名有效但身份绑定不同的游标仍须由应用检查权限。
 BOOST_AUTO_TEST_CASE(validCursorBindingReachesApplicationBeforeAuthorizationErrors) {
     Fixture f;
-    const auto cursor = encodeListingCursor(listingCursor(UserId::parse(sid.toString()).value(), ListingScope::Users, kUserOrder, std::string("alice"), uid), f.cursors).value();
+    const auto cursor = encodeListingCursor(listingCursor(UserId::parse(sid.toString()).value(), ListingScope::Users,
+                                                          kUserOrder, std::string("alice"), uid),
+                                            f.cursors)
+                            .value();
     for (const auto& entry : { std::pair{ ErrorCode::Forbidden, "403 Forbidden" }, { ErrorCode::InvalidArgument, "400 Bad Request" } }) {
         const auto index = f.dispatcher.jobs.size();
         Client client(f.server.listenAddress());
@@ -279,6 +311,7 @@ BOOST_AUTO_TEST_CASE(validCursorBindingReachesApplicationBeforeAuthorizationErro
         status(client.bytes, entry.second);
     }
 }
+// 账户查询共用在途上限，同连接不同交换必须重新关联。
 BOOST_AUTO_TEST_CASE(accountReadsShareAdmissionAndFreshKeepAliveRequestIdentity) {
     Fixture f({ 1, 0.1, 0.1 });
     Client client(f.server.listenAddress());
@@ -301,6 +334,7 @@ BOOST_AUTO_TEST_CASE(accountReadsShareAdmissionAndFreshKeepAliveRequestIdentity)
     status(f.exchange(request(usersPath)), "503 Service Unavailable");
     BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), 2);
 }
+// 前一查询超时后再交付结果，不能污染下一次成功响应。
 BOOST_AUTO_TEST_CASE(timeoutDiscardsLateAccountResultAndNextExchangeRemainsIndependent) {
     Fixture f({ 128, 0.1, 0.03 });
     Client client(f.server.listenAddress());

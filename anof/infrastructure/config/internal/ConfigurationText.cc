@@ -1,15 +1,17 @@
-#include <anof/infrastructure/config/internal/ConfigurationText.h>
 #include <anof/application/maintenance/PrepareInstance.h>
-#include <toml++/toml.hpp>
+#include <anof/infrastructure/config/internal/ConfigurationText.h>
+
 #include <cmath>
-#include <limits>
-#include <sstream>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <new>
+#include <sstream>
+#include <toml++/toml.hpp>
 
 namespace anof::infrastructure::config::detail {
 namespace {
+/// 只接收非负整数，目标类型必须能表示原值才写回。
 template <typename T>
 bool integer(const toml::node& node, T& destination) {
     const auto value = node.value_exact<std::int64_t>();
@@ -18,6 +20,7 @@ bool integer(const toml::node& node, T& destination) {
     return true;
 }
 
+/// 用领域类型的 from 检查单位对应的有效范围，失败保留原值。
 template <typename Quantity>
 bool quantity(const toml::node& node, Quantity& destination) {
     auto value = node.value_exact<std::int64_t>();
@@ -33,6 +36,7 @@ Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool req
     try {
         if (text.size() > 65536) return ErrorCode::InvalidArgument;
         const auto table = toml::parse(text);
+        // 续作必须能证明写过完整配置，不能让新默认值补全中断的写入。
         if ((content && !table.contains("content")) || (requireComplete && table.size() != 31U)) return ErrorCode::InvalidArgument;
         InstanceConfiguration configuration;
         for (const auto& [key, node] : table) {
@@ -134,19 +138,26 @@ Result<InstanceConfiguration> parseConfiguration(std::string_view text, bool req
                 if (!parsed) return parsed.error();
                 configuration.diskSafety.percent = parsed.value();
             } else if (name == "shutdown_grace_seconds") {
-                if (const auto value = node.value_exact<double>()) configuration.shutdownGraceSeconds = *value;
-                else if (const auto whole = node.value_exact<std::int64_t>()) configuration.shutdownGraceSeconds = static_cast<double>(*whole);
-                else return ErrorCode::InvalidArgument;
+                if (const auto value = node.value_exact<double>())
+                    configuration.shutdownGraceSeconds = *value;
+                else if (const auto whole = node.value_exact<std::int64_t>())
+                    configuration.shutdownGraceSeconds = static_cast<double>(*whole);
+                else
+                    return ErrorCode::InvalidArgument;
                 if (!std::isfinite(configuration.shutdownGraceSeconds)) return ErrorCode::InvalidArgument;
             } else {
                 return ErrorCode::InvalidArgument;
             }
         }
+        // 字段各自合法仍可能违反组合约束，例如代理配置与访问模式不匹配。
         auto valid = validateInstanceConfiguration(configuration);
         if (!valid) return valid.error();
         return configuration;
-    } catch (const toml::parse_error&) { return ErrorCode::InvalidArgument; }
-    catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    } catch (const toml::parse_error&) {
+        return ErrorCode::InvalidArgument;
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 
 Result<std::string> serializeConfiguration(const InstanceConfiguration& configuration) {
@@ -154,6 +165,7 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
     if (!valid) return valid.error();
     try {
         std::ostringstream text;
+        // 序列化的数值必须能跨进程读回，不能受本地小数分隔符影响。
         text.imbue(std::locale::classic());
         text << "listen_address = " << std::quoted(configuration.listenAddress) << '\n';
         text << "port = " << configuration.port << '\n';
@@ -170,7 +182,8 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
         text << "audit_batch_size = " << configuration.auditBatchSize.value() << '\n';
         text << "metadata_queue = " << configuration.metadataQueue << '\n';
         text << "http_in_flight = " << configuration.httpInFlight << '\n';
-        text << "shutdown_grace_seconds = " << std::setprecision(std::numeric_limits<double>::max_digits10) << configuration.shutdownGraceSeconds << '\n';
+        text << "shutdown_grace_seconds = " << std::setprecision(std::numeric_limits<double>::max_digits10)
+             << configuration.shutdownGraceSeconds << '\n';
         text << "disk_safety_min_bytes = " << configuration.diskSafety.minimum.value() << '\n';
         text << "disk_safety_percent = " << configuration.diskSafety.percent.value() << '\n';
         text << "max_concurrent_uploads_total = " << configuration.transferPolicy.instanceMax.value() << '\n';
@@ -198,22 +211,24 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
                 text << "mode = \"xchacha20poly1305-v1\"\nkey_file = " << std::quoted(configuration.content.keyFile.native()) << '\n';
         }
         return text.str();
-    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 bool sameConfiguration(const InstanceConfiguration& a, const InstanceConfiguration& b) {
-    return a.content.format == b.content.format && a.content.keyFile == b.content.keyFile && a.listenAddress == b.listenAddress && a.port == b.port && a.developmentHttp == b.developmentHttp &&
-           a.metadataQueue == b.metadataQueue && a.httpInFlight == b.httpInFlight && a.shutdownGraceSeconds == b.shutdownGraceSeconds &&
-           a.diskSafety.minimum == b.diskSafety.minimum && a.diskSafety.percent == b.diskSafety.percent &&
-           a.webEnabled == b.webEnabled && a.publicOrigin == b.publicOrigin && a.trustedProxies == b.trustedProxies &&
+    return a.content.format == b.content.format && a.content.keyFile == b.content.keyFile &&
+           a.listenAddress == b.listenAddress && a.port == b.port && a.developmentHttp == b.developmentHttp &&
+           a.metadataQueue == b.metadataQueue && a.httpInFlight == b.httpInFlight &&
+           a.shutdownGraceSeconds == b.shutdownGraceSeconds && a.diskSafety.minimum == b.diskSafety.minimum &&
+           a.diskSafety.percent == b.diskSafety.percent && a.webEnabled == b.webEnabled &&
+           a.publicOrigin == b.publicOrigin && a.trustedProxies == b.trustedProxies &&
            a.auditRetentionDays == b.auditRetentionDays && a.auditBatchSize == b.auditBatchSize &&
            a.uploads.capacity.activeUser == b.uploads.capacity.activeUser &&
            a.uploads.capacity.activeInstance == b.uploads.capacity.activeInstance &&
            a.uploads.capacity.recordsUser == b.uploads.capacity.recordsUser &&
            a.uploads.capacity.recordsInstance == b.uploads.capacity.recordsInstance &&
-           a.uploads.time.idle == b.uploads.time.idle &&
-           a.uploads.time.lifetime == b.uploads.time.lifetime &&
-           a.uploads.time.retention == b.uploads.time.retention &&
-           a.uploads.scanBatch == b.uploads.scanBatch &&
+           a.uploads.time.idle == b.uploads.time.idle && a.uploads.time.lifetime == b.uploads.time.lifetime &&
+           a.uploads.time.retention == b.uploads.time.retention && a.uploads.scanBatch == b.uploads.scanBatch &&
            a.uploads.pruneBatch == b.uploads.pruneBatch &&
            a.transferPolicy.instanceDownloads == b.transferPolicy.instanceDownloads &&
            a.transferPolicy.totalRates.upload == b.transferPolicy.totalRates.upload &&

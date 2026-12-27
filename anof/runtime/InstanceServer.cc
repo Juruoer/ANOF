@@ -21,11 +21,26 @@ InstanceTransferLimits transferLimits(const InstanceConfiguration& config) {
 }  // namespace
 
 InstanceServer::InstanceServer(muduox::net::EventLoop& loop, PreparedInstance prepared, InstanceCrypto crypto,
-                               MetadataExecutor::Factory worker, IdentityExecutor::Factory passwordWorker, http::HttpObservation httpObservation,
-                               http::DirectoryTaskObserver taskObservation)
-    : loop_(loop), prepared_(std::move(prepared)), crypto_(std::move(crypto)), worker_(std::move(worker)), passwordWorker_(std::move(passwordWorker)), httpObservation_(std::move(httpObservation)), taskObservation_(std::move(taskObservation)), runtime_(loop, { prepared_.configuration.metadataQueue, 32 }), identity_(loop, runtime_.metadataExecutor()), drive_(loop, runtime_.metadataExecutor()), browse_(loop, runtime_.metadataExecutor()),
+                               MetadataExecutor::Factory worker, IdentityExecutor::Factory passwordWorker,
+                               http::HttpObservation httpObservation, http::DirectoryTaskObserver taskObservation)
+    : loop_(loop),
+      prepared_(std::move(prepared)),
+      crypto_(std::move(crypto)),
+      worker_(std::move(worker)),
+      passwordWorker_(std::move(passwordWorker)),
+      httpObservation_(std::move(httpObservation)),
+      taskObservation_(std::move(taskObservation)),
+      runtime_(loop, { prepared_.configuration.metadataQueue, 32 }),
+      identity_(loop, runtime_.metadataExecutor()),
+      drive_(loop, runtime_.metadataExecutor()),
+      browse_(loop, runtime_.metadataExecutor()),
       adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration)),
-      disk_(loop), uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety, prepared_.configuration.transferPolicy, prepared_.configuration.uploads), maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()), auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
+      disk_(loop),
+      uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety,
+               prepared_.configuration.transferPolicy, prepared_.configuration.uploads),
+      maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()),
+      auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays,
+                      prepared_.configuration.auditBatchSize) {
     loop_.assertInLoopThread();
     auto cursors = infrastructure::crypto::makeSodiumCursorAuthenticator();
     if (!cursors) throw std::runtime_error("Cursor authenticator initialization failed");
@@ -78,6 +93,7 @@ void InstanceServer::identityInitialized(Result<void> result) {
         notifyReady(result ? Result<void>{ ErrorCode::Retryable } : result);
         return;
     }
+    // 两个指针由实例持有，磁盘线程退出前不得销毁锁或内容保护资源。
     auto diskFactory = [lease = prepared_.lease.get(), keys = prepared_.protection.get()]()
         -> Result<std::unique_ptr<TransferFileStore>> {
         return makeInstanceTransferFiles(*lease, *keys);
@@ -94,6 +110,7 @@ void InstanceServer::transferInitialized(Result<void> result) {
         notifyReady(result ? Result<void>{ ErrorCode::Retryable } : result);
         return;
     }
+    // 先处理上传留下的候选文件，再恢复对象回收，两个阶段都完成后才可监听。
     uploads_.recover([this](auto recovered) {
         if (!recovered || stopCalled_) {
             requestStop();
@@ -115,9 +132,17 @@ void InstanceServer::transferInitialized(Result<void> result) {
 void InstanceServer::listen() {
     try {
         http::CreateDirectoryHandler handler(runtime_.dispatcher(), [this] { return ready(); }, taskObservation_);
-        api_ = std::make_unique<http::HttpApi>(*crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(), inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(), browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(), transferCapacityDispatcher(), adminResourceDispatcher(), cursorAuthenticator(), prepared_.configuration, httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
-        server_ = std::make_unique<muduox::net::HttpServer>(muduox::net::HttpServer::DeferredListen{}, &loop_,
-                                                            muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port, prepared_.configuration.listenAddress == "::1"), "anof");
+        api_ = std::make_unique<http::HttpApi>(
+            *crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(),
+            inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(),
+            browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(),
+            transferCapacityDispatcher(), adminResourceDispatcher(), cursorAuthenticator(), prepared_.configuration,
+            httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+        server_ = std::make_unique<muduox::net::HttpServer>(
+            muduox::net::HttpServer::DeferredListen{}, &loop_,
+            muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port,
+                                     prepared_.configuration.listenAddress == "::1"),
+            "anof");
         api_->configure(*server_);
         const auto started = server_->tryStart();
         if (!started) {
@@ -183,6 +208,7 @@ void InstanceServer::requestStop() {
     finishIfStopped();
 }
 
+// 上传收尾和维护都可能追加磁盘操作，最后一个使用者退出后才能关闭队列。
 void InstanceServer::stopDisk() {
     if (stopCalled_ && uploads_.stopped() && maintenance_.stopped()) {
         disk_.requestStop();
@@ -231,9 +257,13 @@ IdentityDispatcher& InstanceServer::identityDispatcher() {
 void InstanceServer::finishIfStopped() {
     if (stopCalled_) internal::shutdownTrace("instance", "barriers", this,
                                              runtime_.state() == RuntimeState::Stopped, identity_.stopped(), httpStopped_);
-    if (completed_ || runtime_.state() != RuntimeState::Stopped || !identity_.stopped() || !drive_.stopped() || !browse_.stopped() || !uploads_.stopped() || !maintenance_.stopped() || !auditRetention_.stopped() || !disk_.snapshot().stopped || !httpStopped_) return;
+    if (completed_ || runtime_.state() != RuntimeState::Stopped || !identity_.stopped() || !drive_.stopped() ||
+        !browse_.stopped() || !uploads_.stopped() || !maintenance_.stopped() || !auditRetention_.stopped() ||
+        !disk_.snapshot().stopped || !httpStopped_)
+        return;
     completed_ = true;
     internal::shutdownTrace("instance", "all_stopped", this);
+    // 停止通知只表示各组件已退出，实例锁仍由服务对象持有到析构。
     auto callback = std::move(onStopped_);
     try {
         if (callback) callback();

@@ -1,9 +1,10 @@
-#include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/ports/DeletionListingStore.h>
+#include <anof/application/ports/UploadCapacityRepository.h>
 
 namespace anof {
 namespace {
+/// 检查会话与所需角色。批量处理还要保证本项与批次开始时的操作者一致。
 Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false, const Principal* expected = nullptr) {
     auto user = reader.requireActiveSession(context.credential, clock.now());
     if (!user) return user.error();
@@ -12,6 +13,8 @@ Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& c
     if (admin && user.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
     return user;
 }
+
+/// 在原事务内重新核验身份，拒绝代次或角色已经改变的会话。
 Result<void> recheck(MetadataTransaction& tx, const RequestContext& context, Clock& clock, const Principal& initial) {
     auto user = authorize(tx.authorization(), context, clock);
     if (!user) return user.error();
@@ -19,12 +22,16 @@ Result<void> recheck(MetadataTransaction& tx, const RequestContext& context, Clo
         return ErrorCode::Unauthenticated;
     return {};
 }
+
+/// 返回已找到的资料，调用方根据目标缺失的业务含义指定错误。
 Result<UserProfile> profile(UserReader& users, UserId id, ErrorCode missing = ErrorCode::NotFound) {
     auto found = users.find(id);
     if (!found) return found.error();
     if (!found.value()) return missing;
     return std::move(*found.value());
 }
+
+/// 读取管理视图并核对私有空间归属，避免把不一致的空间标识返回给管理员。
 Result<AdminUserView> adminView(UserReader& users, SpaceReader& spaces, UserId id) {
     auto user = profile(users, id);
     if (!user) return user.error();
@@ -34,11 +41,15 @@ Result<AdminUserView> adminView(UserReader& users, SpaceReader& spaces, UserId i
         return ErrorCode::IntegrityError;
     return AdminUserView{ std::move(user).value(), space.value()->id };
 }
+
+/// 只接受绑定到当前用户和版本的更新条件，拒绝其他资源的条件。
 Result<void> match(const AccountCondition& expected, const UserProfile& user) {
     auto value = std::get_if<UserCondition>(&expected);
     if (!value || value->id != user.id || value->revision != user.revision) return ErrorCode::PreconditionFailed;
     return {};
 }
+
+/// 定位额度及其关联的账户或空间，供查询和修改共用。
 Result<ManagedQuota> quota(UserReader& users, SpaceReader& spaces, QuotaReader& quotas, const QuotaScope& scope) {
     const auto spaceId = std::visit([](const auto& value) { return value.spaceId; }, scope);
     auto space = spaces.find(spaceId);
@@ -53,8 +64,12 @@ Result<ManagedQuota> quota(UserReader& users, SpaceReader& spaces, QuotaReader& 
     if (!found) return found.error();
     return ManagedQuota{ scope, found.value() };
 }
+
+/// 区分本人注销和管理操作，核对申请人是否有权处理目标账户。
 template <class View>
-Result<UserProfile> deletionTarget(View& view, const Principal& actor, const std::variant<DeleteOwnAccount, DeleteManagedAccount>& scope, const AccountCondition& expected) {
+Result<UserProfile> deletionTarget(View& view, const Principal& actor,
+                                   const std::variant<DeleteOwnAccount, DeleteManagedAccount>& scope,
+                                   const AccountCondition& expected) {
     const auto* managed = std::get_if<DeleteManagedAccount>(&scope);
     if (managed && actor.role != UserRole::Administrator) return ErrorCode::Forbidden;
     auto id = managed ? managed->target : actor.userId;
@@ -69,6 +84,8 @@ Result<UserProfile> deletionTarget(View& view, const Principal& actor, const std
     if (!condition) return condition.error();
     return user;
 }
+
+/// 保存操作者的验密依据，后续密码计算不持有当前事务。
 Result<PasswordChangePreparation> passwordPreparation(UserReader& users, const Principal& actor) {
     auto caller = profile(users, actor.userId, ErrorCode::IntegrityError);
     if (!caller) return caller.error();
@@ -77,8 +94,10 @@ Result<PasswordChangePreparation> passwordPreparation(UserReader& users, const P
     if (!password.value()) return ErrorCode::IntegrityError;
     return PasswordChangePreparation{ std::move(caller.value().login), std::move(*password.value()) };
 }
+
+/// 持久登记注销请求，后续文件清理由后台依据任务阶段推进。
 Result<AccountDeletionStatus> acceptDeletion(AccountDeletionTransaction& tx, const RequestContext& context,
-                                            const Principal& actor, const UserProfile& target, UtcTime now) {
+                                             const Principal& actor, const UserProfile& target, UtcTime now) {
     // 同一提交冻结在途 generation。在线与离线恢复均使用这个持久意图决定是否允许发布。
     auto* rows = dynamic_cast<UploadCapacityRepository*>(&tx.uploads());
     if (!rows) return ErrorCode::InternalError;
@@ -104,7 +123,10 @@ Result<UserProfile> AccountService::execute(const RequestContext& context, Updat
     auto changed = tx->users().setDisplayName(before.value().id, before.value().revision, std::move(command.displayName), clock_.now());
     if (!changed) return changed.error();
     if (changed.value().revision != before.value().revision) {
-        if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), DisplayNameChanged{ before.value().id } }); !audited) return audited.error();
+        if (auto audited = tx->identityAudit().append(
+                { context.requestId, clock_.now(), DisplayNameChanged{ before.value().id } });
+            !audited)
+            return audited.error();
     }
     if (auto valid = recheck(*tx, context, clock_, actor.value()); !valid) return valid.error();
     if (auto committed = tx->commit(); !committed) return committed.error();
@@ -143,7 +165,8 @@ Result<AdminUserView> AccountService::execute(const RequestContext& context, Set
             auto revoked = tx->sessions().revokeAll(command.id, clock_.now());
             if (!revoked) return revoked.error();
         }
-        IdentityAction event = command.enabled ? IdentityAction{ UserEnabled{ actor.value().userId, command.id } } : IdentityAction{ UserDisabled{ actor.value().userId, command.id } };
+        IdentityAction event = command.enabled ? IdentityAction{ UserEnabled{ actor.value().userId, command.id } }
+                                               : IdentityAction{ UserDisabled{ actor.value().userId, command.id } };
         if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), event }); !audited) return audited.error();
     }
     if (auto valid = recheck(*tx, context, clock_, actor.value()); !valid) return valid.error();
@@ -174,7 +197,10 @@ Result<ManagedQuota> AccountService::execute(const RequestContext& context, SetQ
     auto changed = tx->quotas().setLimit(command.scope, expected->revision, command.limit);
     if (!changed) return changed.error();
     if (changed.value().revision != before.value().quota.revision) {
-        if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), QuotaChanged{ actor.value().userId, command.scope } }); !audited) return audited.error();
+        if (auto audited = tx->identityAudit().append(
+                { context.requestId, clock_.now(), QuotaChanged{ actor.value().userId, command.scope } });
+            !audited)
+            return audited.error();
     }
     if (auto valid = recheck(*tx, context, clock_, actor.value()); !valid) return valid.error();
     if (auto committed = tx->commit(); !committed) return committed.error();
@@ -223,7 +249,10 @@ Result<void> AccountService::completePasswordChange(const RequestContext& contex
     if (!changed) return changed.error();
     auto revoked = tx->sessions().revokeAll(actor.value().userId, clock_.now());
     if (!revoked) return revoked.error();
-    if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), PasswordChanged{ actor.value().userId } }); !audited) return audited.error();
+    if (auto audited =
+            tx->identityAudit().append({ context.requestId, clock_.now(), PasswordChanged{ actor.value().userId } });
+        !audited)
+        return audited.error();
     return tx->commit();
 }
 Result<AccountDeletionStatus> AccountService::execute(const RequestContext& context, GetAccountDeletion command) {
@@ -289,7 +318,7 @@ Result<PasswordChangePreparation> AccountService::prepareBatchDeletion(const Req
 }
 
 Result<VerifiedDeletionAdministrator> VerifiedDeletionAdministrator::verify(PasswordHasher& hasher, const PasswordInput& password,
-                                                                           const PasswordSnapshot& snapshot) {
+                                                                            const PasswordSnapshot& snapshot) {
     auto checked = hasher.verify(password, snapshot.encodedHash);
     if (!checked) return checked.error();
     if (!checked.value()) return ErrorCode::Forbidden;
@@ -297,7 +326,7 @@ Result<VerifiedDeletionAdministrator> VerifiedDeletionAdministrator::verify(Pass
 }
 
 Result<AccountDeletionStatus> AccountService::completeBatchDeletion(const RequestContext& context,
-    const ConditionalTarget<UserId, AccountCondition>& item, const VerifiedDeletionAdministrator& verified) {
+                                                                    const ConditionalTarget<UserId, AccountCondition>& item, const VerifiedDeletionAdministrator& verified) {
     auto* store = dynamic_cast<AccountDeletionStore*>(&store_);
     if (!store) return ErrorCode::InternalError;
     auto opened = store->beginDeletionWrite();
@@ -307,6 +336,8 @@ Result<AccountDeletionStatus> AccountService::completeBatchDeletion(const Reques
     Principal expected{ verified.userId, UserRole::Administrator, prior.authEpoch };
     auto valid = recheck(tx, context, clock_, expected);
     if (!valid) return valid.error();
+    // 批次只复用密码验证的计算结果。管理员可能在两项之间改密或被禁用，
+    // 因此必须在每个目标的事务中重读验密时的版本。
     auto current = tx.users().findPasswordById(verified.userId);
     if (!current) return current.error();
     if (!current.value() || !current.value()->enabled || current.value()->passwordVersion != prior.passwordVersion ||

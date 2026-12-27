@@ -1,3 +1,5 @@
+// 核对服务启动前的格式、权限、数据库完整性和资源释放。
+
 #define BOOST_TEST_MODULE AnofSqliteInstanceMaintenance
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -26,6 +28,7 @@ void errorIs(const Result<T>& result, ErrorCode code) {
     BOOST_CHECK(result.error().code == code);
 }
 
+/// 保留实例锁，允许逐个替换标记、主库及其旁文件。
 struct Instance {
     std::filesystem::path root;
     std::unique_ptr<InstanceLockProvider> locks;
@@ -88,6 +91,7 @@ std::int64_t scalar(SqliteConnection& connection, const char* sql) {
 }
 }  // namespace
 
+// 校验结束关闭数据库资源，调用者仍持有原实例锁。
 BOOST_AUTO_TEST_CASE(valid_instance_closes_resources_and_retains_lease) {
     Instance instance;
     instance.database();
@@ -106,6 +110,7 @@ BOOST_AUTO_TEST_CASE(valid_instance_closes_resources_and_retains_lease) {
     BOOST_REQUIRE(instance.locks->acquire(instance.root));
 }
 
+// 格式标记必须严格解析，出错时不触碰数据库。
 BOOST_AUTO_TEST_CASE(format_is_strict_and_precedes_database_open) {
     Instance instance;
     const std::string id = R"("12345678-1234-4234-8234-123456789abc")";
@@ -140,6 +145,7 @@ BOOST_AUTO_TEST_CASE(format_is_strict_and_precedes_database_open) {
     BOOST_CHECK(!std::filesystem::exists(instance.path("metadata.sqlite3-wal")));
 }
 
+// 覆盖标记的精确长度上限和只读权限。
 BOOST_AUTO_TEST_CASE(format_size_boundary_and_readonly_permission) {
     Instance instance;
     instance.database();
@@ -153,6 +159,7 @@ BOOST_AUTO_TEST_CASE(format_size_boundary_and_readonly_permission) {
     errorIs(instance.verify(), ErrorCode::IntegrityError);
 }
 
+// 缺失、空白或非数据库主文件都不能触发自动建库。
 BOOST_AUTO_TEST_CASE(missing_empty_and_non_database_files_are_not_initialized) {
     Instance instance;
     errorIs(instance.verify(), ErrorCode::NotFound);
@@ -167,6 +174,7 @@ BOOST_AUTO_TEST_CASE(missing_empty_and_non_database_files_are_not_initialized) {
     errorIs(instance.verify(), ErrorCode::NotFound);
 }
 
+// 用同一个未来版本值核对拒绝打开及原值保留。
 BOOST_AUTO_TEST_CASE(future_schema_is_not_migrated) {
     constexpr auto futureVersion = kSqliteSchemaVersion + 1;
     Instance instance;
@@ -181,6 +189,7 @@ BOOST_AUTO_TEST_CASE(future_schema_is_not_migrated) {
     BOOST_CHECK_EQUAL(scalar(*raw.value(), "SELECT version FROM schema_info"), futureVersion);
 }
 
+// 结构定义和外键关系损坏均阻止启动。
 BOOST_AUTO_TEST_CASE(schema_and_foreign_key_damage_are_rejected) {
     Instance instance;
     instance.database();
@@ -198,6 +207,7 @@ BOOST_AUTO_TEST_CASE(schema_and_foreign_key_damage_are_rejected) {
     errorIs(instance.verify(), ErrorCode::IntegrityError);
 }
 
+// 定义不变时仍要通过完整性检查发现坏数据。
 BOOST_AUTO_TEST_CASE(full_integrity_check_rejects_invalid_data_with_unchanged_schema) {
     Instance instance;
     instance.database();
@@ -215,6 +225,7 @@ BOOST_AUTO_TEST_CASE(full_integrity_check_rejects_invalid_data_with_unchanged_sc
     BOOST_REQUIRE(connection.value()->rollback());
 }
 
+// 主文件与旁文件必须在交给数据库前通过安全检查。
 BOOST_AUTO_TEST_CASE(unsafe_files_and_sidecars_are_rejected_before_sqlite) {
     Instance instance;
     instance.database();
@@ -255,6 +266,7 @@ BOOST_AUTO_TEST_CASE(unsafe_files_and_sidecars_are_rejected_before_sqlite) {
     BOOST_REQUIRE(instance.verify());
 }
 
+// 合法的已有日志和共享内存不应被当作异常。
 BOOST_AUTO_TEST_CASE(existing_safe_wal_sidecars_are_accepted) {
     Instance instance;
     instance.database();
@@ -271,6 +283,7 @@ BOOST_AUTO_TEST_CASE(existing_safe_wal_sidecars_are_accepted) {
     BOOST_CHECK_EQUAL(scalar(*connection, "SELECT revision FROM users"), 7);
 }
 
+// 回滚日志模式不能在校验期间静默转换。
 BOOST_AUTO_TEST_CASE(rollback_mode_is_rejected_without_conversion) {
     Instance instance;
     instance.database();
@@ -287,6 +300,7 @@ BOOST_AUTO_TEST_CASE(rollback_mode_is_rejected_without_conversion) {
     BOOST_CHECK_EQUAL(file.get(), 1);
 }
 
+// 拒绝外来租约和加锁后被替换的实例目录。
 BOOST_AUTO_TEST_CASE(foreign_lease_and_replaced_directory_are_rejected) {
     Instance instance;
     struct ForeignLease : InstanceLease {

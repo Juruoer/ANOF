@@ -6,6 +6,7 @@
 namespace anof::infrastructure::system {
 namespace {
 
+/// 每次重新采样系统时间，不对时钟回拨做单调修正。
 class SystemClock final : public Clock {
 public:
     UtcTime now() const override {

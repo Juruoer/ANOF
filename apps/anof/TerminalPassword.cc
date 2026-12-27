@@ -1,21 +1,28 @@
 #include <apps/anof/TerminalPassword.h>
-#include <array>
-#include <optional>
-#include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/signalfd.h>
 #include <termios.h>
 #include <unistd.h>
-#include <signal.h>
+
+#include <array>
+#include <cerrno>
+#include <optional>
 
 namespace anof::app {
 namespace {
+/// 离开读取作用域时清除临时口令副本。
 struct Buffer {
     std::array<char, 1024> bytes{};
-    ~Buffer() { volatile char* p = bytes.data(); for (std::size_t i = 0; i < bytes.size(); ++i) p[i] = 0; }
+    ~Buffer() {
+        volatile char* p = bytes.data();
+        for (std::size_t i = 0; i < bytes.size(); ++i) p[i] = 0;
+    }
 };
+
+/// 在控制终端管理回显和输入，失败返回时也须恢复终端状态。
 struct Terminal {
     int fd = -1, signals = -1;
     termios original{};
@@ -24,7 +31,9 @@ struct Terminal {
     bool restore() noexcept {
         if (!changed) return true;
         int result;
-        do { result = ::tcsetattr(fd, TCSAFLUSH, &original); } while (result != 0 && errno == EINTR);
+        do {
+            result = ::tcsetattr(fd, TCSAFLUSH, &original);
+        } while (result != 0 && errno == EINTR);
         if (result == 0) changed = false;
         return result == 0;
     }
@@ -32,7 +41,8 @@ struct Terminal {
         (void)restore();
         if (signals >= 0) {
             signalfd_siginfo pending{};
-            while (::read(signals, &pending, sizeof pending) > 0) {}
+            while (::read(signals, &pending, sizeof pending) > 0) {
+            }
             ::close(signals);
         }
         if (fd >= 0) ::close(fd);
@@ -43,7 +53,7 @@ struct Terminal {
         if (fd < 0 || ::tcgetattr(fd, &original) != 0) return false;
         sigset_t mask;
         ::sigemptyset(&mask);
-        for (int s : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP}) ::sigaddset(&mask, s);
+        for (int s : { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP }) ::sigaddset(&mask, s);
         if (::pthread_sigmask(SIG_BLOCK, &mask, &originalMask) != 0) return false;
         masked = true;
         signals = ::signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
@@ -60,7 +70,8 @@ struct Terminal {
             const auto n = ::write(fd, text, size);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
-            text += n; size -= static_cast<std::size_t>(n);
+            text += n;
+            size -= static_cast<std::size_t>(n);
         }
         return true;
     }
@@ -69,7 +80,7 @@ struct Terminal {
         std::size_t size = 0;
         bool overflow = false;
         for (;;) {
-            pollfd descriptors[2]{{fd, POLLIN, 0}, {signals, POLLIN, 0}};
+            pollfd descriptors[2]{ { fd, POLLIN, 0 }, { signals, POLLIN, 0 } };
             const int ready = ::poll(descriptors, 2, -1);
             if (ready < 0 && errno == EINTR) continue;
             if (ready < 0) return TerminalError::IoError;
@@ -81,15 +92,17 @@ struct Terminal {
             if (n < 0 && errno == EINTR) continue;
             if (n != 1) return TerminalError::InvalidInput;
             if (byte == '\n') break;
-            if (size == buffer.bytes.size()) overflow = true;
-            else buffer.bytes[size++] = byte;
+            if (size == buffer.bytes.size())
+                overflow = true;
+            else
+                buffer.bytes[size++] = byte;
             *static_cast<volatile char*>(&byte) = 0;
         }
         if (overflow) return TerminalError::InvalidInput;
-        return detail::SecretStorage({buffer.bytes.data(), size});
+        return detail::SecretStorage({ buffer.bytes.data(), size });
     }
 };
-}
+}  // namespace
 namespace {
 TerminalResult<PasswordInput> password(Terminal& terminal, const char* prompt, std::size_t length) {
     if (!terminal.prompt(prompt, length)) return TerminalError::IoError;
@@ -106,12 +119,12 @@ TerminalResult<PasswordInput> password(Terminal& terminal, const char* prompt, s
     return std::move(first).value();
 }
 std::optional<TerminalError> finish(Terminal& terminal) {
-    pollfd signal{terminal.signals, POLLIN, 0};
+    pollfd signal{ terminal.signals, POLLIN, 0 };
     if (::poll(&signal, 1, 0) > 0 && signal.revents) return TerminalError::Interrupted;
     if (!terminal.restore()) return TerminalError::IoError;
     return {};
 }
-}
+}  // namespace
 Result<PasswordInput> readConfirmedPassword() {
     Terminal terminal;
     if (!terminal.open()) return ErrorCode::InvalidArgument;

@@ -1,3 +1,5 @@
+// 验证身份字段、邀请期限和账户与节点快照的公开表示。
+
 #define BOOST_TEST_MODULE IdentityProtocol
 #include <anof/transport/http/BrowseResponse.h>
 #include <anof/transport/http/IdentityRequest.h>
@@ -34,14 +36,35 @@ UserProfile user() {
              AuthEpoch::from(7).value(), Revision::from(9).value(), timeValue(), timeValue() };
 }
 InviteInfo invite() {
-    return { InviteId::parse(inviteId).value(), UserId::parse(userId).value(), timeValue(), timeValue() + std::chrono::hours(24), InviteUseLimit::from(10).value(), InviteUseCount::from(2).value(), std::nullopt };
+    return { InviteId::parse(inviteId).value(),
+             UserId::parse(userId).value(),
+             timeValue(),
+             timeValue() + std::chrono::hours(24),
+             InviteUseLimit::from(10).value(),
+             InviteUseCount::from(2).value(),
+             std::nullopt };
 }
 NodeDetails node() {
-    return { { NodeId::parse(nodeId).value(), SpaceId::parse(spaceId).value(), NodeId::parse(parentId).value(), "家庭", UserId::parse(userId).value(), Revision::from(9).value(), timeValue(), timeValue() }, DirectoryContent{} };
+    return { { NodeId::parse(nodeId).value(), SpaceId::parse(spaceId).value(), NodeId::parse(parentId).value(), "家庭",
+               UserId::parse(userId).value(), Revision::from(9).value(), timeValue(), timeValue() },
+             DirectoryContent{} };
 }
-auto childrenCursor() { return listingCursor(UserId::parse(userId).value(), ListingScope::Children, kNodeOrder, std::string("家庭"), NodeId::parse(nodeId).value(), SpaceId::parse(spaceId).value(), NodeId::parse(parentId).value()); }
-auto inviteCursor() { return listingCursor(UserId::parse(userId).value(), ListingScope::Invites, kInviteOrder, timeValue().time_since_epoch().count(), InviteId::parse(inviteId).value(), {}, {}, {}, {}, timeValue()); }
-Json registerBody() { return { { "login", "Alice" }, { "display_name", "家庭" }, { "password", "example-only-password" }, { "invite_token", inviteToken } }; }
+auto childrenCursor() {
+    return listingCursor(UserId::parse(userId).value(), ListingScope::Children, kNodeOrder, std::string("家庭"),
+                         NodeId::parse(nodeId).value(), SpaceId::parse(spaceId).value(),
+                         NodeId::parse(parentId).value());
+}
+auto inviteCursor() {
+    return listingCursor(UserId::parse(userId).value(), ListingScope::Invites, kInviteOrder,
+                         timeValue().time_since_epoch().count(), InviteId::parse(inviteId).value(), {}, {}, {}, {},
+                         timeValue());
+}
+Json registerBody() {
+    return { { "login", "Alice" },
+             { "display_name", "家庭" },
+             { "password", "example-only-password" },
+             { "invite_token", inviteToken } };
+}
 Json loginBody() { return { { "login", "Alice" }, { "password", "example-only-password" }, { "credential_mode", "bearer" } }; }
 template <typename T>
 void invalid(const Parsed<T>& result, ProtocolError expected = ProtocolError::InvalidArgument) {
@@ -62,6 +85,7 @@ Json body(const Result<JsonResponse>& output) {
 }
 }  // namespace
 
+// 输入缓冲释放后命令仍持有密码和邀请码，仅登录名按规则规范化。
 BOOST_AUTO_TEST_CASE(commandsOwnSecretsAndNormalizeLoginOnly) {
     static_assert(!std::is_copy_constructible_v<RegisterCommand>);
     static_assert(!std::is_copy_constructible_v<LoginCommand>);
@@ -83,6 +107,7 @@ BOOST_AUTO_TEST_CASE(commandsOwnSecretsAndNormalizeLoginOnly) {
     BOOST_CHECK(std::get<LoginCommand>(login).mode == CredentialMode::Bearer);
     BOOST_CHECK(std::get<LoginCommand>(login).source == source());
 }
+// 拒绝身份对象的错误层级和字段类型。
 BOOST_AUTO_TEST_CASE(identityJsonStructureAndFieldTypes) {
     for (const auto& input : { "", "null", "[]", "42", "{}", "{}{}", "/*x*/{}", "{", "{\"login\":null}" }) {
         invalid(parseRegisterJson(input, source()));
@@ -108,7 +133,9 @@ BOOST_AUTO_TEST_CASE(identityJsonStructureAndFieldTypes) {
     }
     auto text = loginBody().dump();
     text.pop_back();
-    for (const auto& extra : { ",\"login\":\"alice\"}", ",\"log\\u0069n\":\"alice\"}", ",\"request_id\":\"x\"}", ",\"source\":\"127.0.0.1\"}" }) invalid(parseLoginJson(text + extra, source()));
+    for (const auto& extra : { ",\"login\":\"alice\"}", ",\"log\\u0069n\":\"alice\"}", ",\"request_id\":\"x\"}",
+                               ",\"source\":\"127.0.0.1\"}" })
+        invalid(parseLoginJson(text + extra, source()));
     text = registerBody().dump();
     text.pop_back();
     invalid(parseRegisterJson(text + ",\"invite_token\":\"" + inviteToken + "\"}", source()));
@@ -118,6 +145,7 @@ BOOST_AUTO_TEST_CASE(identityJsonStructureAndFieldTypes) {
         invalid(parseLoginJson(input.dump(), source()));
     }
 }
+// 限制解码后的字节数并拒绝不完整的 Unicode。
 BOOST_AUTO_TEST_CASE(decodedByteLimitsAndInvalidUnicode) {
     for (std::size_t size : { 7U, 8U, 64U, 65U }) {
         auto input = loginBody();
@@ -160,6 +188,7 @@ BOOST_AUTO_TEST_CASE(decodedByteLimitsAndInvalidUnicode) {
     escaped.replace(position, 21, "\\u0070assword");
     BOOST_CHECK(std::holds_alternative<LoginCommand>(parseLoginJson(escaped, source())));
 }
+// 超过容量或出现嵌套对象时解析失败。
 BOOST_AUTO_TEST_CASE(jsonSizeAndNestingAreBounded) {
     for (const auto& original : { registerBody().dump(), loginBody().dump(), std::string("{}") }) {
         auto input = original;
@@ -181,6 +210,7 @@ BOOST_AUTO_TEST_CASE(jsonSizeAndNestingAreBounded) {
         invalid(parseLoginJson(input, source()));
     }
 }
+// 邀请次数和有效期既要覆盖默认值也要拒绝越界整数。
 BOOST_AUTO_TEST_CASE(inviteDefaultsAndIntegerBounds) {
     auto parsed = parseCreateInviteJson("{}");
     BOOST_REQUIRE(std::holds_alternative<CreateInviteCommand>(parsed));
@@ -193,8 +223,14 @@ BOOST_AUTO_TEST_CASE(inviteDefaultsAndIntegerBounds) {
             BOOST_CHECK_EQUAL(std::get<CreateInviteCommand>(parsed).maxUses.value(), uses);
             BOOST_CHECK_EQUAL(std::get<CreateInviteCommand>(parsed).validFor.value(), lifetime);
         }
-    for (const auto& text : { "", "null", "[]", "{\"max_uses\":0}", "{\"max_uses\":10001}", "{\"valid_for_seconds\":2592001}", "{\"max_uses\":-1}", "{\"max_uses\":1.0}", "{\"max_uses\":1e0}", "{\"max_uses\":true}", "{\"max_uses\":\"1\"}", "{\"max_uses\":18446744073709551615}", "{\"max_uses\":18446744073709551616}", "{\"max_uses\":1,\"max_uses\":2}", "{\"expires_at\":\"x\"}" }) invalid(parseCreateInviteJson(text));
+    for (const auto& text :
+         { "", "null", "[]", "{\"max_uses\":0}", "{\"max_uses\":10001}", "{\"valid_for_seconds\":2592001}",
+           "{\"max_uses\":-1}", "{\"max_uses\":1.0}", "{\"max_uses\":1e0}", "{\"max_uses\":true}",
+           "{\"max_uses\":\"1\"}", "{\"max_uses\":18446744073709551615}", "{\"max_uses\":18446744073709551616}",
+           "{\"max_uses\":1,\"max_uses\":2}", "{\"expires_at\":\"x\"}" })
+        invalid(parseCreateInviteJson(text));
 }
+// 分别检查匿名凭据、无正文定界和路径标识。
 BOOST_AUTO_TEST_CASE(anonymousCredentialsBodylessFramingAndPathIds) {
     HttpHeaders head;
     BOOST_CHECK(!validateAnonymousCredentials(head));
@@ -240,6 +276,7 @@ BOOST_AUTO_TEST_CASE(anonymousCredentialsBodylessFramingAndPathIds) {
         invalid(parseRevokeInvite(bad));
     }
 }
+// 限流来源按连接声明的地址族解释，不能跨族猜测。
 BOOST_AUTO_TEST_CASE(authenticationSourceUsesDeclaredPeerFamilyOnly) {
     HttpRequestMetadata metadata;
     invalid(readAuthenticationSource(metadata), ProtocolError::InternalError);
@@ -255,7 +292,8 @@ BOOST_AUTO_TEST_CASE(authenticationSourceUsesDeclaredPeerFamilyOnly) {
     BOOST_CHECK(std::get<AuthenticationSource>(readAuthenticationSource(metadata)) == source());
     metadata.connection.peer->ip = "2001:db8::1";
     BOOST_CHECK(std::holds_alternative<AuthenticationSource>(readAuthenticationSource(metadata)));
-    for (const auto& bad : { std::string("127.0.0.1"), std::string("[::1]"), std::string("::1%lo"), std::string("::1\0bad", 7), std::string{} }) {
+    for (const auto& bad : { std::string("127.0.0.1"), std::string("[::1]"), std::string("::1%lo"),
+                             std::string("::1\0bad", 7), std::string{} }) {
         metadata.connection.peer->ip = bad;
         invalid(readAuthenticationSource(metadata), ProtocolError::InternalError);
     }
@@ -265,6 +303,7 @@ BOOST_AUTO_TEST_CASE(authenticationSourceUsesDeclaredPeerFamilyOnly) {
     invalid(readAuthenticationSource(metadata), ProtocolError::InternalError);
 }
 
+// 邀请页的 UTC 时间应在历法边界正确往返。
 BOOST_AUTO_TEST_CASE(invitePageFormatsUtcCalendarBoundaries) {
     for (const auto& [micros, expected] : std::initializer_list<std::pair<std::int64_t, const char*>>{
              { -62135596800000000LL, "0001-01-01T00:00:00.000000Z" },
@@ -277,6 +316,7 @@ BOOST_AUTO_TEST_CASE(invitePageFormatsUtcCalendarBoundaries) {
         BOOST_CHECK_EQUAL(body(page)["as_of"].get<std::string>(), expected);
     }
 }
+// 用户档案和登录结果不得暴露内部认证字段。
 BOOST_AUTO_TEST_CASE(userAndLoginRepresentationsDoNotExposeInternalFields) {
     const auto registered = registeredUserResponse(user(), requestId());
     const auto json = body(registered);
@@ -289,7 +329,9 @@ BOOST_AUTO_TEST_CASE(userAndLoginRepresentationsDoNotExposeInternalFields) {
     BOOST_CHECK_EQUAL(json["role"].get<std::string>(), "member");
     BOOST_CHECK_EQUAL(json["revision"].get<std::string>(), "9");
     BOOST_CHECK_EQUAL(json["created_at"].get<std::string>(), timestamp);
-    for (const auto& secret : { "auth_epoch", "password_version", "password_hash", "digest", "access_token", "session" }) BOOST_CHECK(!json.contains(secret));
+    for (const auto& secret :
+         { "auth_epoch", "password_version", "password_hash", "digest", "access_token", "session" })
+        BOOST_CHECK(!json.contains(secret));
     auto admin = user();
     admin.role = UserRole::Administrator;
     const auto current = userProfileResponse(admin, requestId());
@@ -312,6 +354,7 @@ BOOST_AUTO_TEST_CASE(userAndLoginRepresentationsDoNotExposeInternalFields) {
     BOOST_CHECK(!loginResponse({ SecretToken::session(token).value(), timeValue(), badUser }, requestId()));
     BOOST_CHECK(!loginResponse({ SecretToken::invite(inviteToken).value(), timeValue(), user() }, requestId()));
 }
+// 邀请码只出现在获准的秘密响应中，空成功不带表示。
 BOOST_AUTO_TEST_CASE(inviteCreationListingAndEmptyResponses) {
     auto created = createdInviteResponse({ invite(), SecretToken::invite(inviteToken).value() }, requestId());
     const auto json = body(created);
@@ -350,6 +393,7 @@ BOOST_AUTO_TEST_CASE(inviteCreationListingAndEmptyResponses) {
     BOOST_CHECK(bytes.find("HTTP/1.1 204 No Content\r\n") == 0);
     BOOST_CHECK(bytes.substr(bytes.find("\r\n\r\n") + 4).empty());
 }
+// 按节点类型检查专属字段、标签和大整数精度。
 BOOST_AUTO_TEST_CASE(nodeKindsEtagsAndLargeDecimalValues) {
     auto value = node();
     auto output = nodeResponse(value, requestId());
@@ -380,6 +424,7 @@ BOOST_AUTO_TEST_CASE(nodeKindsEtagsAndLargeDecimalValues) {
     value.metadata.name = std::string(256, 'x');
     BOOST_CHECK(!nodeResponse(value, requestId()));
 }
+// 空间额度使用字符串计量，所有者关系须与空间类型一致。
 BOOST_AUTO_TEST_CASE(spaceQuotasAreDecimalAndOwnershipShapeIsChecked) {
     const QuotaDelta limit{ ByteCount::from(std::numeric_limits<std::int64_t>::max()).value(), NodeCount::from(100).value() };
     const QuotaDelta zero{ ByteCount::from(0).value(), NodeCount::from(0).value() };
@@ -410,6 +455,7 @@ BOOST_AUTO_TEST_CASE(spaceQuotasAreDecimalAndOwnershipShapeIsChecked) {
     spaces.clear();
     BOOST_CHECK(!spacesResponse(spaces, requestId()));
 }
+// 页条数和序列化后的总字节数都要受限。
 BOOST_AUTO_TEST_CASE(pageSizeAndResponseStorageBounds) {
     const auto empty = body(browseNodesResponse({}, requestId(), cursors));
     BOOST_CHECK(empty["items"].is_array() && empty["items"].empty());
@@ -442,19 +488,25 @@ BOOST_AUTO_TEST_CASE(pageSizeAndResponseStorageBounds) {
     invites.page.items.push_back(invite());
     BOOST_CHECK(!browseInvitesResponse(invites, requestId(), cursors));
 }
+// 应用错误和同步投递拒绝保留各自的公开含义。
 BOOST_AUTO_TEST_CASE(newErrorsAndSubmissionRejectionsRemainDistinct) {
     struct Case {
         ErrorCode error;
         int status;
         const char* code;
     };
-    for (const auto& entry : {
-             Case{ ErrorCode::InvalidCredentials, 401, "INVALID_CREDENTIALS" }, Case{ ErrorCode::AccountDisabled, 403, "ACCOUNT_DISABLED" },
-             Case{ ErrorCode::InviteStillValid, 409, "INVITE_STILL_VALID" },
-             Case{ ErrorCode::LoginConflict, 409, "LOGIN_CONFLICT" }, Case{ ErrorCode::InviteUnavailable, 409, "INVITE_UNAVAILABLE" },
-             Case{ ErrorCode::UserLimitReached, 409, "USER_LIMIT_REACHED" }, Case{ ErrorCode::Forbidden, 403, "FORBIDDEN" },
-             Case{ ErrorCode::PreconditionFailed, 412, "PRECONDITION_FAILED" }, Case{ ErrorCode::PreconditionRequired, 428, "PRECONDITION_REQUIRED" },
-             Case{ ErrorCode::RateLimited, 429, "RATE_LIMITED" }, Case{ ErrorCode::SessionLimitReached, 409, "SESSION_LIMIT_REACHED" }, Case{ ErrorCode::CommitOutcomeUnknown, 500, "COMMIT_OUTCOME_UNKNOWN" } }) {
+    for (const auto& entry : { Case{ ErrorCode::InvalidCredentials, 401, "INVALID_CREDENTIALS" },
+                               Case{ ErrorCode::AccountDisabled, 403, "ACCOUNT_DISABLED" },
+                               Case{ ErrorCode::InviteStillValid, 409, "INVITE_STILL_VALID" },
+                               Case{ ErrorCode::LoginConflict, 409, "LOGIN_CONFLICT" },
+                               Case{ ErrorCode::InviteUnavailable, 409, "INVITE_UNAVAILABLE" },
+                               Case{ ErrorCode::UserLimitReached, 409, "USER_LIMIT_REACHED" },
+                               Case{ ErrorCode::Forbidden, 403, "FORBIDDEN" },
+                               Case{ ErrorCode::PreconditionFailed, 412, "PRECONDITION_FAILED" },
+                               Case{ ErrorCode::PreconditionRequired, 428, "PRECONDITION_REQUIRED" },
+                               Case{ ErrorCode::RateLimited, 429, "RATE_LIMITED" },
+                               Case{ ErrorCode::SessionLimitReached, 409, "SESSION_LIMIT_REACHED" },
+                               Case{ ErrorCode::CommitOutcomeUnknown, 500, "COMMIT_OUTCOME_UNKNOWN" } }) {
         const auto output = errorResponse(protocolError(entry.error), requestId());
         headers(output, entry.status);
         const auto json = Json::parse(output.body);
@@ -468,15 +520,20 @@ BOOST_AUTO_TEST_CASE(newErrorsAndSubmissionRejectionsRemainDistinct) {
         BOOST_REQUIRE(output.buffered(false).appendToBuffer(&wire, HttpRequest::kHttp11, HttpRequest::kPost));
         BOOST_CHECK(wire.retrieveAllAsString().find("HTTP/1.1 " + std::to_string(entry.status) + " ") == 0);
     }
-    for (const auto& entry : { std::pair{ SubmitError::RateLimited, 429 }, std::pair{ SubmitError::QueueFull, 503 }, std::pair{ SubmitError::Stopping, 503 }, std::pair{ SubmitError::InternalError, 500 } }) {
+    for (const auto& entry :
+         { std::pair{ SubmitError::RateLimited, 429 }, std::pair{ SubmitError::QueueFull, 503 },
+           std::pair{ SubmitError::Stopping, 503 }, std::pair{ SubmitError::InternalError, 500 } }) {
         const auto output = errorResponse(protocolError(entry.first), requestId());
         headers(output, entry.second);
-        BOOST_CHECK_EQUAL(Json::parse(output.body)["error"]["code"].get<std::string>(), entry.second == 429 ? "RATE_LIMITED" : entry.second == 503 ? "TEMPORARILY_UNAVAILABLE"
-                                                                                                                                                   : "INTERNAL_ERROR");
+        BOOST_CHECK_EQUAL(Json::parse(output.body)["error"]["code"].get<std::string>(),
+                          entry.second == 429   ? "RATE_LIMITED"
+                          : entry.second == 503 ? "TEMPORARILY_UNAVAILABLE"
+                                                : "INTERNAL_ERROR");
     }
     const auto unauthenticated = errorResponse(protocolError(ErrorCode::Unauthenticated), requestId());
     BOOST_CHECK_EQUAL(unauthenticated.headers.headers().getSingle("WWW-Authenticate").value, "Bearer realm=\"anof\"");
 }
+// 按密码字节策略核对注册输入边界，避免隐式截断。
 BOOST_AUTO_TEST_CASE(passwordPolicyAllBytesAndRegistrationBoundaries) {
     const std::string allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.:@$!%*#_-~?&^";
     for (unsigned byte = 0; byte < 256; ++byte) {

@@ -1,3 +1,5 @@
+// 通过连接进度回调限制单次列表查询的指令与时间开销。
+
 #pragma once
 #include <anof/domain/drive/TreePolicy.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteConnection.h>
@@ -5,15 +7,26 @@
 
 #include <algorithm>
 namespace anof::infrastructure::sqlite::detail {
-// 单连接、作用域独占；所有返回路径移除 handler，不污染后继查询。
+/// 限制单次查询的 SQLite 指令数和耗时。构造时安装进度回调，查询后可检查是否超限。
+/// 当前作用域独占连接的回调位置，析构时移除回调，不能与其他进度处理器嵌套。
 class QueryGuard {
 public:
-    QueryGuard(SqliteConnection& c, QueryBudget b) : db_(c.handle()), budget_(b), start_(std::chrono::steady_clock::now()), quantum_(std::min<std::uint64_t>(1000, std::max<std::uint64_t>(1, b.instructions))) { sqlite3_progress_handler(db_, static_cast<int>(quantum_), progress, this); }
+    /// 立即安装连接级进度回调，不允许在同一连接上嵌套。
+    QueryGuard(SqliteConnection& c, QueryBudget b)
+        : db_(c.handle()),
+          budget_(b),
+          start_(std::chrono::steady_clock::now()),
+          quantum_(std::min<std::uint64_t>(1000, std::max<std::uint64_t>(1, b.instructions))) {
+        sqlite3_progress_handler(db_, static_cast<int>(quantum_), progress, this);
+    }
     ~QueryGuard() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+    /// 同时检查已触发的指令限制和本次查询的墙钟耗时。
     bool exceeded() { return limited_ || std::chrono::steady_clock::now() - start_ >= budget_.elapsed; }
+    /// 只有预算实际耗尽时才把数据库错误归类为查询超限。
     Error error(Error e) { return exceeded() ? Error{ ErrorCode::QueryLimitExceeded } : e; }
 
 private:
+    /// 累计已执行的指令数并检查预算，返回非零让 SQLite 中断查询。
     static int progress(void* p) {
         auto& self = *static_cast<QueryGuard*>(p);
         self.instructions_ += self.quantum_;

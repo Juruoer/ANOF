@@ -1,5 +1,4 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteError.h>
-
 #include <sqlite3.h>
 
 namespace anof::infrastructure::sqlite {

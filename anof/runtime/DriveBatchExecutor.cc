@@ -1,7 +1,7 @@
-#include <anof/runtime/DriveExecutor.h>
 #include <anof/application/batch/BatchProgress.h>
 #include <anof/application/browse/BrowseService.h>
 #include <anof/application/drive/DriveService.h>
+#include <anof/runtime/DriveExecutor.h>
 #include <muduox/net/EventLoop.h>
 
 namespace anof::runtime {
@@ -35,7 +35,12 @@ Result<std::monostate> writeItem(DriveService& drive, BrowseService&, const Requ
     return std::monostate{};
 }
 
-enum class BatchState { Pending, Running, Cancelled, Terminal };
+enum class BatchState { Pending,
+                        Running,
+                        Cancelled,
+                        Terminal };
+
+/// 只允许在首项开始前赢得取消，已经执行的批次通过停止信号结束。
 struct BatchControl {
     std::atomic<BatchState> state{ BatchState::Pending };
     std::uint64_t id = 0;
@@ -55,6 +60,7 @@ private:
     std::shared_ptr<BatchControl> control_;
 };
 
+/// 多次调度共用同一批的身份和有序结果，每次写入独立结束事务。
 template <class Command, class Id, class Success>
 class BatchWork : public std::enable_shared_from_this<BatchWork<Command, Id, Success>> {
     using Reply = BatchReply<Id, Success>;
@@ -63,18 +69,20 @@ public:
     BatchWork(MetadataExecutor& metadata, RequestContext ctx, Command cmd, BatchStopSignal shutdown,
               const DriveExecutor::BatchNow& now,
               std::shared_ptr<BatchControl> control, Completion<Reply> callback)
-        : metadata_(metadata), context_(std::move(ctx)), command_(std::move(cmd)), shutdown_(std::move(shutdown)),
-          now_(now), control_(std::move(control)), callback_(std::move(callback)), progress_(command_.targets.items().size()) {}
+        : metadata_(metadata), context_(std::move(ctx)), command_(std::move(cmd)), shutdown_(std::move(shutdown)), now_(now), control_(std::move(control)), callback_(std::move(callback)), progress_(command_.targets.items().size()) {}
 
     TaskSubmission schedule() noexcept {
         try {
             auto self = this->shared_from_this();
             return metadata_.submitOperation([self](MetadataWorkerResources& resources) { return self->step(resources); },
-                [self](TaskCompletion<void> done) { self->completed(std::move(done)); });
-        } catch (const std::bad_alloc&) { return SubmitError::InternalError; }
+                                             [self](TaskCompletion<void> done) { self->completed(std::move(done)); });
+        } catch (const std::bad_alloc&) {
+            return SubmitError::InternalError;
+        }
     }
 
 private:
+    /// 在工作线程最多写一项，首项开始前取得后续操作要复核的身份。
     Result<void> step(MetadataWorkerResources& resources) {
         auto* store = dynamic_cast<BrowseMetadataStore*>(resources.metadata.get());
         if (!store || !resources.clock || !resources.nodeIds || !resources.driveIds) return ErrorCode::InternalError;
@@ -104,6 +112,7 @@ private:
         return {};
     }
 
+    /// 在所属循环决定继续投递或返回已有结果，无法确认的写入不能重放。
     void completed(TaskCompletion<void> done) {
         auto* status = std::get_if<Result<void>>(&done.outcome);
         if (!actor_ && status && !*status) {
@@ -132,8 +141,10 @@ private:
     template <class Outcome>
     void finish(Outcome outcome) {
         auto previous = control_->state.exchange(BatchState::Terminal);
-        if (previous == BatchState::Cancelled) callback_({ control_->id, CancelledBeforeStart{} });
-        else callback_({ control_->id, std::move(outcome) });
+        if (previous == BatchState::Cancelled)
+            callback_({ control_->id, CancelledBeforeStart{} });
+        else
+            callback_({ control_->id, std::move(outcome) });
     }
 
     MetadataExecutor& metadata_;
@@ -159,7 +170,10 @@ TaskSubmission DriveExecutor::enqueueBatch(RequestContext ctx, C cmd, Completion
         auto control = std::make_shared<BatchControl>();
         auto handle = std::make_unique<Handle>(control);
         auto retire = [this, callback = std::move(callback)](TaskCompletion<BatchReply<Id, Success>> done) {
-            struct Retire { std::size_t& count; ~Retire() { --count; } } guard{ outstanding_ };
+            struct Retire {
+                std::size_t& count;
+                ~Retire() { --count; }
+            } guard{ outstanding_ };
             callback(std::move(done));
         };
         auto work = std::make_shared<BatchWork<C, Id, Success>>(metadata_, std::move(ctx), std::move(cmd),
@@ -169,7 +183,9 @@ TaskSubmission DriveExecutor::enqueueBatch(RequestContext ctx, C cmd, Completion
         control->id = std::get<AcceptedTask>(submitted).handle->id();
         ++outstanding_;
         return AcceptedTask{ std::move(handle) };
-    } catch (const std::bad_alloc&) { return SubmitError::InternalError; }
+    } catch (const std::bad_alloc&) {
+        return SubmitError::InternalError;
+    }
 }
 
 TaskSubmission DriveExecutor::submit(RequestContext ctx, MoveNodesBatch cmd, Completion<BatchReply<NodeId>> cb) {

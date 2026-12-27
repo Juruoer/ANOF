@@ -1,6 +1,8 @@
+// 验证上传请求、内容确认、重启恢复与流并发边界。
+
 #define BOOST_TEST_MODULE HttpUploadIntegration
-#include <tests/integration/HttpInstanceFixture.h>
 #include <tests/integration/ContentRuntimeFixture.h>
+#include <tests/integration/HttpInstanceFixture.h>
 
 #include <fstream>
 
@@ -46,6 +48,7 @@ void prefixWritten(Fixture& f, const Json& upload) {
 }
 }  // namespace
 
+// 发布后核对文件原文与账本，重启后仍可读取。
 BOOST_AUTO_TEST_CASE(upload_http_publishes_real_bytes_accounting_and_survives_restart) {
     Fixture f;
     f.start();
@@ -108,6 +111,7 @@ BOOST_AUTO_TEST_CASE(upload_http_publishes_real_bytes_accounting_and_survives_re
     BOOST_CHECK(f.call("GET", path(upload), 200, nullptr, token)["state"] == "COMPLETED");
 }
 
+// 上传分页与取消受账户隔离，预算变更需带有效条件。
 BOOST_AUTO_TEST_CASE(upload_http_isolation_pagination_cancel_and_storage_conditions) {
     Fixture f;
     f.start();
@@ -177,6 +181,7 @@ BOOST_AUTO_TEST_CASE(upload_http_isolation_pagination_cancel_and_storage_conditi
     status(f.exchange(patchHead(first, alice, 0, 1) + "x"), 410);
 }
 
+// 追加提交结果未知后按持久偏移恢复。
 BOOST_AUTO_TEST_CASE(upload_http_unknown_patch_commit_recovers_authoritative_offset) {
     for (bool committed : { false, true }) {
         Fixture f;
@@ -198,6 +203,7 @@ BOOST_AUTO_TEST_CASE(upload_http_unknown_patch_commit_recovers_authoritative_off
     }
 }
 
+// 宽限期内允许追加结束，完成后工作线程退出并释放实例锁。
 BOOST_AUTO_TEST_CASE(upload_http_grace_finishes_patch_before_worker_exit_and_unlock) {
     Fixture f;
     f.start({}, false, false, 1);
@@ -218,6 +224,7 @@ BOOST_AUTO_TEST_CASE(upload_http_grace_finishes_patch_before_worker_exit_and_unl
     BOOST_CHECK_EQUAL(f.call("GET", path(upload), 200, nullptr, token)["offset"].get<std::string>(), "3");
 }
 
+// 强制停机后恢复时移除未确认尾部，允许按原偏移继续。
 BOOST_AUTO_TEST_CASE(upload_http_forced_stop_truncates_unconfirmed_tail_and_resumes) {
     Fixture f;
     f.start();
@@ -239,6 +246,7 @@ BOOST_AUTO_TEST_CASE(upload_http_forced_stop_truncates_unconfirmed_tail_and_resu
     status(f.exchange(patchHead(upload, token, 0, 3) + "abc"), 204);
 }
 
+// 用户上传流名额用尽时返回限流。
 BOOST_AUTO_TEST_CASE(upload_http_per_user_stream_limit_is_429) {
     Fixture f;
     f.start();
@@ -258,6 +266,7 @@ BOOST_AUTO_TEST_CASE(upload_http_per_user_stream_limit_is_429) {
     f.stop();
 }
 
+// 确认偏移前复核会话，已撤销的凭据不能推进上传。
 BOOST_AUTO_TEST_CASE(upload_http_rechecks_revoked_session_before_offset_commit) {
     Fixture f;
     f.start();
@@ -352,12 +361,14 @@ static void checkRegistrationConflict(bool encrypted) {
     BOOST_CHECK(accounting.at("retained_bytes") == (encrypted ? "486" : "6"));
 }
 
+// 登记冲突及另选发布位置的结果在重启后保持。
 BOOST_AUTO_TEST_CASE(registration_conflicts_and_ready_retarget_survive_restart) {
     for (bool encrypted : { false, true }) {
         BOOST_TEST_CONTEXT("encrypted=" << encrypted) { checkRegistrationConflict(encrypted); }
     }
 }
 
+// 加密内容按原文偏移传输，范围读取仍须验证内容。
 BOOST_AUTO_TEST_CASE(content_protocol_keeps_logical_offsets_and_authenticates_ranges) {
     for (bool encrypted : { false, true }) {
         BOOST_TEST_CONTEXT("encrypted=" << encrypted) {
@@ -379,14 +390,16 @@ BOOST_AUTO_TEST_CASE(content_protocol_keeps_logical_offsets_and_authenticates_ra
             const auto input = creation(space, 74, data.size());
             const auto upload = f.call("POST", "/api/v1/uploads", 201, input, token);
             const auto cost = contentCharge(encrypted ? ContentFormat::XChaCha20Poly1305V1 : ContentFormat::Plain,
-                                            FileLength::from(100001).value()).value();
+                                            FileLength::from(100001).value())
+                                  .value();
             auto storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, token);
             BOOST_CHECK(storage["reserved_bytes"] == std::to_string(cost.reservation.value()));
             const auto part = f.root / ".anof/uploads" / (upload["id"].get<std::string>() + ".part");
             status(f.exchange(patchHead(upload, token, 0, 7) + data.substr(0, 7)), 204);
             status(f.exchange(patchHead(upload, token, 7, 12) + data.substr(7, 12)), 204);
             BOOST_CHECK_EQUAL(std::filesystem::exists(part.string() + ".a") +
-                              std::filesystem::exists(part.string() + ".b"), encrypted ? 1 : 0);
+                                  std::filesystem::exists(part.string() + ".b"),
+                              encrypted ? 1 : 0);
             f.stop();
             if (encrypted) {
                 f.writeKey('z');
@@ -454,6 +467,7 @@ BOOST_AUTO_TEST_CASE(content_protocol_keeps_logical_offsets_and_authenticates_ra
     }
 }
 
+// 加密追加确认丢失后只采用权威检查点指向的尾槽。
 BOOST_AUTO_TEST_CASE(encrypted_unknown_patch_preserves_only_the_authoritative_tail) {
     for (bool committed : { false, true }) {
         ContentFixture f(true);
@@ -475,8 +489,7 @@ BOOST_AUTO_TEST_CASE(encrypted_unknown_patch_preserves_only_the_authoritative_ta
         status(f.exchange(patchHead(upload, token, offset, 6 - offset) + std::string("abcdef").substr(offset)), 204);
         f.call("POST", path(upload) + "/complete", 202, Json::object(), token);
         auto done = awaitState(f, upload, token, "COMPLETED");
-        auto wire = f.exchange(request("GET", "/api/v1/nodes/" + done["result_node_id"].get<std::string>() +
-                                       "/content", nullptr, token));
+        auto wire = f.exchange(request("GET", "/api/v1/nodes/" + done["result_node_id"].get<std::string>() + "/content", nullptr, token));
         status(wire, 200);
         BOOST_CHECK(wire.substr(wire.find("\r\n\r\n") + 4) == "abcdef");
     }

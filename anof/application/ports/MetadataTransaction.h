@@ -1,3 +1,5 @@
+// 让授权、业务写入与审计共享一次提交及其最终结果。
+
 #pragma once
 
 #include <anof/application/ports/AuditRepository.h>
@@ -13,7 +15,8 @@
 #include <anof/application/ports/UserRepository.h>
 
 namespace anof {
-// 仓储共享本事务；不可复制/跨线程。未提交析构回滚，commit 无论结果都结束事务。
+/// 把多个仓储的业务写入与审计记录合并为一次提交。
+/// 仓储共享本事务；不可复制/跨线程。未提交析构回滚，commit 无论结果都结束事务。
 class MetadataTransaction {
 public:
     MetadataTransaction() = default;
@@ -31,6 +34,9 @@ public:
     virtual AuditRepository& directoryAudit() = 0;
     virtual IdentityAuditRepository& identityAudit() = 0;
     virtual NodeAccountingRepository& nodeAccounting() = 0;
+
+    /// 提交当前事务并结束所有仓储借用。
+    /// 调用后不再使用任何仓储引用。CommitOutcomeUnknown 表示写入可能已经生效，不能直接重放。
     virtual Result<void> commit() = 0;
 };
 }  // namespace anof

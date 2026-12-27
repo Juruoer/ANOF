@@ -4,12 +4,14 @@
 
 namespace anof::http {
 namespace {
+/// 从原始目标匹配静态路径模板，失败时也不返回用户提供的路径片段。
 std::string_view route(const std::optional<std::string>& target) {
     if (!target) return "unmatched";
     std::string_view path = *target;
     path = path.substr(0, path.find('?'));
     static constexpr std::string_view patterns[] = {
-        "/api/v1/admin/quota-defaults", "/api/v1/admin/transfer-limits",
+        "/api/v1/admin/quota-defaults",
+        "/api/v1/admin/transfer-limits",
         "/api/v1/users/me/upload-capacity",
         "/api/v1/users/me/download-concurrency",
         "/api/v1/admin/users/:user_id/download-concurrency",
@@ -81,6 +83,7 @@ std::string_view route(const std::optional<std::string>& target) {
     }
     return "unmatched";
 }
+/// 复制观测所需的计数和时间，不保留报告或请求缓冲的引用。
 HttpTraceRecord record(RequestId id, const muduox::net::HttpExchangeReport& report) {
     std::optional<int> status;
     if (report.status) status = static_cast<int>(*report.status);

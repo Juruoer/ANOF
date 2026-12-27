@@ -1,3 +1,5 @@
+// 核对登记、发布、追加和预算管理的字段类型与错误分类。
+
 #define BOOST_TEST_MODULE TransferProtocol
 #include <anof/transport/http/BrowseResponse.h>
 
@@ -30,6 +32,7 @@ muduox::net::HttpHeaders patchHeaders() {
     return h;
 }
 }  // namespace
+// 创建和完成应保存自有目标，改投不能只提供一半字段。
 BOOST_AUTO_TEST_CASE(createAndCompleteStrictOwnedInputs) {
     auto parsed = parseCreateUpload(createUploadJson());
     BOOST_REQUIRE(std::holds_alternative<CreateUploadCommand>(parsed));
@@ -58,6 +61,7 @@ BOOST_AUTO_TEST_CASE(createAndCompleteStrictOwnedInputs) {
     invalid(parseCompleteUpload("{\"name\":{}}", uploadId));
     invalid(parseUploadId("60000000-0000-4000-8000-00000000000A"));
 }
+// 预算条件保留实例与版本，拒绝不规范或越界的计量。
 BOOST_AUTO_TEST_CASE(storageStrongConditionsAndNumericLimits) {
     muduox::net::HttpHeaders h;
     invalid(parseStorageCondition(h), ProtocolError::PreconditionRequired);
@@ -66,7 +70,9 @@ BOOST_AUTO_TEST_CASE(storageStrongConditionsAndNumericLimits) {
     auto c = parseStorageCondition(h);
     BOOST_REQUIRE(std::holds_alternative<StorageCondition>(c));
     BOOST_CHECK(std::get<StorageCondition>(c).instance == instanceId);
-    for (const auto& bad : { std::string(""), std::string("*"), "W/" + tag, tag + ", " + tag, "\"storage-" + instanceId.toString() + "-0\"", "\"storage-" + instanceId.toString() + "-01\"" }) {
+    for (const auto& bad :
+         { std::string(""), std::string("*"), "W/" + tag, tag + ", " + tag,
+           "\"storage-" + instanceId.toString() + "-0\"", "\"storage-" + instanceId.toString() + "-01\"" }) {
         muduox::net::HttpHeaders b;
         b.append("If-Match", bad);
         invalid(parseStorageCondition(b));
@@ -74,9 +80,14 @@ BOOST_AUTO_TEST_CASE(storageStrongConditionsAndNumericLimits) {
     h.append("If-Match", tag);
     invalid(parseStorageCondition(h));
     auto condition = std::get<StorageCondition>(c);
-    for (auto number : { "0", "9223372036854775807" }) BOOST_CHECK(std::holds_alternative<SetStorageBudgetCommand>(parseStorageUpdate(std::string("{\"content_budget_bytes\":\"") + number + "\"}", condition)));
-    for (auto body : { "{}", "{\"content_budget_bytes\":1}", "{\"content_budget_bytes\":\"-1\"}", "{\"content_budget_bytes\":\"0\",\"content_budget_bytes\":\"1\"}" }) invalid(parseStorageUpdate(body, condition));
+    for (auto number : { "0", "9223372036854775807" })
+        BOOST_CHECK(std::holds_alternative<SetStorageBudgetCommand>(
+            parseStorageUpdate(std::string("{\"content_budget_bytes\":\"") + number + "\"}", condition)));
+    for (auto body : { "{}", "{\"content_budget_bytes\":1}", "{\"content_budget_bytes\":\"-1\"}",
+                       "{\"content_budget_bytes\":\"0\",\"content_budget_bytes\":\"1\"}" })
+        invalid(parseStorageUpdate(body, condition));
 }
+// 分别识别缺长度、歧义定界、偏移错误和错误媒体。
 BOOST_AUTO_TEST_CASE(patchHeaderClassification) {
     auto h = patchHeaders();
     BOOST_CHECK(std::get<PreparePatchCommand>(parsePatchHeaders(h, uploadId)).length.value() == 1);
@@ -86,7 +97,9 @@ BOOST_AUTO_TEST_CASE(patchHeaderClassification) {
     invalid(parsePatchHeaders(empty, uploadId), ProtocolError::UnsupportedMediaType);
     h.append("Content-Length", "1");
     invalid(parsePatchHeaders(h, uploadId));
-    for (const auto& item : { std::pair{ "0", ProtocolError::InvalidArgument }, { "8388609", ProtocolError::RequestTooLarge }, { "-1", ProtocolError::InvalidArgument } }) {
+    for (const auto& item : { std::pair{ "0", ProtocolError::InvalidArgument },
+                              { "8388609", ProtocolError::RequestTooLarge },
+                              { "-1", ProtocolError::InvalidArgument } }) {
         muduox::net::HttpHeaders v;
         v.append("Content-Length", item.first);
         v.append("Upload-Offset", "0");
@@ -107,6 +120,7 @@ BOOST_AUTO_TEST_CASE(patchHeaderClassification) {
     h.append("Content-Encoding", "gzip");
     invalid(parsePatchHeaders(h, uploadId), ProtocolError::UnsupportedMediaType);
 }
+// 用不同状态检查可空字段及新建、重放、受理的响应差别。
 BOOST_AUTO_TEST_CASE(uploadDtoNullsStatesAndDispositions) {
     auto u = uploadView();
     auto wire = uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid);
@@ -120,8 +134,10 @@ BOOST_AUTO_TEST_CASE(uploadDtoNullsStatesAndDispositions) {
     for (auto d : { UploadCreateDisposition::Created, UploadCreateDisposition::Existing, UploadCreateDisposition::Creating }) {
         auto out = uploadCreatedResponse({ u, d }, rid);
         BOOST_REQUIRE(out);
-        BOOST_CHECK_EQUAL(static_cast<int>(out.value().headers.statusCode()), d == UploadCreateDisposition::Created ? 201 : d == UploadCreateDisposition::Creating ? 202
-                                                                                                                                                                   : 200);
+        BOOST_CHECK_EQUAL(static_cast<int>(out.value().headers.statusCode()),
+                          d == UploadCreateDisposition::Created    ? 201
+                          : d == UploadCreateDisposition::Creating ? 202
+                                                                   : 200);
     }
     u.state = UploadState::Completed;
     BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
@@ -134,6 +150,7 @@ BOOST_AUTO_TEST_CASE(uploadDtoNullsStatesAndDispositions) {
     u.offset = UploadOffset::from(200001).value();
     BOOST_CHECK(!uploadCreatedResponse({ u, UploadCreateDisposition::Existing }, rid));
 }
+// 磁盘采样不可用时保留空值，传输存储不足使用专用状态。
 BOOST_AUTO_TEST_CASE(storageSampleAndOperationErrors) {
     auto s = storageView();
     auto out = storageResponse(s, rid);
@@ -147,7 +164,9 @@ BOOST_AUTO_TEST_CASE(storageSampleAndOperationErrors) {
     BOOST_CHECK_EQUAL(json["free_bytes"], "10");
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::StorageFull), rid).headers.statusCode()), 503);
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(protocolError(ErrorCode::StorageFull), rid).headers.statusCode()), 507);
-    for (auto code : { ErrorCode::UploadKeyConflict, ErrorCode::UploadOffsetMismatch, ErrorCode::UploadLengthMismatch, ErrorCode::UploadBusy, ErrorCode::UploadIncomplete, ErrorCode::UploadStateConflict, ErrorCode::UploadCommitInProgress, ErrorCode::StorageBudgetExceeded, ErrorCode::NotAFile }) {
+    for (auto code : { ErrorCode::UploadKeyConflict, ErrorCode::UploadOffsetMismatch, ErrorCode::UploadLengthMismatch,
+                       ErrorCode::UploadBusy, ErrorCode::UploadIncomplete, ErrorCode::UploadStateConflict,
+                       ErrorCode::UploadCommitInProgress, ErrorCode::StorageBudgetExceeded, ErrorCode::NotAFile }) {
         auto error = errorResponse(transferError(code), rid);
         BOOST_CHECK_EQUAL(static_cast<int>(error.headers.statusCode()), 409);
         BOOST_CHECK(Json::parse(error.body)["error"]["details"].empty());
@@ -157,6 +176,7 @@ BOOST_AUTO_TEST_CASE(storageSampleAndOperationErrors) {
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::UploadTerminated), rid).headers.statusCode()), 410);
     BOOST_CHECK_EQUAL(static_cast<int>(errorResponse(transferError(ErrorCode::UserActiveUploadLimit), rid).headers.statusCode()), 429);
 }
+// 页大小和排序位置须与上传历史游标一致。
 BOOST_AUTO_TEST_CASE(uploadPageBoundariesAndCursorBindings) {
     const auto user = UserId::parse("40000000-0000-4000-8000-000000000001").value();
     BrowseUploadPage page{ { historyView() }, listingCursor(user, ListingScope::Uploads, kUploadOrder, std::int64_t{ 0 }, uploadId) };
@@ -176,6 +196,7 @@ BOOST_AUTO_TEST_CASE(uploadPageBoundariesAndCursorBindings) {
     BOOST_REQUIRE(wrong);
     BOOST_CHECK((!decodeListingCursor<UploadSort, UploadId>(wrong.value(), cursors)));
 }
+// 解码后重复键或非规范标识应在生成命令前失败。
 BOOST_AUTO_TEST_CASE(decodedDuplicateFieldsAndCanonicalIdentifiersAreRejected) {
     const auto base = createUploadJson();
     auto duplicate = base;
@@ -200,6 +221,7 @@ BOOST_AUTO_TEST_CASE(decodedDuplicateFieldsAndCanonicalIdentifiersAreRejected) {
     }
     invalid(parseCreateUpload(base + "{}"));
 }
+// 终态失败必须有对应公开原因，上传 HEAD 只携带允许的头。
 BOOST_AUTO_TEST_CASE(terminalFailureAndHeaderOnlyDtoValidateWireInvariants) {
     auto u = uploadView();
     auto head = uploadHeadResponse(u, rid);

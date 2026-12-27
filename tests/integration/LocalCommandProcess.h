@@ -1,3 +1,5 @@
+// 运行本地命令子进程，收集输出、退出状态和就绪信息。
+
 #pragma once
 #include <fcntl.h>
 #include <poll.h>
@@ -24,6 +26,8 @@
 #include <vector>
 namespace anof::testing::cli {
 using Json = nlohmann::json;
+
+/// 管理命令测试使用的临时目录。
 struct Temp {
     std::filesystem::path path;
     Temp() {
@@ -37,15 +41,21 @@ struct Temp {
         std::filesystem::remove_all(path, ignored);
     }
 };
+
+/// 在测试目录准备指定内容的输入文件。
 inline void file(const std::filesystem::path& path, const std::string& content) {
     std::ofstream out(path);
     out << content;
     if (!out) throw std::runtime_error("fixture write failed");
 }
+
+/// 按 JSON 读取命令产生的文件。
 inline Json jsonFile(const std::filesystem::path& path) {
     std::ifstream input(path);
     return Json::parse(input);
 }
+
+/// 管理子进程和输出通道，等待期间持续读取以免管道写满。
 struct Process {
     pid_t pid = -1;
     int output = -1, error = -1, master = -1, slave = -1;
@@ -53,6 +63,8 @@ struct Process {
     std::string out, err, tty;
     termios original{};
     std::string diagnosticCommand;
+
+    /// 整理异常退出时可用于定位问题的进程信息。
     std::string failureSummary() const {
         std::ostringstream text;
         text << "command=" << diagnosticCommand << " stdout_bytes=" << out.size() << " stderr_bytes=" << err.size();
@@ -147,8 +159,19 @@ struct Process {
         for (int fd : { output, error, master, slave })
             if (fd >= 0) close(fd);
     }
+
+    /// 推进子进程输入输出并收集可读数据。
     void pump() {
-        auto readAll = [](int fd, std::string& text) { if(fd<0) return; char buffer[4096]; for(;;) { auto n=read(fd,buffer,sizeof buffer); if(n<=0) break; text.append(buffer,static_cast<std::size_t>(n)); if(text.size()>1024*1024) throw std::runtime_error("test output budget"); } };
+        auto readAll = [](int fd, std::string& text) {
+            if (fd < 0) return;
+            char buffer[4096];
+            for (;;) {
+                auto n = read(fd, buffer, sizeof buffer);
+                if (n <= 0) break;
+                text.append(buffer, static_cast<std::size_t>(n));
+                if (text.size() > 1024 * 1024) throw std::runtime_error("test output budget");
+            }
+        };
         readAll(output, out);
         readAll(error, err);
         readAll(master, tty);
@@ -163,6 +186,8 @@ struct Process {
             }
         }
     }
+
+    /// 在限定时间内等待指定条件，期间继续处理输出。
     void until(const std::function<bool()>& condition) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
         do {
@@ -173,6 +198,8 @@ struct Process {
         } while (std::chrono::steady_clock::now() < deadline);
         throw std::runtime_error("client process deadline");
     }
+
+    /// 向交互式命令提供输入。
     void input(const std::string& prompt, const std::string& secret) {
         until([&] { return tty.find(prompt) != std::string::npos || status.has_value(); });
         BOOST_REQUIRE(!status);
@@ -182,6 +209,8 @@ struct Process {
         const auto line = secret + "\n";
         BOOST_REQUIRE_EQUAL(write(master, line.data(), line.size()), static_cast<ssize_t>(line.size()));
     }
+
+    /// 等待进程退出并检查结果。
     void finish(int code) {
         until([&] { return status.has_value(); });
         BOOST_REQUIRE(WIFEXITED(*status));
@@ -192,13 +221,25 @@ struct Process {
             BOOST_CHECK_EQUAL(state.c_lflag, original.c_lflag);
         }
     }
+
+    /// 取得服务报告的实际监听端口。
     unsigned port() {
         std::optional<unsigned> result;
-        until([&] {std::istringstream lines(out);std::string line;while(std::getline(lines,line)){auto j=Json::parse(line,nullptr,false);if(j.is_object()&&j.value("event","")=="ANOF_READY")result=j.at("port").get<unsigned>();}return result.has_value()||status.has_value(); });
+        until([&] {
+            std::istringstream lines(out);
+            std::string line;
+            while (std::getline(lines, line)) {
+                auto j = Json::parse(line, nullptr, false);
+                if (j.is_object() && j.value("event", "") == "ANOF_READY") result = j.at("port").get<unsigned>();
+            }
+            return result.has_value() || status.has_value();
+        });
         BOOST_REQUIRE(!status);
         BOOST_REQUIRE(result);
         return *result;
     }
+
+    /// 请求子进程停止并等待退出。
     void stop() {
         BOOST_REQUIRE_EQUAL(kill(pid, SIGTERM), 0);
         finish(0);

@@ -1,3 +1,5 @@
+// 覆盖额度的预留、结转和释放，检查接近容量上限时的损坏账本。
+
 #define BOOST_TEST_MODULE AnofQuota
 #include <anof/domain/drive/Quota.h>
 
@@ -12,6 +14,7 @@ QuotaDelta amount(std::int64_t bytes, std::int64_t nodes) {
 }
 }  // namespace
 
+// 同一笔额度预留不能重复结转或释放。
 BOOST_AUTO_TEST_CASE(reserved_capacity_cannot_be_consumed_twice) {
     const QuotaState state{ amount(100, 10), amount(20, 7), amount(30, 2) };
     auto last = chargeUsed(state, amount(0, 1));
@@ -25,6 +28,7 @@ BOOST_AUTO_TEST_CASE(reserved_capacity_cannot_be_consumed_twice) {
     BOOST_CHECK(!chargeUsed(state, amount(51, 0)));
 }
 
+// 检查 1 TiB 用量边界，并拒绝不一致的持久账本。
 BOOST_AUTO_TEST_CASE(one_tib_and_invalid_persisted_accounting) {
     const auto tib = std::int64_t{ 1 } << 40;
     auto charged = chargeUsed({ amount(tib, 1), amount(0, 0), amount(0, 0) }, amount(tib, 1));

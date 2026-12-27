@@ -1,3 +1,5 @@
+// 为离线检查准备对象不可用证据与内容保护资源。
+
 #pragma once
 #include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataRepair.h>
@@ -6,11 +8,13 @@
 #include <sys/stat.h>
 #include <tests/integration/DriveFixture.h>
 namespace anof::testing::drive {
+/// 构造与明文实例匹配的内容保护资源。
 inline auto plainProtection(const std::filesystem::path& root) {
     auto keys = take(infrastructure::crypto::makeSodiumContentKeyStore());
     return std::get<std::unique_ptr<ContentProtection>>(keys->load({}, { root }, ContentBinding{}));
 }
-// 通过真实维护端口标记缺失，不绕过动作证据/事务，也不删除内容文件。
+
+/// 通过真实维护端口标记缺失，不绕过动作证据/事务，也不删除内容文件。
 inline void markUnavailable(Fixture& f, BlobId blob, UnavailableEvidence evidence) {
     auto nonce = take(f.resources.transferIds->uploadId()).toString();
     const auto shard = f.root / ".anof/objects" / blob.toString().substr(0, 2);
@@ -27,7 +31,19 @@ inline void markUnavailable(Fixture& f, BlobId blob, UnavailableEvidence evidenc
     BlobRecord b = [&] {auto r=take(f.store().beginDriveRead()); auto row=take(r->blobLifecycle().record(blob)); BOOST_REQUIRE(row); return *row; }();
     const auto time = f.resources.clock->now();
     const auto hash = Sha256::parse(std::string(64, 'b')).value();
-    MaintenanceRun run{ MaintenanceRunId::parse(nonce).value(), MaintenancePlanId::parse(nonce).value(), [&] {auto r=take(f.store().beginDriveRead()); auto settings=take(r->settings().get()); BOOST_REQUIRE(settings); return settings->instanceId; }(), hash, time, time, false, {} };
+    MaintenanceRun run{ MaintenanceRunId::parse(nonce).value(),
+                        MaintenancePlanId::parse(nonce).value(),
+                        [&] {
+                            auto r = take(f.store().beginDriveRead());
+                            auto settings = take(r->settings().get());
+                            BOOST_REQUIRE(settings);
+                            return settings->instanceId;
+                        }(),
+                        hash,
+                        time,
+                        time,
+                        false,
+                        {} };
     MarkBlobUnavailable payload{ blob, b.revision, std::move(evidence) };
     MaintenanceAction action{ MaintenanceActionId::parse(nonce).value(), payload, hash };
     {
@@ -57,6 +73,8 @@ inline void markUnavailable(Fixture& f, BlobId blob, UnavailableEvidence evidenc
     BOOST_REQUIRE(tx.value()->completeRun(call, run.id, {}, time));
     BOOST_REQUIRE(tx.value()->commit(call));
 }
+
+/// 写入缺失证据，供启动检查与磁盘状态对照。
 inline void markMissing(Fixture& f, BlobId blob) {
     markUnavailable(f, blob, { UnavailableReason::Missing, {}, {} });
 }

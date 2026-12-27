@@ -1,7 +1,10 @@
+// 定义各层传递的错误类别，调用者据此区分业务拒绝、存储故障和结果未知。
+
 #pragma once
 
 namespace anof {
 
+/// 调用方据此决定如何处理失败，尤其要区分已拒绝和无法确认提交结果。
 enum class ErrorCode {
     InvalidArgument,
     InvalidName,
@@ -52,7 +55,7 @@ enum class ErrorCode {
     InviteStillValid
 };
 
-// 端口只传播稳定分类；后端诊断由适配层记录，不能泄漏到业务响应。
+/// 端口只传播稳定分类；后端诊断由适配层记录，不能泄漏到业务响应。
 struct Error {
     ErrorCode code;
 };

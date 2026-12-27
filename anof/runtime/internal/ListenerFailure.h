@@ -1,3 +1,5 @@
+// 将监听启动失败映射为实例启动可报告的错误。
+
 #pragma once
 
 #include <anof/core/Error.h>
@@ -5,7 +7,7 @@
 
 namespace anof::runtime::internal {
 
-// 监听失败不是 HTTP 业务响应；不向应用端口传播系统错误文本。
+/// 监听失败不是 HTTP 业务响应；不向应用端口传播系统错误文本。
 inline ErrorCode listenerFailure(const muduox::net::HttpServer::StartResult& result) {
     if (result.status != muduox::net::HttpServer::StartStatus::ListenFailed) return ErrorCode::InternalError;
     const auto code = result.error.code;

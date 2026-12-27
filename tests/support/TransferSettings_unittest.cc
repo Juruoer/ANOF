@@ -1,12 +1,15 @@
+// 验证上传登记、保留期限和双向传输设置的取值与继承。
+
 #define BOOST_TEST_MODULE AnofTransferSettings
-#include <tests/support/TransferCapacityDispatcherFixture.h>
-#include <anof/application/ports/InstancePreparation.h>
 #include <anof/application/maintenance/PrepareInstance.h>
+#include <anof/application/ports/InstancePreparation.h>
+#include <tests/support/TransferCapacityDispatcherFixture.h>
 
 #include <boost/test/unit_test.hpp>
 
 using namespace anof;
 
+// 检查配置边界和实际生效的上传并发。
 BOOST_AUTO_TEST_CASE(configuration_bounds_and_effective_upload_concurrency) {
     const InstanceConfiguration configuration;
     const auto& policy = configuration.transferPolicy;
@@ -20,6 +23,7 @@ BOOST_AUTO_TEST_CASE(configuration_bounds_and_effective_upload_concurrency) {
     BOOST_CHECK_EQUAL(resolveAdmission(policy, requested, {}, {}).uploads.value(), 5);
 }
 
+// 两个方向分别继承速率，显式零值不等于未设置。
 BOOST_AUTO_TEST_CASE(rate_inheritance_is_per_direction_and_zero_is_explicit) {
     TransferPolicySettings settings;
     settings.defaultRates = { TransferRate::from(100).value(), TransferRate::from(200).value() };
@@ -34,6 +38,7 @@ BOOST_AUTO_TEST_CASE(rate_inheritance_is_per_direction_and_zero_is_explicit) {
     BOOST_CHECK(!TransferRate::from(1048577));
 }
 
+// 核对上传容量和时间配置范围。
 BOOST_AUTO_TEST_CASE(upload_capacity_and_time_configuration) {
     InstanceConfiguration config;
     config.developmentHttp = true;
@@ -52,6 +57,8 @@ BOOST_AUTO_TEST_CASE(upload_capacity_and_time_configuration) {
     BOOST_CHECK(!UploadRecordLimit::from(2147483648LL));
     BOOST_CHECK(!UploadDays::from(3651));
 }
+
+// 方向并发与实例带宽限制互不替代。
 BOOST_AUTO_TEST_CASE(direction_limits_and_instance_bandwidth_are_independent) {
     TransferPolicySettings policy;
     policy.instanceMax = TransferCount::from(5).value();
@@ -65,6 +72,7 @@ BOOST_AUTO_TEST_CASE(direction_limits_and_instance_bandwidth_are_independent) {
     BOOST_CHECK_EQUAL(policy.totalRates.upload.value(), 0);
 }
 
+// 容量查询调度须区分本人和管理员指定的目标。
 BOOST_AUTO_TEST_CASE(capacity_dispatcher_keeps_self_and_admin_targets_distinct) {
     testing::TransferCapacityDispatcherFixture fixture;
     fixture.getMyUploadCapacity = [](auto, auto, auto) { return SubmitError::QueueFull; };

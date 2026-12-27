@@ -1,3 +1,5 @@
+// 把随机字节编码为规范 UUID，再经领域解析器生成相应类型。
+
 #pragma once
 
 #include <anof/core/Id.h>
@@ -6,6 +8,7 @@
 #include <string_view>
 
 namespace anof::infrastructure::crypto::detail {
+/// 将随机字节编码为目标类型的 UUID v4。只替换版本和变体位，目标类型须能解析规范文本。
 template <typename IdType>
 Result<IdType> uuidFromRandomBytes(std::array<unsigned char, 16> bytes) {
     // UUID v4：第 6 字节高四位为 0100，第 8 字节高两位为 10。

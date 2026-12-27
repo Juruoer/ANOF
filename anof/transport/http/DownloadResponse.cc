@@ -1,7 +1,8 @@
-#include <anof/transport/http/DownloadResponse.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
+#include <anof/transport/http/DownloadResponse.h>
 #include <muduox/net/http/HttpConditional.h>
 #include <muduox/net/http/HttpRange.h>
+
 #include <limits>
 namespace anof::http {
 using namespace muduox::net;
@@ -22,7 +23,7 @@ Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const
     if (size > std::numeric_limits<std::size_t>::max()) return ErrorCode::InternalError;
     auto tag = HttpEntityTag::fromOpaque("sha256-" + value.blob.sha256.toString());
     if (!tag) return ErrorCode::InternalError;
-    HttpRepresentationMetadata metadata{true, tag, {}};
+    HttpRepresentationMetadata metadata{ true, tag, {} };
     const auto method = head ? HttpRequest::kHead : HttpRequest::kGet;
     const auto now = muduox::Timestamp::now();
     const auto condition = HttpConditional::evaluate(conditions, method, metadata, now);
@@ -37,6 +38,7 @@ Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const
         response.headers.setStatusMessage("Not Modified");
         return response;
     }
+    // 只有普通条件允许返回表示时才考虑范围，避免给未修改响应附带范围正文。
     const auto range = HttpRange::evaluate(conditions, method, metadata, size, now);
     if (range.status == HttpRange::Status::Unsatisfiable) {
         response.headers.setStatusCode(static_cast<HttpResponse::HttpStatusCode>(416));
@@ -63,7 +65,9 @@ Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const
     std::string filename;
     constexpr char hex[] = "0123456789ABCDEF";
     for (const unsigned char byte : value.name) {
-        filename += '%'; filename += hex[byte >> 4]; filename += hex[byte & 15];
+        filename += '%';
+        filename += hex[byte >> 4];
+        filename += hex[byte & 15];
     }
     response.headers.addHeader("Content-Disposition", "attachment; filename=\"download\"; filename*=UTF-8''" + filename);
     return response;

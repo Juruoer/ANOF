@@ -1,8 +1,12 @@
+// 用真实任务验证分批注销、账目受阻、备份恢复和共享内容存续。
+
+#include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
+
+#include "PlainContentFixture.h"
 #include "PlainProtection.h"
 #include "PlainUploadFixture.h"
-#include "PlainContentFixture.h"
-#include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
 #define BOOST_TEST_MODULE SqliteAccountDeletion
+#include <anof/application/ports/TransferPolicyRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
@@ -11,7 +15,6 @@
 #include <anof/infrastructure/storage/local/LocalMaintenanceFileStore.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
-#include <anof/application/ports/TransferPolicyRepository.h>
 #include <sqlite3.h>
 
 using namespace anof;
@@ -28,14 +31,19 @@ std::string id(unsigned n) {
     snprintf(suffix, sizeof(suffix), "%012x", n);
     return std::string("abcdef01-1234-4234-8234-") + suffix;
 }
-std::unique_ptr<AccountDeletionStore> connect(const DeletionFixture& f) { return take(openSqliteAccountDeletionStore(f.database(), { bootstrapBudget, {} })); }
-AcceptAccountDeletion request(const DeletionFixture& f) { return { f.accounts.member.id, {}, f.accounts.administrator, bootstrapId<RequestId>(11), f.accounts.now }; }
+std::unique_ptr<AccountDeletionStore> connect(const DeletionFixture& f) {
+    return take(openSqliteAccountDeletionStore(f.database(), { bootstrapBudget, {} }));
+}
+AcceptAccountDeletion request(const DeletionFixture& f) {
+    return { f.accounts.member.id, {}, f.accounts.administrator, bootstrapId<RequestId>(11), f.accounts.now };
+}
 std::int64_t scalar(SqliteConnection& c, std::string_view text) {
     auto q = take(SqliteStatement::prepare(c, text));
     BOOST_REQUIRE(take(q->step()));
     return take(q->integer(0));
 }
 void sql(SqliteConnection& c, std::string_view text) { BOOST_REQUIRE(c.execute(text)); }
+/// 同时核对注销任务结构与实际资源账目。
 void evidence(SqliteConnection& c) {
     BOOST_REQUIRE(verifySqliteSchema(c));
     bool active = false;
@@ -43,24 +51,40 @@ void evidence(SqliteConnection& c) {
     BOOST_REQUIRE(ctx.beginRead());
     BOOST_REQUIRE(maintenance::verifyRecordedAccounting(ctx));
 }
+/// 在一笔事务内完成传输结束、单批清理和最终注销，适用于小型私有树。
 AccountDeletionTask finish(AccountDeletionTransaction& tx, AccountDeletionTask t, UtcTime now) {
     t = take(tx.deletions().finishTransfers({ t.status.userId, t.revision }, now));
     t = take(tx.deletions().purgePrivateBatch({ t.status.userId, t.revision }, now));
     return take(tx.deletions().finalize({ t.status.userId, t.revision }, now));
 }
 }  // namespace
+// 超过单批的私有树分次清理，公共节点引用的对象仍须保留。
 BOOST_AUTO_TEST_CASE(private_tree_crosses_batch_limit_and_public_shared_blob_survives) {
     DeletionFixture f;
     auto db = take(openSqliteDatabase(f.database()));
-    const auto user = f.accounts.member.id.toString(), space = f.accounts.privateSpace.toString(), root = bootstrapId<NodeId>(10).toString(), pub = bootstrapId<SpaceId>(3).toString(), pubroot = bootstrapId<NodeId>(5).toString();
+    const auto user = f.accounts.member.id.toString(), space = f.accounts.privateSpace.toString(),
+               root = bootstrapId<NodeId>(10).toString(), pub = bootstrapId<SpaceId>(3).toString(),
+               pubroot = bootstrapId<NodeId>(5).toString();
     sql(*db, "BEGIN IMMEDIATE");
-    for (unsigned n = 1; n <= 1001; ++n) sql(*db, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" + id(n) + "','" + space + "','" + root + "','n" + std::to_string(n) + "',0,'" + user + "',NULL,1,0,200,200)");
-    sql(*db, plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" + id(2000) + "',0,'" + id(2000) + "',7,zeroblob(32),0,200,200,1,7)"));
+    for (unsigned n = 1; n <= 1001; ++n)
+        sql(*db,
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" +
+                id(n) + "','" + space + "','" + root + "','n" + std::to_string(n) + "',0,'" + user + "',NULL,1,0,200,200)");
+    sql(*db,
+        plainBlobs(
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" +
+            id(2000) + "',0,'" + id(2000) + "',7,zeroblob(32),0,200,200,1,7)"));
     unsigned n = 2001;
     for (const auto& pair : { std::pair{ space, root }, std::pair{ pub, pubroot } }) {
-        sql(*db, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" + id(n++) + "','" + pair.first + "','" + pair.second + "','shared',1,'" + user + "','" + id(2000) + "',1,0,200,200)");
+        sql(*db,
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" +
+                id(n++) + "','" + pair.first + "','" + pair.second + "','shared',1,'" + user + "','" + id(2000) +
+                "',1,0,200,200)");
     }
-    sql(*db, "UPDATE space_quotas SET used_nodes=1003,used_bytes=7 WHERE space_id='" + space + "';UPDATE space_quotas SET used_nodes=2,used_bytes=7 WHERE space_id='" + pub + "';UPDATE public_contribution_quotas SET used_nodes=1,used_bytes=7 WHERE user_id='" + user + "';UPDATE node_accounting SET used_nodes=1006;UPDATE storage_accounting SET retained_bytes=7;COMMIT");
+    sql(*db, "UPDATE space_quotas SET used_nodes=1003,used_bytes=7 WHERE space_id='" + space +
+                 "';UPDATE space_quotas SET used_nodes=2,used_bytes=7 WHERE space_id='" + pub +
+                 "';UPDATE public_contribution_quotas SET used_nodes=1,used_bytes=7 WHERE user_id='" + user +
+                 "';UPDATE node_accounting SET used_nodes=1006;UPDATE storage_accounting SET retained_bytes=7;COMMIT");
     evidence(*db);
     auto store = connect(f);
     auto tx = take(store->beginDeletionWrite());
@@ -87,10 +111,12 @@ BOOST_AUTO_TEST_CASE(private_tree_crosses_batch_limit_and_public_shared_blob_sur
     BOOST_CHECK_EQUAL(scalar(*db, "SELECT count(*) FROM blobs WHERE id='" + id(2000) + "' AND unreferenced_at IS NULL"), 1);
     evidence(*db);
     tx = take(store->beginDeletionWrite());
-    auto changed = tx->quotas().setLimit(PublicContributionQuota{ bootstrapId<SpaceId>(3), f.accounts.member.id }, {}, { {}, NodeCount::from(1).value() });
+    auto changed = tx->quotas().setLimit(PublicContributionQuota{ bootstrapId<SpaceId>(3), f.accounts.member.id }, {},
+                                         { {}, NodeCount::from(1).value() });
     BOOST_REQUIRE(!changed);
     BOOST_CHECK(changed.error().code == ErrorCode::NotFound);
 }
+// 清除私有回收站时原路径与最后引用状态一起更新。
 BOOST_AUTO_TEST_CASE(private_trash_paths_and_last_reference_cleanup_are_atomic) {
     DeletionFixture f;
     auto db = take(openSqliteDatabase(f.database()));
@@ -98,9 +124,17 @@ BOOST_AUTO_TEST_CASE(private_trash_paths_and_last_reference_cleanup_are_atomic) 
     auto space = f.accounts.privateSpace.toString();
     auto root = bootstrapId<NodeId>(10).toString();
     sql(*db, "BEGIN IMMEDIATE");
-    sql(*db, plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" + id(1) + "',0,'" + id(1) + "',7,zeroblob(32),0,200,200,1,7)"));
-    sql(*db, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trash_entry_id,trashed,created_at,updated_at) VALUES('" + id(2) + "','" + space + "',NULL,'removed',1,'" + user + "','" + id(1) + "',1,'" + id(3) + "',1,200,200)");
-    sql(*db, "INSERT INTO trash_entries VALUES('" + id(3) + "','" + space + "','" + id(2) + "','" + root + "','removed',1,'" + user + "',200,2592000000200,1,1,7,'" + user + "');INSERT INTO trash_paths VALUES('" + id(3) + "','[\"removed\"]');UPDATE space_quotas SET used_nodes=2,used_bytes=7 WHERE space_id='" + space + "';UPDATE node_accounting SET used_nodes=4;UPDATE storage_accounting SET retained_bytes=7;COMMIT");
+    sql(*db,
+        plainBlobs(
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('" +
+            id(1) + "',0,'" + id(1) + "',7,zeroblob(32),0,200,200,1,7)"));
+    sql(*db,
+        "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trash_entry_id,trashed,created_at,updated_at) VALUES('" +
+            id(2) + "','" + space + "',NULL,'removed',1,'" + user + "','" + id(1) + "',1,'" + id(3) + "',1,200,200)");
+    sql(*db, "INSERT INTO trash_entries VALUES('" + id(3) + "','" + space + "','" + id(2) + "','" + root +
+                 "','removed',1,'" + user + "',200,2592000000200,1,1,7,'" + user + "');INSERT INTO trash_paths VALUES('" +
+                 id(3) + "','[\"removed\"]');UPDATE space_quotas SET used_nodes=2,used_bytes=7 WHERE space_id='" + space +
+                 "';UPDATE node_accounting SET used_nodes=4;UPDATE storage_accounting SET retained_bytes=7;COMMIT");
     auto store = connect(f);
     auto tx = take(store->beginDeletionWrite());
     auto t = take(tx->deletions().accept(request(f)));
@@ -118,6 +152,7 @@ BOOST_AUTO_TEST_CASE(private_trash_paths_and_last_reference_cleanup_are_atomic) 
     BOOST_CHECK_EQUAL(scalar(*db, "SELECT retained_bytes FROM storage_accounting"), 7);
     evidence(*db);
 }
+// 日志故障后核对任务和审计，最终状态不能只提交一半。
 BOOST_AUTO_TEST_CASE(wal_failures_preserve_task_audit_and_atomic_completion) {
     for (auto failure : { SqliteFaultVfs::Failure::WalWrite, SqliteFaultVfs::Failure::WalSync })
         for (bool complete : { false, true }) {
@@ -149,6 +184,7 @@ BOOST_AUTO_TEST_CASE(wal_failures_preserve_task_audit_and_atomic_completion) {
             BOOST_CHECK(bool(found) == (state != 0));
         }
 }
+// 旧快照保持一致，发现损坏任务也不得自动重写。
 BOOST_AUTO_TEST_CASE(snapshot_and_corrupt_task_evidence_do_not_silently_repair) {
     DeletionFixture f;
     auto store = connect(f);
@@ -181,6 +217,7 @@ BOOST_AUTO_TEST_CASE(snapshot_and_corrupt_task_evidence_do_not_silently_repair) 
     BOOST_CHECK(resume.error().code == ErrorCode::IntegrityError);
     BOOST_CHECK(!tx->commit());
 }
+// 用量损坏后仍可记录受阻，重开查因并在修正后继续。
 BOOST_AUTO_TEST_CASE(detected_quota_damage_can_be_blocked_and_queried_after_reopen) {
     DeletionFixture f;
     auto store = connect(f);
@@ -190,7 +227,7 @@ BOOST_AUTO_TEST_CASE(detected_quota_damage_can_be_blocked_and_queried_after_reop
     auto db = take(openSqliteDatabase(f.database()));
     const auto scope = " WHERE space_id='" + f.accounts.privateSpace.toString() + "'";
     sql(*db, "UPDATE space_quotas SET used_nodes=0" + scope);
-    const DeletionCondition condition{t.status.userId, t.revision};
+    const DeletionCondition condition{ t.status.userId, t.revision };
     tx = take(store->beginDeletionWrite());
     auto failed = tx->deletions().finishTransfers(condition, f.accounts.now);
     BOOST_REQUIRE(!failed);
@@ -211,14 +248,15 @@ BOOST_AUTO_TEST_CASE(detected_quota_damage_can_be_blocked_and_queried_after_reop
     BOOST_CHECK(progress.reason == DeletionBlockReason::IntegrityError);
     read.reset();
     tx = take(store->beginDeletionWrite());
-    BOOST_CHECK(!tx->deletions().resume({condition.user, blocked.revision}, f.accounts.now));
+    BOOST_CHECK(!tx->deletions().resume({ condition.user, blocked.revision }, f.accounts.now));
     BOOST_CHECK(!tx->commit());
     BOOST_CHECK_EQUAL(scalar(*db, "SELECT used_nodes FROM space_quotas" + scope), 0);
     sql(*db, "UPDATE space_quotas SET used_nodes=1" + scope);
     tx = take(store->beginDeletionWrite());
-    take(tx->deletions().resume({condition.user, blocked.revision}, f.accounts.now));
+    take(tx->deletions().resume({ condition.user, blocked.revision }, f.accounts.now));
     BOOST_REQUIRE(tx->commit());
 }
+// 通过语句跟踪确认普通提交和清理批次不递归扫描所有注销私有树。
 BOOST_AUTO_TEST_CASE(full_deletion_tree_scan_is_reserved_for_inspection) {
     DeletionFixture f;
     auto db = take(openSqliteDatabase(f.database()));
@@ -235,8 +273,8 @@ BOOST_AUTO_TEST_CASE(full_deletion_tree_scan_is_reserved_for_inspection) {
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         BOOST_REQUIRE(tx.begin());
         auto t = take(tx.deletions().accept(request(f)));
-        t = take(tx.deletions().finishTransfers({t.status.userId,t.revision}, f.accounts.now));
-        take(tx.deletions().purgePrivateBatch({t.status.userId,t.revision}, f.accounts.now));
+        t = take(tx.deletions().finishTransfers({ t.status.userId, t.revision }, f.accounts.now));
+        take(tx.deletions().purgePrivateBatch({ t.status.userId, t.revision }, f.accounts.now));
         BOOST_REQUIRE(tx.commit());
     }
     {
@@ -250,6 +288,7 @@ BOOST_AUTO_TEST_CASE(full_deletion_tree_scan_is_reserved_for_inspection) {
     BOOST_CHECK_GT(scans, 0U);
     sqlite3_trace_v2(db->handle(), 0, nullptr, nullptr);
 }
+// 每个注销阶段都能随规范化副本恢复，副本续作不能推进源任务。
 BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resumes_from_copy) {
     for (int phase = 0; phase != 4; ++phase) {
         DeletionFixture f;
@@ -258,10 +297,10 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         auto tx = take(store->beginDeletionWrite());
         auto& policies = dynamic_cast<TransferPolicyRepository&>(*tx);
         const auto admin = f.accounts.administrator;
-        const PolicyChangeActor actor{admin, bootstrapId<RequestId>(11), f.accounts.now};
+        const PolicyChangeActor actor{ admin, bootstrapId<RequestId>(11), f.accounts.now };
         const auto limited = take(TransferRate::from(45));
-        auto online = take(policies.setInstanceRates({}, {limited, {}}, actor));
-        auto user = take(policies.setUserRates(admin, {}, {TransferRate{}, limited}, actor));
+        auto online = take(policies.setInstanceRates({}, { limited, {} }, actor));
+        auto user = take(policies.setUserRates(admin, {}, { TransferRate{}, limited }, actor));
         auto download = take(dynamic_cast<DownloadConcurrencyRepository&>(*tx).setDownloadLimit(admin, {}, take(TransferCount::from(4)), actor));
         auto limit = take(policies.setUploadLimit(admin, {}, take(TransferCount::from(10)), actor));
         auto t = take(tx->deletions().accept(request(f)));
@@ -279,7 +318,8 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         BOOST_REQUIRE(destination);
         {
             auto source = take(openSqliteDatabase(f.database()));
-            auto adjusted = anof::infrastructure::sqlite::detail::userLimitTransaction(*source, bootstrapBudget, call, take(UserLimit::from(20)));
+            auto adjusted = anof::infrastructure::sqlite::detail::userLimitTransaction(*source, bootstrapBudget, call,
+                                                                                       take(UserLimit::from(20)));
             BOOST_REQUIRE(adjusted && adjusted.value().changed);
             auto copy = take(SqliteConnection::open(destination.value()->staging() / "metadata.sqlite3", {}, SqliteOpenMode::Create));
             auto* backup = sqlite3_backup_init(copy->handle(), "main", source->handle(), "main");
@@ -287,7 +327,8 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
             BOOST_REQUIRE_EQUAL(sqlite3_backup_step(backup, -1), SQLITE_DONE);
             BOOST_REQUIRE_EQUAL(sqlite3_backup_finish(backup), SQLITE_OK);
         }
-        std::filesystem::permissions(destination.value()->staging() / "metadata.sqlite3", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        std::filesystem::permissions(destination.value()->staging() / "metadata.sqlite3",
+                                     std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         auto snapshot = take(makeSqliteMetadataSnapshot(*protection, bootstrapBudget));
         auto excluded = snapshot->normalizeBackup(call, *destination.value());
         BOOST_REQUIRE(excluded);
@@ -353,6 +394,7 @@ BOOST_AUTO_TEST_CASE(backup_normalization_preserves_each_deletion_phase_and_resu
         BOOST_CHECK(take(sourceRead->deletions().findTask(f.accounts.member.id))->revision == saved->revision);
     }
 }
+// 上传责任按位置翻页，活动责任阻止推进，空间退役后终态历史仍在。
 BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_space_retirement) {
     DeletionFixture f;
     auto store = connect(f);
@@ -360,12 +402,30 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
     for (unsigned i = 1; i <= 2; ++i) {
         const auto space = i == 1 ? f.accounts.privateSpace : bootstrapId<SpaceId>(3);
         UploadTarget target{ i == 1 ? bootstrapId<NodeId>(10) : bootstrapId<NodeId>(5), "pending" };
-        Upload upload{ UploadId::parse(id(i)).value(), f.accounts.member.id, OperationId::parse(id(i)).value(), { space, target, {}, {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, f.accounts.now, f.accounts.now, uploadExpiry(f.accounts.now, f.accounts.now).value(), {}, {} };
+        Upload upload{ UploadId::parse(id(i)).value(),
+                       f.accounts.member.id,
+                       OperationId::parse(id(i)).value(),
+                       { space, target, {}, {} },
+                       target,
+                       {},
+                       UploadState::Creating,
+                       {},
+                       {},
+                       {},
+                       StagingLocation::Temporary,
+                       {},
+                       f.accounts.now,
+                       f.accounts.now,
+                       uploadExpiry(f.accounts.now, f.accounts.now).value(),
+                       {},
+                       {} };
         upload.deadline = makeUploadDeadline(upload.createdAt, {}).value();
         BOOST_REQUIRE(tx->uploads().insert(upload));
         BOOST_REQUIRE(registerPlain(*tx, upload));
         BOOST_REQUIRE(tx->quotas().reserve(SpaceQuota{ space }, { {}, NodeCount::from(1).value() }));
-        if (i == 2) BOOST_REQUIRE(tx->quotas().reserve(PublicContributionQuota{ space, f.accounts.member.id }, { {}, NodeCount::from(1).value() }));
+        if (i == 2)
+            BOOST_REQUIRE(tx->quotas().reserve(PublicContributionQuota{ space, f.accounts.member.id },
+                                               { {}, NodeCount::from(1).value() }));
         BOOST_REQUIRE(tx->nodeAccounting().reserve(NodeCount::from(1).value()));
     }
     auto t = take(tx->deletions().accept(request(f)));
@@ -385,7 +445,8 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
     tx.reset();
     auto db = take(openSqliteDatabase(f.database()));
     // 模拟根侧传输清理的同事务确认；这里只测试持久责任门槛，不模拟文件已经删除。
-    sql(*db, "BEGIN;UPDATE uploads SET state=7,terminal_at=200,forget_after=200+7*86400000000,cleanup_pending=1,generation=generation+1;UPDATE space_quotas SET reserved_nodes=0;UPDATE public_contribution_quotas SET reserved_nodes=0;UPDATE node_accounting SET reserved_nodes=0;COMMIT");
+    sql(*db,
+        "BEGIN;UPDATE uploads SET state=7,terminal_at=200,forget_after=200+7*86400000000,cleanup_pending=1,generation=generation+1;UPDATE space_quotas SET reserved_nodes=0;UPDATE public_contribution_quotas SET reserved_nodes=0;UPDATE node_accounting SET reserved_nodes=0;COMMIT");
     tx = take(store->beginDeletionWrite());
     busy = tx->deletions().finishTransfers({ t.status.userId, t.revision }, f.accounts.now);
     BOOST_REQUIRE(!busy);
@@ -406,6 +467,7 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
     evidence(*db);
 }
 
+// 无待处理上传的孤立用户预留应报告账目异常，不能一直等待。
 BOOST_AUTO_TEST_CASE(orphan_user_reservations_are_integrity_errors) {
     DeletionFixture f;
     auto store = connect(f);
@@ -413,13 +475,14 @@ BOOST_AUTO_TEST_CASE(orphan_user_reservations_are_integrity_errors) {
     auto task = take(tx->deletions().accept(request(f)));
     BOOST_REQUIRE(tx->commit());
     auto db = take(openSqliteDatabase(f.database()));
-    for (const std::string column : {"reserved_nodes", "reserved_bytes"}) {
-        for (const std::string table : {"space_quotas", "public_contribution_quotas"}) {
-            auto scope = table == "space_quotas" ? "space_id='" + f.accounts.privateSpace.toString() : "user_id='" + task.status.userId.toString();
+    for (const std::string column : { "reserved_nodes", "reserved_bytes" }) {
+        for (const std::string table : { "space_quotas", "public_contribution_quotas" }) {
+            auto scope = table == "space_quotas" ? "space_id='" + f.accounts.privateSpace.toString()
+                                                 : "user_id='" + task.status.userId.toString();
             auto change = "UPDATE " + table + " SET " + column + "=";
             sql(*db, change + "1 WHERE " + scope + "'");
             tx = take(store->beginDeletionWrite());
-            auto next = tx->deletions().finishTransfers({task.status.userId, task.revision}, f.accounts.now);
+            auto next = tx->deletions().finishTransfers({ task.status.userId, task.revision }, f.accounts.now);
             BOOST_REQUIRE(!next);
             BOOST_CHECK(next.error().code == ErrorCode::IntegrityError);
             BOOST_CHECK(!tx->commit());
@@ -429,8 +492,9 @@ BOOST_AUTO_TEST_CASE(orphan_user_reservations_are_integrity_errors) {
     }
 }
 
+// 物理或节点预留不平时维持原受阻阶段，修正后才允许恢复。
 BOOST_AUTO_TEST_CASE(blocked_transfers_require_balanced_shared_reservations_to_resume) {
-    for (const std::string ledger : {"storage_accounting SET reserved_bytes=", "node_accounting SET reserved_nodes="}) {
+    for (const std::string ledger : { "storage_accounting SET reserved_bytes=", "node_accounting SET reserved_nodes=" }) {
         DeletionFixture f;
         auto store = connect(f);
         auto tx = take(store->beginDeletionWrite());
@@ -439,7 +503,7 @@ BOOST_AUTO_TEST_CASE(blocked_transfers_require_balanced_shared_reservations_to_r
         auto db = take(openSqliteDatabase(f.database()));
         sql(*db, "UPDATE " + ledger + "1 WHERE singleton=1");
         tx = take(store->beginDeletionWrite());
-        const DeletionCondition condition{task.status.userId, task.revision};
+        const DeletionCondition condition{ task.status.userId, task.revision };
         auto next = tx->deletions().finishTransfers(condition, f.accounts.now);
         BOOST_REQUIRE(!next);
         BOOST_CHECK(next.error().code == ErrorCode::IntegrityError);
@@ -447,7 +511,7 @@ BOOST_AUTO_TEST_CASE(blocked_transfers_require_balanced_shared_reservations_to_r
         tx = take(store->beginDeletionWrite());
         auto blocked = take(tx->deletions().block(condition, DeletionBlockReason::IntegrityError, f.accounts.now));
         BOOST_REQUIRE(tx->commit());
-        const DeletionCondition retry{condition.user, blocked.revision};
+        const DeletionCondition retry{ condition.user, blocked.revision };
         tx = take(store->beginDeletionWrite());
         auto resumed = tx->deletions().resume(retry, f.accounts.now);
         BOOST_REQUIRE(!resumed);
@@ -465,7 +529,7 @@ BOOST_AUTO_TEST_CASE(blocked_transfers_require_balanced_shared_reservations_to_r
         sql(*db, "UPDATE " + ledger + "0 WHERE singleton=1");
         tx = take(store->beginDeletionWrite());
         auto running = take(tx->deletions().resume(retry, f.accounts.now));
-        auto advanced = take(tx->deletions().finishTransfers({condition.user, running.revision}, f.accounts.now));
+        auto advanced = take(tx->deletions().finishTransfers({ condition.user, running.revision }, f.accounts.now));
         BOOST_CHECK(std::get<ProcessingDeletion>(advanced.status.progress).phase == DeletionPhase::PrivateTree);
         BOOST_REQUIRE(tx->commit());
     }

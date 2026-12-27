@@ -1,27 +1,39 @@
 #include <anof/application/transfer/ContentTransfer.h>
+
 #include <stdexcept>
 
 namespace anof {
 namespace {
+/// 保存打开时的确认点和对应文件句柄，读取期间不能改用另一个任务的版本窗口。
 struct Handle final : TransferFileHandle {
     ContentCheckpoint point;
     std::unique_ptr<ContentFile> stream;
     Handle(ContentCheckpoint p, std::unique_ptr<ContentFile> f) : point(p), stream(std::move(f)) {}
 };
 using Failure = TransferFileError;
+
+/// 索引明确报告可重试时才允许重试，其余错误均不能作为可继续读取的依据。
 Failure failure(Error e) {
     return e.code == ErrorCode::Retryable ? Failure::Transient : Failure::Integrity;
 }
+
+/// 保留调用者能处理的文件错误。绑定或内容验证失败统一阻止继续传输。
 template <class T>
 FileResult<T> translate(ContentResult<T> result) {
     if (auto* value = std::get_if<T>(&result)) return std::move(*value);
     switch (std::get<ContentError>(result)) {
-    case ContentError::NotFound: return Failure::NotFound;
-    case ContentError::AlreadyExists: return Failure::AlreadyExists;
-    case ContentError::NoSpace: return Failure::NoSpace;
-    case ContentError::Transient: return Failure::Transient;
-    case ContentError::UnknownEffect: return Failure::UnknownEffect;
-    default: return Failure::Integrity;
+    case ContentError::NotFound:
+        return Failure::NotFound;
+    case ContentError::AlreadyExists:
+        return Failure::AlreadyExists;
+    case ContentError::NoSpace:
+        return Failure::NoSpace;
+    case ContentError::Transient:
+        return Failure::Transient;
+    case ContentError::UnknownEffect:
+        return Failure::UnknownEffect;
+    default:
+        return Failure::Integrity;
     }
 }
 }  // namespace
@@ -50,6 +62,7 @@ FileResult<OwnedTransferFile> ContentTransfer::openFor(const TransferFileKey& ke
     auto layout = contentLayout(point);
     if (!layout) return Failure::Integrity;
     VersionWindow tail{ point.content.id, 0, {} };
+    // 续写只会覆盖尚未填满的最后一块。先取已提交版本，避免把未确认的另一个槽当作前缀。
     if (mode == ContentAccess::Append && point.slot != TailSlot::None) {
         auto window = index_->versions(point.content.id, { layout.value().versions - 1, 1 });
         if (!window) return failure(window.error());
@@ -71,6 +84,7 @@ FileResult<TransferFileStat> ContentTransfer::stat(TransferFileHandle& file) {
 FileStatus ContentTransfer::read(TransferFileHandle& file, UploadOffset at, std::size_t count, TransferBlock& block) {
     block.size = 0;
     auto& h = dynamic_cast<Handle&>(file);
+    // 读取可能从块中间开始，版本范围要覆盖两端涉及的整块，不能只按请求长度取整。
     auto range = contentRange(h.point, at, count);
     if (!range) return Failure::Integrity;
     VersionWindow window{ h.point.content.id, 0, {} };
@@ -144,7 +158,7 @@ FileResult<Page<InventoryEntry, InventoryCursor>> ContentTransfer::inventory(
     out.next = std::move(std::get<0>(page).next);
     for (auto& item : std::get<0>(page).items) {
         if (item.slot != TailSlot::None && (!item.entry.knownKey ||
-            !std::holds_alternative<TemporaryFile>(*item.entry.knownKey))) return Failure::Integrity;
+                                            !std::holds_alternative<TemporaryFile>(*item.entry.knownKey))) return Failure::Integrity;
         out.items.push_back(std::move(item.entry));
     }
     return out;

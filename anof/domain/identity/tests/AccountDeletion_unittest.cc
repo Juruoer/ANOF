@@ -1,3 +1,5 @@
+// 验证注销任务从中断处恢复时保留阶段和既有证据。
+
 #define BOOST_TEST_MODULE AnofAccountDeletionValues
 #include <anof/domain/identity/AccountDeletion.h>
 
@@ -6,6 +8,7 @@
 
 using namespace anof;
 
+// 阻塞任务必须从原阶段恢复，进度证据不能倒退。
 BOOST_AUTO_TEST_CASE(task_progress_preserves_phase_on_resume_and_monotonic_evidence) {
     const auto user = UserId::parse("00000000-0000-4000-8000-000000000001").value();
     const auto request = RequestId::parse(user.toString()).value();

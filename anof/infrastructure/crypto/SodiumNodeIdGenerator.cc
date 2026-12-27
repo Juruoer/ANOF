@@ -1,7 +1,6 @@
 #include <anof/infrastructure/crypto/SodiumNodeIdGenerator.h>
 #include <anof/infrastructure/crypto/internal/NodeUuid.h>
 #include <anof/infrastructure/crypto/internal/SodiumSupport.h>
-
 #include <sodium.h>
 
 #include <array>
@@ -10,6 +9,7 @@
 namespace anof::infrastructure::crypto {
 namespace {
 
+/// 生成随机节点标识，每次采样独立于请求身份的派生种子。
 class SodiumNodeIdGenerator final : public NodeIdGenerator {
 public:
     Result<NodeId> next() override {

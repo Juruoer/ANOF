@@ -1,5 +1,7 @@
-#include <anof/infrastructure/system/LinuxInviteKeyStore.h>
+// 通过文件替换、进程退出和发布故障核对初始化续作所需证据。
+
 #include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
+#include <anof/infrastructure/system/LinuxInviteKeyStore.h>
 #define BOOST_TEST_MODULE AnofInstanceInitializer
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
@@ -40,6 +42,7 @@ void errorIs(const InitResult<T>& result, InitError code, InitStage stage) {
     BOOST_CHECK(result.error().code == code);
     BOOST_CHECK(result.error().stage == stage);
 }
+/// 为每次故障注入保留独立的初始化现场。
 struct Tree {
     std::filesystem::path root;
     Tree() {
@@ -76,10 +79,11 @@ std::unique_ptr<InitializationLease> create(InstanceInitializer& init, const Tre
     return lease;
 }
 struct stat fileStatus(const std::filesystem::path& path) {
-    struct stat result{};
+    struct stat result {};
     BOOST_REQUIRE_EQUAL(::lstat(path.c_str(), &result), 0);
     return result;
 }
+/// 在新进程中确认创建者是否仍持有稳定锁。
 void probe(const Tree& tree, bool success) {
     const pid_t child = ::fork();
     BOOST_REQUIRE(child >= 0);
@@ -136,6 +140,7 @@ int unlinkHook(int a, const char* name, int flags) {
     }
     return ::unlinkat(a, name, flags);
 }
+/// 把本组故障钩子限制在返回的初始化器上。
 std::unique_ptr<InstanceInitializer> faultInitializer() {
     syncCalls = failSync = writeCalls = writeMode = renameMode = unlinkMode = 0;
     auto result = detail::makeLinuxInstanceInitializerWith({ writeHook, syncHook, renameHook, unlinkHook });
@@ -145,6 +150,7 @@ std::unique_ptr<InstanceInitializer> faultInitializer() {
 std::string temporary(std::string_view name) { return "." + std::string(name) + "." + identity.operationId.toString() + ".tmp"; }
 }  // namespace
 
+// 续作必须沿用原邀请密钥，拒绝不匹配的文件证据。
 BOOST_AUTO_TEST_CASE(invite_key_survives_pending_reopen_and_rejects_wrong_evidence) {
     Tree tree;
     auto init = initializer();
@@ -206,6 +212,7 @@ BOOST_AUTO_TEST_CASE(invite_key_survives_pending_reopen_and_rejects_wrong_eviden
     BOOST_CHECK(!replacement.value()->open(invite, sealed.value(), token.digest));
 }
 
+// 新建期间始终持有同一把锁，并核对生成文件集合。
 BOOST_AUTO_TEST_CASE(create_holds_same_stable_lease_and_writes_only_current_files) {
     Tree tree;
     auto init = initializer();
@@ -220,7 +227,8 @@ BOOST_AUTO_TEST_CASE(create_holds_same_stable_lease_and_writes_only_current_file
         BOOST_CHECK_EQUAL(info.st_mode & 07777, 0600);
         BOOST_CHECK_EQUAL(info.st_nlink, 1);
     }
-    for (auto fd : { detail::instanceDirectory(lease->lease()), detail::instanceRootDirectory(lease->lease()), detail::instanceLockFile(lease->lease()) }) {
+    for (auto fd : { detail::instanceDirectory(lease->lease()), detail::instanceRootDirectory(lease->lease()),
+                     detail::instanceLockFile(lease->lease()) }) {
         BOOST_REQUIRE(fd);
         BOOST_CHECK(::fcntl(fd.value(), F_GETFD) & FD_CLOEXEC);
     }
@@ -248,6 +256,7 @@ BOOST_AUTO_TEST_CASE(create_holds_same_stable_lease_and_writes_only_current_file
     BOOST_CHECK(std::filesystem::is_directory(tree.file("objects")));
 }
 
+// 收尾应保留已发布标记和原配置。
 BOOST_AUTO_TEST_CASE(file_side_finish_preserves_configuration_and_published_marker) {
     Tree tree;
     auto init = initializer();
@@ -276,6 +285,7 @@ BOOST_AUTO_TEST_CASE(file_side_finish_preserves_configuration_and_published_mark
     errorIs(init->create(tree.root, identity), InitError::AlreadyExists, InitStage::CreateDirectory);
 }
 
+// 只接受已存在且属于服务账户的空私有目录，拒绝符号链接。
 BOOST_AUTO_TEST_CASE(root_must_be_existing_empty_owned_private_and_not_a_symlink) {
     Tree tree;
     auto init = initializer();
@@ -292,6 +302,7 @@ BOOST_AUTO_TEST_CASE(root_must_be_existing_empty_owned_private_and_not_a_symlink
     errorIs(init->create(tree.root, identity), InitError::AlreadyExists, InitStage::CreateDirectory);
 }
 
+// 权限掩码导致创建失败时保留半成品，不擅自修权。
 BOOST_AUTO_TEST_CASE(umask_is_not_repaired_and_incomplete_directory_is_retained) {
     Tree tree;
     auto init = initializer();
@@ -305,6 +316,7 @@ BOOST_AUTO_TEST_CASE(umask_is_not_repaired_and_incomplete_directory_is_retained)
     errorIs(init->create(tree.root, identity), InitError::AlreadyExists, InitStage::CreateDirectory);
 }
 
+// 分别拒绝非法结构、超限和未知版本，同时接受当前标记。
 BOOST_AUTO_TEST_CASE(pending_json_is_bounded_exact_canonical_and_versioned) {
     const auto valid = detail::pendingText(identity);
     for (const auto& text : { std::string{}, valid + "{}", "\xef\xbb\xbf" + valid, std::string(4097, ' '),
@@ -337,6 +349,7 @@ BOOST_AUTO_TEST_CASE(pending_json_is_bounded_exact_canonical_and_versioned) {
     BOOST_REQUIRE(detail::parsePending(valid + std::string(4096 - valid.size(), ' '), InitStage::Verify));
 }
 
+// 续作必须读到完整配置和原锁文件，不能重新建锁。
 BOOST_AUTO_TEST_CASE(open_pending_requires_configuration_and_never_recreates_lock) {
     Tree tree;
     auto init = initializer();
@@ -352,6 +365,7 @@ BOOST_AUTO_TEST_CASE(open_pending_requires_configuration_and_never_recreates_loc
     BOOST_CHECK(!std::filesystem::exists(tree.file("instance.lock")));
 }
 
+// 拒绝被替换为其他类型或超过限制的标记与配置。
 BOOST_AUTO_TEST_CASE(pending_and_configuration_path_types_and_bounds_fail_closed) {
     for (int kind = 0; kind < 5; ++kind) {
         Tree tree;
@@ -382,6 +396,7 @@ BOOST_AUTO_TEST_CASE(pending_and_configuration_path_types_and_bounds_fail_closed
     errorIs(init->openPending(tree.root), InitError::IntegrityError, InitStage::Verify);
 }
 
+// 发布配置前必须验证内容且不得覆盖已有文件。
 BOOST_AUTO_TEST_CASE(configuration_validation_and_no_overwrite_precede_publication) {
     Tree tree;
     auto init = initializer();
@@ -393,6 +408,7 @@ BOOST_AUTO_TEST_CASE(configuration_validation_and_no_overwrite_precede_publicati
     BOOST_CHECK(tree.read("config.toml") == "preserve this file");
 }
 
+// 实例身份、字段或版本异常时必须保留原格式文件。
 BOOST_AUTO_TEST_CASE(format_mismatch_unknown_fields_and_version_never_overwrite) {
     for (const auto& marker : {
              std::string("{\"instance_id\":\"33333333-3333-4333-8333-333333333333\",\"format_version\":6}"),
@@ -414,6 +430,7 @@ BOOST_AUTO_TEST_CASE(format_mismatch_unknown_fields_and_version_never_overwrite)
     }
 }
 
+// 取得租约后替换标记、配置或锁仍能被发现。
 BOOST_AUTO_TEST_CASE(changed_pending_configuration_and_lock_are_not_trusted) {
     for (int change = 0; change < 3; ++change) {
         Tree tree;
@@ -436,6 +453,7 @@ BOOST_AUTO_TEST_CASE(changed_pending_configuration_and_lock_are_not_trusted) {
     }
 }
 
+// 短写和信号中断不能丢失或重复输出字节。
 BOOST_AUTO_TEST_CASE(short_writes_and_eintr_complete_without_unbounded_data) {
     Tree tree;
     auto init = faultInitializer();
@@ -446,6 +464,7 @@ BOOST_AUTO_TEST_CASE(short_writes_and_eintr_complete_without_unbounded_data) {
     BOOST_CHECK(writeCalls > 3);
 }
 
+// 写入中止后保留待完成标记和部分文件。
 BOOST_AUTO_TEST_CASE(write_failures_preserve_pending_and_partial_files) {
     for (int mode : { 2, 3 }) {
         Tree tree;
@@ -461,18 +480,21 @@ BOOST_AUTO_TEST_CASE(write_failures_preserve_pending_and_partial_files) {
     }
 }
 
+// 以改名为界，区分发布前同步失败和发布后结果未知。
 BOOST_AUTO_TEST_CASE(pending_sync_failure_classifies_before_and_after_publication) {
     for (int point = 1; point <= 4; ++point) {
         Tree tree;
         auto init = faultInitializer();
         failSync = point;
-        errorIs(init->create(tree.root, identity), point <= 2 ? InitError::IoError : InitError::PublicationOutcomeUnknown, InitStage::WritePending);
+        errorIs(init->create(tree.root, identity), point <= 2 ? InitError::IoError : InitError::PublicationOutcomeUnknown,
+                InitStage::WritePending);
         BOOST_CHECK(std::filesystem::exists(tree.root / ".anof"));
         BOOST_CHECK(std::filesystem::exists(tree.file("initialization.pending")) == (point >= 3));
         errorIs(init->create(tree.root, identity), InitError::AlreadyExists, InitStage::CreateDirectory);
     }
 }
 
+// 格式文件同步失败后可显式收尾，不能覆盖已发布文件。
 BOOST_AUTO_TEST_CASE(format_sync_failures_are_explicitly_finishable_without_overwrite) {
     for (int point = 1; point <= 6; ++point) {
         Tree tree;
@@ -492,6 +514,7 @@ BOOST_AUTO_TEST_CASE(format_sync_failures_are_explicitly_finishable_without_over
     }
 }
 
+// 改名被拒与效果未知时分别保留可供复核的文件。
 BOOST_AUTO_TEST_CASE(rename_failure_and_unknown_outcome_preserve_recoverable_evidence) {
     for (int mode : { 1, 2 }) {
         Tree tree;
@@ -509,6 +532,7 @@ BOOST_AUTO_TEST_CASE(rename_failure_and_unknown_outcome_preserve_recoverable_evi
     }
 }
 
+// 删除标记失败和删除后目录同步失败有不同的可见结果。
 BOOST_AUTO_TEST_CASE(pending_removal_failure_and_sync_unknown_are_distinct) {
     Tree tree;
     auto init = faultInitializer();
@@ -525,6 +549,7 @@ BOOST_AUTO_TEST_CASE(pending_removal_failure_and_sync_unknown_are_distinct) {
     BOOST_CHECK(std::filesystem::exists(tree.file("instance.json")));
 }
 
+// 不合法的格式临时文件必须原样留存。
 BOOST_AUTO_TEST_CASE(invalid_format_temporary_is_preserved) {
     Tree tree;
     auto init = initializer();
@@ -539,6 +564,7 @@ BOOST_AUTO_TEST_CASE(invalid_format_temporary_is_preserved) {
     BOOST_CHECK(std::filesystem::exists(tree.file("initialization.pending")));
 }
 
+// 配置同步中断后根据发布时点检查临时文件或正式文件。
 BOOST_AUTO_TEST_CASE(configuration_sync_failures_preserve_published_or_partial_state) {
     for (int point = 1; point <= 3; ++point) {
         Tree tree;
@@ -546,7 +572,8 @@ BOOST_AUTO_TEST_CASE(configuration_sync_failures_preserve_published_or_partial_s
         auto lease = create(*init, tree, false);
         syncCalls = 0;
         failSync = point;
-        errorIs(lease->writeConfiguration(config()), point == 1 ? InitError::IoError : InitError::PublicationOutcomeUnknown, InitStage::WriteConfiguration);
+        errorIs(lease->writeConfiguration(config()), point == 1 ? InitError::IoError : InitError::PublicationOutcomeUnknown,
+                InitStage::WriteConfiguration);
         BOOST_CHECK(std::filesystem::exists(tree.file("config.toml")) == (point >= 2));
         lease.reset();
         auto normal = initializer();
@@ -562,6 +589,7 @@ BOOST_AUTO_TEST_CASE(configuration_sync_failures_preserve_published_or_partial_s
     }
 }
 
+// 创建进程退出后锁可重新取得，待完成标记仍在。
 BOOST_AUTO_TEST_CASE(terminated_creator_leaves_pending_and_releases_stable_lock) {
     for (bool published : { false, true }) {
         Tree tree;
@@ -587,6 +615,7 @@ BOOST_AUTO_TEST_CASE(terminated_creator_leaves_pending_and_releases_stable_lock)
         BOOST_REQUIRE(resumed.value()->clearPending());
     }
 }
+// 内容目录损坏不能靠收尾重建，须保留待完成标记。
 BOOST_AUTO_TEST_CASE(content_directory_failures_preserve_pending_and_finish_never_repairs) {
     for (int point = 5; point <= 8; ++point) {
         Tree tree;

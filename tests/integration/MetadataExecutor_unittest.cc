@@ -1,3 +1,5 @@
+// 核对真实元数据线程上的事务可见性与完成通知。
+
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE AnofMetadataExecutorIntegration
 #include <anof/runtime/MetadataExecutor.h>
@@ -27,10 +29,14 @@ struct TestIds final : NodeIdGenerator {
     unsigned int sequence = 1000;
     Result<NodeId> next() override { return id<NodeId>(sequence++); }
 };
+
+/// 记录工作线程和存储资源的生命周期，供停止后核对。
 struct Lifetime {
     std::thread::id openedOn;
     std::thread::id closedOn;
 };
+
+/// 将请求转给真实存储并跟踪其销毁时点。
 class ObservedStore final : public MetadataStore {
 public:
     ObservedStore(std::unique_ptr<MetadataStore> inner, Lifetime& lifetime)
@@ -51,6 +57,8 @@ bool drive(muduox::net::EventLoop& loop, const std::function<bool()>& done,
            const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
     return anof::test::waitFor(loop, done, 3, file, line);
 }
+
+/// 断言提前退出时仍驱动执行器完成停止。
 struct StopGuard {
     muduox::net::EventLoop& loop;
     MetadataExecutor& executor;
@@ -60,6 +68,7 @@ struct StopGuard {
     }
 };
 
+// 用真实 SQLite 工作线程提交，确认事件循环退出前已关闭连接。
 BOOST_AUTO_TEST_CASE(real_sqlite_worker_commits_and_closes_before_loop_stop) {
     const auto owner = id<UserId>(1);
     const auto space = id<SpaceId>(1);

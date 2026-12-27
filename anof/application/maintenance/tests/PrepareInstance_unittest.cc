@@ -1,3 +1,5 @@
+// 检查实例准备过程中配置与维护的调用顺序，以及失败后的锁释放。
+
 #define BOOST_TEST_MODULE PrepareInstance
 #include <anof/application/maintenance/PrepareInstance.h>
 
@@ -54,6 +56,7 @@ struct Dependencies final : InstanceLockProvider, InstanceConfigurationLoader, I
     Result<PreparedInstance> prepare() { return prepareInstance("/test-owned-instance", *this, *this, *this); }
 };
 
+// 配置读取、维护检查及返回的准备结果应连续持有同一把锁。
 BOOST_AUTO_TEST_CASE(lock_covers_configuration_maintenance_and_owned_result) {
     Dependencies dependencies;
     {
@@ -71,6 +74,7 @@ BOOST_AUTO_TEST_CASE(lock_covers_configuration_maintenance_and_owned_result) {
     BOOST_CHECK(!dependencies.state.held);
 }
 
+// 失败后既不能执行后续阶段，也不能遗留锁。
 BOOST_AUTO_TEST_CASE(failed_stage_does_not_run_later_stages_or_retain_lock) {
     for (int stage : { 1, 2, 3 }) {
         Dependencies dependencies;
@@ -82,6 +86,7 @@ BOOST_AUTO_TEST_CASE(failed_stage_does_not_run_later_stages_or_retain_lock) {
     }
 }
 
+// 适配器抛出异常时也应释放实例锁。
 BOOST_AUTO_TEST_CASE(throwing_adapter_unwinds_lock) {
     for (int stage : { 2, 3 }) {
         Dependencies dependencies;
@@ -94,6 +99,7 @@ BOOST_AUTO_TEST_CASE(throwing_adapter_unwinds_lock) {
     }
 }
 
+// 配置无效时不能进入维护检查。
 BOOST_AUTO_TEST_CASE(invalid_configuration_never_opens_maintenance) {
     Dependencies dependencies;
     dependencies.configuration.developmentHttp = false;
@@ -104,6 +110,7 @@ BOOST_AUTO_TEST_CASE(invalid_configuration_never_opens_maintenance) {
     BOOST_CHECK(!dependencies.state.held);
 }
 
+// 拒绝成功结果中的空租约，避免无锁读取配置。
 BOOST_AUTO_TEST_CASE(empty_lock_success_is_rejected_before_reading_configuration) {
     struct BrokenLock final : InstanceLockProvider {
         Result<std::unique_ptr<InstanceLease>> acquire(const std::filesystem::path&) override {
@@ -117,6 +124,7 @@ BOOST_AUTO_TEST_CASE(empty_lock_success_is_rejected_before_reading_configuration
     BOOST_CHECK(dependencies.state.calls.empty());
 }
 
+// 拒绝超出资源边界或允许非本地监听的配置。
 BOOST_AUTO_TEST_CASE(configuration_rejects_unbounded_or_remote_settings) {
     InstanceConfiguration valid;
     valid.developmentHttp = true;

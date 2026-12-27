@@ -1,10 +1,12 @@
 #include <anof/domain/transfer/TransferValues.h>
+
 #include <algorithm>
 
 namespace anof {
 Result<Sha256> Sha256::parse(std::string_view text) {
     if (text.size() != 64) return ErrorCode::InvalidArgument;
-    auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+    auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                                                                         : -1; };
     std::array<std::uint8_t, 32> bytes{};
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         int a = hex(text[i * 2]), b = hex(text[i * 2 + 1]);

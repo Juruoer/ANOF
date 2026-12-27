@@ -1,18 +1,24 @@
+// 为内容契约提供检查点、计费与追加完成的受控实现。
+
 #pragma once
-#include <anof/application/ports/ContentPatchCleanup.h>
 #include <anof/application/ports/ContentMaintenance.h>
+#include <anof/application/ports/ContentPatchCleanup.h>
 
 namespace anof::test {
+/// 构造指定长度和格式的内容描述。
 inline ContentDescriptor sampleContent(std::int64_t size = 41, ContentFormat format = ContentFormat::XChaCha20Poly1305V1) {
     return { ContentId::parse("00112233-4455-6677-8899-aabbccddeeff").value(), format, FileLength::from(size).value() };
 }
-// 仅模拟公开版本证据和提交选择，不执行加密或磁盘操作。
+
+/// 仅模拟公开版本证据和提交选择，不执行加密或磁盘操作。
 class ContentFixture {
 public:
     explicit ContentFixture(ContentDescriptor content = sampleContent()) : point{ content, {}, TailSlot::None } {}
     ContentCheckpoint point;
     UploadGeneration generation;
     std::vector<BlockVersion> versions;
+
+    /// 准备本次写入的候选状态。
     ContentPatch candidate(std::int64_t end, TailSlot slot, std::uint8_t marker) const {
         const auto first = point.confirmed.value() / kContentBlockBytes;
         const auto last = end / kContentBlockBytes + (end % kContentBlockBytes != 0);
@@ -29,6 +35,8 @@ public:
         }
         return { generation, point.confirmed, UploadOffset::from(end).value(), slot, std::move(delta) };
     }
+
+    /// 将候选变更确认为下一步可见的状态。
     Result<void> commit(const ContentPatch& patch) {
         auto updated = confirmContentPatch(point, generation, patch);
         if (!updated) return updated.error();
@@ -42,6 +50,8 @@ public:
         return {};
     }
 };
+
+/// 独立模拟内容操作所需的存储预算。
 class ContentStorageFixture final : public StorageRepository {
 public:
     StorageSnapshot state{};
@@ -65,7 +75,7 @@ private:
 }  // namespace anof::test
 
 namespace anof::test {
-// 只持有公开绑定。借用 events 的测试必须让它活到最后一个句柄析构。
+/// 只持有公开绑定。借用 events 的测试必须让它活到最后一个句柄析构。
 class ContentLeaseFixture final : public InstanceLease {
 public:
     explicit ContentLeaseFixture(std::string& events) : events_(events) {}
@@ -76,7 +86,10 @@ private:
     std::string& events_;
     std::filesystem::path root_ = "/example/instance";
 };
+
+/// 组合测试绑定和密钥，供实例校验两者的一致性。
 class ContentKeysFixture final : public ContentBindingReader, public ContentKeyStore {
+    /// 持有测试所需的内容保护资源。
     struct Protection final : ContentProtection {
         ContentBinding value;
         std::string& events;
@@ -91,7 +104,7 @@ public:
     bool returnNull = false;
     ContentResult<ContentBinding> readBinding(const InstanceLease&) override { return stored; }
     ContentResult<std::unique_ptr<ContentProtection>> load(const ContentConfiguration&,
-        const std::vector<std::filesystem::path>&, std::optional<ContentBinding>) override {
+                                                           const std::vector<std::filesystem::path>&, std::optional<ContentBinding>) override {
         if (returnNull) return std::unique_ptr<ContentProtection>{};
         return std::make_unique<Protection>(actual, events);
     }
@@ -99,7 +112,7 @@ public:
 }  // namespace anof::test
 
 namespace anof::test {
-// 模拟同一次 Append 的同步、确认和删除顺序。没有数据读写或完整恢复能力。
+/// 模拟同一次 Append 的同步、确认和删除顺序。没有数据读写或完整恢复能力。
 class AppendCleanupFixture final : public ContentAppendFile {
 public:
     AppendCleanupFixture(UploadId upload, const ContentCheckpoint& before, ContentPatch candidate,
@@ -114,13 +127,17 @@ public:
         synced_.emplace(upload_, before_, candidate_, current);
         return candidate_;
     }
+
+    /// 模拟确认提交后的尾槽清理，供测试检查调用时机。
     ContentStatus finishCommittedPatch(const CommittedContentPatch& receipt) override {
         if (!synced_) return ContentError::Integrity;
         auto slot = synced_->consume(receipt, current);
         if (auto* error = std::get_if<ContentError>(&slot)) return *error;
         if (std::get<TailSlot>(slot) == TailSlot::None) return std::monostate{};
-        if (std::get<TailSlot>(slot) == TailSlot::A) current.slotA.reset();
-        else current.slotB.reset();
+        if (std::get<TailSlot>(slot) == TailSlot::A)
+            current.slotA.reset();
+        else
+            current.slotB.reset();
         ++unlinks;
         ++directorySyncs;
         if (failDirectorySync) return ContentError::UnknownEffect;

@@ -1,9 +1,11 @@
 #include <anof/infrastructure/crypto/SodiumPasswordPolicy.h>
 #include <sodium.h>
+
 #include <limits>
 
 namespace anof::infrastructure::crypto {
 namespace {
+/// 将领域接受的参数限制在当前算法可执行的范围。
 bool supported(std::uint32_t memoryKiB, std::uint32_t iterations, std::uint32_t parallelism) {
     if (memoryKiB < 8 || memoryKiB > SodiumPasswordPolicy::maxMemoryKiB ||
         iterations < 1 || iterations > SodiumPasswordPolicy::maxIterations || parallelism != 1) return false;

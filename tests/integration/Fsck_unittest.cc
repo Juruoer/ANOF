@@ -1,7 +1,9 @@
+// 验证离线检查、受限修复、备份恢复及中断后的重新核验。
+
 #define BOOST_TEST_MODULE FsckIntegration
-#include <anof/application/maintenance/internal/FsckSupport.h>
 #include <anof/application/drive/MaintenanceService.h>
 #include <anof/application/maintenance/Fsck.h>
+#include <anof/application/maintenance/internal/FsckSupport.h>
 #include <anof/infrastructure/crypto/SodiumMaintenanceDigest.h>
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteConnection.h>
@@ -65,6 +67,8 @@ struct Setup {
     }
 };
 }  // namespace
+
+// 健康实例经检查和规划后来源指纹保持不变。
 BOOST_AUTO_TEST_CASE(healthy_inspection_and_planning_preserve_source_fingerprint) {
     Setup s;
     auto a = s.inspect();
@@ -79,6 +83,8 @@ BOOST_AUTO_TEST_CASE(healthy_inspection_and_planning_preserve_source_fingerprint
     BOOST_REQUIRE(!cancelled);
     BOOST_CHECK(cancelled.error().code == MaintenanceError::Cancelled);
 }
+
+// 缺失对象须在确认计划并保全原件后才能标为不可用。
 BOOST_AUTO_TEST_CASE(missing_blob_is_only_marked_after_confirmed_plan_and_preservation) {
     Setup s;
     auto u = s.f.publish(s.f.createUpload(s.f.personal->rootNodeId, "missing", 3));
@@ -99,6 +105,8 @@ BOOST_AUTO_TEST_CASE(missing_blob_is_only_marked_after_confirmed_plan_and_preser
     BOOST_CHECK(b->state == BlobState::Unavailable);
     BOOST_CHECK_EQUAL(b->chargedBytes.value(), 3);
 }
+
+// 隔离孤儿只计费一次，重复执行仍要核验文件。
 BOOST_AUTO_TEST_CASE(orphan_quarantine_charges_once_and_repeat_revalidates_files) {
     Setup s;
     auto id = BlobId::parse(take(s.f.resources.transferIds->uploadId()).toString()).value();
@@ -117,6 +125,8 @@ BOOST_AUTO_TEST_CASE(orphan_quarantine_charges_once_and_repeat_revalidates_files
     auto changed = s.apply(p);
     BOOST_REQUIRE(!changed);
 }
+
+// 过期或被修改的计划在保全原件和写入前即被拒绝。
 BOOST_AUTO_TEST_CASE(stale_and_tampered_plan_reject_before_preserving_or_writing) {
     Setup s;
     s.f.publish(s.f.createUpload(s.f.personal->rootNodeId, "missing", 3));
@@ -132,6 +142,8 @@ BOOST_AUTO_TEST_CASE(stale_and_tampered_plan_reject_before_preserving_or_writing
     BOOST_CHECK(stale.error().code == MaintenanceError::StalePlan);
     BOOST_CHECK(!std::filesystem::exists(s.work / "original"));
 }
+
+// 截去未提交尾部时保留全部已确认字节。
 BOOST_AUTO_TEST_CASE(upload_unconfirmed_tail_is_truncated_without_losing_confirmed_bytes) {
     Setup s;
     auto u = s.f.createUpload(s.f.personal->rootNodeId, "upload", 3);
@@ -147,6 +159,8 @@ BOOST_AUTO_TEST_CASE(upload_unconfirmed_tail_is_truncated_without_losing_confirm
     BOOST_CHECK_EQUAL(std::filesystem::file_size(path), 2);
     must(s.apply(p));
 }
+
+// 快速检查略过全文摘要，完整检查发现损坏，重入拒绝无关变动。
 BOOST_AUTO_TEST_CASE(quick_skips_hash_full_detects_and_repaired_run_rejects_unrelated_changes) {
     Setup s;
     auto u = s.f.publish(s.f.createUpload(s.f.personal->rootNodeId, "bad-hash", 3));
@@ -163,6 +177,7 @@ BOOST_AUTO_TEST_CASE(quick_skips_hash_full_detects_and_repaired_run_rejects_unre
 }
 
 namespace {
+/// 模拟恢复动作已执行但调用方未获得确定结果，供重入检查使用。
 struct LostRecoveryResult final : MaintenanceRecovery {
     explicit LostRecoveryResult(const ContentProtection& keys) : delegate(runtime::makeOfflineMaintenanceRecovery(keys)) {}
     std::unique_ptr<MaintenanceRecovery> delegate;
@@ -172,7 +187,13 @@ struct LostRecoveryResult final : MaintenanceRecovery {
         if (!r) return r;
         if (lose) {
             lose = false;
-            return MaintenanceFailure{ MaintenanceError::PublicationOutcomeUnknown, MaintenanceStage::Recover, c.operationId, MaintenanceOutcome::Unknown, MaintenanceReportStatus::Incomplete, {}, {} };
+            return MaintenanceFailure{ MaintenanceError::PublicationOutcomeUnknown,
+                                       MaintenanceStage::Recover,
+                                       c.operationId,
+                                       MaintenanceOutcome::Unknown,
+                                       MaintenanceReportStatus::Incomplete,
+                                       {},
+                                       {} };
         }
         return {};
     }
@@ -185,7 +206,14 @@ void sql(Setup& s, const std::string& text) {
 }
 Upload created(Setup& s, std::string name) {
     auto client = OperationId::parse(take(s.f.resources.transferIds->uploadId()).toString()).value();
-    return take(s.f.uploads().create(*s.f.admin, { client, { s.f.personal->id, { s.f.personal->rootNodeId, std::move(name) }, FileLength::from(3).value(), {} } }, ByteCount::from(1048576).value(), {})).upload;
+    return take(s.f.uploads().create(*s.f.admin,
+                                     { client,
+                                       { s.f.personal->id,
+                                         { s.f.personal->rootNodeId, std::move(name) },
+                                         FileLength::from(3).value(),
+                                         {} } },
+                                     ByteCount::from(1048576).value(), {}))
+        .upload;
 }
 Upload verifying(Setup& s) {
     auto u = s.f.createUpload(s.f.personal->rootNodeId, "pending", 3);
@@ -195,6 +223,8 @@ Upload verifying(Setup& s) {
     return take(s.f.uploads().acceptComplete(*s.f.admin, { u.id, {} }));
 }
 }  // namespace
+
+// 创建文件效果未知后重新打开原运行，不能重复执行已生效的动作。
 BOOST_AUTO_TEST_CASE(creating_upload_unknown_file_result_reopens_same_run_without_double_effects) {
     Setup s;
     auto u = created(s, "creating");
@@ -213,6 +243,8 @@ BOOST_AUTO_TEST_CASE(creating_upload_unknown_file_result_reopens_same_run_withou
     auto r = take(s.f.store().beginDriveRead());
     BOOST_CHECK_EQUAL(take(r->storage().get()).reserved.value(), 3);
 }
+
+// 恢复校验中或提交中的任务时只处理计划列出的上传。
 BOOST_AUTO_TEST_CASE(verifying_and_committing_uploads_recover_only_the_planned_upload) {
     for (bool committing : { false, true }) {
         BOOST_TEST_CONTEXT("committing " << committing) {
@@ -232,6 +264,8 @@ BOOST_AUTO_TEST_CASE(verifying_and_committing_uploads_recover_only_the_planned_u
         }
     }
 }
+
+// 账目修复和孤儿隔离不能共用已失效的计量证据。
 BOOST_AUTO_TEST_CASE(accounting_repair_and_orphan_quarantine_share_no_stale_ledger_proof) {
     Setup s;
     auto id = BlobId::parse(take(s.f.resources.transferIds->uploadId()).toString()).value();
@@ -244,6 +278,8 @@ BOOST_AUTO_TEST_CASE(accounting_repair_and_orphan_quarantine_share_no_stale_ledg
     BOOST_CHECK_EQUAL(take(s.f.uploads().storage(*s.f.admin)).accounting.retained.value(), 6);
     must(s.apply(p));
 }
+
+// 删除中的对象必须保留意图，直到物理删除和最终扣账均确认。
 BOOST_AUTO_TEST_CASE(deleting_cleanup_keeps_intent_until_physical_removal_and_final_accounting) {
     Setup s;
     auto u = s.f.publish(s.f.createUpload(s.f.personal->rootNodeId, "old", 3));
@@ -266,6 +302,8 @@ BOOST_AUTO_TEST_CASE(deleting_cleanup_keeps_intent_until_physical_removal_and_fi
     BOOST_CHECK_EQUAL(take(s.f.uploads().storage(*s.f.admin)).accounting.retained.value(), 0);
     must(s.apply(p));
 }
+
+// 重新执行前拒绝损坏的原件副本或已经改变的配置。
 BOOST_AUTO_TEST_CASE(reentry_refuses_damaged_original_backup_and_changed_configuration) {
     {
         Setup s;
@@ -292,6 +330,8 @@ BOOST_AUTO_TEST_CASE(reentry_refuses_damaged_original_backup_and_changed_configu
         BOOST_CHECK(r.error().code == MaintenanceError::StalePlan);
     }
 }
+
+// 已完成的计划仍复核对象元数据，不得重新执行变更。
 BOOST_AUTO_TEST_CASE(completed_plan_revalidates_blob_metadata_and_never_reapplies_mutation) {
     Setup s;
     auto u = s.f.publish(s.f.createUpload(s.f.personal->rootNodeId, "missing", 3));
@@ -302,6 +342,7 @@ BOOST_AUTO_TEST_CASE(completed_plan_revalidates_blob_metadata_and_never_reapplie
     BOOST_REQUIRE(!r);
 }
 
+// 补回的文件须经完整校验并显式生成新计划后才可重新使用。
 BOOST_AUTO_TEST_CASE(restored_content_requires_full_hash_and_explicit_new_plan) {
     Setup s;
     auto u = verifying(s);
@@ -323,6 +364,8 @@ BOOST_AUTO_TEST_CASE(restored_content_requires_full_hash_and_explicit_new_plan) 
     auto r = must(s.service().apply(s.call, { s.f.root, s.work, s.work / "before-restoration", true }, full));
     BOOST_CHECK(r.verification.report.status() == MaintenanceReportStatus::Healthy);
 }
+
+// 发现回调取消时不生成可执行计划，也不改变来源。
 BOOST_AUTO_TEST_CASE(sink_cancellation_cannot_produce_executable_plan_or_modify_source) {
     Setup s;
     s.f.publish(s.f.createUpload(s.f.personal->rootNodeId, "missing", 3));
@@ -335,6 +378,8 @@ BOOST_AUTO_TEST_CASE(sink_cancellation_cannot_produce_executable_plan_or_modify_
     BOOST_CHECK(before.source.metadata == after.source.metadata);
     BOOST_CHECK(before.source.inventory == after.source.inventory);
 }
+
+// 目录清点存在不安全条目时禁止生成可执行计划。
 BOOST_AUTO_TEST_CASE(unsafe_inventory_never_produces_executable_plan) {
     Setup s;
     s.write(s.f.root / ".anof/uploads/not-an-upload", "unsafe");
@@ -343,6 +388,7 @@ BOOST_AUTO_TEST_CASE(unsafe_inventory_never_produces_executable_plan) {
     BOOST_CHECK(!r.plan);
 }
 
+// 上传检查允许多页，但每页有界且续读位置必须前进。
 BOOST_AUTO_TEST_CASE(upload_pages_are_bounded_per_page_and_require_forward_progress) {
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ OperationId::parse("12345678-1234-4234-8234-123456789abc").value(), cancelled };
@@ -351,14 +397,9 @@ BOOST_AUTO_TEST_CASE(upload_pages_are_bounded_per_page_and_require_forward_progr
     maintenance::pages<UploadId>(call, [&](auto) -> MaintenanceResult<Batch> {
         if (++pages == 501) return Batch{ { 1 }, {} };
         auto key = "00000000-0000-4000-8000-000000000" + std::to_string(100 + pages);
-        return Batch{ std::vector<int>(200), UploadId::parse(key).value() };
-    }, [&](int) { ++visited; });
+        return Batch{ std::vector<int>(200), UploadId::parse(key).value() }; }, [&](int) { ++visited; });
     BOOST_CHECK_EQUAL(visited, 100001U);
     auto id = UploadId::parse(call.operationId.toString()).value();
-    BOOST_CHECK_THROW(maintenance::pages<UploadId>(call, [&](auto) -> MaintenanceResult<Batch> {
-        return Batch{ { 1 }, id };
-    }, [](int) {}), MaintenanceFailure);
-    BOOST_CHECK_THROW(maintenance::pages<UploadId>(call, [](auto) -> MaintenanceResult<Batch> {
-        return Batch{ std::vector<int>(201), {} };
-    }, [](int) {}), MaintenanceFailure);
+    BOOST_CHECK_THROW(maintenance::pages<UploadId>(call, [&](auto) -> MaintenanceResult<Batch> { return Batch{ { 1 }, id }; }, [](int) {}), MaintenanceFailure);
+    BOOST_CHECK_THROW(maintenance::pages<UploadId>(call, [](auto) -> MaintenanceResult<Batch> { return Batch{ std::vector<int>(201), {} }; }, [](int) {}), MaintenanceFailure);
 }

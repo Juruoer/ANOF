@@ -1,3 +1,5 @@
+// 通过多连接和写入故障验证创建目录的一致性与授权边界。
+
 #define BOOST_TEST_MODULE AnofCreateDirectoryIntegration
 #include <anof/application/drive/CreateDirectory.h>
 #include <tests/persistence_contract/TestMetadataBackend.h>
@@ -52,6 +54,8 @@ enum class Fault { None,
                    UnknownRolledBack,
                    UnknownCommitted,
                    ChangedIdentity };
+
+/// 记录一次目录创建的授权、扣费和提交次数，在首笔扣费时允许插入并发动作。
 struct Control {
     Fault fault = Fault::None;
     int begins = 0;
@@ -60,6 +64,8 @@ struct Control {
     int commits = 0;
     std::function<void()> onFirstCharge;
 };
+
+/// 包装同一真实事务，在选定阶段模拟故障并记录是否尝试提交。
 class ObservedTransaction final : public MetadataTransaction, public AuthorizationReader, public SpaceRepository, public NodeRepository, public QuotaRepository, public AuditRepository {
 public:
     ObservedTransaction(std::unique_ptr<MetadataTransaction> inner, Control& control)
@@ -236,6 +242,7 @@ struct Fixture {
 
 }  // namespace
 
+// 在私有和公共空间创建目录，每次成功只留下一个审计事件。
 BOOST_AUTO_TEST_CASE(private_and_public_creation_persist_exactly_one_event) {
     for (int scenario = 0; scenario < 3; ++scenario) {
         Fixture f;
@@ -289,6 +296,7 @@ BOOST_AUTO_TEST_CASE(private_and_public_creation_persist_exactly_one_event) {
     }
 }
 
+// 管理员和其他成员均不能在他人的私有空间写入。
 BOOST_AUTO_TEST_CASE(admin_and_other_member_cannot_create_in_someone_elses_private_space) {
     for (bool asAdmin : { false, true }) {
         Fixture f;
@@ -302,6 +310,7 @@ BOOST_AUTO_TEST_CASE(admin_and_other_member_cannot_create_in_someone_elses_priva
     }
 }
 
+// 凭据无效时数据库不得出现任何变更。
 BOOST_AUTO_TEST_CASE(invalid_authentication_never_writes) {
     for (int scenario = 0; scenario < 5; ++scenario) {
         Fixture f;
@@ -319,6 +328,7 @@ BOOST_AUTO_TEST_CASE(invalid_authentication_never_writes) {
     }
 }
 
+// 最终授权时会话过期或身份变化须回滚此前的写入。
 BOOST_AUTO_TEST_CASE(expiry_or_identity_change_on_second_check_rolls_back_writes) {
     for (bool expiry : { false, true }) {
         Fixture f;
@@ -337,6 +347,7 @@ BOOST_AUTO_TEST_CASE(expiry_or_identity_change_on_second_check_rolls_back_writes
     }
 }
 
+// 输入、标识生成或开启事务失败都不能产生写入。
 BOOST_AUTO_TEST_CASE(validation_id_generation_and_begin_fail_before_writes) {
     for (int scenario = 0; scenario < 3; ++scenario) {
         Fixture f;
@@ -356,6 +367,7 @@ BOOST_AUTO_TEST_CASE(validation_id_generation_and_begin_fail_before_writes) {
     }
 }
 
+// 父节点不可见或实际为文件时保留原始数据库状态。
 BOOST_AUTO_TEST_CASE(unavailable_or_file_parent_leaves_database_unchanged) {
     for (int scenario = 0; scenario < 5; ++scenario) {
         Fixture f;
@@ -392,6 +404,7 @@ BOOST_AUTO_TEST_CASE(unavailable_or_file_parent_leaves_database_unchanged) {
     }
 }
 
+// 任一额度检查失败都要撤销其他范围的扣账。
 BOOST_AUTO_TEST_CASE(quota_failure_rolls_back_all_scopes) {
     for (int scopeIndex : { 1, 2 }) {
         Fixture f;
@@ -406,6 +419,7 @@ BOOST_AUTO_TEST_CASE(quota_failure_rolls_back_all_scopes) {
     }
 }
 
+// 分阶段注入写入错误和异常，确认没有部分提交。
 BOOST_AUTO_TEST_CASE(failures_after_mutations_and_exceptions_roll_back_everything) {
     for (auto fault : { Fault::FirstCharge, Fault::SecondCharge, Fault::Insert, Fault::Revision,
                         Fault::Audit, Fault::BeforeCommit, Fault::ThrowAfterAudit }) {
@@ -425,6 +439,7 @@ BOOST_AUTO_TEST_CASE(failures_after_mutations_and_exceptions_roll_back_everythin
     }
 }
 
+// 提交确认丢失时不宣称成功也不自动重试。
 BOOST_AUTO_TEST_CASE(unknown_commit_never_becomes_success_or_automatic_retry) {
     for (auto fault : { Fault::UnknownRolledBack, Fault::UnknownCommitted }) {
         Fixture f;
@@ -452,6 +467,7 @@ BOOST_AUTO_TEST_CASE(unknown_commit_never_becomes_success_or_automatic_retry) {
     }
 }
 
+// 目录重名不得消耗额度或递增父目录版本。
 BOOST_AUTO_TEST_CASE(name_conflict_does_not_charge_or_increment_revision) {
     for (bool file : { false, true }) {
         Fixture f;
@@ -472,6 +488,7 @@ BOOST_AUTO_TEST_CASE(name_conflict_does_not_charge_or_increment_revision) {
     }
 }
 
+// 超过深度或版本上界时拒绝整个创建操作。
 BOOST_AUTO_TEST_CASE(depth_limit_and_revision_overflow_do_not_leave_partial_writes) {
     for (bool overflow : { false, true }) {
         Fixture f;
@@ -498,6 +515,7 @@ BOOST_AUTO_TEST_CASE(depth_limit_and_revision_overflow_do_not_leave_partial_writ
     }
 }
 
+// 两个连接竞争同一资源时，既不能重复创建也不能超过额度。
 BOOST_AUTO_TEST_CASE(two_connections_compete_without_duplicate_or_overquota_writes) {
     // 同步交错两个独立连接，不创建压力负载；第二连接在第一个持写锁时进入用例。
     for (bool sameName : { false, true }) {

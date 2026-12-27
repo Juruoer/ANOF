@@ -48,7 +48,10 @@ Result<UploadHistoryVisibility> SqliteUploadHistoryRepository::hide(UserId user,
     return UploadHistoryVisibility{ id, at };
 }
 Result<SpacePath> SqliteTrashPathRepository::originalPath(TrashId id) {
-    auto q = detail::query(context_, "SELECT p.segments,t.original_name FROM trash_entries t LEFT JOIN trash_paths p ON p.trash_id=t.id WHERE t.id=?1", { id.toString() });
+    auto q = detail::query(
+        context_,
+        "SELECT p.segments,t.original_name FROM trash_entries t LEFT JOIN trash_paths p ON p.trash_id=t.id WHERE t.id=?1",
+        { id.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
@@ -77,6 +80,7 @@ Result<void> SqliteTrashPathRepository::insert(TrashId id, const SpacePath& path
     auto name = q.value()->text(0);
     if (!name) return context_.fail(name.error());
     if (name.value() != path.segments().back()) return context_.fail(ErrorCode::InvalidArgument);
+    // 原父目录以后可能改名或消失。保存删除时的全部分段，恢复时只用当前树检查目标占用。
     const auto text = nlohmann::json(path.segments()).dump();
     return detail::one(context_, detail::write(context_, "INSERT INTO trash_paths(trash_id,segments) VALUES(?1,?2)", { id.toString(), text }));
 }
@@ -85,7 +89,9 @@ Result<std::optional<NodeDetails>> SqliteTrashPathRepository::activeChild(SpaceI
     SqliteNodeRepository nodes(context_);
     auto path = nodes.findActiveDirectoryPath(space, parent);
     if (!path) return path.error();
-    auto q = detail::query(context_, "SELECT id FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name=?3 COLLATE BINARY AND trashed=0", { space.toString(), parent.toString(), name });
+    auto q = detail::query(
+        context_, "SELECT id FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name=?3 COLLATE BINARY AND trashed=0",
+        { space.toString(), parent.toString(), name });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return context_.fail(row.error());
@@ -95,10 +101,13 @@ Result<std::optional<NodeDetails>> SqliteTrashPathRepository::activeChild(SpaceI
     return nodes.find(id.value());
 }
 Result<void> SqliteBrowseAuditRepository::append(const UploadHistoryHiddenEvent& e) {
-    return detail::one(context_, detail::write(context_,
-                                               "INSERT INTO browse_audit_events(request_id,actor_id,upload_id,occurred_at) "
-                                               "SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM upload_history_visibility v JOIN uploads u ON u.id=v.upload_id "
-                                               "WHERE u.id=?3 AND u.user_id=?2 AND v.hidden_at=?4) AND NOT EXISTS(SELECT 1 FROM browse_audit_events WHERE upload_id=?3)",
-                                               { e.requestId.toString(), e.actor.toString(), e.upload.toString(), e.occurredAt.time_since_epoch().count() }));
+    return detail::one(
+        context_,
+        detail::write(
+            context_,
+            "INSERT INTO browse_audit_events(request_id,actor_id,upload_id,occurred_at) "
+            "SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM upload_history_visibility v JOIN uploads u ON u.id=v.upload_id "
+            "WHERE u.id=?3 AND u.user_id=?2 AND v.hidden_at=?4) AND NOT EXISTS(SELECT 1 FROM browse_audit_events WHERE upload_id=?3)",
+            { e.requestId.toString(), e.actor.toString(), e.upload.toString(), e.occurredAt.time_since_epoch().count() }));
 }
 }  // namespace anof::infrastructure::sqlite

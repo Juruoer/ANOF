@@ -1,3 +1,5 @@
+// 核对生产时钟与原生时间转换的精度、范围和回退行为。
+
 #define BOOST_TEST_MODULE SystemClock
 #include <anof/infrastructure/system/SystemClock.h>
 #include <anof/infrastructure/system/internal/UtcTimeConversion.h>
@@ -21,6 +23,7 @@ static_assert(std::is_same_v<UtcTime::duration, microseconds>);
 static_assert(std::is_same_v<NativeDuration, nanoseconds>);
 static_assert(std::numeric_limits<NativeDuration::rep>::digits == 63);
 
+// 生产时钟通过公共接口返回可用的墙上时间。
 BOOST_AUTO_TEST_CASE(factory_and_production_clock) {
     auto clock = makeSystemClock();
     BOOST_REQUIRE(clock);
@@ -29,6 +32,7 @@ BOOST_AUTO_TEST_CASE(factory_and_production_clock) {
     BOOST_CHECK_NO_THROW(static_cast<void>(clock.value()->now()));
 }
 
+// 纪元两侧不足一微秒的部分均向下取整。
 BOOST_AUTO_TEST_CASE(epoch_and_submicrosecond_floor) {
     struct Sample {
         std::int64_t nanoseconds;
@@ -53,6 +57,7 @@ BOOST_AUTO_TEST_CASE(epoch_and_submicrosecond_floor) {
     }
 }
 
+// 大时间值和回退采样不得被强制单调化。
 BOOST_AUTO_TEST_CASE(unix_epoch_large_values_and_backward_inputs) {
     struct Sample {
         std::int64_t nanoseconds;
@@ -73,12 +78,17 @@ BOOST_AUTO_TEST_CASE(unix_epoch_large_values_and_backward_inputs) {
     }
 }
 
+// 原生时钟两端的可表示值转换时不得溢出。
 BOOST_AUTO_TEST_CASE(native_representable_extremes) {
     const auto minimum = detail::toUtcTime(NativeClock::time_point::min());
     const auto maximum = detail::toUtcTime(NativeClock::time_point::max());
     BOOST_CHECK_EQUAL(minimum.time_since_epoch().count(), -9223372036854776LL);
     BOOST_CHECK_EQUAL(maximum.time_since_epoch().count(), 9223372036854775LL);
     // 最小值向下取整后的微秒不可再乘回纳秒；测试不作会溢出的反向转换。
-    BOOST_CHECK_EQUAL(detail::toUtcTime(NativeClock::time_point(nanoseconds(-9223372036854775000LL))).time_since_epoch().count(), -9223372036854775LL);
-    BOOST_CHECK_EQUAL(detail::toUtcTime(NativeClock::time_point(nanoseconds(9223372036854775000LL))).time_since_epoch().count(), 9223372036854775LL);
+    BOOST_CHECK_EQUAL(
+        detail::toUtcTime(NativeClock::time_point(nanoseconds(-9223372036854775000LL))).time_since_epoch().count(),
+        -9223372036854775LL);
+    BOOST_CHECK_EQUAL(
+        detail::toUtcTime(NativeClock::time_point(nanoseconds(9223372036854775000LL))).time_since_epoch().count(),
+        9223372036854775LL);
 }

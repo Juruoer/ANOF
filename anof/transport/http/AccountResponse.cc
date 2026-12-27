@@ -7,6 +7,7 @@
 namespace anof::http {
 namespace {
 using Json = nlohmann::json;
+/// 为管理详情使用统一的成功状态和响应上限。
 JsonResponse response(RequestId id, const Json& json) {
     return internal::jsonResponse(200, "OK", id, json, kMaxIdentityResponseBytes);
 }
@@ -29,7 +30,9 @@ Result<JsonResponse> managedQuotaResponse(const ManagedQuota& quota, RequestId i
             tag = "\"quota-contribution-" + scope.spaceId.toString() + "-" + scope.userId.toString();
         }
         tag += "-" + std::to_string(quota.quota.revision.value()) + "\"";
-        auto output = response(id, { { "space_id", scope.spaceId.toString() }, { "user_id", std::move(user) }, { "quota", internal::quotaJson(quota.quota) } });
+        auto output = response(id, { { "space_id", scope.spaceId.toString() },
+                                     { "user_id", std::move(user) },
+                                     { "quota", internal::quotaJson(quota.quota) } });
         output.headers.addHeader("ETag", tag);
         return output;
     },

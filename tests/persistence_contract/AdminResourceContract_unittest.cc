@@ -1,3 +1,5 @@
+// 核对管理员资源仓储的默认额度、版本与审计约束。
+
 #define BOOST_TEST_MODULE AnofAdminResourceContract
 #include <tests/persistence_contract/TestAdminResourceBackend.h>
 
@@ -52,6 +54,7 @@ void reject(MetadataStore& store, QuotaDefaultsTag tag, const QuotaDefaults& val
     BOOST_CHECK(result.error().code == error);
 }
 
+// 两个连接持同一版本时只能有一个改写默认值。
 BOOST_AUTO_TEST_CASE(two_connections_using_one_version_cannot_both_change_defaults) {
     auto backend = makeTestAdminResourceBackend();
     BOOST_REQUIRE(backend);
@@ -101,6 +104,7 @@ BOOST_AUTO_TEST_CASE(two_connections_using_one_version_cannot_both_change_defaul
     BOOST_CHECK(action->instance == row.instanceId);
 }
 
+// 审计失败和放弃写入在重连后都不留下变更。
 BOOST_AUTO_TEST_CASE(audit_failure_and_abandoned_write_both_roll_back_after_reopen) {
     auto backend = makeTestAdminResourceBackend();
     BOOST_REQUIRE(backend);
@@ -122,6 +126,7 @@ BOOST_AUTO_TEST_CASE(audit_failure_and_abandoned_write_both_roll_back_after_reop
     }
 }
 
+// 离线用户限制与默认配额共用修订号但不相互覆盖。
 BOOST_AUTO_TEST_CASE(offline_limit_and_quota_defaults_share_one_revision_but_not_fields) {
     auto backend = makeTestAdminResourceBackend();
     BOOST_REQUIRE(backend);
@@ -151,6 +156,7 @@ BOOST_AUTO_TEST_CASE(offline_limit_and_quota_defaults_share_one_revision_but_not
     BOOST_CHECK_EQUAL(backend->quotaDefaultsAudit().size(), 1U);
 }
 
+// 版本耗尽时只接受条件匹配且无变化的请求。
 BOOST_AUTO_TEST_CASE(exhausted_revision_permits_only_matching_noop) {
     const auto max = Revision::from(std::numeric_limits<std::int64_t>::max()).value();
     auto backend = makeTestAdminResourceBackend(max);

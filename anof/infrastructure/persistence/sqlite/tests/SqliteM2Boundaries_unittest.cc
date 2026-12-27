@@ -1,3 +1,5 @@
+// 用独立连接与子进程固定注册竞争和实例发布中断的顺序。
+
 #define BOOST_TEST_MODULE AnofM2Boundaries
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
@@ -31,6 +33,7 @@ void require(bool valid) {
 }
 template <typename T>
 void require(const T& result) { require(static_cast<bool>(result)); }
+/// 隔离每组竞争的实例文件，允许多个工作线程各自打开连接。
 struct Tree {
     std::filesystem::path root;
     Tree() {
@@ -75,9 +78,11 @@ NewSession session(unsigned number) {
     SessionDigest::Bytes bytes{};
     bytes[0] = static_cast<std::uint8_t>(number);
     auto seed = bootstrapSeed();
-    return { SessionDigest{ bytes }, seed.adminUserId, AuthEpoch{}, CredentialMode::Bearer, seed.createdAt, seed.createdAt + std::chrono::hours(1) };
+    return { SessionDigest{ bytes }, seed.adminUserId, AuthEpoch{},
+             CredentialMode::Bearer, seed.createdAt, seed.createdAt + std::chrono::hours(1) };
 }
 InviteDigest inviteDigest() { return InviteDigest{ InviteDigest::Bytes{ 1 } }; }
+/// 单向放行另一工作线程以固定写入、竞争和提交次序。
 struct Gate {
     std::promise<void> promise;
     std::shared_future<void> signal = promise.get_future().share();
@@ -87,10 +92,12 @@ struct Gate {
         signal.get();
     }
 };
+/// 选择并发事务争用的唯一资源。
 enum class Race { Login,
                   Invite,
                   UserLimit,
                   SessionLimit };
+/// 先保留首个写事务，再让另一连接竞争。可切换为首方放弃名额。
 void compete(Race race, bool rollbackFirst = false) {
     Tree tree;
     const auto path = tree.root / "db";
@@ -101,12 +108,22 @@ void compete(Race race, bool rollbackFirst = false) {
         bool active = false;
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         require(tx.begin());
-        if (race == Race::Invite) require(tx.invites().insert({ { bootstrapId<InviteId>(1), seed.adminUserId, seed.createdAt, seed.createdAt + std::chrono::hours(1), InviteUseLimit::from(1).value(), InviteUseCount{}, {} }, inviteDigest(), SealedInvite::from({1}).value() }));
+        if (race == Race::Invite)
+            require(tx.invites().insert({ { bootstrapId<InviteId>(1),
+                                            seed.adminUserId,
+                                            seed.createdAt,
+                                            seed.createdAt + std::chrono::hours(1),
+                                            InviteUseLimit::from(1).value(),
+                                            InviteUseCount{},
+                                            {} },
+                                          inviteDigest(),
+                                          SealedInvite::from({ 1 }).value() }));
         if (race == Race::SessionLimit)
             for (unsigned i = 0; i < 31; ++i) require(tx.sessions().insert(session(i)));
         require(tx.commit());
         if (race == Race::UserLimit) require(db->execute("UPDATE instance_settings SET max_users=2"));
     }
+    // 第二个线程先证实首个写者仍排他持锁，再等待它提交或放弃。这样不依赖线程调度速度。
     Gate written, attempted, committed;
     auto action = [&](SqliteMetadataTransaction& tx, bool second) {
         const bool wins = !second || rollbackFirst;
@@ -138,7 +155,8 @@ void compete(Race race, bool rollbackFirst = false) {
             require((count.value().value() < kMaxActiveSessions) == wins);
             if (wins) {
                 require(tx.sessions().insert(session(second ? 33 : 32)));
-                require(tx.identityAudit().append({ bootstrapId<RequestId>(second ? 9 : 8), seed.createdAt, SessionCreated{ seed.adminUserId } }));
+                require(tx.identityAudit().append(
+                    { bootstrapId<RequestId>(second ? 9 : 8), seed.createdAt, SessionCreated{ seed.adminUserId } }));
             }
         }
     };
@@ -188,6 +206,7 @@ void compete(Race race, bool rollbackFirst = false) {
 }
 
 // 有限 pipe 等待用于跨进程控制，所有描述符在对象析构时关闭。
+/// 跨进程传递阶段信号，避免依靠等待时长猜测执行位置。
 struct Pipe {
     files::OwnedFd read, write;
     Pipe() {
@@ -198,7 +217,9 @@ struct Pipe {
     }
     void send(char value) { require(::write(write.get(), &value, 1) == 1); }
     char receive() {
-        struct pollfd item{ read.get(), POLLIN, 0 };
+        struct pollfd item {
+            read.get(), POLLIN, 0
+        };
         int ready;
         do {
             ready = ::poll(&item, 1, 5000);
@@ -209,6 +230,7 @@ struct Pipe {
         return value;
     }
 };
+/// 拥有子进程，退出时不得留下未回收的竞争者。
 class Child {
 public:
     template <typename Function>
@@ -248,13 +270,17 @@ private:
     pid_t pid_ = -1;
 };
 int stopPoint = 0;
+/// 在初始化文件改名前后设置进程退出边界。
 int renameHook(int from, const char* source, int to, const char* target) {
     if (stopPoint == 3 && std::strcmp(target, "instance.json") == 0) ::_exit(0);
     const int result = files::initializationFileOps().renameNoReplace(from, source, to, target);
     if (result == 0 && ((stopPoint == 1 && std::strcmp(target, "initialization.pending") == 0) ||
-                        (stopPoint == 2 && std::strcmp(target, "config.toml") == 0) || (stopPoint == 4 && std::strcmp(target, "instance.json") == 0))) ::_exit(0);
+                        (stopPoint == 2 && std::strcmp(target, "config.toml") == 0) ||
+                        (stopPoint == 4 && std::strcmp(target, "instance.json") == 0)))
+        ::_exit(0);
     return result;
 }
+/// 控制待完成标记删除时的进程退出边界。
 int unlinkHook(int directory, const char* name, int flags) {
     if (stopPoint == 5) ::_exit(0);
     const int result = ::unlinkat(directory, name, flags);
@@ -288,12 +314,18 @@ void initialCounts(const Tree& tree) {
 }
 }  // namespace
 
+// 两个工作线程竞争同一规范登录名时仅一方注册成功。
 BOOST_AUTO_TEST_CASE(two_workers_normalized_login_race) { compete(Race::Login); }
+// 最后一次邀请不能被并发注册重复消费。
 BOOST_AUTO_TEST_CASE(two_workers_last_invite_race) { compete(Race::Invite); }
+// 全局只剩一个用户名额时不能同时通过两次登记。
 BOOST_AUTO_TEST_CASE(two_workers_last_user_slot_race) { compete(Race::UserLimit); }
+// 账户只剩一个会话名额时并发签发不能突破限制。
 BOOST_AUTO_TEST_CASE(two_workers_last_session_slot_race) { compete(Race::SessionLimit); }
+// 首次注册回滚后邀请次数与审计一并恢复，另一连接可继续。
 BOOST_AUTO_TEST_CASE(rolled_back_registration_releases_invite_and_audit_atomically) { compete(Race::Invite, true); }
 
+// 在文件发布前后结束子进程，依据实际标记判断能否继续。
 BOOST_AUTO_TEST_CASE(process_exit_at_publication_boundaries_preserves_completion_evidence) {
     for (int point = 1; point <= 6; ++point) {
         BOOST_TEST_CONTEXT("publication boundary " << point) {
@@ -317,7 +349,7 @@ BOOST_AUTO_TEST_CASE(process_exit_at_publication_boundaries_preserves_completion
                 ::_exit(91);  // 必须由指定边界终止，不能误把完整执行当覆盖。
             });
             child.join();
-            struct stat lock{};
+            struct stat lock {};
             require(::stat(tree.path("instance.lock").c_str(), &lock) == 0);
             auto init = system::makeLinuxInstanceInitializer();
             require(init);
@@ -348,7 +380,7 @@ BOOST_AUTO_TEST_CASE(process_exit_at_publication_boundaries_preserves_completion
             require(held);
             auto checked = maintenance()->verify(*held.value());
             BOOST_CHECK(static_cast<bool>(checked) == (point >= 3));
-            struct stat after{};
+            struct stat after {};
             require(::stat(tree.path("instance.lock").c_str(), &after) == 0);
             BOOST_CHECK_EQUAL(lock.st_ino, after.st_ino);
             if (point == 6) initialCounts(tree);
@@ -356,6 +388,7 @@ BOOST_AUTO_TEST_CASE(process_exit_at_publication_boundaries_preserves_completion
     }
 }
 
+// 同时创建时仅一方取得实例所有权，不能替换原锁。
 BOOST_AUTO_TEST_CASE(simultaneous_creators_have_one_owner_without_replacing_lock) {
     Tree tree;
     Pipe start, ready, release;
@@ -390,6 +423,7 @@ BOOST_AUTO_TEST_CASE(simultaneous_creators_have_one_owner_without_replacing_lock
     BOOST_CHECK(std::filesystem::exists(tree.path("initialization.pending")));
 }
 
+// 收尾租约释放前其他收尾和服务进程均不得进入。
 BOOST_AUTO_TEST_CASE(finisher_excludes_other_finish_and_serve_until_lease_release) {
     Tree tree;
     {

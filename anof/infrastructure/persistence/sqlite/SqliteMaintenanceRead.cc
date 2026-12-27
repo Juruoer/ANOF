@@ -3,7 +3,8 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 namespace anof::infrastructure::sqlite {
-Result<void> validateMaintenanceUploadFacts(const Upload& u, const ResumeUpload& p, const MaintenanceActionEvidence& e, const ContentCheckpoint* point) {
+Result<void> validateMaintenanceUploadFacts(const Upload& u, const ResumeUpload& p, const MaintenanceActionEvidence& e,
+                                            const ContentCheckpoint* point) {
     auto physical = u.durableOffset.value();
     if (point) {
         auto layout = contentLayout(*point);
@@ -27,13 +28,17 @@ Result<void> validateMaintenanceUploadFacts(const Upload& u, const ResumeUpload&
     if (static_cast<int>(u.state) < 5) {
         const auto* content = u.location == StagingLocation::Temporary ? temporary : object;
         if (!content || !content->file || content->file->size.value() != physical) return ErrorCode::IntegrityError;
-        if (u.location == StagingLocation::Temporary ? (object && object->file.has_value()) : temporary->file.has_value()) return ErrorCode::IntegrityError;
+        if (u.location == StagingLocation::Temporary ? (object && object->file.has_value()) : temporary->file.has_value())
+            return ErrorCode::IntegrityError;
         if (u.location == StagingLocation::Object && u.state != UploadState::Ready) return ErrorCode::IntegrityError;
         if (u.state == UploadState::Ready && (!u.actualSha256 || content->sha256 != u.actualSha256)) return ErrorCode::IntegrityError;
     } else {
         if (temporary->file) return ErrorCode::IntegrityError;
         if (u.state == UploadState::Completed && !u.resultDeletedAt && (!object || !object->file)) return ErrorCode::IntegrityError;
-        if (object && object->file && (object->file->size.value() != (point ? physical : u.original.length.value()) || !u.actualSha256 || object->sha256 != u.actualSha256)) return ErrorCode::IntegrityError;
+        if (object && object->file &&
+            (object->file->size.value() != (point ? physical : u.original.length.value()) || !u.actualSha256 ||
+             object->sha256 != u.actualSha256))
+            return ErrorCode::IntegrityError;
     }
     return {};
 }

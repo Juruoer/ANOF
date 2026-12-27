@@ -8,15 +8,19 @@
 
 namespace anof::infrastructure::crypto {
 namespace {
+/// 检查存量编码的计算预算以及本实现支持的盐与输出长度。
 Result<EncodedPasswordHash> checkedEncoding(std::string_view text, PasswordHashLimits limits) {
     auto parsed = EncodedPasswordHash::parse(text, limits);
     if (!parsed) return parsed.error();
     // 领域值还允许其他盐/输出长度；适配器只支持 libsodium 的固定 PHC 形状。
     const auto saltStart = text.find('$', 16);
     const auto hashStart = saltStart == text.npos ? text.npos : text.find('$', saltStart + 1);
-    if (saltStart == text.npos || hashStart == text.npos || hashStart - saltStart - 1 != 22 || text.size() - hashStart - 1 != 43) return ErrorCode::InvalidArgument;
+    if (saltStart == text.npos || hashStart == text.npos || hashStart - saltStart - 1 != 22 ||
+        text.size() - hashStart - 1 != 43)
+        return ErrorCode::InvalidArgument;
     return std::move(parsed).value();
 }
+/// 将无填充编码解到定长缓冲区，长度不一致不能继续。
 Result<void> decode(std::string_view text, unsigned char* output, std::size_t size) {
     std::size_t written = 0;
     const char* end = nullptr;
@@ -25,6 +29,7 @@ Result<void> decode(std::string_view text, unsigned char* output, std::size_t si
         written != size || end != text.data() + text.size()) return ErrorCode::InvalidArgument;
     return {};
 }
+/// 用已验证的策略副本生成和核验口令散列。两种操作均同步计算，应由口令工作线程执行。
 class SodiumPasswordHasher final : public PasswordHasher {
 public:
     explicit SodiumPasswordHasher(SodiumPasswordPolicy policy) : policy_(policy) {}
@@ -52,10 +57,13 @@ Result<EncodedPasswordHash> detail::hashPasswordWith(const PasswordInput& passwo
         if (hash(output.bytes.data(), input.data(), input.size(), policy.hashing.iterations, memory) != 0) return ErrorCode::InternalError;
         const auto end = std::find(output.bytes.begin(), output.bytes.end(), '\0');
         if (end == output.bytes.end()) return ErrorCode::InternalError;
+        // 库返回成功仍需核对输出参数，避免把无法按本策略验证的编码写入数据库。
         auto encoded = checkedEncoding({ output.bytes.data(), static_cast<std::size_t>(end - output.bytes.begin()) }, policy.verification);
         if (!encoded) return ErrorCode::InternalError;
         const auto parameters = encoded.value().parameters();
-        if (parameters.memoryKiB != policy.hashing.memoryKiB || parameters.iterations != policy.hashing.iterations || parameters.parallelism != 1) return ErrorCode::InternalError;
+        if (parameters.memoryKiB != policy.hashing.memoryKiB || parameters.iterations != policy.hashing.iterations ||
+            parameters.parallelism != 1)
+            return ErrorCode::InternalError;
         return std::move(encoded).value();
     } catch (const std::bad_alloc&) {
         return ErrorCode::InternalError;
@@ -69,6 +77,7 @@ Result<bool> detail::verifyPasswordWith(const PasswordInput& password, const Enc
     const auto input = password.view();
     if (input.size() < kMinPasswordBytes || input.size() > kMaxPasswordBytes) return ErrorCode::InvalidArgument;
     try {
+        // 先限制存量参数再按其中的成本计算，不能直接信任数据库中的编码。
         auto parsed = checkedEncoding(encoded.view(), policy.verification);
         if (!parsed) return parsed.error();
         const auto text = parsed.value().view();

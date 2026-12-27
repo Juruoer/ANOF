@@ -1,4 +1,5 @@
 #include <anof/domain/maintenance/MaintenanceValues.h>
+
 #include <algorithm>
 #include <set>
 #include <type_traits>
@@ -8,19 +9,22 @@ std::string maintenanceStorageKey(const MaintenanceFileKey& key) {
     return std::visit([](const auto& id) {
         auto text = id.toString();
         using T = std::decay_t<decltype(id)>;
-        if constexpr (std::is_same_v<T, BlobId>) return "objects/" + text.substr(0, 2) + "/" + text;
-        else if constexpr (std::is_same_v<T, UploadId>) return "uploads/" + text + ".part";
-        else return "quarantine/" + text;
-    }, key);
+        if constexpr (std::is_same_v<T, BlobId>)
+            return "objects/" + text.substr(0, 2) + "/" + text;
+        else if constexpr (std::is_same_v<T, UploadId>)
+            return "uploads/" + text + ".part";
+        else
+            return "quarantine/" + text;
+    },
+                      key);
 }
 MaintenanceReportStatus MaintenanceReport::status() const noexcept {
     if (!complete || detailsTruncated) return MaintenanceReportStatus::Incomplete;
     return warnings.value() || errors.value() ? MaintenanceReportStatus::Findings : MaintenanceReportStatus::Healthy;
 }
-static Result<void> validatePlan(const MaintenancePlan& p, std::int64_t schema, std::int64_t format, int version) {
-    if (!p.inspection.content.valid() ||
-        (p.planFormat != kContentPlanFormat && p.inspection.content.format != ContentFormat::Plain)) return ErrorCode::InvalidArgument;
-    if (p.schemaVersion != schema || p.formatVersion != format || p.planFormat != version ||
+Result<void> validateContentPlan(const MaintenancePlan& p) {
+    if (!p.inspection.content.valid() || p.schemaVersion != kInstanceSchemaVersion ||
+        p.formatVersion != kInstanceFormatVersion || p.planFormat != kMaintenancePlanFormat ||
         (p.mode != InspectionMode::Quick && p.mode != InspectionMode::Full) ||
         p.inspection.status() == MaintenanceReportStatus::Incomplete || p.actions.size() > kMaintenanceActionLimit)
         return ErrorCode::InvalidArgument;
@@ -29,21 +33,18 @@ static Result<void> validatePlan(const MaintenancePlan& p, std::int64_t schema, 
     for (const auto& action : p.actions) {
         if (!ids.insert(action.id).second) return ErrorCode::InvalidArgument;
         if (const auto* tail = std::get_if<TruncateUnconfirmedTail>(&action.payload)) {
-            if (p.planFormat == kContentPlanFormat) {
-                if (!tail->checkpoint || !tail->versionDigest || tail->checkpoint->confirmed != tail->confirmed ||
-                    tail->checkpoint->content.format != p.inspection.content.format || tail->checkpoint->seal)
-                    return ErrorCode::InvalidArgument;
-                auto layout = contentLayout(*tail->checkpoint);
-                if (!layout || tail->before.size.value() < layout.value().mainBytes.value()) return ErrorCode::InvalidArgument;
-                const auto slot = tail->checkpoint->slot;
-                const auto& active = slot == TailSlot::A ? tail->slotA : tail->slotB;
-                const bool extra = (slot != TailSlot::A && tail->slotA) || (slot != TailSlot::B && tail->slotB);
-                if ((slot != TailSlot::None && (!active || active->size != layout.value().tailBytes)) ||
-                    (extra && p.inspection.content.format == ContentFormat::Plain) ||
-                    (!extra && tail->before.size == layout.value().mainBytes)) return ErrorCode::InvalidArgument;
-            } else if (tail->checkpoint || tail->versionDigest || tail->slotA || tail->slotB ||
-                       tail->confirmed.value() > kMaxFileBytes || tail->confirmed.value() >= tail->before.size.value())
+            // 原文偏移不能直接当作截断位置。有效槽必须完整，且主文件或另一槽确实存在多余数据。
+            if (!tail->checkpoint || !tail->versionDigest || tail->checkpoint->confirmed != tail->confirmed ||
+                tail->checkpoint->content.format != p.inspection.content.format || tail->checkpoint->seal)
                 return ErrorCode::InvalidArgument;
+            auto layout = contentLayout(*tail->checkpoint);
+            if (!layout || tail->before.size.value() < layout.value().mainBytes.value()) return ErrorCode::InvalidArgument;
+            const auto slot = tail->checkpoint->slot;
+            const auto& active = slot == TailSlot::A ? tail->slotA : tail->slotB;
+            const bool extra = (slot != TailSlot::A && tail->slotA) || (slot != TailSlot::B && tail->slotB);
+            if ((slot != TailSlot::None && (!active || active->size != layout.value().tailBytes)) ||
+                (extra && p.inspection.content.format == ContentFormat::Plain) ||
+                (!extra && tail->before.size == layout.value().mainBytes)) return ErrorCode::InvalidArgument;
         }
         if (const auto* orphan = std::get_if<QuarantineOrphan>(&action.payload))
             if (!destinations.insert(orphan->destination).second) return ErrorCode::InvalidArgument;
@@ -53,11 +54,8 @@ static Result<void> validatePlan(const MaintenancePlan& p, std::int64_t schema, 
     // 这里只验证自包含结构；源绑定、证据及合法动作重建必须由执行入口在持锁后复验。
     return {};
 }
-Result<void> validateContentPlan(const MaintenancePlan& p) {
-    return validatePlan(p, kContentSchemaVersion, kContentInstanceFormat, kContentPlanFormat);
-}
 Result<void> validateMaintenancePlan(const MaintenancePlan& p) {
-    return validatePlan(p, kInstanceSchemaVersion, kInstanceFormatVersion, kMaintenancePlanFormat);
+    return validateContentPlan(p);
 }
 Result<void> validateQuarantineEntry(const QuarantineEntry& e) {
     if (e.chargedBytes != e.evidence.size || e.updatedAt < e.createdAt ||
@@ -65,7 +63,7 @@ Result<void> validateQuarantineEntry(const QuarantineEntry& e) {
     return {};
 }
 Result<void> validateMaintenanceEvidence(const MaintenanceEvidenceBinding& b, const MaintenanceAction& a,
-    const MaintenanceActionEvidence& e) {
+                                         const MaintenanceActionEvidence& e) {
     const auto& actual = e.binding;
     if (actual.instance != b.instance || actual.run != b.run || actual.plan != b.plan ||
         actual.planDigest != b.planDigest || actual.action != b.action || b.action != a.id ||
@@ -76,14 +74,16 @@ Result<void> validateMaintenanceEvidence(const MaintenanceEvidenceBinding& b, co
         if (!keys.insert(f.key).second || (!f.file && f.sha256)) return ErrorCode::IntegrityError;
     if (std::holds_alternative<RecomputeAccounting>(a.payload)) {
         if (!e.files.empty()) return ErrorCode::IntegrityError;
-    } else if (e.files.empty()) return ErrorCode::IntegrityError;
+    } else if (e.files.empty())
+        return ErrorCode::IntegrityError;
     auto find = [&](const MaintenanceFileKey& key) -> const MaintenanceFileFact* {
-        for (const auto& f : e.files) if (f.key == key) return &f;
+        for (const auto& f : e.files)
+            if (f.key == key) return &f;
         return nullptr;
     };
     auto sameFile = [](const FileEvidence& x, const FileEvidence& y) {
         return x.device == y.device && x.inode == y.inode && x.size == y.size &&
-            x.mtimeNs == y.mtimeNs && x.ctimeNs == y.ctimeNs;
+               x.mtimeNs == y.mtimeNs && x.ctimeNs == y.ctimeNs;
     };
     if (const auto* tail = std::get_if<TruncateUnconfirmedTail>(&a.payload)) {
         const auto* f = find(tail->id);
@@ -99,7 +99,8 @@ Result<void> validateMaintenanceEvidence(const MaintenanceEvidenceBinding& b, co
             f->file->device != tail->before.device || f->file->inode != tail->before.inode) return ErrorCode::IntegrityError;
     } else if (const auto* q = std::get_if<QuarantineOrphan>(&a.payload)) {
         auto source = std::visit([](const auto& id) -> MaintenanceFileKey { return id; }, q->source);
-        const auto* src = find(source); const auto* dst = find(q->destination);
+        const auto* src = find(source);
+        const auto* dst = find(q->destination);
         if (e.files.size() != 2 || !src || src->file || !dst || !dst->file || !dst->sha256 ||
             *dst->sha256 != q->sha256 || dst->file->size != q->before.size ||
             dst->file->device != q->before.device || dst->file->inode != q->before.inode) return ErrorCode::IntegrityError;
@@ -133,24 +134,19 @@ Result<void> validateMaintenanceActionRecord(const MaintenanceActionRecord& r) {
     }
     return {};
 }
-static Result<void> validateManifest(const BackupManifest& m, std::int64_t schema, std::int64_t format, int version) {
-    if (!m.content.valid() || (m.backupFormat != kContentBackupFormat &&
-        (m.content.format != ContentFormat::Plain || m.physicalBytes.value() || m.versionBytes.value())))
-        return ErrorCode::InvalidArgument;
-    if (m.backupFormat != version || m.backend != "sqlite" || m.schemaVersion != schema || m.formatVersion != format ||
+Result<void> validateContentManifest(const BackupManifest& m) {
+    if (!m.content.valid() || m.backupFormat != kBackupFormat || m.backend != "sqlite" ||
+        m.schemaVersion != kInstanceSchemaVersion || m.formatVersion != kInstanceFormatVersion ||
         m.applicationVersion.empty() || m.applicationVersion.size() > 128 || m.database.size.value() == 0 ||
         m.configuration.size.value() == 0 || m.configuration.size.value() > 65536 ||
         m.objects.count.value() > static_cast<std::int64_t>(kBackupObjectLimit) ||
         m.objects.file.size.value() > static_cast<std::int64_t>(kBackupObjectLineBytes * kBackupObjectLimit))
         return ErrorCode::InvalidArgument;
-    for (unsigned char c : m.applicationVersion) if (c < 0x21 || c > 0x7e) return ErrorCode::InvalidArgument;
+    for (unsigned char c : m.applicationVersion)
+        if (c < 0x21 || c > 0x7e) return ErrorCode::InvalidArgument;
     if ((m.objects.count.value() == 0 && (m.objects.totalBytes.value() || m.objects.file.size.value())) ||
         (m.objects.count.value() != 0 && m.objects.file.size.value() == 0)) return ErrorCode::InvalidArgument;
-    return {};
-}
-Result<void> validateContentManifest(const BackupManifest& m) {
-    if (!validateManifest(m, kContentSchemaVersion, kContentInstanceFormat, kContentBackupFormat))
-        return ErrorCode::InvalidArgument;
+
     const auto count = m.objects.count.value();
     const auto logical = m.objects.totalBytes.value();
     const auto versions = m.versionBytes.value() / kContentVersionBytes;
@@ -158,26 +154,28 @@ Result<void> validateContentManifest(const BackupManifest& m) {
     if (m.content.format == ContentFormat::Plain) {
         if (m.physicalBytes != m.objects.totalBytes || m.versionBytes.value()) return ErrorCode::InvalidArgument;
     } else {
+        // 清单只有总长度。分别按连续分块和每个对象独立补齐末块估算版本数的上下界。
         const auto minimum = (logical + kContentBlockBytes - 1) / kContentBlockBytes;
         const auto maximum = std::min(count * (kMaxFileBytes / kContentBlockBytes),
                                       (logical + count * (kContentBlockBytes - 1)) / kContentBlockBytes);
         if (m.versionBytes.value() % kContentVersionBytes || versions < minimum ||
             versions > maximum ||
             m.physicalBytes.value() != logical + count * (kContentHeaderBytes + kContentSealBytes) +
-                                         versions * kContentRecordOverhead) return ErrorCode::InvalidArgument;
+                                           versions * kContentRecordOverhead) return ErrorCode::InvalidArgument;
     }
     return {};
 }
 Result<void> validateBackupManifest(const BackupManifest& m) {
-    if (kBackupFormat == kContentBackupFormat) return validateContentManifest(m);
-    return validateManifest(m, kInstanceSchemaVersion, kInstanceFormatVersion, kBackupFormat);
+    return validateContentManifest(m);
 }
 Result<void> BackupIndexValidator::append(const Blob& b) {
     if ((last_ && !(last_.value() < b.id)) || count_.value() >= static_cast<std::int64_t>(kBackupObjectLimit))
         return ErrorCode::IntegrityError;
     auto sum = bytes_.add(b.size.value());
     if (!sum) return sum.error();
-    bytes_ = sum.value(); count_ = count_.add(1).value(); last_ = b.id;
+    bytes_ = sum.value();
+    count_ = count_.add(1).value();
+    last_ = b.id;
     return {};
 }
 Result<void> BackupIndexValidator::finish(const BackupObjectIndex& index) const {

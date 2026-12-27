@@ -12,7 +12,9 @@ namespace {
 using namespace muduox::net;
 using Json = nlohmann::json;
 
-// SAX 只允许根对象、items 数组及其成员对象。每个字段在读到键时检查一次。
+/// 按正文顺序提取批次目标和可选的附加字段，依据 Item 类型解析逐项目标条件。
+/// 每次解析使用独立对象，只允许根对象、items 数组及其成员对象。
+/// 字段名借用至解析结束，析构时清理附加字段中的密码。
 template <class Item>
 class BatchInput final : public nlohmann::json_sax<Json> {
 public:
@@ -30,6 +32,7 @@ public:
         return true;
     }
     bool end_object() override {
+        // 在单项结束时构造类型化目标，以免下一项继承未填写的条件。
         if (level_ == 1) return haveItems_ && (extraKey_.empty() || haveExtra_) && key_.empty();
         if (level_ != 3 || !id_ || !key_.empty()) return false;
         using Id = decltype(Item::id);
@@ -105,6 +108,7 @@ private:
     int level_ = 0;
     bool haveItems_ = false, haveExtra_ = false;
 };
+/// 将批次停止原因映射为未执行项的公开错误码，不用于已执行但未获确认的项。
 const char* stopCode(BatchStop reason) {
     switch (reason) {
     case BatchStop::AuthorizationChanged:
@@ -118,6 +122,7 @@ const char* stopCode(BatchStop reason) {
     }
     throw std::logic_error("Invalid batch stop reason");
 }
+/// 编码批次中每个目标的结果，要求返回项与原目标顺序一一对应。
 template <class Id, class Success>
 Result<JsonResponse> batchResponse(const BatchReply<Id, Success>& reply, const std::vector<Id>& ids, RequestId request) {
     if (reply.size() != ids.size() || ids.empty() || ids.size() > kBatchItemLimit) return ErrorCode::InternalError;
@@ -128,11 +133,13 @@ Result<JsonResponse> batchResponse(const BatchReply<Id, Success>& reply, const s
         Json row{ { "id", item.id.toString() } };
         if (auto error = std::get_if<BatchRejected>(&item.outcome)) {
             row["outcome"] = "REJECTED";
-            row["code"] = wireErrorCode(error->code == ErrorCode::IntegrityError ? ProtocolError::IntegrityError : protocolError(error->code));
+            row["code"] = wireErrorCode(error->code == ErrorCode::IntegrityError ? ProtocolError::IntegrityError
+                                                                                 : protocolError(error->code));
         } else if (auto stopped = std::get_if<BatchUnexecuted>(&item.outcome)) {
             row["outcome"] = "NOT_EXECUTED";
             row["code"] = stopCode(stopped->reason);
         } else if (std::holds_alternative<BatchCommitUnknown>(item.outcome)) {
+            // 该项可能已经生效，客户端不能把它与尚未执行的后续项一起重试。
             row["outcome"] = "UNKNOWN";
             row["code"] = "COMMIT_OUTCOME_UNKNOWN";
         } else {
@@ -152,6 +159,8 @@ Result<JsonResponse> batchResponse(const BatchReply<Id, Success>& reply, const s
     }
     return jsonResponse(200, "OK", request, { { "items", std::move(items) } });
 }
+/// 创建批量写请求的收体、提交和响应回调，整个批次共享停止信号。
+/// 字段名须在异步收体阶段持续有效。
 template <class Command, class Success = std::monostate, class Dispatcher>
 HttpRequestDecision batchWrite(Dispatcher& dispatcher, RequestContext ctx, AuthenticationSource source, const std::function<bool()>& ready,
                                std::string_view idKey, std::string_view extraKey = {}) {
@@ -160,11 +169,14 @@ HttpRequestDecision batchWrite(Dispatcher& dispatcher, RequestContext ctx, Authe
     using Id = decltype(Item::id);
     BatchStopSignal stop;
     auto ids = std::make_shared<std::vector<Id>>();
+    // 路由传入的字段名来自字符串字面量，按值捕获的视图在收体期间仍然有效。
     auto parse = [=](std::string_view body) -> Parsed<Command> {
         BatchInput<Item> input(idKey, extraKey);
         if (body.find('\0') != std::string_view::npos || !Json::sax_parse(body, &input)) return ProtocolError::InvalidArgument;
+        // 先规范化各标识再检查集合约束，避免大小写不同的重复目标。
         auto targets = Targets::from(std::move(input.items));
         if (!targets) return ProtocolError::InvalidArgument;
+        // 只保留核对回执所需的 ID，原命令及密码可随任务释放。
         for (const auto& target : targets.value().items()) ids->push_back(target.id);
         if constexpr (std::is_same_v<Command, DeleteUsersBatch>) {
             auto password = PasswordInput::parse(input.extra);
@@ -177,10 +189,16 @@ HttpRequestDecision batchWrite(Dispatcher& dispatcher, RequestContext ctx, Authe
         } else
             return Command{ std::move(targets).value(), stop };
     };
-    return HttpRequestDecision::streaming(makeIdentityStream<Command, BatchReply<Id, Success>>(dispatcher, ctx, RequestBody::Json, parse, [ids](const auto& reply, RequestId request) { return batchResponse(reply, *ids, request); }, ready, protocolError, [stop] { stop.requestStop(); }));
+    // 停止信号供已经运行的批次在项间检查，取消排队任务无法替代它。
+    return HttpRequestDecision::streaming(makeIdentityStream<Command, BatchReply<Id, Success>>(
+        dispatcher, ctx, RequestBody::Json, parse,
+        [ids](const auto& reply, RequestId request) { return batchResponse(reply, *ids, request); }, ready,
+        protocolError, [stop] { stop.requestStop(); }));
 }
 
-Result<JsonResponse> listResponse(const BoundDeletionPage& page, const ListDeletions& command, const CursorAuthenticator& auth, RequestId id) {
+/// 核对注销列表结果和请求范围后生成可继续查询的页面。
+Result<JsonResponse> listResponse(const BoundDeletionPage& page, const ListDeletions& command,
+                                  const CursorAuthenticator& auth, RequestId id) {
     if (page.items.size() > static_cast<std::size_t>(command.size.value())) return ErrorCode::InternalError;
     Json items = Json::array(), cursor = nullptr;
     for (const auto& item : page.items) {
@@ -200,21 +218,27 @@ Result<JsonResponse> listResponse(const BoundDeletionPage& page, const ListDelet
     return jsonResponse(200, "OK", id, { { "items", std::move(items) }, { "next_cursor", std::move(cursor) } }, 128 * 1024);
 }
 }  // namespace
-std::optional<muduox::net::HttpRequestDecision> batchDecision(const HttpRequest& head, std::string_view pattern, RequestContext ctx, AuthenticationSource source,
-                                                              ManagementBatchDispatcher& management, DriveBatchDispatcher& drive, InviteHistoryDispatcher& invites, const CursorAuthenticator& auth, const std::function<bool()>& ready) {
+std::optional<muduox::net::HttpRequestDecision> batchDecision(
+    const HttpRequest& head, std::string_view pattern, RequestContext ctx, AuthenticationSource source,
+    ManagementBatchDispatcher& management, DriveBatchDispatcher& drive, InviteHistoryDispatcher& invites,
+    const CursorAuthenticator& auth, const std::function<bool()>& ready) {
     auto reject = [&](ProtocolError e) { return HttpRequestDecision::respond(errorResponse(e, ctx.requestId).buffered(true)); };
     if (pattern == "/api/v1/admin/user-deletions") {
         if (auto e = validateBodylessHeaders(head.headers())) return reject(*e);
         auto parsed = parseDeletionList(head.query(), auth);
         if (!parsed) return reject(protocolError(parsed.error().code));
         auto command = std::move(parsed).value();
-        return HttpRequestDecision::streaming(makeIdentityStream<ListDeletions, BoundDeletionPage>(management, ctx, RequestBody::None, [command](auto) -> Parsed<ListDeletions> { return command; }, [command, &auth](const auto& page, RequestId id) { return listResponse(page, command, auth, id); }, ready));
+        return HttpRequestDecision::streaming(makeIdentityStream<ListDeletions, BoundDeletionPage>(
+            management, ctx, RequestBody::None, [command](auto) -> Parsed<ListDeletions> { return command; },
+            [command, &auth](const auto& page, RequestId id) { return listResponse(page, command, auth, id); }, ready));
     }
     if (pattern.find("/batch") == std::string_view::npos) return {};
     if (auto e = validateNoQuery(head.query())) return reject(*e);
     if (head.headers().getSingle("If-Match").status != HttpHeaders::SingleStatus::Missing) return reject(ProtocolError::InvalidArgument);
     if (auto e = validateJsonContentHeaders(head.headers())) return reject(*e);
-    if (pattern == "/api/v1/admin/user-deletions/batch") return batchWrite<DeleteUsersBatch, AccountDeletionStatus>(management, ctx, source, ready, "user_id", "current_password");
+    if (pattern == "/api/v1/admin/user-deletions/batch")
+        return batchWrite<DeleteUsersBatch, AccountDeletionStatus>(management, ctx, source, ready, "user_id",
+                                                                   "current_password");
     if (pattern == "/api/v1/admin/users/batch/disable") return batchWrite<DisableUsersBatch>(management, ctx, source, ready, "user_id");
     if (pattern == "/api/v1/admin/invites/batch/hide") return batchWrite<HideInvitesBatch>(invites, ctx, source, ready, "invite_id");
     if (pattern == "/api/v1/admin/invites/batch/revoke") return batchWrite<RevokeInvitesBatch>(management, ctx, source, ready, "invite_id");

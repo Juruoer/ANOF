@@ -11,7 +11,9 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
+/// 持有查询参数，空值与空字符串采用不同的游标比较规则。
 using Parameter = std::variant<std::monostate, std::string, std::int64_t>;
+/// 将固定查询结构与待绑定值分开，排序键只能来自支持的字段。
 struct Query {
     std::string from;
     std::string filter;
@@ -22,6 +24,7 @@ struct Query {
     std::string match;
     bool nullable = false;
 };
+/// 按生成顺序绑定参数，返回的语句借用当前事务连接。
 Result<std::unique_ptr<SqliteStatement>> prepare(SqliteTransactionContext& c, const std::string& sql, const std::vector<Parameter>& parameters) {
     auto ready = c.requireOpen();
     if (!ready) return ready.error();
@@ -41,6 +44,7 @@ Result<std::unique_ptr<SqliteStatement>> prepare(SqliteTransactionContext& c, co
     }
     return std::move(q).value();
 }
+/// 在形成候选集前核对请求主体能否访问目标空间。
 Result<Space> authorizedSpace(SqliteTransactionContext& c, const Principal& actor, SpaceId id) {
     SqliteSpaceRepository spaces(c);
     auto space = spaces.find(id);
@@ -49,6 +53,7 @@ Result<Space> authorizedSpace(SqliteTransactionContext& c, const Principal& acto
         return c.fail(ErrorCode::NotFound);
     return *space.value();
 }
+/// 在同一预算内检查候选集并分页，find 按选中身份从当前快照回读结果。
 template <class Item, class Field, class Id, class Find>
 Result<Page<Item, ListingPosition<Id>>> page(SqliteTransactionContext& c, Query query,
                                              const ListingWindow<Field, Id>& window, QueryBudget budget, Find find) {
@@ -56,7 +61,10 @@ Result<Page<Item, ListingPosition<Id>>> page(SqliteTransactionContext& c, Query 
     if (!valid || !validateQueryBudget(budget)) return c.fail(ErrorCode::InvalidArgument);
     detail::QueryGuard guard(c.connection(), budget);
     // 先计授权候选集，字面名称匹配与seek不能绕过候选上限。
-    auto count = prepare(c, "SELECT count(*) FROM (SELECT t.id FROM " + query.from + " WHERE " + query.filter + " LIMIT " + std::to_string(budget.candidates + 1) + ")", query.parameters);
+    auto count = prepare(c,
+                         "SELECT count(*) FROM (SELECT t.id FROM " + query.from + " WHERE " + query.filter + " LIMIT " +
+                             std::to_string(budget.candidates + 1) + ")",
+                         query.parameters);
     if (!count) return c.fail(guard.error(count.error()));
     auto row = count.value()->step();
     if (!row) return c.fail(guard.error(row.error()));
@@ -69,6 +77,7 @@ Result<Page<Item, ListingPosition<Id>>> page(SqliteTransactionContext& c, Query 
     const bool descending = window.order.direction == SortDirection::Descending;
     if (window.after) {
         const auto& position = *window.after;
+        // 主排序方向可变，同值始终按标识升序。空值分组必须与最终排序一致。
         const auto keyIndex = query.parameters.size() + 1;
         const auto key = "?" + std::to_string(keyIndex);
         const auto id = "?" + std::to_string(keyIndex + 1);
@@ -81,8 +90,9 @@ Result<Page<Item, ListingPosition<Id>>> page(SqliteTransactionContext& c, Query 
             if (query.nullable && !query.nullFirst) sql += " OR key IS NULL";
         }
     }
-    sql += " ORDER BY " + (query.nullable ? "(key IS NULL) " + std::string(query.nullFirst ? "DESC" : "ASC") + "," : "") + "key" +
-           (query.text ? " COLLATE BINARY" : "") + std::string(descending ? " DESC" : " ASC") + ",id ASC LIMIT " + std::to_string(window.size.value() + 1);
+    sql += " ORDER BY " + (query.nullable ? "(key IS NULL) " + std::string(query.nullFirst ? "DESC" : "ASC") + "," : "") +
+           "key" + (query.text ? " COLLATE BINARY" : "") + std::string(descending ? " DESC" : " ASC") + ",id ASC LIMIT " +
+           std::to_string(window.size.value() + 1);
     auto q = prepare(c, sql, query.parameters);
     if (!q) return c.fail(guard.error(q.error()));
     Page<Item, ListingPosition<Id>> out;
@@ -119,6 +129,7 @@ Result<Page<Item, ListingPosition<Id>>> page(SqliteTransactionContext& c, Query 
         last = ListingPosition<Id>{ std::move(key), id.value() };
     }
 }
+/// 将领域排序字段映射为固定的节点列表达式。
 std::string nodeKey(NodeSort field) {
     switch (field) {
     case NodeSort::Name:
@@ -134,6 +145,7 @@ std::string nodeKey(NodeSort field) {
     }
     return {};
 }
+/// 为直接子项与名称搜索建立相同的活动节点范围。
 Query nodeQuery(SpaceId space, NodeWindow window) {
     return { "nodes t LEFT JOIN blobs b ON b.id=t.blob_id",
              "t.space_id=?1 AND t.trashed=0 AND t.trash_entry_id IS NULL AND t.parent_id IS NOT NULL",
@@ -253,7 +265,13 @@ Result<Page<InviteInfo, ListingPosition<InviteId>>> SqliteListingReader::invites
     return page<InviteInfo>(context_, q, input.window, input.budget, [&](InviteId id) { return repo.find(id); });
 }
 Result<Page<Upload, ListingPosition<UploadId>>> SqliteListingReader::uploads(const UploadListing& input) {
-    Query q{ "uploads t", "t.user_id=?1 AND NOT EXISTS(SELECT 1 FROM upload_history_visibility v WHERE v.upload_id=t.id)", { input.actor.userId.toString() }, {}, false, false, {} };
+    Query q{ "uploads t",
+             "t.user_id=?1 AND NOT EXISTS(SELECT 1 FROM upload_history_visibility v WHERE v.upload_id=t.id)",
+             { input.actor.userId.toString() },
+             {},
+             false,
+             false,
+             {} };
     switch (input.window.order.field) {
     case UploadSort::Name:
         q.key = "t.name";
@@ -263,7 +281,8 @@ Result<Page<Upload, ListingPosition<UploadId>>> SqliteListingReader::uploads(con
         q.key = "t.length";
         break;
     case UploadSort::Status:
-        q.key = "CASE WHEN t.state=5 THEN 1 WHEN t.state=8 OR (t.state=3 AND t.last_error IS NOT NULL) THEN 2 WHEN t.state=6 THEN 3 WHEN t.state=7 THEN 4 ELSE 0 END";
+        q.key =
+            "CASE WHEN t.state=5 THEN 1 WHEN t.state=8 OR (t.state=3 AND t.last_error IS NOT NULL) THEN 2 WHEN t.state=6 THEN 3 WHEN t.state=7 THEN 4 ELSE 0 END";
         break;
     case UploadSort::CreatedAt:
         q.key = "t.created_at";

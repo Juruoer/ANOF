@@ -12,6 +12,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
+/// 检查当前结构版本，拒绝对不匹配的库执行列表查询。
 Result<void> requireBrowseSchema(SqliteConnection& c) {
     auto q = SqliteStatement::prepare(c, "SELECT version FROM schema_info WHERE singleton=1");
     if (!q) return q.error();
@@ -136,7 +137,8 @@ Result<std::unique_ptr<DriveMetadataStore>> openSqliteDriveMetadataStore(const s
         return ErrorCode::InternalError;
     }
 }
-Result<std::unique_ptr<TransferMetadataStore>> openSqliteTransferMetadataStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
+Result<std::unique_ptr<TransferMetadataStore>> openSqliteTransferMetadataStore(const std::filesystem::path& path,
+                                                                               SqliteMetadataOptions options) {
     auto store = openSqliteDriveMetadataStore(path, options);
     if (!store) return store.error();
     return std::unique_ptr<TransferMetadataStore>(std::move(store).value());
@@ -153,7 +155,9 @@ Result<std::unique_ptr<AccountDeletionTransaction>> detail::MetadataStoreImpl::b
         auto begun = tx->begin();
         if (!begun) return begun.error();
         return std::unique_ptr<AccountDeletionTransaction>(std::move(tx));
-    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 Result<std::unique_ptr<AccountDeletionReadSnapshot>> detail::MetadataStoreImpl::beginDeletionRead() {
     auto snapshot = beginDeletionListingRead();
@@ -162,8 +166,11 @@ Result<std::unique_ptr<AccountDeletionReadSnapshot>> detail::MetadataStoreImpl::
 }
 Result<std::unique_ptr<DeletionListingSnapshot>> detail::MetadataStoreImpl::beginDeletionListingRead() {
     if (active_) return ErrorCode::InvalidArgument;
-    try { return makeSqliteDeletionListingSnapshot(*connection_, active_, limits_); }
-    catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    try {
+        return makeSqliteDeletionListingSnapshot(*connection_, active_, limits_);
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 Result<std::unique_ptr<AccountDeletionStore>> openSqliteAccountDeletionStore(const std::filesystem::path& path, SqliteMetadataOptions options) {
     auto store = openSqliteDeletionListingStore(path, options);
@@ -180,6 +187,8 @@ Result<std::unique_ptr<DeletionListingStore>> openSqliteDeletionListingStore(con
         auto checked = detail::verifyInitialized(*connection.value(), options.passwordHashLimits, false, true);
         if (!checked) return checked.error();
         return std::unique_ptr<DeletionListingStore>(new detail::MetadataStoreImpl(std::move(connection).value(), options.passwordHashLimits));
-    } catch (const std::bad_alloc&) { return ErrorCode::InternalError; }
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::InternalError;
+    }
 }
 }  // namespace anof::infrastructure::sqlite

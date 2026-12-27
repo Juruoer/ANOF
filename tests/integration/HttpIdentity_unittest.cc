@@ -1,6 +1,11 @@
+// 通过真实会话验证注册、改密、邀请和管理员资源查询。
+
 #define BOOST_TEST_MODULE HttpIdentityIntegration
 #include <tests/integration/HttpInstanceFixture.h>
+
 #include <fstream>
+
+// 两名用户完成邀请注册、分页、建目录和退出，重启后核对隔离。
 BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_restart) {
     Fixture f;
     f.start();
@@ -47,6 +52,8 @@ BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_
     BOOST_CHECK(me["id"] == first["id"]);
     f.call("GET", "/api/v1/users/me", 401, nullptr, two);
 }
+
+// 注册失败不消耗邀请，撤销后真实入口拒绝再次兑换。
 BOOST_AUTO_TEST_CASE(invite_consumption_rolls_back_and_revocation_reaches_http) {
     Fixture f;
     f.start();
@@ -67,6 +74,8 @@ BOOST_AUTO_TEST_CASE(invite_consumption_rolls_back_and_revocation_reaches_http) 
     auto revoked = f.call("POST", "/api/v1/auth/register", 409, registration("member_three", other["token"]));
     BOOST_CHECK_EQUAL(revoked["error"]["code"].get<std::string>(), "INVITE_UNAVAILABLE");
 }
+
+// 会话数已满返回冲突，来源请求过快返回限流。
 BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
     Fixture f;
     {
@@ -77,7 +86,9 @@ BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
         auto p = makeInstancePasswordResources();
         BOOST_REQUIRE(r && p);
         IdentityService service(*r.value().metadata, *r.value().clock, *r.value().identity->ids, *r.value().identity->issuer, *r.value().identity->invites, nullptr);
-        LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
+        LoginCommand command{ LoginName::parse("administrator").value(),
+                              PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer,
+                              AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
         auto snapshot = service.prepareLogin(command.login);
         BOOST_REQUIRE(snapshot && snapshot.value());
         auto verified = p.value().hasher->verify(command.password, snapshot.value()->encodedHash);
@@ -99,6 +110,8 @@ BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
     BOOST_CHECK_EQUAL(limited["error"]["code"].get<std::string>(), "RATE_LIMITED");
     BOOST_CHECK(!limited.contains("access_token"));
 }
+
+// HTTP 清理期间仍须等待验密退出并持有实例锁。
 BOOST_AUTO_TEST_CASE(http_cleanup_waits_for_password_exit_and_keeps_real_lease) {
     Fixture f;
     f.start([&]() -> Result<PasswordWorkerResources> {
@@ -141,6 +154,7 @@ BOOST_AUTO_TEST_CASE(http_cleanup_waits_for_password_exit_and_keeps_real_lease) 
     BOOST_REQUIRE(locks.value()->acquire(f.root));
 }
 
+// 登录实际提交但确认丢失时不返回令牌也不重试。
 BOOST_AUTO_TEST_CASE(committed_login_with_unknown_confirmation_returns_no_token_and_is_not_retried) {
     Fixture f;
     f.start({}, true);
@@ -165,6 +179,8 @@ namespace {
 std::string condition(const Json& user) { return "If-Match: \"user-" + user["id"].get<std::string>() + "-" + user["revision"].get<std::string>() + "\"\r\n"; }
 Json passwordChange() { return { { "current_password", "fixture-password-only" }, { "new_password", "new-fixture-password" } }; }
 }  // namespace
+
+// 改密等待期间需复核账户版本，停机仍须保留锁。
 BOOST_AUTO_TEST_CASE(account_http_password_gate_rechecks_revision_and_shutdown_keeps_lease) {
     Fixture f;
     f.start();
@@ -206,6 +222,8 @@ BOOST_AUTO_TEST_CASE(account_http_password_gate_rechecks_revision_and_shutdown_k
     f.start();
     f.call("GET", "/api/v1/users/me", 200, nullptr, token);
 }
+
+// 先核实身份再判断条件，改密提交未知须准确返回。
 BOOST_AUTO_TEST_CASE(account_http_authorization_before_binding_and_unknown_password_commit) {
     Fixture f;
     f.start();
@@ -235,6 +253,7 @@ BOOST_AUTO_TEST_CASE(account_http_authorization_before_binding_and_unknown_passw
     BOOST_CHECK_EQUAL(std::stoll(after["revision"].get<std::string>()), std::stoll(before["revision"].get<std::string>()) + 1);
 }
 
+// 时钟回拨后的账户响应仍可解析，重启后资料一致。
 BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives_restart) {
     Fixture f;
     UtcTime created;
@@ -298,12 +317,14 @@ BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives
     }
 }
 
+// 重启保留邀请，隐藏记录从各页消失。
 BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
     Fixture f;
     const std::string base = "/api/v1/admin/invites";
     const Json hide{ { "hidden", true } };
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
     f.controlledUtc = std::make_shared<std::atomic<std::int64_t>>(now);
     f.start();
     auto admin = f.login();
@@ -379,6 +400,7 @@ BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
     BOOST_CHECK(hidden == f.call("PUT", path + "/history", 200, hide, admin));
 }
 
+// 邀请审计提交未知时不得返回秘密或重放批次。
 BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_replays_the_batch) {
     Fixture f;
     f.start();
@@ -407,6 +429,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_repl
     f.call("POST", base + "/" + second + "/reveal", 200, Json::object(), admin);
 }
 
+// 资源查询要求管理员权限，重启前沿用已加载配置。
 BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_until_restart) {
     const std::string defaults = "/api/v1/admin/quota-defaults";
     const std::string limits = "/api/v1/admin/transfer-limits";

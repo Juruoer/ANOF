@@ -1,6 +1,5 @@
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
-
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -13,7 +12,7 @@ namespace anof::infrastructure::system::detail {
 
 Result<std::string> readBoundedFileWith(int fd, std::size_t limit, ErrorCode oversized, const FileReader& read) {
     if (limit > 65536 || !read) return ErrorCode::InvalidArgument;
-    struct stat status{};
+    struct stat status {};
     if (::fstat(fd, &status) != 0) return filesystemError(errno);
     if (!S_ISREG(status.st_mode) || status.st_size < 0) return ErrorCode::IntegrityError;
     if (static_cast<std::uintmax_t>(status.st_size) > limit) return oversized;

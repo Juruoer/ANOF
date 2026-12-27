@@ -1,6 +1,8 @@
+// 验证五种账户条件写入及改密任务在超时和停止时的行为。
+
 #include <tests/support/BatchDispatcherFixture.h>
-#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
+#include <tests/support/InviteHistoryFixture.h>
 #define BOOST_TEST_MODULE AccountWrites
 #include <anof/transport/http/AccountResponse.h>
 #include <muduox/net/EventLoop.h>
@@ -31,27 +33,34 @@ const std::string contributionPath = "/api/v1/admin/spaces/" + sid.toString() + 
 const std::vector<std::string> paths{ usersPath, userPath, quotaPath, contributionPath };
 const std::string auth = "Authorization: Bearer test-token\r\n";
 UserProfile user() {
-    return { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member, false, AuthEpoch::from(1).value(), Revision::from(9).value(), UtcTime{}, UtcTime{} };
+    return { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member,
+             false, AuthEpoch::from(1).value(), Revision::from(9).value(), UtcTime{},
+             UtcTime{} };
 }
 ManagedQuota quota(QuotaScope scope) {
     const QuotaDelta zero{ ByteCount::from(0).value(), NodeCount::from(0).value() };
     const QuotaDelta limit{ ByteCount::from(1099511627776LL).value(), NodeCount::from(100).value() };
     return { scope, { { limit, zero, zero }, Revision::from(3).value() } };
 }
+/// 将同一写操作的路径、条件与正文放在一起，便于单独替换一个输入。
 struct Route {
     std::string method, path, data, tag;
 };
 const std::string userTag = "\"user-" + uid.toString() + "-9\"";
-const std::vector<Route> routes{
-    { "PATCH", "/api/v1/users/me", R"({"display_name":"新名字"})", userTag },
-    { "POST", "/api/v1/users/me/password", R"({"current_password":"..password..","new_password":"example-new-password"})", userTag },
-    { "PATCH", userPath, R"({"enabled":true})", userTag },
-    { "PUT", quotaPath, R"({"limit":{"bytes":"1099511627776","nodes":"100"}})", "\"quota-space-" + sid.toString() + "-3\"" },
-    { "PUT", contributionPath, R"({"limit":{"bytes":"1099511627776","nodes":"100"}})", "\"quota-contribution-" + sid.toString() + "-" + uid.toString() + "-3\"" }
-};
+const std::vector<Route> routes{ { "PATCH", "/api/v1/users/me", R"({"display_name":"新名字"})", userTag },
+                                 { "POST", "/api/v1/users/me/password",
+                                   R"({"current_password":"..password..","new_password":"example-new-password"})",
+                                   userTag },
+                                 { "PATCH", userPath, R"({"enabled":true})", userTag },
+                                 { "PUT", quotaPath, R"({"limit":{"bytes":"1099511627776","nodes":"100"}})",
+                                   "\"quota-space-" + sid.toString() + "-3\"" },
+                                 { "PUT", contributionPath, R"({"limit":{"bytes":"1099511627776","nodes":"100"}})",
+                                   "\"quota-contribution-" + sid.toString() + "-" + uid.toString() + "-3\"" } };
 std::string request(const Route& route, const std::string& headers = auth, bool condition = true) {
-    return route.method + " " + route.path + " HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: untrusted\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(route.data.size()) + "\r\n" + headers +
-           (condition ? "If-Match: " + route.tag + "\r\n" : "") + "\r\n" + route.data;
+    return route.method + " " + route.path +
+           " HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: untrusted\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(route.data.size()) + "\r\n" + headers + (condition ? "If-Match: " + route.tag + "\r\n" : "") +
+           "\r\n" + route.data;
 }
 void status(const std::string& wire, const char* value) { BOOST_CHECK(wire.find(std::string("HTTP/1.1 ") + value + "\r\n") == 0); }
 Json body(const std::string& wire) { return Json::parse(wire.substr(wire.find("\r\n\r\n") + 4)); }
@@ -62,6 +71,7 @@ void common(const std::string& wire, RequestId id) {
     BOOST_CHECK(wire.find("untrusted") == std::string::npos);
     BOOST_CHECK(wire.find("set-cookie:") == std::string::npos);
 }
+/// 将账户写请求接到分阶段调度器，分别控制 HTTP 与任务结束。
 class Fixture {
 public:
     EventLoop loop;
@@ -81,8 +91,15 @@ public:
     HttpServer server{ &loop, InetAddress(0, true), "account-write-test" };
     bool stopped = false;
     explicit Fixture(HttpApiOptions options = {})
-        : api(codec, identity, [this] { return ready; }, [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
-            BOOST_ERROR("Account write routed to mkdir"); return {}; }, dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+        : api(
+              codec, identity, [this] { return ready; },
+              [](auto, const auto&, const auto&) -> HttpStreamCallbacks {
+                  BOOST_ERROR("Account write routed to mkdir");
+                  return {};
+              },
+              dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
+              batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(),
+              { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
     }
@@ -107,6 +124,7 @@ public:
         until([&] { client.read(); return client.eof; });
         return client.bytes;
     }
+    /// 取得类型匹配的任务后交付用例指定的成功值或错误。
     template <typename Job, typename Value>
     std::string success(const std::string& input, Value value) {
         const auto index = dispatcher.jobs.size();
@@ -122,6 +140,7 @@ public:
 };
 }  // namespace
 
+// 改名使用请求中的原条件，成功标签来自返回的新档案。
 BOOST_AUTO_TEST_CASE(renameCapturesConditionAndUsesReturnedUserEtag) {
     Fixture f;
     Client client(f.server.listenAddress());
@@ -146,10 +165,13 @@ BOOST_AUTO_TEST_CASE(renameCapturesConditionAndUsesReturnedUserEtag) {
     BOOST_CHECK_EQUAL(body(client.bytes)["revision"].get<std::string>(), "10");
     BOOST_CHECK(client.bytes.find("etag: \"user-" + uid.toString() + "-10\"\r\n") != std::string::npos);
 }
+// 改密命令携带两份密码和可信来源，成功只返回空响应。
 BOOST_AUTO_TEST_CASE(passwordCapturesTwoSecretsAndSocketSourceThenReturnsEmpty204) {
     Fixture f;
     Client client(f.server.listenAddress());
-    status(f.exchange(request(routes[1], auth + "Forwarded: for=203.0.113.8\r\nX-Forwarded-For: 198.51.100.1\r\nX-Real-IP: ::1\r\n")), "400 Bad Request");
+    status(f.exchange(request(
+               routes[1], auth + "Forwarded: for=203.0.113.8\r\nX-Forwarded-For: 198.51.100.1\r\nX-Real-IP: ::1\r\n")),
+           "400 Bad Request");
     client.send(request(routes[1]));
     f.until([&] { return f.dispatcher.jobs.size() == 1; });
     auto job = f.job<PasswordJob>();
@@ -163,10 +185,12 @@ BOOST_AUTO_TEST_CASE(passwordCapturesTwoSecretsAndSocketSourceThenReturnsEmpty20
     status(client.bytes, "204 No Content");
     common(client.bytes, job->context.requestId);
     BOOST_CHECK(client.bytes.substr(client.bytes.find("\r\n\r\n") + 4).empty());
-    for (const auto* forbidden : { "content-type:", "etag:", "access_token", "password", "set-cookie:" }) BOOST_CHECK(client.bytes.find(forbidden) == std::string::npos);
+    for (const auto* forbidden : { "content-type:", "etag:", "access_token", "password", "set-cookie:" })
+        BOOST_CHECK(client.bytes.find(forbidden) == std::string::npos);
     BOOST_CHECK(!job->command);
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1);
 }
+// 管理员启停和额度写入保留目标，按返回资源生成标签。
 BOOST_AUTO_TEST_CASE(enabledAndQuotaCommandsPreserveTargetsAndReturnResourceTags) {
     Fixture f;
     for (std::size_t n = 2; n < routes.size(); ++n) {
@@ -201,13 +225,15 @@ BOOST_AUTO_TEST_CASE(enabledAndQuotaCommandsPreserveTargetsAndReturnResourceTags
         BOOST_CHECK(client.bytes.find("etag: " + routes[n].tag + "\r\n") != std::string::npos);
     }
 }
+// 缺失、重复或畸形条件应在允许发送正文之前拒绝。
 BOOST_AUTO_TEST_CASE(allWritesRequireOneStrongConditionBeforeContinue) {
     Fixture f;
     for (auto route : routes) {
         auto wire = f.exchange(request(route, auth, false));
         status(wire, "428 Precondition Required");
         BOOST_CHECK_EQUAL(body(wire)["error"]["code"].get<std::string>(), "PRECONDITION_REQUIRED");
-        for (const auto& tag : { std::string{}, std::string("*"), "W/" + route.tag, route.tag + ", " + route.tag, "\"user-" + uid.toString() + "-9223372036854775808\"" }) {
+        for (const auto& tag : { std::string{}, std::string("*"), "W/" + route.tag, route.tag + ", " + route.tag,
+                                 "\"user-" + uid.toString() + "-9223372036854775808\"" }) {
             auto bad = route;
             bad.tag = tag;
             status(f.exchange(request(bad)), "400 Bad Request");
@@ -221,6 +247,7 @@ BOOST_AUTO_TEST_CASE(allWritesRequireOneStrongConditionBeforeContinue) {
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
+// 格式合法但资源类型或 ID 不符时仍须先由应用授权。
 BOOST_AUTO_TEST_CASE(validWrongKindAndIdConditionsReachApplicationUnchanged) {
     Fixture f;
     for (std::size_t n = 0; n < routes.size(); ++n) {
@@ -251,13 +278,15 @@ BOOST_AUTO_TEST_CASE(validWrongKindAndIdConditionsReachApplicationUnchanged) {
         BOOST_CHECK(body(client.bytes)["error"]["details"].empty());
     }
 }
+// 凭据歧义或正文结构不合法时不占用业务任务名额。
 BOOST_AUTO_TEST_CASE(credentialsAndMalformedBodyNeverSubmit) {
     Fixture f;
     for (auto route : routes) {
         status(f.exchange(request(route, "")), "401 Unauthorized");
         status(f.exchange(request(route, auth + auth)), "400 Bad Request");
         status(f.exchange(request(route, auth + "Cookie:\r\n")), "400 Bad Request");
-        for (const auto* value : { "", "{}", "[]", R"({"role":"administrator"})", R"({"enabled":true,"enabled":false})", R"({"limit":{"bytes":"0","bytes":"1","nodes":"0"}})" }) {
+        for (const auto* value : { "", "{}", "[]", R"({"role":"administrator"})", R"({"enabled":true,"enabled":false})",
+                                   R"({"limit":{"bytes":"0","bytes":"1","nodes":"0"}})" }) {
             auto bad = route;
             bad.data = value;
             status(f.exchange(request(bad)), "400 Bad Request");
@@ -267,20 +296,34 @@ BOOST_AUTO_TEST_CASE(credentialsAndMalformedBodyNeverSubmit) {
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
+// 区分同步拒绝和业务失败，错误正文不能回显密码。
 BOOST_AUTO_TEST_CASE(submissionAndCompletionFailuresHaveCorrectSecretFreeMappings) {
     Fixture f;
-    for (const auto& item : { std::pair{ SubmitError::RateLimited, "429 Too Many Requests" }, { SubmitError::QueueFull, "503 Service Unavailable" }, { SubmitError::Stopping, "503 Service Unavailable" } }) {
+    for (const auto& item : { std::pair{ SubmitError::RateLimited, "429 Too Many Requests" },
+                              { SubmitError::QueueFull, "503 Service Unavailable" },
+                              { SubmitError::Stopping, "503 Service Unavailable" } }) {
         f.dispatcher.rejection = item.first;
         for (const auto& route : routes) status(f.exchange(request(route)), item.second);
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
     f.dispatcher.rejection.reset();
-    for (const auto& item : { std::pair{ ErrorCode::Unauthenticated, "401 Unauthorized" }, { ErrorCode::Forbidden, "403 Forbidden" }, { ErrorCode::NotFound, "404 Not Found" }, { ErrorCode::PreconditionFailed, "412 Precondition Failed" }, { ErrorCode::RateLimited, "429 Too Many Requests" }, { ErrorCode::IntegrityError, "500 Internal Server Error" }, { ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error" } }) {
-        std::vector<std::string> wires{ f.success<RenameJob>(request(routes[0]), item.first), f.success<PasswordJob>(request(routes[1]), item.first), f.success<UserJob>(request(routes[2]), item.first), f.success<QuotaJob>(request(routes[3]), item.first), f.success<QuotaJob>(request(routes[4]), item.first) };
+    for (const auto& item : { std::pair{ ErrorCode::Unauthenticated, "401 Unauthorized" },
+                              { ErrorCode::Forbidden, "403 Forbidden" },
+                              { ErrorCode::NotFound, "404 Not Found" },
+                              { ErrorCode::PreconditionFailed, "412 Precondition Failed" },
+                              { ErrorCode::RateLimited, "429 Too Many Requests" },
+                              { ErrorCode::IntegrityError, "500 Internal Server Error" },
+                              { ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error" } }) {
+        std::vector<std::string> wires{ f.success<RenameJob>(request(routes[0]), item.first),
+                                        f.success<PasswordJob>(request(routes[1]), item.first),
+                                        f.success<UserJob>(request(routes[2]), item.first),
+                                        f.success<QuotaJob>(request(routes[3]), item.first),
+                                        f.success<QuotaJob>(request(routes[4]), item.first) };
         for (const auto& wire : wires) {
             status(wire, item.second);
             BOOST_CHECK(wire.find("etag:") == std::string::npos);
-            for (const auto* secret : { "example-new-password", "..password..", "test-token", "access_token" }) BOOST_CHECK(wire.find(secret) == std::string::npos);
+            for (const auto* secret : { "example-new-password", "..password..", "test-token", "access_token" })
+                BOOST_CHECK(wire.find(secret) == std::string::npos);
             BOOST_CHECK(body(wire)["error"]["details"].empty());
         }
     }
@@ -290,6 +333,7 @@ BOOST_AUTO_TEST_CASE(submissionAndCompletionFailuresHaveCorrectSecretFreeMapping
         BOOST_CHECK_EQUAL(body(wire)["error"]["code"].get<std::string>(), "QUOTA_EXCEEDED");
     }
 }
+// 收齐正文后才可投递，尾部字段和超限输入均阻止写入。
 BOOST_AUTO_TEST_CASE(bodyWaitsForCompleteAndRejectsTrailersAndOversize) {
     Fixture f;
     auto input = request(routes[1], auth + "Expect: 100-continue\r\n");
@@ -312,11 +356,15 @@ BOOST_AUTO_TEST_CASE(bodyWaitsForCompleteAndRejectsTrailersAndOversize) {
         auto wire = f.exchange(head);
         BOOST_CHECK(wire.find("HTTP/1.1 413") == 0);
         BOOST_CHECK(wire.find("100 Continue") == std::string::npos);
-        auto chunked = route.method + " " + route.path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + auth + "If-Match: " + route.tag + "\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-Test\r\n\r\n2\r\n{}\r\n0\r\nX-Test: yes\r\n\r\n";
+        auto chunked =
+            route.method + " " + route.path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + auth +
+            "If-Match: " + route.tag +
+            "\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-Test\r\n\r\n2\r\n{}\r\n0\r\nX-Test: yes\r\n\r\n";
         status(f.exchange(chunked), "400 Bad Request");
     }
     BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), 1);
 }
+// 改密超时后即使最终事务成功，也不能补发 204。
 BOOST_AUTO_TEST_CASE(passwordTimeoutCancellationAndFinalCompletionDoNotWriteLate204) {
     Fixture f({ 128, 0.1, 0.03 });
     for (const bool final : { false, true }) {
@@ -339,6 +387,7 @@ BOOST_AUTO_TEST_CASE(passwordTimeoutCancellationAndFinalCompletionDoNotWriteLate
         BOOST_CHECK(!job->command);
     }
 }
+// 非注册方法、错误内容类型或路径必须在入口失败。
 BOOST_AUTO_TEST_CASE(writeMethodsMediaAndPathsAreStrict) {
     Fixture f;
     for (std::size_t n = 0; n < routes.size(); ++n) {
@@ -367,6 +416,7 @@ BOOST_AUTO_TEST_CASE(writeMethodsMediaAndPathsAreStrict) {
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
 
+// 改密正文中断或超时时归还 HTTP 名额且不提交命令。
 BOOST_AUTO_TEST_CASE(incompletePasswordInputNeverDispatchesAndReturnsCapacity) {
     for (int mode = 0; mode < 3; ++mode) {
         Fixture f({ 1, 0.03, 1 });
@@ -393,6 +443,7 @@ BOOST_AUTO_TEST_CASE(incompletePasswordInputNeverDispatchesAndReturnsCapacity) {
         status(f.success<PasswordJob>(request(routes[1]), Result<void>{}), "204 No Content");
     }
 }
+// 强停可先结束交换，迟到的改密结果仍需消费。
 BOOST_AUTO_TEST_CASE(forcedStopDoesNotWaitForPasswordTaskOrWriteLateResult) {
     for (int phase = 0; phase < 3; ++phase) {
         Fixture f;
@@ -423,6 +474,7 @@ BOOST_AUTO_TEST_CASE(forcedStopDoesNotWaitForPasswordTaskOrWriteLateResult) {
         BOOST_CHECK_EQUAL(f.finished.size(), 1);
     }
 }
+// 宽限期内已接纳的改密可返回 204，停止通知只交付一次。
 BOOST_AUTO_TEST_CASE(gracefulStopAllowsPassword204AndNotifiesOnce) {
     Fixture f;
     Client client(f.server.listenAddress());
@@ -445,6 +497,7 @@ BOOST_AUTO_TEST_CASE(gracefulStopAllowsPassword204AndNotifiesOnce) {
     BOOST_CHECK_EQUAL(f.dispatcher.cancellations, 0);
     BOOST_CHECK(!job->command);
 }
+// 交换超时不释放密码任务名额，完成通知返回后才可复用。
 BOOST_AUTO_TEST_CASE(passwordTaskCapacityOutlivesHttpTimeout) {
     Fixture f({ 1, 1, 0.1 });
     f.dispatcher.capacity = 1;
@@ -466,6 +519,7 @@ BOOST_AUTO_TEST_CASE(passwordTaskCapacityOutlivesHttpTimeout) {
     status(f.success<PasswordJob>(request(routes[1]), Result<void>{}), "204 No Content");
     BOOST_CHECK_EQUAL(f.dispatcher.deliveries, 2);
 }
+// 提交抛出异常也要回收准入容量，错误不得泄露凭据。
 BOOST_AUTO_TEST_CASE(submitExceptionsReleaseAccountAdmissionWithoutLeakingSecrets) {
     Fixture f({ 1, 1, 1 });
     for (const auto& route : routes) {
@@ -482,6 +536,7 @@ BOOST_AUTO_TEST_CASE(submitExceptionsReleaseAccountAdmissionWithoutLeakingSecret
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 10);
     BOOST_CHECK_EQUAL(f.dispatcher.deliveries, 5);
 }
+// 同连接改密成功后再更新额度，前一响应不得掩盖后续冲突。
 BOOST_AUTO_TEST_CASE(password204ThenQuotaOnKeepAliveHaveIsolatedResponses) {
     Fixture f({ 1, 1, 1 });
     Client client(f.server.listenAddress());

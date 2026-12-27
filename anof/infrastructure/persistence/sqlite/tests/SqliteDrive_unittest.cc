@@ -1,7 +1,9 @@
-#include <anof/application/ports/UploadCapacityRepository.h>
+// 验证目录变更、回收站、对象生命周期和计量的事务组合。
+
 #include <anof/application/ports/BrowseMetadataStore.h>
-#include <anof/application/ports/DirectoryCopyRepository.h>
 #include <anof/application/ports/ContentStore.h>
+#include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/application/ports/UploadCapacityRepository.h>
 #define BOOST_TEST_MODULE SqliteDrive
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -21,6 +23,7 @@ T id(unsigned n) {
 ByteCount bytes(std::int64_t n) { return ByteCount::from(n).value(); }
 NodeCount count(std::int64_t n) { return NodeCount::from(n).value(); }
 UtcTime time(std::int64_t n) { return UtcTime{ std::chrono::microseconds{ n } }; }
+/// 为目录及回收站用例设置彼此一致的授权、空间和账目。
 anof::testing::DriveSeed seed() {
     anof::testing::DriveSeed s;
     auto& m = s.transfer.metadata;
@@ -34,7 +37,16 @@ anof::testing::DriveSeed seed() {
     return s;
 }
 void directory(anof::testing::DriveSeed& s, unsigned n, unsigned parent, std::string name, unsigned owner = 1) {
-    s.transfer.metadata.nodes.push_back({ { id<NodeId>(n), id<SpaceId>(1), id<NodeId>(parent), std::move(name), id<UserId>(owner), {}, time(100), time(100) }, {}, false });
+    s.transfer.metadata.nodes.push_back({ { id<NodeId>(n),
+                                            id<SpaceId>(1),
+                                            id<NodeId>(parent),
+                                            std::move(name),
+                                            id<UserId>(owner),
+                                            {},
+                                            time(100),
+                                            time(100) },
+                                          {},
+                                          false });
     s.nodeAccounting.used = count(static_cast<std::int64_t>(s.transfer.metadata.nodes.size()));
     s.transfer.metadata.quotas[0].state.used.nodes = s.nodeAccounting.used;
 }
@@ -44,10 +56,19 @@ void file(anof::testing::DriveSeed& s, unsigned n, unsigned parent, std::string 
 }
 void blob(anof::testing::DriveSeed& s, unsigned n, std::int64_t length, std::optional<UtcTime> unref = {}) {
     auto hash = Sha256::parse(std::string(64, 'a')).value();
-    s.blobRecords.push_back({ { id<BlobId>(n), FileLength::from(length).value(), hash }, BlobState::Available, time(100), time(100), {}, unref, {}, bytes(length), {} });
+    s.blobRecords.push_back({ { id<BlobId>(n), FileLength::from(length).value(), hash },
+                              BlobState::Available,
+                              time(100),
+                              time(100),
+                              {},
+                              unref,
+                              {},
+                              bytes(length),
+                              {} });
     s.transfer.metadata.blobs.push_back({ id<BlobId>(n), bytes(length), hash.bytes() });
     s.transfer.storage.retained = s.transfer.storage.retained.add(length).value();
 }
+/// 保持种子可复用，并允许关闭原连接检查已提交结果。
 struct Fixture {
     anof::infrastructure::sqlite::testing::SqliteTestDriveBackend backend;
     std::unique_ptr<DriveMetadataStore> store;
@@ -83,8 +104,21 @@ TrashEntry entry(const TreeSnapshot& tree, unsigned n, UtcTime observed) {
     auto it = std::find_if(tree.members.begin(), tree.members.end(), [&](const auto& m) { return m.node.metadata.id == tree.root; });
     auto& root = it->node.metadata;
     auto at = std::max(observed, summary.latestEvent);
-    return { id<TrashId>(n), root.spaceId, root.id, *root.parentId, root.name, std::holds_alternative<DirectoryContent>(it->node.content) ? NodeKind::Directory : NodeKind::File, id<UserId>(1), at, trashExpiry(at).value(), {}, summary.total.nodes, summary.total.bytes, summary.soleCreator };
+    return { id<TrashId>(n),
+             root.spaceId,
+             root.id,
+             *root.parentId,
+             root.name,
+             std::holds_alternative<DirectoryContent>(it->node.content) ? NodeKind::Directory : NodeKind::File,
+             id<UserId>(1),
+             at,
+             trashExpiry(at).value(),
+             {},
+             summary.total.nodes,
+             summary.total.bytes,
+             summary.soleCreator };
 }
+/// 在同一事务中写入回收站成员和原路径。
 void trash(Fixture& f, unsigned node, unsigned tid) {
     auto tx = f.write();
     auto tree = tx->tree().activeSubtree(id<NodeId>(node), {});
@@ -100,6 +134,7 @@ void trash(Fixture& f, unsigned node, unsigned tid) {
     BOOST_REQUIRE(tx->commit());
 }
 }  // namespace
+// 复制整棵目录只产生一条含源根和副本根的类型化事件。
 BOOST_AUTO_TEST_CASE(directory_copy_commits_one_typed_drive_event) {
     auto s = seed();
     directory(s, 2, 1, "source");
@@ -117,8 +152,7 @@ BOOST_AUTO_TEST_CASE(directory_copy_commits_one_typed_drive_event) {
         auto tx = f.write();
         auto tree = tx->tree().activeSubtree(source, {});
         BOOST_REQUIRE(tree);
-        DirectoryCopyPlan plan{ tree.value(), { source, {} }, space, { id<NodeId>(1), {} }, "copy", actor, observedAt,
-                                { { source, result }, { id<NodeId>(3), id<NodeId>(5) } } };
+        DirectoryCopyPlan plan{ tree.value(), { source, {} }, space, { id<NodeId>(1), {} }, "copy", actor, observedAt, { { source, result }, { id<NodeId>(3), id<NodeId>(5) } } };
         const QuotaDelta delta{ {}, count(2) };
         BOOST_REQUIRE(tx->quotas().chargeUsed(SpaceQuota{ space }, delta));
         BOOST_REQUIRE(tx->quotas().chargeUsed(contribution, delta));
@@ -139,6 +173,7 @@ BOOST_AUTO_TEST_CASE(directory_copy_commits_one_typed_drive_event) {
     BOOST_CHECK(copied->source == source);
     BOOST_CHECK(copied->result == result);
 }
+// 携带无引用时间的新对象使事务失败，重开确认无残留。
 BOOST_AUTO_TEST_CASE(new_blob_with_unreferenced_time_fails_transaction_and_reopen) {
     Fixture f(seed());
     const BlobRecord record{ { id<BlobId>(1), FileLength::from(7).value(), Sha256::parse(std::string(64, 'a')).value() },
@@ -172,6 +207,7 @@ BOOST_AUTO_TEST_CASE(new_blob_with_unreferenced_time_fails_transaction_and_reope
         BOOST_REQUIRE(tx->commit());
     }
 }
+// 区分真实移动和同位置操作，仍须先检查条件版本。
 BOOST_AUTO_TEST_CASE(tree_move_noop_conditions_and_revisions) {
     auto s = seed();
     directory(s, 2, 1, "a");
@@ -225,6 +261,7 @@ BOOST_AUTO_TEST_CASE(tree_move_noop_conditions_and_revisions) {
         BOOST_CHECK(!tx->tree().move({ old, { id<NodeId>(2), Revision::from(2).value() }, id<NodeId>(1), "partial", time(300) }));
     }
 }
+// 回收站成员和可见性随事务改变，恢复审计失败应回滚。
 BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollback) {
     auto s = seed();
     directory(s, 2, 1, "tree");
@@ -245,10 +282,11 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
         BOOST_REQUIRE(occupied && !occupied.value());
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(2)).value());
         BOOST_CHECK(!tx->nodes().find(id<NodeId>(3)).value());
-        auto hidden = tx->listings().trash({ { id<UserId>(1), UserRole::Member, {} }, id<SpaceId>(1), {}, {kTrashOrder, {}, {}}, {} });
+        auto hidden = tx->listings().trash({ { id<UserId>(1), UserRole::Member, {} }, id<SpaceId>(1), {}, { kTrashOrder, {}, {} }, {} });
         BOOST_REQUIRE(hidden);
         BOOST_CHECK(hidden.value().items.empty());
-        auto all = tx->listings().trash({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), id<NodeId>(2), {kTrashOrder, {}, {}}, {} });
+        auto all = tx->listings().trash(
+            { { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), id<NodeId>(2), { kTrashOrder, {}, {} }, {} });
         BOOST_REQUIRE(all);
         BOOST_CHECK_EQUAL(all.value().items.size(), 1);
     }
@@ -256,7 +294,9 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
     {
         auto tx = f.write();
         auto tree = tx->tree().trashSubtree(id<TrashId>(1), {}).value();
-        BOOST_REQUIRE(tx->tree().restore({ tree, { id<NodeId>(2), Revision::from(2).value() }, id<NodeId>(1), "restored", time(50) }, { id<TrashId>(1), {} }));
+        BOOST_REQUIRE(
+            tx->tree().restore({ tree, { id<NodeId>(2), Revision::from(2).value() }, id<NodeId>(1), "restored", time(50) },
+                               { id<TrashId>(1), {} }));
         BOOST_REQUIRE(tx->trash().erase({ id<TrashId>(1), {} }));
         BOOST_CHECK(!tx->driveAudit().append({ id<RequestId>(1), time(50), id<UserId>(1), TreeRestored{ id<TrashId>(1), id<NodeId>(2) } }));
         BOOST_CHECK(!tx->commit());
@@ -266,7 +306,9 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
     {
         auto tx = f.write();
         auto tree = tx->tree().trashSubtree(id<TrashId>(1), {}).value();
-        auto restored = tx->tree().restore({ tree, { id<NodeId>(2), Revision::from(2).value() }, id<NodeId>(1), "restored", time(50) }, { id<TrashId>(1), {} });
+        auto restored =
+            tx->tree().restore({ tree, { id<NodeId>(2), Revision::from(2).value() }, id<NodeId>(1), "restored", time(50) },
+                               { id<TrashId>(1), {} });
         BOOST_REQUIRE(restored);
         BOOST_CHECK(restored.value().metadata.updatedAt == time(100));
         BOOST_REQUIRE(tx->trash().erase({ id<TrashId>(1), {} }));
@@ -284,6 +326,7 @@ BOOST_AUTO_TEST_CASE(trash_commit_membership_visibility_restore_and_audit_rollba
     BOOST_REQUIRE_EQUAL(audit.value().size(), 1);
     BOOST_CHECK(audit.value()[0].observedAt == time(50));
 }
+// 用字面子串和二进制顺序续页，预算中断后回调必须解除。
 BOOST_AUTO_TEST_CASE(search_literal_binary_seek_budgets_and_handler_cleanup) {
     auto s = seed();
     directory(s, 2, 1, "a%_x");
@@ -293,11 +336,16 @@ BOOST_AUTO_TEST_CASE(search_literal_binary_seek_budgets_and_handler_cleanup) {
     Principal p{ id<UserId>(1), UserRole::Member, {} };
     {
         auto tx = f.read();
-        auto a = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("%_").value(), { kNodeOrder, PageSize::from(1).value(), {} }, {} });
+        auto a = tx->listings().search(
+            { p, id<SpaceId>(1), SearchText::parse("%_").value(), { kNodeOrder, PageSize::from(1).value(), {} }, {} });
         BOOST_REQUIRE(a);
         BOOST_REQUIRE(a.value().next);
         BOOST_CHECK_EQUAL(a.value().items[0].metadata.name, "A%_x");
-        auto b = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("%_").value(), { kNodeOrder, PageSize::from(200).value(), a.value().next }, {} });
+        auto b = tx->listings().search({ p,
+                                         id<SpaceId>(1),
+                                         SearchText::parse("%_").value(),
+                                         { kNodeOrder, PageSize::from(200).value(), a.value().next },
+                                         {} });
         BOOST_REQUIRE(b);
         BOOST_CHECK_EQUAL(b.value().items.size(), 2);
         auto c = tx->listings().search({ p, id<SpaceId>(1), SearchText::parse("A").value(), { kNodeOrder, {}, {} }, {} });
@@ -321,6 +369,7 @@ BOOST_AUTO_TEST_CASE(search_literal_binary_seek_budgets_and_handler_cleanup) {
         BOOST_REQUIRE(tx->nodes().find(id<NodeId>(1)));
     }
 }
+// 单棵树恰好千项与超出一项的结果不同，仍受节点总量约束。
 BOOST_AUTO_TEST_CASE(tree_1000_1001_and_node_limit_are_bounded) {
     for (unsigned size : { 1000u, 1001u }) {
         auto s = seed();
@@ -355,6 +404,7 @@ BOOST_AUTO_TEST_CASE(tree_1000_1001_and_node_limit_are_bounded) {
         BOOST_CHECK(!tx->nodeAccounting().releaseUsed(count(1)));
     }
 }
+// 共享对象按引用分别释放逻辑量，零字节对象也能回收。
 BOOST_AUTO_TEST_CASE(shared_blob_purge_logical_release_and_gc_zero_bytes) {
     auto s = seed();
     blob(s, 1, 7);
@@ -424,6 +474,7 @@ BOOST_AUTO_TEST_CASE(shared_blob_purge_logical_release_and_gc_zero_bytes) {
         BOOST_REQUIRE(tx->commit());
     }
 }
+// 回收站等不同用途的随机身份均应有效且独立。
 BOOST_AUTO_TEST_CASE(drive_ids_are_typed_random_and_unique) {
     auto ids = anof::infrastructure::crypto::makeSodiumDriveIdGenerator();
     BOOST_REQUIRE(ids);
@@ -433,6 +484,7 @@ BOOST_AUTO_TEST_CASE(drive_ids_are_typed_random_and_unique) {
     BOOST_CHECK(a.value() != b.value());
     BOOST_CHECK_EQUAL(a.value().toString()[14], '4');
 }
+// 永久删除上传结果只记录一次，重开后证据仍在。
 BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_once_and_survives_reopen) {
     auto s = seed();
     blob(s, 1, 7);
@@ -440,7 +492,23 @@ BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_once_and_survives_reo
     s.transfer.metadata.quotas[0].state.used.bytes = bytes(7);
     UploadTarget target{ id<NodeId>(1), "result" };
     auto digest = s.blobRecords[0].content.sha256;
-    Upload u{ id<UploadId>(1), id<UserId>(1), id<OperationId>(1), { id<SpaceId>(1), target, FileLength::from(7).value(), digest }, target, UploadOffset::from(7).value(), UploadState::Completed, {}, digest, id<BlobId>(1), StagingLocation::Object, id<NodeId>(2), time(100), time(100), uploadExpiry(time(100), time(100)).value(), time(100), {} };
+    Upload u{ id<UploadId>(1),
+              id<UserId>(1),
+              id<OperationId>(1),
+              { id<SpaceId>(1), target, FileLength::from(7).value(), digest },
+              target,
+              UploadOffset::from(7).value(),
+              UploadState::Completed,
+              {},
+              digest,
+              id<BlobId>(1),
+              StagingLocation::Object,
+              id<NodeId>(2),
+              time(100),
+              time(100),
+              uploadExpiry(time(100), time(100)).value(),
+              time(100),
+              {} };
     u.deadline = makeUploadDeadline(u.createdAt, {}).value();
     u.forgetAfter = earliestForgetTime(*u.terminalAt, UploadLifetimePolicy{}.retention).value();
     s.transfer.uploads.push_back(u);
@@ -478,6 +546,7 @@ BOOST_AUTO_TEST_CASE(completed_upload_deletion_evidence_is_once_and_survives_reo
         BOOST_REQUIRE(tx->commit());
     }
 }
+// 删除中的对象不可新增引用，计量溢出不能部分提交。
 BOOST_AUTO_TEST_CASE(deleting_rejects_new_references_and_overflow_rolls_back) {
     auto s = seed();
     blob(s, 1, 7, time(100));
@@ -491,7 +560,8 @@ BOOST_AUTO_TEST_CASE(deleting_rejects_new_references_and_overflow_rolls_back) {
     f.reopen();
     {
         auto tx = f.write();
-        BOOST_CHECK(!tx->nodes().insertFile({ { id<NodeId>(2), id<SpaceId>(1), id<NodeId>(1), "bad", id<UserId>(1), time(100) }, id<BlobId>(1) }));
+        BOOST_CHECK(!tx->nodes().insertFile(
+            { { id<NodeId>(2), id<SpaceId>(1), id<NodeId>(1), "bad", id<UserId>(1), time(100) }, id<BlobId>(1) }));
         BOOST_CHECK(!tx->commit());
     }
     {
@@ -505,6 +575,7 @@ BOOST_AUTO_TEST_CASE(deleting_rejects_new_references_and_overflow_rolls_back) {
         BOOST_CHECK_EQUAL(tx->storage().get().value().retained.value(), 7);
     }
 }
+// 回收候选和过期条目按实际时刻与稳定身份续查。
 BOOST_AUTO_TEST_CASE(gc_pages_and_trash_expiry_use_raw_time_and_seek) {
     auto s = seed();
     directory(s, 2, 1, "a");
@@ -532,6 +603,7 @@ BOOST_AUTO_TEST_CASE(gc_pages_and_trash_expiry_use_raw_time_and_seek) {
     BOOST_REQUIRE(rest);
     BOOST_CHECK_EQUAL(rest.value().items.size(), 1);
 }
+// 树条件冲突、数值溢出或指令耗尽时不能留下部分变更。
 BOOST_AUTO_TEST_CASE(tree_write_conflicts_overflow_and_query_vm_budget_roll_back) {
     auto s = seed();
     directory(s, 2, 1, "a");
@@ -564,17 +636,26 @@ BOOST_AUTO_TEST_CASE(tree_write_conflicts_overflow_and_query_vm_budget_roll_back
         auto tx = query.read();
         QueryBudget budget;
         budget.instructions = 1000;
-        auto r = tx->listings().search({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), SearchText::parse("missing").value(), { kNodeOrder, PageSize::from(200).value(), {} }, budget });
+        auto r = tx->listings().search({ { id<UserId>(1), UserRole::Administrator, {} },
+                                         id<SpaceId>(1),
+                                         SearchText::parse("missing").value(),
+                                         { kNodeOrder, PageSize::from(200).value(), {} },
+                                         budget });
         BOOST_REQUIRE(!r);
         BOOST_CHECK(r.error().code == ErrorCode::QueryLimitExceeded);
     }
     {
         auto tx = query.read();
-        auto r = tx->listings().search({ { id<UserId>(1), UserRole::Administrator, {} }, id<SpaceId>(1), SearchText::parse("node").value(), { kNodeOrder, PageSize::from(200).value(), {} }, {} });
+        auto r = tx->listings().search({ { id<UserId>(1), UserRole::Administrator, {} },
+                                         id<SpaceId>(1),
+                                         SearchText::parse("node").value(),
+                                         { kNodeOrder, PageSize::from(200).value(), {} },
+                                         {} });
         BOOST_REQUIRE(r);
         BOOST_CHECK_EQUAL(r.value().items.size(), 100);
     }
 }
+// 装载种子时拒绝相互矛盾的成员、对象及账本。
 BOOST_AUTO_TEST_CASE(seed_rejects_inconsistent_membership_blob_and_ledger) {
     anof::infrastructure::sqlite::testing::SqliteTestDriveBackend backend;
     auto s = seed();
@@ -588,11 +669,22 @@ BOOST_AUTO_TEST_CASE(seed_rejects_inconsistent_membership_blob_and_ledger) {
     file(s, 2, 1, "referenced");
     BOOST_CHECK(!backend.reset(s));
 }
+// 所有目录审计均可在相关节点已删除后按原事件读回。
 BOOST_AUTO_TEST_CASE(all_drive_audit_variants_round_trip_without_live_node_foreign_keys) {
     Fixture f(seed());
-    std::vector<DriveAction> actions{ NodeRenamed{ id<NodeId>(2) }, NodeMoved{ id<NodeId>(2), id<NodeId>(1), id<NodeId>(3) }, FileCopied{ id<NodeId>(2), id<NodeId>(3) }, TreeTrashed{ id<TrashId>(1), id<NodeId>(2) }, TreeRestored{ id<TrashId>(1), id<NodeId>(2) }, TreePurged{ id<TrashId>(1), id<NodeId>(2) }, GcMarked{ id<BlobId>(1) }, GcFinished{ id<BlobId>(1) } };
+    std::vector<DriveAction> actions{ NodeRenamed{ id<NodeId>(2) },
+                                      NodeMoved{ id<NodeId>(2), id<NodeId>(1), id<NodeId>(3) },
+                                      FileCopied{ id<NodeId>(2), id<NodeId>(3) },
+                                      TreeTrashed{ id<TrashId>(1), id<NodeId>(2) },
+                                      TreeRestored{ id<TrashId>(1), id<NodeId>(2) },
+                                      TreePurged{ id<TrashId>(1), id<NodeId>(2) },
+                                      GcMarked{ id<BlobId>(1) },
+                                      GcFinished{ id<BlobId>(1) } };
     auto tx = f.write();
-    for (const auto& action : actions) BOOST_REQUIRE(tx->driveAudit().append({ id<RequestId>(1), time(50), action.index() >= 5 ? DriveActor(MaintenanceActor{}) : DriveActor(id<UserId>(1)), action }));
+    for (const auto& action : actions)
+        BOOST_REQUIRE(tx->driveAudit().append(
+            { id<RequestId>(1), time(50), action.index() >= 5 ? DriveActor(MaintenanceActor{}) : DriveActor(id<UserId>(1)),
+              action }));
     BOOST_REQUIRE(tx->commit());
     tx.reset();
     f.reopen();
@@ -605,6 +697,7 @@ BOOST_AUTO_TEST_CASE(all_drive_audit_variants_round_trip_without_live_node_forei
     }
 }
 
+// 种子必须明确给出完整且不可重复写入的删除时路径。
 BOOST_AUTO_TEST_CASE(drive_seed_requires_explicit_complete_immutable_paths) {
     auto s = seed();
     directory(s, 2, 1, "deleted");
@@ -612,7 +705,19 @@ BOOST_AUTO_TEST_CASE(drive_seed_requires_explicit_complete_immutable_paths) {
     n.metadata.parentId.reset();
     n.trashed = true;
     s.memberships.emplace_back(id<NodeId>(2), id<TrashId>(1));
-    s.trashEntries.push_back({ id<TrashId>(1), id<SpaceId>(1), id<NodeId>(2), id<NodeId>(99), "deleted", NodeKind::Directory, id<UserId>(1), time(100), trashExpiry(time(100)).value(), {}, count(1), {}, id<UserId>(1) });
+    s.trashEntries.push_back({ id<TrashId>(1),
+                               id<SpaceId>(1),
+                               id<NodeId>(2),
+                               id<NodeId>(99),
+                               "deleted",
+                               NodeKind::Directory,
+                               id<UserId>(1),
+                               time(100),
+                               trashExpiry(time(100)).value(),
+                               {},
+                               count(1),
+                               {},
+                               id<UserId>(1) });
     // 原祖先已不存在；装载只信任种子明确提供的删除时路径。
     s.trashPaths.emplace_back(id<TrashId>(1), SpacePath::parse({ "vanished", "deleted" }).value());
     anof::infrastructure::sqlite::testing::SqliteTestDriveBackend backend;

@@ -1,10 +1,12 @@
+// 核对离线检查、修复、隔离、备份恢复的持久证据与取消边界。
+
 #include <anof/application/ports/ContentMaintenance.h>
-#include "PlainProtection.h"
+
 #include "PlainContentFixture.h"
+#include "PlainProtection.h"
 #define BOOST_TEST_MODULE SqliteMaintenance
-#include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
-#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
+#include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
@@ -21,6 +23,7 @@
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
+#include <anof/infrastructure/system/internal/MaintenanceFiles.h>
 #include <sys/stat.h>
 
 #include <boost/test/unit_test.hpp>
@@ -35,6 +38,7 @@ template <class T>
 T id(unsigned n) { return bootstrapId<T>(n); }
 Sha256 digest() { return Sha256::parse(std::string(64, 'a')).value(); }
 UtcTime now() { return UtcTime{ std::chrono::microseconds{ 1000 } }; }
+/// 隔离源实例、维护工作目录和发布目标，保留可从独立连接检查的文件。
 struct Fixture {
     std::filesystem::path base, root, work;
     std::atomic<bool> cancelled{ false };
@@ -48,7 +52,9 @@ struct Fixture {
         base = mkdtemp(name);
         root = base / "source";
         work = base / "work";
-        for (const auto& p : { root, work, root / ".anof", root / ".anof/objects", root / ".anof/objects/12", root / ".anof/uploads", root / ".anof/quarantine" }) BOOST_REQUIRE(::mkdir(p.c_str(), 0700) == 0);
+        for (const auto& p : { root, work, root / ".anof", root / ".anof/objects", root / ".anof/objects/12",
+                               root / ".anof/uploads", root / ".anof/quarantine" })
+            BOOST_REQUIRE(::mkdir(p.c_str(), 0700) == 0);
         write(root / ".anof/instance.lock", "");
         write(root / ".anof/instance.json", system::detail::formatText(bootstrapSeed().identity));
         InstanceConfiguration config;
@@ -90,6 +96,7 @@ struct Fixture {
 void checkObjectsSyncFailure(Fixture&, MetadataSnapshot&, MaintenanceBackupSource&);
 void checkBackupContext(Fixture&, const std::filesystem::path&);
 }  // namespace
+// 获取已有实例锁不能补建文件，捕获副本须保留源日志现场。
 BOOST_AUTO_TEST_CASE(existing_lock_is_noncreating_and_capture_preserves_wal_source) {
     Fixture f;
     auto unbound = system::makeLinuxOfflineInstanceAccess();
@@ -128,6 +135,7 @@ BOOST_AUTO_TEST_CASE(existing_lock_is_noncreating_and_capture_preserves_wal_sour
     BOOST_CHECK(!missing);
     BOOST_CHECK(!std::filesystem::exists(f.root / ".anof/instance.lock"));
 }
+// 隔离回执必须绑定原运行与版本，重复核对不能重复计费。
 BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
     Fixture f;
     const auto blob = id<BlobId>(8);
@@ -138,11 +146,28 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
     BOOST_REQUIRE(repair);
     auto session = repair.value()->open(f.call, *f.lease);
     BOOST_REQUIRE(session);
-    MaintenanceRun run{ id<MaintenanceRunId>(10), id<MaintenancePlanId>(11), bootstrapSeed().identity.instanceId, digest(), now(), now(), false, {} };
+    MaintenanceRun run{ id<MaintenanceRunId>(10),
+                        id<MaintenancePlanId>(11),
+                        bootstrapSeed().identity.instanceId,
+                        digest(),
+                        now(),
+                        now(),
+                        false,
+                        {} };
     QuarantineOrphan payload{ blob, id<QuarantineId>(13), observed.value()->evidence, *observed.value()->sha256 };
     MaintenanceAction action{ id<MaintenanceActionId>(14), payload, digest() };
     MaintenanceActionRecord record{ {}, action, MaintenanceActionState::Prepared, {}, now(), now(), {} };
-    QuarantineEntry entry{ payload.destination, payload.source, payload.before, payload.sha256, payload.before.size, QuarantineState::Prepared, run.plan, action.id, now(), now(), {} };
+    QuarantineEntry entry{ payload.destination,
+                           payload.source,
+                           payload.before,
+                           payload.sha256,
+                           payload.before.size,
+                           QuarantineState::Prepared,
+                           run.plan,
+                           action.id,
+                           now(),
+                           now(),
+                           {} };
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
@@ -170,7 +195,14 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
         BOOST_REQUIRE(tx);
         BOOST_REQUIRE(tx.value()->holdQuarantine(f.call, entry.id, {}, receipt.value(), now()));
         BOOST_REQUIRE(tx.value()->advanceAction(f.call, run.id, action.id, {}, MaintenanceActionState::Applied, receipt.value(), now()));
-        BOOST_REQUIRE(tx.value()->appendAudit(f.call, { run.id, f.call.operationId, MaintenanceAuditKind::ActionApplied, MaintenanceOutcome::Confirmed, {}, entry.id, action.id, now() }));
+        BOOST_REQUIRE(tx.value()->appendAudit(f.call, { run.id,
+                                                        f.call.operationId,
+                                                        MaintenanceAuditKind::ActionApplied,
+                                                        MaintenanceOutcome::Confirmed,
+                                                        {},
+                                                        entry.id,
+                                                        action.id,
+                                                        now() }));
         BOOST_REQUIRE(tx.value()->commit(f.call));
     }
     session.value().reset();
@@ -179,7 +211,8 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
-        BOOST_CHECK(!tx.value()->advanceAction(f.call, run.id, action.id, Revision::from(2).value(), MaintenanceActionState::Verified, receipt.value(), now()));
+        BOOST_CHECK(!tx.value()->advanceAction(f.call, run.id, action.id, Revision::from(2).value(),
+                                               MaintenanceActionState::Verified, receipt.value(), now()));
         BOOST_CHECK(!tx.value()->commit(f.call));
     }
     binding.actionRevision = Revision::from(2).value();
@@ -188,7 +221,8 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
-        BOOST_REQUIRE(tx.value()->advanceAction(f.call, run.id, action.id, binding.actionRevision, MaintenanceActionState::Verified, receipt.value(), now()));
+        BOOST_REQUIRE(tx.value()->advanceAction(f.call, run.id, action.id, binding.actionRevision,
+                                                MaintenanceActionState::Verified, receipt.value(), now()));
         BOOST_REQUIRE(tx.value()->completeRun(f.call, run.id, {}, now()));
         BOOST_REQUIRE(tx.value()->commit(f.call));
     }
@@ -203,6 +237,7 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
     BOOST_REQUIRE(retention.value()->eraseCompletedRuns(UtcTime{ std::chrono::seconds{ 100000000 } }, AuditBatchSize::from(1).value()));
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM maintenance_runs"), 1);
 }
+// 重开后仍须认证邀请，规范化只从备份副本清除凭据。
 BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_backup_copy) {
     Fixture f;
     auto seed = bootstrapSeed();
@@ -220,9 +255,10 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
         bool active = false;
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         BOOST_REQUIRE(tx.begin());
-        BOOST_REQUIRE(tx.invites().insert({{invite, seed.adminUserId, now(), expires, InviteUseLimit::from(1).value(), {}, {}},
-                                           token.value().digest, sealed.value()}));
-        BOOST_REQUIRE(tx.identityAudit().append({seed.requestId, now(), InviteCreated{seed.adminUserId, invite}}));
+        BOOST_REQUIRE(tx.invites().insert({ { invite, seed.adminUserId, now(), expires, InviteUseLimit::from(1).value(), {}, {} },
+                                            token.value().digest,
+                                            sealed.value() }));
+        BOOST_REQUIRE(tx.identityAudit().append({ seed.requestId, now(), InviteCreated{ seed.adminUserId, invite } }));
         BOOST_REQUIRE(tx.commit());
     }
     auto fresh = system::detail::instanceProtection(*f.lease);
@@ -245,7 +281,7 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
     BOOST_REQUIRE(verified);
     BOOST_CHECK(!std::filesystem::exists(stage / "invite.key"));
     std::ifstream input(file, std::ios::binary);
-    const std::string bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    const std::string bytes{ std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>() };
     BOOST_REQUIRE(!bytes.empty());
     auto absent = [&](const auto& value) {
         return bytes.find(reinterpret_cast<const char*>(value.data()), 0, value.size()) == std::string::npos;
@@ -258,8 +294,7 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
     // 只模拟已经核验的来源清单，测试空副本上新密钥的创建及不可重复性。
-    dest.value()->restoreManifest = BackupManifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat,
-        id<BackupId>(15), seed.identity.instanceId, now(), verified.value(), verified.value(), index.value(), {}};
+    dest.value()->restoreManifest = BackupManifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), seed.identity.instanceId, now(), verified.value(), verified.value(), index.value(), {} };
     auto keys = system::makeLinuxInviteKeyStore();
     BOOST_REQUIRE(keys);
     auto restored = keys.value()->createForRestore(f.call, *destination.value(), seed.identity.instanceId);
@@ -288,7 +323,8 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
     BOOST_CHECK(!std::filesystem::exists(capture.value()->root() / "invite.key"));
     auto copy = openSqliteDatabase(capture.value()->root() / "metadata.sqlite3");
     BOOST_REQUIRE(copy);
-    BOOST_REQUIRE(copy.value()->execute("DROP TRIGGER invites_identity_update; UPDATE invites SET sealed_token=CAST(x'01'||zeroblob(95) AS BLOB)"));
+    BOOST_REQUIRE(copy.value()->execute(
+        "DROP TRIGGER invites_identity_update; UPDATE invites SET sealed_token=CAST(x'01'||zeroblob(95) AS BLOB)"));
     BOOST_CHECK(!sqlite::detail::verifyInvites(*copy.value(), *fresh.value()));
     {
         auto db = f.db();
@@ -297,7 +333,7 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
         BOOST_REQUIRE(tx.begin());
         auto& history = dynamic_cast<InviteHistoryRepository&>(tx.invites());
         BOOST_REQUIRE(history.hide(invite, expires));
-        BOOST_REQUIRE(history.appendAccess({seed.requestId, expires, seed.adminUserId, invite, InviteAccessAction::Hidden}));
+        BOOST_REQUIRE(history.appendAccess({ seed.requestId, expires, seed.adminUserId, invite, InviteAccessAction::Hidden }));
         BOOST_REQUIRE(tx.commit());
     }
     BOOST_REQUIRE(sqlite::detail::verifyInvites(*f.db(), *fresh.value()));
@@ -308,6 +344,7 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
     BOOST_CHECK(!sqlite::detail::verifyInvites(*f.db(), *wrong.value()));
 }
 
+// 规范化备份封存后可校验，目标已存在时禁止覆盖。
 BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) {
     Fixture f;
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "backup");
@@ -325,7 +362,18 @@ BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) 
     BOOST_REQUIRE(configuration);
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
-    BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value() };
+    BackupManifest manifest{ kContentBackupFormat,
+                             "sqlite",
+                             "test",
+                             kContentSchemaVersion,
+                             kContentInstanceFormat,
+                             id<BackupId>(15),
+                             bootstrapSeed().identity.instanceId,
+                             now(),
+                             database.value(),
+                             configuration.value(),
+                             index.value(),
+                             excluded.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     BOOST_REQUIRE(f.files->publish(f.call, *destination.value()));
     auto opened = f.files->openBackup(f.call, f.base / "backup");
@@ -340,6 +388,7 @@ BOOST_AUTO_TEST_CASE(normalized_backup_is_sealed_verified_and_never_overwrites) 
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM users"), 1);
 }
 
+// 对象不可用时保留占用证据，放弃变更后重开仍见原值。
 BOOST_AUTO_TEST_CASE(unavailable_charge_evidence_and_rollback_remain_after_reopen) {
     Fixture f;
     const auto blob = id<BlobId>(8);
@@ -348,7 +397,10 @@ BOOST_AUTO_TEST_CASE(unavailable_charge_evidence_and_rollback_remain_after_reope
     BOOST_REQUIRE(original && original.value());
     {
         auto db = f.db();
-        BOOST_REQUIRE(db->execute(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" + blob.toString() + "',0,'" + blob.toString() + "',4,x'" + original.value()->sha256->toString() + "',0,1000,1000,1,1000,4);UPDATE storage_accounting SET retained_bytes=4,content_budget_bytes=4,revision=2")));
+        BOOST_REQUIRE(db->execute(plainBlobs(
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" +
+            blob.toString() + "',0,'" + blob.toString() + "',4,x'" + original.value()->sha256->toString() +
+            "',0,1000,1000,1,1000,4);UPDATE storage_accounting SET retained_bytes=4,content_budget_bytes=4,revision=2")));
     }
     f.write(f.root / ".anof/objects/12" / blob.toString(), "longer!");
     auto grown = f.files->observe(f.call, *f.lease, blob, InspectionMode::Quick);
@@ -356,7 +408,14 @@ BOOST_AUTO_TEST_CASE(unavailable_charge_evidence_and_rollback_remain_after_reope
     auto repair = makeSqliteMetadataRepair();
     auto session = repair.value()->open(f.call, *f.lease);
     BOOST_REQUIRE(session);
-    MaintenanceRun run{ id<MaintenanceRunId>(10), id<MaintenancePlanId>(11), bootstrapSeed().identity.instanceId, digest(), now(), now(), false, {} };
+    MaintenanceRun run{ id<MaintenanceRunId>(10),
+                        id<MaintenancePlanId>(11),
+                        bootstrapSeed().identity.instanceId,
+                        digest(),
+                        now(),
+                        now(),
+                        false,
+                        {} };
     MarkBlobUnavailable payload{ blob, {}, { UnavailableReason::Length, grown.value()->evidence, {} } };
     MaintenanceAction action{ id<MaintenanceActionId>(14), payload, digest() };
     {
@@ -440,7 +499,8 @@ BOOST_AUTO_TEST_CASE(unavailable_charge_evidence_and_rollback_remain_after_reope
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
-        BOOST_REQUIRE(tx.value()->advanceAction(f.call, run.id, action.id, binding.actionRevision, MaintenanceActionState::Verified, receipt.value(), now()));
+        BOOST_REQUIRE(tx.value()->advanceAction(f.call, run.id, action.id, binding.actionRevision,
+                                                MaintenanceActionState::Verified, receipt.value(), now()));
         BOOST_REQUIRE(tx.value()->completeRun(f.call, run.id, {}, now()));
         BOOST_REQUIRE(tx.value()->commit(f.call));
     }
@@ -464,11 +524,16 @@ BOOST_AUTO_TEST_CASE(unavailable_charge_evidence_and_rollback_remain_after_reope
     BOOST_CHECK(!ctx.commit());
 }
 
+// 多张审计表共享清理预算，清理后实例仍可正常启动。
 BOOST_AUTO_TEST_CASE(audit_cleanup_uses_one_total_budget_and_keeps_startup_valid) {
     Fixture f;
     {
         auto db = f.db();
-        for (int i = 0; i < 3; ++i) BOOST_REQUIRE(db->execute("INSERT INTO transfer_audit_events(kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(6,'" + id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "',NULL," + std::to_string(124 + i) + ",NULL)"));
+        for (int i = 0; i < 3; ++i)
+            BOOST_REQUIRE(db->execute(
+                "INSERT INTO transfer_audit_events(kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(6,'" +
+                id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "',NULL," +
+                std::to_string(124 + i) + ",NULL)"));
     }
     auto retention = openSqliteAuditRetention(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(retention);
@@ -487,7 +552,9 @@ BOOST_AUTO_TEST_CASE(audit_cleanup_uses_one_total_budget_and_keeps_startup_valid
 }
 
 namespace {
+/// 在指定文件操作返回失败，保留其他调用的真实效果。
 struct FaultIo final : system::maintenance::Io {
+    /// 区分读取、写入、同步、截断和改名的故障时点。
     enum class Point { None,
                        Read,
                        Write,
@@ -538,6 +605,7 @@ struct FaultIo final : system::maintenance::Io {
         return r;
     }
 };
+/// 只在目标对象目录同步时失败，保留之前已经写出的文件。
 struct ObjectsSyncFailure final : system::maintenance::Io {
     std::filesystem::path objects;
     bool triggered = false;
@@ -545,7 +613,7 @@ struct ObjectsSyncFailure final : system::maintenance::Io {
     int sync(int fd) override {
         std::error_code error;
         auto path = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd), error);
-        struct stat status{};
+        struct stat status {};
         if (!error && ::fstat(fd, &status) == 0 && S_ISDIR(status.st_mode)) {
             if (path.parent_path() == objects) shardSynced = true;
             if (path == objects) {
@@ -557,6 +625,7 @@ struct ObjectsSyncFailure final : system::maintenance::Io {
         return Io::sync(fd);
     }
 };
+/// 核对对象目录同步失败的影响，不把可见文件当成已封存结果。
 void checkObjectsSyncFailure(Fixture& f, MetadataSnapshot& snapshot, MaintenanceBackupSource& backup) {
     MaintenanceContext call{ id<OperationId>(7), f.cancelled };
     auto destination = f.access->acquireDestination(call, f.root, f.base / "failed-objects-sync");
@@ -585,6 +654,7 @@ void checkObjectsSyncFailure(Fixture& f, MetadataSnapshot& snapshot, Maintenance
     BOOST_CHECK(!std::filesystem::exists(destination.value()->target()));
 }
 }  // namespace
+// 文件操作中断不能签发成功回执，但已发生的效果须可查。
 BOOST_AUTO_TEST_CASE(file_failures_do_not_issue_durable_receipts_and_preserve_effects) {
     Fixture f;
     auto io = std::make_shared<FaultIo>();
@@ -607,7 +677,14 @@ BOOST_AUTO_TEST_CASE(file_failures_do_not_issue_durable_receipts_and_preserve_ef
     BOOST_CHECK(failed.error().code == MaintenanceError::PublicationOutcomeUnknown);
     BOOST_CHECK_EQUAL(std::filesystem::file_size(f.root / ".anof/uploads" / (upload.toString() + ".part")), 2);
     MaintenanceAction action{ id<MaintenanceActionId>(14), tail, digest() };
-    MaintenanceEvidenceBinding binding{ bootstrapSeed().identity.instanceId, id<MaintenanceRunId>(10), id<MaintenancePlanId>(11), digest(), action.id, {} };
+    MaintenanceEvidenceBinding binding{
+        bootstrapSeed().identity.instanceId,
+        id<MaintenanceRunId>(10),
+        id<MaintenancePlanId>(11),
+        digest(),
+        action.id,
+        {}
+    };
     BOOST_CHECK(!files->verifyAction(f.call, *f.lease, binding, action));
     io->point = FaultIo::Point::None;
     BOOST_REQUIRE(files->verifyAction(f.call, *f.lease, binding, action));
@@ -625,6 +702,7 @@ BOOST_AUTO_TEST_CASE(file_failures_do_not_issue_durable_receipts_and_preserve_ef
     BOOST_CHECK(!std::filesystem::exists(f.base / "failed-config"));
     BOOST_CHECK(std::filesystem::exists(destination.value()->staging()));
 }
+// 不安全目录项或已锁定目标被替换时阻止继续。
 BOOST_AUTO_TEST_CASE(unsafe_entries_and_destination_replacement_are_rejected) {
     Fixture f;
     auto blob = id<BlobId>(8);
@@ -653,6 +731,7 @@ BOOST_AUTO_TEST_CASE(unsafe_entries_and_destination_replacement_are_rejected) {
     BOOST_CHECK(!f.files->writeConfiguration(f.call, *destination.value(), config));
 }
 
+// 共享和回收站对象随备份保留，源凭据不变，恢复使用指定的新配置。
 BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_restores_new_configuration) {
     Fixture f;
     auto seed = bootstrapSeed();
@@ -663,18 +742,31 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     Blob content{ blob, FileLength::from(4).value(), *file.value()->sha256, ContentFormat::Plain, id<ContentId>(8) };
     {
         auto db = f.db();
-        const auto owner = seed.adminUserId.toString(), space = seed.privateSpaceId.toString(), parent = seed.privateRootId.toString(), trash = id<TrashId>(9).toString();
-        BOOST_REQUIRE(db->execute("BEGIN;INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" + blob.toString() + "',0,'" + blob.toString() + "',4,x'" + content.sha256.toString() + "',0,123,123,1,NULL,4);"
-                                                                                                                                                                                                                   "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trash_entry_id,trashed,created_at,updated_at) VALUES('" +
-                                  id<NodeId>(10).toString() + "','" + space + "','" + parent + "','active',1,'" + owner + "','" + blob.toString() + "',1,NULL,0,123,123),('" + id<NodeId>(11).toString() + "','" + space + "',NULL,'trashed',1,'" + owner + "','" + blob.toString() + "',1,'" + trash + "',1,123,123);"
-                                                                                                                                                                                                                                                                                                        "INSERT INTO trash_entries VALUES('" +
-                                  trash + "','" + space + "','" + id<NodeId>(11).toString() + "','" + parent + "','trashed',1,'" + owner + "',123,2592000000123,1,1,4,'" + owner + "');"
-                                                                                                                                                                                   "INSERT INTO trash_paths VALUES('" +
-                                  trash + "',json_array('trashed'));"
-                                          "INSERT INTO sessions VALUES(zeroblob(32),'" +
-                                  owner + "',0,999999999,0,123,'cookie');"
-                                          "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline) VALUES('" +
-                                  id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" + parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,604800000123,0,0,7,2592000000123);" + plainBlobOwners + plainUploadOwners + "COMMIT"));
+        const auto owner = seed.adminUserId.toString(), space = seed.privateSpaceId.toString(),
+                   parent = seed.privateRootId.toString(), trash = id<TrashId>(9).toString();
+        BOOST_REQUIRE(db->execute(
+            "BEGIN;INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) VALUES('" +
+            blob.toString() + "',0,'" + blob.toString() + "',4,x'" + content.sha256.toString() +
+            "',0,123,123,1,NULL,4);"
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trash_entry_id,trashed,created_at,updated_at) VALUES('" +
+            id<NodeId>(10).toString() + "','" + space + "','" + parent + "','active',1,'" + owner + "','" +
+            blob.toString() + "',1,NULL,0,123,123),('" + id<NodeId>(11).toString() + "','" + space +
+            "',NULL,'trashed',1,'" + owner + "','" + blob.toString() + "',1,'" + trash +
+            "',1,123,123);"
+            "INSERT INTO trash_entries VALUES('" +
+            trash + "','" + space + "','" + id<NodeId>(11).toString() + "','" + parent + "','trashed',1,'" + owner +
+            "',123,2592000000123,1,1,4,'" + owner +
+            "');"
+            "INSERT INTO trash_paths VALUES('" +
+            trash +
+            "',json_array('trashed'));"
+            "INSERT INTO sessions VALUES(zeroblob(32),'" +
+            owner +
+            "',0,999999999,0,123,'cookie');"
+            "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline) VALUES('" +
+            id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" +
+            parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,604800000123,0,0,7,2592000000123);" +
+            plainBlobOwners + plainUploadOwners + "COMMIT"));
     }
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "shared-backup");
     BOOST_REQUIRE(destination);
@@ -686,7 +778,10 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     auto database = snapshot.value()->verifyBackup(f.call, *destination.value());
     BOOST_REQUIRE(database);
     auto& disk = dynamic_cast<ContentMaintenance&>(*f.files);
-    ContentCheckpoint point{ { *content.contentId, content.format, content.size }, UploadOffset::from(4).value(), TailSlot::None, content.sha256 };
+    ContentCheckpoint point{ { *content.contentId, content.format, content.size },
+                             UploadOffset::from(4).value(),
+                             TailSlot::None,
+                             content.sha256 };
     auto entry = disk.copyContent(f.call, *f.lease, *destination.value(), content, point, file.value()->evidence);
     BOOST_REQUIRE(entry);
     BOOST_REQUIRE(disk.appendContentIndex(f.call, *destination.value(), { entry.value() }));
@@ -697,7 +792,21 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     config.developmentHttp = true;
     auto configuration = f.files->writeConfiguration(f.call, *destination.value(), config);
     BOOST_REQUIRE(configuration);
-    BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), seed.identity.instanceId, now(), database.value(), configuration.value(), index.value(), excluded.value(), {}, ByteCount::from(4).value(), {} };
+    BackupManifest manifest{ kContentBackupFormat,
+                             "sqlite",
+                             "test",
+                             kContentSchemaVersion,
+                             kContentInstanceFormat,
+                             id<BackupId>(15),
+                             seed.identity.instanceId,
+                             now(),
+                             database.value(),
+                             configuration.value(),
+                             index.value(),
+                             excluded.value(),
+                             {},
+                             ByteCount::from(4).value(),
+                             {} };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     BOOST_REQUIRE(f.files->publish(f.call, *destination.value()));
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM sessions"), 1);
@@ -720,16 +829,21 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     BOOST_REQUIRE(f.files->publish(f.call, *restored.value()));
     auto db = openSqliteDatabase(f.base / "restored/.anof/metadata.sqlite3");
     BOOST_REQUIRE(db);
-    auto q = SqliteStatement::prepare(*db.value(), "SELECT (SELECT count(*) FROM sessions),(SELECT count(*) FROM uploads),(SELECT count(*) FROM blobs),(SELECT count(*) FROM nodes WHERE trashed=1),(SELECT retained_bytes FROM storage_accounting),(SELECT used_bytes FROM space_quotas WHERE space_id='" + seed.privateSpaceId.toString() + "')");
+    auto q = SqliteStatement::prepare(
+        *db.value(),
+        "SELECT (SELECT count(*) FROM sessions),(SELECT count(*) FROM uploads),(SELECT count(*) FROM blobs),(SELECT count(*) FROM nodes WHERE trashed=1),(SELECT retained_bytes FROM storage_accounting),(SELECT used_bytes FROM space_quotas WHERE space_id='" +
+            seed.privateSpaceId.toString() + "')");
     BOOST_REQUIRE(q);
     BOOST_REQUIRE(q.value()->step().value());
     for (int col = 0; col < 6; ++col) BOOST_CHECK_EQUAL(q.value()->integer(col).value(), (std::array<int, 6>{ 0, 0, 1, 1, 4, 8 })[col]);
-    auto historical = SqliteStatement::prepare(*db.value(), "SELECT segments FROM trash_paths WHERE trash_id='" + id<TrashId>(9).toString() + "'");
+    auto historical = SqliteStatement::prepare(
+        *db.value(), "SELECT segments FROM trash_paths WHERE trash_id='" + id<TrashId>(9).toString() + "'");
     BOOST_REQUIRE(historical);
     BOOST_REQUIRE(historical.value()->step().value());
     BOOST_CHECK_EQUAL(historical.value()->text(0).value(), "[\"trashed\"]");
 }
 
+// 记录和格式损坏必须产生不完整报告，不能当作健康结果。
 BOOST_AUTO_TEST_CASE(corrupt_rows_and_format_are_incomplete_findings_not_healthy_results) {
     Fixture f;
     {
@@ -765,6 +879,7 @@ BOOST_AUTO_TEST_CASE(corrupt_rows_and_format_are_incomplete_findings_not_healthy
     BOOST_CHECK(!identity.value().formatVersion);
 }
 
+// 修复提交结果不确定时从独立连接读取实际进度。
 BOOST_AUTO_TEST_CASE(uncertain_repair_commit_requires_fresh_connection_readback) {
     SqliteFaultVfs fault;
     Fixture f;
@@ -779,12 +894,26 @@ BOOST_AUTO_TEST_CASE(uncertain_repair_commit_requires_fresh_connection_readback)
         BOOST_CHECK(busy.error().code == MaintenanceError::Busy);
         BOOST_REQUIRE(blocker->rollback());
     }
-    MaintenanceRun run{ id<MaintenanceRunId>(10), id<MaintenancePlanId>(11), bootstrapSeed().identity.instanceId, digest(), now(), now(), false, {} };
+    MaintenanceRun run{ id<MaintenanceRunId>(10),
+                        id<MaintenancePlanId>(11),
+                        bootstrapSeed().identity.instanceId,
+                        digest(),
+                        now(),
+                        now(),
+                        false,
+                        {} };
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
         BOOST_REQUIRE(tx.value()->insertRun(f.call, run));
-        BOOST_REQUIRE(tx.value()->appendAudit(f.call, { run.id, f.call.operationId, MaintenanceAuditKind::PlanStarted, MaintenanceOutcome::Confirmed, {}, {}, {}, now() }));
+        BOOST_REQUIRE(tx.value()->appendAudit(f.call, { run.id,
+                                                        f.call.operationId,
+                                                        MaintenanceAuditKind::PlanStarted,
+                                                        MaintenanceOutcome::Confirmed,
+                                                        {},
+                                                        {},
+                                                        {},
+                                                        now() }));
         fault.arm(SqliteFaultVfs::Failure::WalSync);
         auto committed = tx.value()->commit(f.call);
         BOOST_REQUIRE(fault.triggered());
@@ -800,6 +929,7 @@ BOOST_AUTO_TEST_CASE(uncertain_repair_commit_requires_fresh_connection_readback)
     BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM maintenance_audit_events"), result.value() ? 1 : 0);
 }
 
+// 发布结果未知保留目标，修复前原始副本须与产品备份区分。
 BOOST_AUTO_TEST_CASE(publication_unknown_retains_target_and_raw_preservation_is_distinct) {
     Fixture f;
     auto destination = f.access->acquireDestination(f.call, f.root, f.base / "backup-unknown");
@@ -816,7 +946,18 @@ BOOST_AUTO_TEST_CASE(publication_unknown_retains_target_and_raw_preservation_is_
     BOOST_REQUIRE(configuration);
     auto index = f.files->finishObjectIndex(f.call, *destination.value());
     BOOST_REQUIRE(index);
-    BackupManifest manifest{ kContentBackupFormat, "sqlite", "test", kContentSchemaVersion, kContentInstanceFormat, id<BackupId>(15), bootstrapSeed().identity.instanceId, now(), database.value(), configuration.value(), index.value(), exclusions.value() };
+    BackupManifest manifest{ kContentBackupFormat,
+                             "sqlite",
+                             "test",
+                             kContentSchemaVersion,
+                             kContentInstanceFormat,
+                             id<BackupId>(15),
+                             bootstrapSeed().identity.instanceId,
+                             now(),
+                             database.value(),
+                             configuration.value(),
+                             index.value(),
+                             exclusions.value() };
     BOOST_REQUIRE(f.files->sealBackup(f.call, *destination.value(), manifest));
     auto io = std::make_shared<FaultIo>();
     auto files = storage::detail::makeLocalMaintenanceFileStore(io);
@@ -842,6 +983,7 @@ BOOST_AUTO_TEST_CASE(publication_unknown_retains_target_and_raw_preservation_is_
     BOOST_CHECK(!f.files->openBackup(f.call, raw.value()->target()));
 }
 
+// 账本重算要有可信依据，不能跳过动作状态转换。
 BOOST_AUTO_TEST_CASE(recompute_requires_authoritative_proof_and_cannot_skip_action_state) {
     Fixture f;
     {
@@ -858,7 +1000,14 @@ BOOST_AUTO_TEST_CASE(recompute_requires_authoritative_proof_and_cannot_skip_acti
     auto repair = makeSqliteMetadataRepair();
     auto session = repair.value()->open(f.call, *f.lease);
     BOOST_REQUIRE(session);
-    MaintenanceRun run{ id<MaintenanceRunId>(10), id<MaintenancePlanId>(11), bootstrapSeed().identity.instanceId, digest(), now(), now(), false, {} };
+    MaintenanceRun run{ id<MaintenanceRunId>(10),
+                        id<MaintenancePlanId>(11),
+                        bootstrapSeed().identity.instanceId,
+                        digest(),
+                        now(),
+                        now(),
+                        false,
+                        {} };
     RecomputeAccounting payload{ facts.value().provenLedger.value() };
     MaintenanceAction action{ id<MaintenanceActionId>(14), payload, digest() };
     {
@@ -868,7 +1017,10 @@ BOOST_AUTO_TEST_CASE(recompute_requires_authoritative_proof_and_cannot_skip_acti
         BOOST_REQUIRE(tx.value()->prepareAction(f.call, run.id, { {}, action, MaintenanceActionState::Prepared, {}, now(), now(), {} }));
         BOOST_REQUIRE(tx.value()->commit(f.call));
     }
-    MaintenanceActionEvidence evidence{ { run.instance, run.id, run.plan, run.planDigest, action.id, {} }, MaintenanceEvidenceQuality::Durable, {}, action.expectedPostcondition };
+    MaintenanceActionEvidence evidence{ { run.instance, run.id, run.plan, run.planDigest, action.id, {} },
+                                        MaintenanceEvidenceQuality::Durable,
+                                        {},
+                                        action.expectedPostcondition };
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
@@ -893,6 +1045,7 @@ BOOST_AUTO_TEST_CASE(recompute_requires_authoritative_proof_and_cannot_skip_acti
     BOOST_CHECK_EQUAL(f.scalar("SELECT retained_bytes FROM storage_accounting"), 0);
 }
 
+// 恢复对象须核对完整摘要并保持对象原身份。
 BOOST_AUTO_TEST_CASE(restored_blob_requires_full_hash_and_keeps_original_identity) {
     Fixture f;
     const auto blob = id<BlobId>(8);
@@ -901,12 +1054,22 @@ BOOST_AUTO_TEST_CASE(restored_blob_requires_full_hash_and_keeps_original_identit
     BOOST_REQUIRE(observed && observed.value());
     {
         auto db = f.db();
-        BOOST_REQUIRE(db->execute(plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes,unavailable_reason) VALUES('" + blob.toString() + "',0,'" + blob.toString() + "',4,x'" + observed.value()->sha256->toString() + "',2,123,123,2,4,0);UPDATE storage_accounting SET retained_bytes=4")));
+        BOOST_REQUIRE(db->execute(plainBlobs(
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes,unavailable_reason) VALUES('" +
+            blob.toString() + "',0,'" + blob.toString() + "',4,x'" + observed.value()->sha256->toString() +
+            "',2,123,123,2,4,0);UPDATE storage_accounting SET retained_bytes=4")));
     }
     auto repair = makeSqliteMetadataRepair();
     auto session = repair.value()->open(f.call, *f.lease);
     BOOST_REQUIRE(session);
-    MaintenanceRun run{ id<MaintenanceRunId>(10), id<MaintenancePlanId>(11), bootstrapSeed().identity.instanceId, digest(), now(), now(), false, {} };
+    MaintenanceRun run{ id<MaintenanceRunId>(10),
+                        id<MaintenancePlanId>(11),
+                        bootstrapSeed().identity.instanceId,
+                        digest(),
+                        now(),
+                        now(),
+                        false,
+                        {} };
     VerifyRestoredBlob payload{ blob, Revision::from(2).value(), observed.value()->evidence, *observed.value()->sha256 };
     MaintenanceAction action{ id<MaintenanceActionId>(14), payload, digest() };
     {
@@ -948,12 +1111,14 @@ BOOST_AUTO_TEST_CASE(restored_blob_requires_full_hash_and_keeps_original_identit
     {
         auto tx = session.value()->beginWrite(f.call);
         BOOST_REQUIRE(tx);
-        BOOST_CHECK(!tx.value()->advanceAction(f.call, run.id, action.id, binding.actionRevision, MaintenanceActionState::Verified, receipt.value(), now()));
+        BOOST_CHECK(!tx.value()->advanceAction(f.call, run.id, action.id, binding.actionRevision,
+                                               MaintenanceActionState::Verified, receipt.value(), now()));
         BOOST_CHECK(!tx.value()->commit(f.call));
     }
     BOOST_CHECK_EQUAL(f.scalar("SELECT state FROM maintenance_actions"), 1);
 }
 
+// 读取器交付前核验实例身份，改变访问顺序不能重复累计发现。
 BOOST_AUTO_TEST_CASE(inspection_identity_is_checked_before_any_getter_and_report_is_stable) {
     for (int damage = 0; damage < 6; ++damage) {
         Fixture f;
@@ -967,7 +1132,9 @@ BOOST_AUTO_TEST_CASE(inspection_identity_is_checked_before_any_getter_and_report
             auto db = openSqliteDatabase(capture.value()->root() / "metadata.sqlite3");
             BOOST_REQUIRE(db);
             BOOST_REQUIRE(db.value()->execute("PRAGMA foreign_keys=OFF; DELETE FROM instance_settings"));
-            if (damage == 5) BOOST_REQUIRE(db.value()->execute("PRAGMA ignore_check_constraints=ON; INSERT INTO instance_settings VALUES(1,'bad-id','bad-operation',123,1,1024,10,1024,10,1)"));
+            if (damage == 5)
+                BOOST_REQUIRE(db.value()->execute(
+                    "PRAGMA ignore_check_constraints=ON; INSERT INTO instance_settings VALUES(1,'bad-id','bad-operation',123,1,1024,10,1024,10,1)"));
         }
         auto inspection = makeSqliteMetadataInspection();
         BOOST_REQUIRE(inspection);
@@ -1008,13 +1175,14 @@ BOOST_AUTO_TEST_CASE(inspection_identity_is_checked_before_any_getter_and_report
 }
 
 namespace {
-// 返回后 creation 和 flag 均已销毁，不能靠 Fixture 的长生命周期掩盖借用。
+/// 仅借用临时取消标志调用构造函数，返回对象不得保存该借用。
 template <class F>
 auto withTemporaryContext(OperationId operation, F&& make) {
     auto flag = std::make_unique<std::atomic<bool>>(false);
     MaintenanceContext creation{ operation, *flag };
     return make(creation);
 }
+/// 核对拒绝发生于入口，不能报告任何已执行效果。
 template <class T>
 void checkEntry(const MaintenanceResult<T>& result, const MaintenanceContext& call,
                 MaintenanceStage stage, MaintenanceError code) {
@@ -1028,7 +1196,7 @@ void checkEntry(const MaintenanceResult<T>& result, const MaintenanceContext& ca
 MaintenanceRun testRun(unsigned n = 10) {
     return { id<MaintenanceRunId>(n), id<MaintenancePlanId>(n), bootstrapSeed().identity.instanceId, digest(), now(), now(), false, {} };
 }
-// 只在本测试的线程/作用域注册，抓取真实适配器连接，不更换被测实现。
+/// 记录真实连接和命中的语句，在目标语句开始时触发取消。
 struct SqlProbe {
     static SqlProbe* current;
     sqlite3* db = nullptr;
@@ -1044,6 +1212,7 @@ struct SqlProbe {
         }
         return SQLITE_OK;
     }
+    /// 只在首次命中时改变取消标志，后续操作不重复注入。
     static int trace(unsigned, void* p, void*, void* sql) {
         auto& self = *static_cast<SqlProbe*>(p);
         if (self.flag && std::string(static_cast<const char*>(sql)).find(self.match) != std::string::npos) {
@@ -1062,6 +1231,7 @@ struct SqlProbe {
         sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(opened));
         current = nullptr;
     }
+    /// 借用下一次匹配所需的取消标志，命中或解除跟踪后不再使用。
     void arm(std::atomic<bool>& cancelled, const std::string& sql) {
         flag = &cancelled;
         match = sql;
@@ -1072,12 +1242,18 @@ struct SqlProbe {
         sqlite3_trace_v2(db, 0, nullptr, nullptr);
         flag = nullptr;
     }
+    /// 在相同连接执行足够长的查询以检测遗漏的进度回调。
     void proveProgressRemoved() {
         // 超过 1000 条 VM 指令；前次取消仍为 true，遗留 handler 会中断此查询。
-        BOOST_CHECK_EQUAL(sqlite3_exec(db, "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048) SELECT sum(x) FROM n", nullptr, nullptr, nullptr), SQLITE_OK);
+        BOOST_CHECK_EQUAL(
+            sqlite3_exec(db,
+                         "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2048) SELECT sum(x) FROM n",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
     }
 };
 SqlProbe* SqlProbe::current = nullptr;
+/// 在真实文件操作边界改变取消状态，区分操作前与效果发生后的取消。
 struct CancelIo : system::maintenance::Io {
     std::atomic<bool>* flag = nullptr;
     bool onRead = false, onRename = false, failSync = false, triggered = false;
@@ -1108,6 +1284,7 @@ struct CancelIo : system::maintenance::Io {
 };
 }  // namespace
 
+// 创建调用结束后销毁取消标志，后续读取与修复只使用当次上下文。
 BOOST_AUTO_TEST_CASE(returned_reader_and_session_use_only_each_calls_context) {
     Fixture f;
     auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
@@ -1160,6 +1337,7 @@ BOOST_AUTO_TEST_CASE(returned_reader_and_session_use_only_each_calls_context) {
     f.cancelled = false;
 }
 
+// 入口拒绝后事务不可再提交，析构清理不应被取消信号打断。
 BOOST_AUTO_TEST_CASE(repair_entry_failure_poisoning_and_destructor_rollback_ignore_cancelled_flags) {
     Fixture f;
     auto repair = makeSqliteMetadataRepair();
@@ -1173,7 +1351,9 @@ BOOST_AUTO_TEST_CASE(repair_entry_failure_poisoning_and_destructor_rollback_igno
             BOOST_REQUIRE(tx);
             BOOST_REQUIRE(tx.value()->insertRun(f.call, testRun()));
             auto result = rejectCommit ? tx.value()->commit(call) : tx.value()->insertRun(call, testRun(11));
-            checkEntry(result, call, MaintenanceStage::Recover, call.operationId == f.call.operationId ? MaintenanceError::Cancelled : MaintenanceError::InvalidArgument);
+            checkEntry(
+                result, call, MaintenanceStage::Recover,
+                call.operationId == f.call.operationId ? MaintenanceError::Cancelled : MaintenanceError::InvalidArgument);
             BOOST_CHECK(!tx.value()->commit(f.call));
             tx.value().reset();
             BOOST_CHECK(!session.value()->findRun(f.call, testRun().plan).value());
@@ -1188,6 +1368,7 @@ BOOST_AUTO_TEST_CASE(repair_entry_failure_poisoning_and_destructor_rollback_igno
     BOOST_CHECK(!session.value()->findRun(f.call, testRun().plan).value());
 }
 
+// 执行期间取消查询后解除回调，禁止提交已完成的部分写入。
 BOOST_AUTO_TEST_CASE(sql_cancellation_clears_callbacks_and_cannot_commit_partial_writes) {
     Fixture f;
     auto repair = makeSqliteMetadataRepair();
@@ -1217,6 +1398,7 @@ BOOST_AUTO_TEST_CASE(sql_cancellation_clears_callbacks_and_cannot_commit_partial
     BOOST_CHECK(!session.value()->findRun(f.call, testRun(11).plan).value());
 }
 
+// 提交前取消阻止写入，实际提交成功后迟到的取消不能改写结果。
 BOOST_AUTO_TEST_CASE(commit_checks_cancellation_before_submission_but_keeps_late_success) {
     Fixture f;
     auto repair = makeSqliteMetadataRepair();
@@ -1246,13 +1428,15 @@ BOOST_AUTO_TEST_CASE(commit_checks_cancellation_before_submission_but_keeps_late
     }
 }
 
+// 枚举入口拒绝不消费位置，遍历中断后须重新打开游标。
 BOOST_AUTO_TEST_CASE(inventory_lifetime_entry_rejection_and_interrupted_cursor_require_reopen) {
     Fixture f;
     f.write(f.root / ".anof/objects/12" / id<BlobId>(0).toString(), std::string(128 * 1024, 'x'));
     f.write(f.root / ".anof/objects/12" / id<BlobId>(1).toString(), "next");
     auto io = std::make_shared<CancelIo>();
     auto files = storage::detail::makeLocalMaintenanceFileStore(io);
-    auto inventory = withTemporaryContext(f.call.operationId, [&](const auto& c) { return files.value()->inventory(c, *f.lease, InspectionMode::Full); });
+    auto inventory = withTemporaryContext(
+        f.call.operationId, [&](const auto& c) { return files.value()->inventory(c, *f.lease, InspectionMode::Full); });
     BOOST_REQUIRE(inventory);
     std::atomic<bool> flag{ true };
     MaintenanceContext stop{ f.call.operationId, flag }, wrong{ id<OperationId>(8), flag };
@@ -1326,14 +1510,15 @@ void checkBackupContext(Fixture& f, const std::filesystem::path& path) {
 }
 }  // namespace
 
+// 扫描中断后不能沿用原读取器或返回健康摘要。
 BOOST_AUTO_TEST_CASE(reader_interrupted_scan_requires_reopen_without_healthy_summary) {
     Fixture f;
     {
         auto db = f.db();
         BOOST_REQUIRE(db->execute(
             plainBlobs("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<256) "
-            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) "
-            "SELECT printf('12000000-0000-0000-0000-%012d',x),0,printf('12000000-0000-0000-0000-%012d',x),0,zeroblob(32),0,123,123,1,123,0 FROM n")));
+                       "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,charged_bytes) "
+                       "SELECT printf('12000000-0000-0000-0000-%012d',x),0,printf('12000000-0000-0000-0000-%012d',x),0,zeroblob(32),0,123,123,1,123,0 FROM n")));
     }
     auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
     BOOST_REQUIRE(capture);
@@ -1357,7 +1542,8 @@ BOOST_AUTO_TEST_CASE(reader_interrupted_scan_requires_reopen_without_healthy_sum
     auto page = reader.value()->objects(f.call, PageSize::from(1).value(), {});
     BOOST_REQUIRE(page && page.value().items.size() == 1);
     BOOST_CHECK_EQUAL(page.value().items[0].record.content.id.toString(), "12000000-0000-0000-0000-000000000001");
-    checkEntry(reader.value()->objects(call, PageSize::from(1).value(), page.value().next), call, MaintenanceStage::Inspect, MaintenanceError::Cancelled);
+    checkEntry(reader.value()->objects(call, PageSize::from(1).value(), page.value().next), call, MaintenanceStage::Inspect,
+               MaintenanceError::Cancelled);
     auto second = reader.value()->objects(f.call, PageSize::from(1).value(), page.value().next);
     BOOST_REQUIRE(second && second.value().items.size() == 1);
     BOOST_CHECK_EQUAL(second.value().items[0].record.content.id.toString(), "12000000-0000-0000-0000-000000000002");
@@ -1367,11 +1553,11 @@ namespace {
 void seedUploadHistory(Fixture& f, unsigned count) {
     auto db = f.db();
     auto q = SqliteStatement::prepare(*db,
-        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) "
-        "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,"
-        "state,generation,staging_location,created_at,last_progress_at,expires_at,terminal_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after) "
-        "SELECT printf('12000000-0000-4000-8000-%012d',i),?2,printf('13000000-0000-4000-8000-%012d',i),?3,?4,'file',0,?4,'file',0,"
-        "6,2,0,123,123,604800000123,123,0,0,7,2592000000123,604800000123 FROM n");
+                                      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1) "
+                                      "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,"
+                                      "state,generation,staging_location,created_at,last_progress_at,expires_at,terminal_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline,forget_after) "
+                                      "SELECT printf('12000000-0000-4000-8000-%012d',i),?2,printf('13000000-0000-4000-8000-%012d',i),?3,?4,'file',0,?4,'file',0,"
+                                      "6,2,0,123,123,604800000123,123,0,0,7,2592000000123,604800000123 FROM n");
     BOOST_REQUIRE(q);
     const auto seed = bootstrapSeed();
     BOOST_REQUIRE(q.value()->bindInt64(1, count));
@@ -1380,8 +1566,9 @@ void seedUploadHistory(Fixture& f, unsigned count) {
     BOOST_REQUIRE(q.value()->bindText(4, seed.privateRootId.toString()));
     BOOST_REQUIRE(q.value()->step());
 }
-}
+}  // namespace
 
+// 用小页核对上传历史无遗漏、续页按主键定位以及页内取消。
 BOOST_AUTO_TEST_CASE(upload_inspection_seeks_continuations_and_cancels_inside_a_page) {
     Fixture f;
     seedUploadHistory(f, 205);
@@ -1436,12 +1623,21 @@ BOOST_AUTO_TEST_CASE(upload_inspection_seeks_continuations_and_cancels_inside_a_
     }
 }
 
+// 修复摘要耗尽预算时报告未完成，完整计算仍须覆盖末行。
 BOOST_AUTO_TEST_CASE(repair_digest_exhaustion_is_incomplete_and_full_digest_covers_tail) {
     Fixture f;
     seedUploadHistory(f, 205);
-    const MaintenancePlan plan{id<MaintenancePlanId>(10), bootstrapSeed().identity.instanceId,
-        kContentSchemaVersion, kContentInstanceFormat, kContentPlanFormat,
-        {digest(),digest()}, InspectionMode::Full, {}, {}};
+    const MaintenancePlan plan{
+        id<MaintenancePlanId>(10),
+        bootstrapSeed().identity.instanceId,
+        kContentSchemaVersion,
+        kContentInstanceFormat,
+        kContentPlanFormat,
+        { digest(), digest() },
+        InspectionMode::Full,
+        {},
+        {}
+    };
     auto capture = f.access->captureInspection(f.call, *f.lease, f.work);
     BOOST_REQUIRE(capture);
     QueryBudget budget;
@@ -1473,6 +1669,7 @@ BOOST_AUTO_TEST_CASE(repair_digest_exhaustion_is_incomplete_and_full_digest_cove
     BOOST_CHECK(!(hash.value() == before.value()));
 }
 
+// 迟到取消不能掩盖未知提交或已经发布的目录。
 BOOST_AUTO_TEST_CASE(late_cancel_does_not_hide_unknown_commit_or_published_directory) {
     Fixture f;
     SqliteFaultVfs faults;
@@ -1525,6 +1722,7 @@ BOOST_AUTO_TEST_CASE(late_cancel_does_not_hide_unknown_commit_or_published_direc
     }
 }
 
+// 逐项拒绝非法修复写请求，先前事务也不能随后提交。
 BOOST_AUTO_TEST_CASE(every_repair_write_entry_rejects_before_effects_and_disallows_later_commit) {
     Fixture f;
     auto repair = makeSqliteMetadataRepair();
@@ -1533,20 +1731,48 @@ BOOST_AUTO_TEST_CASE(every_repair_write_entry_rejects_before_effects_and_disallo
     const auto run = testRun();
     MaintenanceAction action{ id<MaintenanceActionId>(14), RecomputeAccounting{ digest() }, digest() };
     MaintenanceActionRecord record{ {}, action, MaintenanceActionState::Prepared, {}, now(), now(), {} };
-    MaintenanceActionEvidence evidence{ { run.instance, run.id, run.plan, run.planDigest, action.id, {} }, MaintenanceEvidenceQuality::Durable, {}, digest() };
-    QuarantineEntry entry{ id<QuarantineId>(13), id<BlobId>(8), {}, digest(), {}, QuarantineState::Prepared, run.plan, action.id, now(), now(), {} };
+    MaintenanceActionEvidence evidence{ { run.instance, run.id, run.plan, run.planDigest, action.id, {} },
+                                        MaintenanceEvidenceQuality::Durable,
+                                        {},
+                                        digest() };
+    QuarantineEntry entry{ id<QuarantineId>(13),
+                           id<BlobId>(8),
+                           {},
+                           digest(),
+                           {},
+                           QuarantineState::Prepared,
+                           run.plan,
+                           action.id,
+                           now(),
+                           now(),
+                           {} };
     using Invoke = std::function<MaintenanceResult<void>(MetadataRepairTransaction&, const MaintenanceContext&)>;
     const std::vector<Invoke> methods{
         [&](auto& tx, const auto& c) { return tx.insertRun(c, testRun(11)); },
         [&](auto& tx, const auto& c) { return tx.prepareAction(c, run.id, record); },
-        [&](auto& tx, const auto& c) { return tx.advanceAction(c, run.id, action.id, {}, MaintenanceActionState::Applied, evidence, now()); },
+        [&](auto& tx, const auto& c) {
+            return tx.advanceAction(c, run.id, action.id, {}, MaintenanceActionState::Applied, evidence, now());
+        },
         [&](auto& tx, const auto& c) { return tx.completeRun(c, run.id, {}, now()); },
-        [&](auto& tx, const auto& c) { return tx.markUnavailable(c, { id<BlobId>(8), {}, { UnavailableReason::Missing, {}, {} } }, evidence, now()); },
-        [&](auto& tx, const auto& c) { return tx.restoreAvailable(c, { id<BlobId>(8), {}, {}, digest() }, evidence, now()); },
+        [&](auto& tx, const auto& c) {
+            return tx.markUnavailable(c, { id<BlobId>(8), {}, { UnavailableReason::Missing, {}, {} } }, evidence, now());
+        },
+        [&](auto& tx, const auto& c) {
+            return tx.restoreAvailable(c, { id<BlobId>(8), {}, {}, digest() }, evidence, now());
+        },
         [&](auto& tx, const auto& c) { return tx.recomputeAccounting(c, { digest() }); },
         [&](auto& tx, const auto& c) { return tx.prepareQuarantine(c, entry); },
         [&](auto& tx, const auto& c) { return tx.holdQuarantine(c, entry.id, {}, evidence, now()); },
-        [&](auto& tx, const auto& c) { return tx.appendAudit(c, { run.id, f.call.operationId, MaintenanceAuditKind::PlanStarted, MaintenanceOutcome::Confirmed, {}, {}, {}, now() }); },
+        [&](auto& tx, const auto& c) {
+            return tx.appendAudit(c, { run.id,
+                                       f.call.operationId,
+                                       MaintenanceAuditKind::PlanStarted,
+                                       MaintenanceOutcome::Confirmed,
+                                       {},
+                                       {},
+                                       {},
+                                       now() });
+        },
         [&](auto& tx, const auto& c) { return tx.commit(c); }
     };
     std::atomic<bool> cancelled{ true };
@@ -1567,11 +1793,18 @@ BOOST_AUTO_TEST_CASE(every_repair_write_entry_rejects_before_effects_and_disallo
     }
 }
 
+// 单条清理预算应跨表轮换，不能长期只处理最早一类事件。
 BOOST_AUTO_TEST_CASE(audit_budget_one_rotates_tables_instead_of_starving_newer_events) {
     Fixture f;
     auto db = f.db();
-    for (int i = 0; i < 5; ++i) BOOST_REQUIRE(db->execute("INSERT INTO identity_audit_events(subject_user_id,actor_id,request_id,action,occurred_at) VALUES('" + bootstrapSeed().adminUserId.toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" + id<RequestId>(1).toString() + "','session_created',1)"));
-    BOOST_REQUIRE(db->execute("INSERT INTO transfer_audit_events(kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(6,'" + id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "',NULL,999,NULL)"));
+    for (int i = 0; i < 5; ++i)
+        BOOST_REQUIRE(db->execute(
+            "INSERT INTO identity_audit_events(subject_user_id,actor_id,request_id,action,occurred_at) VALUES('" +
+            bootstrapSeed().adminUserId.toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" +
+            id<RequestId>(1).toString() + "','session_created',1)"));
+    BOOST_REQUIRE(
+        db->execute("INSERT INTO transfer_audit_events(kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(6,'" +
+                    id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "',NULL,999,NULL)"));
     auto retention = openSqliteAuditRetention(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(retention);
     for (int i = 0; i < 2; ++i) {
@@ -1586,12 +1819,14 @@ BOOST_AUTO_TEST_CASE(audit_budget_one_rotates_tables_instead_of_starving_newer_e
     BOOST_CHECK_EQUAL(rollback.value().removed.value(), 0);
 }
 
+// 浏览审计须参与统一清理并计入总批量。
 BOOST_AUTO_TEST_CASE(browse_audit_participates_in_bounded_retention) {
     Fixture f;
     {
         auto db = f.db();
         BOOST_REQUIRE(db->execute("INSERT INTO browse_audit_events(request_id,actor_id,upload_id,occurred_at) VALUES('" +
-                                  id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" + id<UploadId>(1).toString() + "',124)"));
+                                  id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" +
+                                  id<UploadId>(1).toString() + "',124)"));
     }
     auto retention = openSqliteAuditRetention(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(retention);

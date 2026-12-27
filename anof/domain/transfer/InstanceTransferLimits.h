@@ -1,12 +1,15 @@
+// 汇集启动时加载的传输限制，供管理员查询配置快照。
+
 #pragma once
 
 #include <anof/domain/transfer/TransferPolicySettings.h>
 #include <anof/domain/transfer/UploadSettings.h>
 
 namespace anof {
-// 启动策略的值快照。保留未裁剪的账户默认并发，不包含账户速率、实时计数或巡检参数。
+/// 启动策略的值快照。保留未裁剪的账户默认并发，不包含账户速率、实时计数或巡检参数。
 class InstanceTransferLimits {
 public:
+    /// 核对上传期限后保存配置快照，不合并用户覆盖值。
     static Result<InstanceTransferLimits> from(const TransferPolicySettings& policy, const UploadSettings& uploads) {
         if (!uploads.time.valid()) return ErrorCode::InvalidArgument;
         return InstanceTransferLimits(policy, uploads);
@@ -22,8 +25,7 @@ public:
 
 private:
     InstanceTransferLimits(const TransferPolicySettings& policy, const UploadSettings& uploads)
-        : totalRates_(policy.totalRates), instanceUploads_(policy.instanceMax), instanceDownloads_(policy.instanceDownloads),
-          defaultUploads_(policy.defaultUploads), defaultDownloads_(policy.downloadsPerUser), capacity_(uploads.capacity), time_(uploads.time) {}
+        : totalRates_(policy.totalRates), instanceUploads_(policy.instanceMax), instanceDownloads_(policy.instanceDownloads), defaultUploads_(policy.defaultUploads), defaultDownloads_(policy.downloadsPerUser), capacity_(uploads.capacity), time_(uploads.time) {}
 
     TransferRates totalRates_;
     TransferCount instanceUploads_;

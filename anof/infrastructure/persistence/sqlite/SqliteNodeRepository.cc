@@ -12,12 +12,14 @@
 namespace anof::infrastructure::sqlite {
 namespace {
 
+/// 保留行解码时还需与关联对象核对的节点信息。
 struct StoredNode {
     DirectorySnapshot metadata;
     bool file;
     bool trashed;
 };
 
+/// 将节点列还原成类型化状态，拒绝类型与父子关系矛盾。
 Result<StoredNode> decodeNode(const SqliteStatement& statement) {
     auto id = readId<NodeId>(statement, 0);
     auto space = readId<SpaceId>(statement, 1);
@@ -45,13 +47,17 @@ Result<StoredNode> decodeNode(const SqliteStatement& statement) {
     }
     if (!name.value().empty() && !validateDirectoryName(name.value())) return ErrorCode::IntegrityError;
     if (name.value().empty() && (parent || file || trashed.value())) return ErrorCode::IntegrityError;
-    return StoredNode{ { id.value(), space.value(), parent, std::string(name.value()), creator.value(), revision.value(), created.value(), updated.value() }, file, trashed.value() };
+    return StoredNode{ { id.value(), space.value(), parent, std::string(name.value()), creator.value(), revision.value(),
+                         created.value(), updated.value() },
+                       file,
+                       trashed.value() };
 }
 
 constexpr const char* detailsQuery =
     "SELECT n.id,n.space_id,n.parent_id,n.name,n.created_by,n.revision,n.created_at,n.updated_at,n.kind,n.trashed,n.blob_id,b.size,b.sha256,b.state "
     "FROM nodes n LEFT JOIN blobs b ON b.id=n.blob_id ";
 
+/// 结合关联对象信息区分文件和目录的返回字段。
 Result<NodeDetails> decodeDetails(const SqliteStatement& statement) {
     auto node = decodeNode(statement);
     if (!node) return node.error();
@@ -61,7 +67,8 @@ Result<NodeDetails> decodeDetails(const SqliteStatement& statement) {
         auto size = readQuantity<ByteCount>(statement, 11);
         auto digest = statement.blob(12);
         auto state = statement.integer(13);
-        if (!size || !digest || digest.value().size() != 32 || !state || (state.value() != 0 && state.value() != 2)) return ErrorCode::IntegrityError;
+        if (!size || !digest || digest.value().size() != 32 || !state || (state.value() != 0 && state.value() != 2))
+            return ErrorCode::IntegrityError;
         FileContentMetadata content{ size.value(), {} };
         std::copy(digest.value().begin(), digest.value().end(), content.sha256.begin());
         result.content = content;
@@ -73,6 +80,7 @@ Result<NodeDetails> decodeDetails(const SqliteStatement& statement) {
     return result;
 }
 
+/// 区分节点身份已被占用与同目录名称冲突。
 Result<bool> idExists(SqliteConnection& connection, NodeId id) {
     auto prepared = SqliteStatement::prepare(connection, "SELECT 1 FROM nodes WHERE id=?1");
     if (!prepared) return prepared.error();
@@ -85,8 +93,8 @@ Result<bool> idExists(SqliteConnection& connection, NodeId id) {
 
 Result<bool> SqliteNodeRepository::activeNameExists(SpaceId space, NodeId parent, const std::string& name) {
     auto query = detail::query(context_,
-        "SELECT 1 FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name COLLATE BINARY=?3 AND trashed=0",
-        { space.toString(), parent.toString(), name });
+                               "SELECT 1 FROM nodes WHERE space_id=?1 AND parent_id=?2 AND name COLLATE BINARY=?3 AND trashed=0",
+                               { space.toString(), parent.toString(), name });
     if (!query) return query.error();
     auto row = query.value()->step();
     if (!row) return context_.fail(row.error());
@@ -173,10 +181,18 @@ Result<Page<NodeDetails, ChildPosition>> SqliteNodeRepository::listChildren(
     auto path = findActiveDirectoryPath(space, parent);
     if (!path) return path.error();
     if (after && !validateDirectoryName(after->name)) return context_.fail(ErrorCode::InvalidArgument);
-    auto query = after ? detail::query(context_, std::string(detailsQuery) + "WHERE n.space_id=?1 AND n.parent_id=?2 AND n.trashed=0 AND (n.name COLLATE BINARY,n.id)>(?3,?4) ORDER BY n.name COLLATE BINARY,n.id LIMIT ?5",
-                                       { space.toString(), parent.toString(), after->name, after->id.toString(), size.value() + 1 })
-                       : detail::query(context_, std::string(detailsQuery) + "WHERE n.space_id=?1 AND n.parent_id=?2 AND n.trashed=0 ORDER BY n.name COLLATE BINARY,n.id LIMIT ?3",
-                                       { space.toString(), parent.toString(), size.value() + 1 });
+    auto query =
+        after
+            ? detail::query(
+                  context_,
+                  std::string(detailsQuery) +
+                      "WHERE n.space_id=?1 AND n.parent_id=?2 AND n.trashed=0 AND (n.name COLLATE BINARY,n.id)>(?3,?4) ORDER BY n.name COLLATE BINARY,n.id LIMIT ?5",
+                  { space.toString(), parent.toString(), after->name, after->id.toString(), size.value() + 1 })
+            : detail::query(
+                  context_,
+                  std::string(detailsQuery) +
+                      "WHERE n.space_id=?1 AND n.parent_id=?2 AND n.trashed=0 ORDER BY n.name COLLATE BINARY,n.id LIMIT ?3",
+                  { space.toString(), parent.toString(), size.value() + 1 });
     if (!query) return query.error();
     Page<NodeDetails, ChildPosition> result;
     for (;;) {
@@ -207,9 +223,13 @@ Result<void> SqliteNodeRepository::insertRoot(const RootDirectory& root) {
         if (!row) return context_.fail(row.error());
         if (!row.value()) return context_.fail(ErrorCode::IntegrityError);
     }
-    return detail::one(context_, detail::write(context_,
-                                               "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES(?1,?2,NULL,'',0,?3,NULL,1,0,?4,?4)",
-                                               { root.id.toString(), root.spaceId.toString(), root.createdBy.toString(), root.createdAt.time_since_epoch().count() }));
+    return detail::one(
+        context_,
+        detail::write(
+            context_,
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES(?1,?2,NULL,'',0,?3,NULL,1,0,?4,?4)",
+            { root.id.toString(), root.spaceId.toString(), root.createdBy.toString(),
+              root.createdAt.time_since_epoch().count() }));
 }
 
 Result<DirectorySnapshot> SqliteNodeRepository::insertDirectory(const NewDirectory& directory) {
@@ -264,7 +284,8 @@ Result<DirectorySnapshot> SqliteNodeRepository::insertDirectory(const NewDirecto
 Result<Revision> SqliteNodeRepository::advanceRevision(NodeId id, Revision expected, UtcTime now) {
     auto ready = context_.requireOpen();
     if (!ready) return ready.error();
-    auto prepared = SqliteStatement::prepare(context_.connection(), "SELECT revision,created_at,updated_at FROM nodes WHERE id=?1 AND trashed=0");
+    auto prepared = SqliteStatement::prepare(context_.connection(),
+                                             "SELECT revision,created_at,updated_at FROM nodes WHERE id=?1 AND trashed=0");
     if (!prepared) return context_.fail(prepared.error());
     auto bound = prepared.value()->bindText(1, id.toString());
     if (!bound) return context_.fail(bound.error());
@@ -328,12 +349,22 @@ Result<NodeDetails> SqliteNodeRepository::insertFile(const NewFile& file) {
         auto next = blob.value()->revision.add(1);
         if (!next) return context_.fail(next.error());
         auto at = nondecreasingEventTime(directory.createdAt, blob.value()->createdAt, blob.value()->updatedAt);
-        auto cleared = detail::one(context_, detail::write(context_, "UPDATE blobs SET unreferenced_at=NULL,revision=?1,updated_at=?2 WHERE id=?3 AND revision=?4 AND state=0", { next.value().value(), at.time_since_epoch().count(), file.blobId.toString(), blob.value()->revision.value() }));
+        auto cleared = detail::one(
+            context_,
+            detail::write(
+                context_,
+                "UPDATE blobs SET unreferenced_at=NULL,revision=?1,updated_at=?2 WHERE id=?3 AND revision=?4 AND state=0",
+                { next.value().value(), at.time_since_epoch().count(), file.blobId.toString(),
+                  blob.value()->revision.value() }));
         if (!cleared) return cleared.error();
     }
-    auto written = detail::one(context_, detail::write(context_,
-                                                       "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES(?1,?2,?3,?4,1,?5,?6,1,0,?7,?7)",
-                                                       { directory.id.toString(), directory.spaceId.toString(), directory.parentId.toString(), directory.name, directory.createdBy.toString(), file.blobId.toString(), directory.createdAt.time_since_epoch().count() }));
+    auto written = detail::one(
+        context_,
+        detail::write(
+            context_,
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES(?1,?2,?3,?4,1,?5,?6,1,0,?7,?7)",
+            { directory.id.toString(), directory.spaceId.toString(), directory.parentId.toString(), directory.name,
+              directory.createdBy.toString(), file.blobId.toString(), directory.createdAt.time_since_epoch().count() }));
     if (!written) return written.error();
     auto value = find(directory.id);
     if (!value) return value.error();

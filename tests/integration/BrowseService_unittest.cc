@@ -1,3 +1,5 @@
+// 验证分页绑定、历史可见性、原路径恢复与备份后的数据状态。
+
 #define BOOST_TEST_MODULE BrowseServiceIntegration
 #include <anof/application/browse/BrowseService.h>
 #include <anof/runtime/InstanceMaintenance.h>
@@ -25,6 +27,8 @@ std::int64_t used(Fixture& f, const QuotaScope& scope) {
     return take(r->quotas().get(scope)).state.used.nodes.value();
 }
 }  // namespace
+
+// 排序续页时复核原查询范围和当前访问权限。
 BOOST_AUTO_TEST_CASE(sorted_pages_recheck_binding_and_authority) {
     Fixture f;
     for (auto name : { "c", "a", "b" }) f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, name);
@@ -57,6 +61,8 @@ BOOST_AUTO_TEST_CASE(sorted_pages_recheck_binding_and_authority) {
     BOOST_REQUIRE_EQUAL(search.items.size(), 1);
     BOOST_CHECK_EQUAL(search.items[0].metadata.name, "b");
 }
+
+// 邀请状态在整条分页链中按第一页的时间判断。
 BOOST_AUTO_TEST_CASE(invite_chain_retains_first_expiry_reference) {
     Fixture f;
     for (int i = 0; i < 3; ++i) take(anof::testing::issueTestInvite(f.root, *f.admin));
@@ -71,6 +77,8 @@ BOOST_AUTO_TEST_CASE(invite_chain_retains_first_expiry_reference) {
     c.after->binding.inviteAsOf.reset();
     error(s.execute(*f.admin, c), ErrorCode::InvalidArgument);
 }
+
+// 隐藏历史不改变上传标识、占用计数和登记重放结果。
 BOOST_AUTO_TEST_CASE(hiding_preserves_upload_identity_counts_and_replay) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "file"));
@@ -101,6 +109,8 @@ BOOST_AUTO_TEST_CASE(hiding_preserves_upload_identity_counts_and_replay) {
     f.reopen();
     BOOST_CHECK(take(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id })).visibility.hiddenAt == hidden.hiddenAt);
 }
+
+// 目标目录消失后不能仅凭同名目录重定向上传。
 BOOST_AUTO_TEST_CASE(target_path_tracks_ids_and_never_redirects_to_same_named_directory) {
     Fixture f;
     auto dir = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "parent");
@@ -126,6 +136,8 @@ BOOST_AUTO_TEST_CASE(target_path_tracks_ids_and_never_redirects_to_same_named_di
                       }),
                       1);
 }
+
+// 保留删除时的原路径，并在一次事务中重建缺失的祖先。
 BOOST_AUTO_TEST_CASE(original_path_is_immutable_and_missing_ancestors_are_created_atomically) {
     Fixture f;
     auto a = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "a");
@@ -155,6 +167,8 @@ BOOST_AUTO_TEST_CASE(original_path_is_immutable_and_missing_ancestors_are_create
     }
     error(s.execute(*f.admin, restore(t)), ErrorCode::NotFound);
 }
+
+// 恢复遇到重名、文件挡路或额度不足时应保留回收证据。
 BOOST_AUTO_TEST_CASE(restore_conflict_file_obstacle_and_quota_failure_leave_evidence) {
     Fixture f;
     auto a = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "a");
@@ -190,6 +204,7 @@ BOOST_AUTO_TEST_CASE(restore_conflict_file_obstacle_and_quota_failure_leave_evid
     (void)collision;
 }
 
+// 隐藏审计失败回滚，提交结果未知时不再次隐藏。
 BOOST_AUTO_TEST_CASE(hide_audit_failure_rolls_back_and_unknown_commit_is_not_retried) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "file"));
@@ -209,6 +224,8 @@ BOOST_AUTO_TEST_CASE(hide_audit_failure_rolls_back_and_unknown_commit_is_not_ret
     BOOST_CHECK(take(s.execute(*f.admin, HideUploadHistoryCommand{ u.id })).hiddenAt == hidden);
     BOOST_CHECK_EQUAL(faulty.hiddenAudits, 2);  // 一次回滚，一次成功；重复请求无审计。
 }
+
+// 恢复审计失败须连同新建祖先回滚，丢失提交确认后保留实际结果。
 BOOST_AUTO_TEST_CASE(restore_audit_failure_rolls_back_ancestors_and_unknown_preserves_result) {
     Fixture f;
     auto a = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "a");
@@ -232,6 +249,8 @@ BOOST_AUTO_TEST_CASE(restore_audit_failure_rolls_back_ancestors_and_unknown_pres
     BOOST_CHECK_EQUAL(f.node(b.metadata.id).metadata.name, "b");
     error(service(f).execute(*f.admin, GetHistoricalTrashCommand{ t.entry.id }), ErrorCode::NotFound);
 }
+
+// 公共目录恢复时新建祖先计入恢复者的贡献额度。
 BOOST_AUTO_TEST_CASE(public_restore_charges_new_ancestors_to_restoring_actor) {
     Fixture f;
     auto member = f.member("alice");
@@ -247,6 +266,7 @@ BOOST_AUTO_TEST_CASE(public_restore_charges_new_ancestors_to_restoring_actor) {
     BOOST_CHECK(f.node(*result.metadata.parentId).metadata.createdBy == admin);
 }
 
+// 长路径触及响应预算时提前分页，下一页不能漏掉未返回项。
 BOOST_AUTO_TEST_CASE(long_paths_stop_before_response_budget_without_skipping_rows) {
     Fixture f;
     auto parent = f.personal->rootNodeId;
@@ -285,6 +305,7 @@ BOOST_AUTO_TEST_CASE(long_paths_stop_before_response_budget_without_skipping_row
     BOOST_CHECK(trashIds == returned);
 }
 
+// 备份恢复后检查原回收路径仍可用，上传责任按副本规则处理。
 BOOST_AUTO_TEST_CASE(current_format_fsck_backup_restore_preserves_trash_paths_and_normalizes_uploads) {
     Fixture f;
     char pattern[] = "/tmp/anof-browse-maintenance-XXXXXX";

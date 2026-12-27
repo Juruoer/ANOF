@@ -1,7 +1,7 @@
-#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInviteRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 
 namespace anof::infrastructure::sqlite::detail {
 Result<void> bindInviteKey(SqliteConnection& db, const InviteKeyId& id) {
@@ -33,7 +33,7 @@ Result<void> verifyInvites(SqliteConnection& db, const InviteProtection& key, co
             if (!row || !row.value()) return ErrorCode::IntegrityError;
             auto instance = readId<InstanceId>(*identity.value(), 0);
             if (!instance || instance.value() != key.instance()) return ErrorCode::IntegrityError;
-            auto ids = query(tx, "SELECT id FROM invites WHERE id>?1 ORDER BY id LIMIT ?2", {after, static_cast<std::int64_t>(batch)});
+            auto ids = query(tx, "SELECT id FROM invites WHERE id>?1 ORDER BY id LIMIT ?2", { after, static_cast<std::int64_t>(batch) });
             if (!ids) return ids.error();
             for (;;) {
                 if (cancelled && cancelled->load()) return ErrorCode::InvalidArgument;

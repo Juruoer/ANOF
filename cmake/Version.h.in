@@ -1,3 +1,5 @@
+// 从项目版本生成服务程序的版本字符串。
+
 #pragma once
 
 namespace anof::build {

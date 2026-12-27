@@ -1,16 +1,20 @@
 #include <anof/application/identity/IdentityService.h>
-#include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/application/identity/InviteBinding.h>
+#include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/domain/identity/LoginPolicy.h>
+
 #include <limits>
 
 namespace anof {
 namespace {
+/// 将受限的有效秒数换算为过期时刻，拒绝超出持久时间范围的结果。
 Result<UtcTime> later(UtcTime now, std::int64_t seconds) {
-    const auto delta = seconds * 1000000; // 调用者只传至多30天，乘法不会溢出。
+    const auto delta = seconds * 1000000;  // 调用者只传至多30天，乘法不会溢出。
     if (now.time_since_epoch().count() > std::numeric_limits<std::int64_t>::max() - delta) return ErrorCode::IntegrityError;
-    return UtcTime{std::chrono::microseconds{now.time_since_epoch().count() + delta}};
+    return UtcTime{ std::chrono::microseconds{ now.time_since_epoch().count() + delta } };
 }
+
+/// 检查当前会话，批次提供原操作者时还须核对账户、代次和角色。
 Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false, const Principal* expected = nullptr) {
     auto user = reader.requireActiveSession(context.credential, clock.now());
     if (!user) return user.error();
@@ -19,6 +23,8 @@ Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& c
     if (admin && user.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
     return user;
 }
+
+/// 在同一个写事务结束前复核最初的身份，不能用另一个有效会话代替。
 Result<void> recheck(MetadataTransaction& tx, const RequestContext& context, Clock& clock, const Principal& initial) {
     auto user = authorize(tx.authorization(), context, clock);
     if (!user) return user.error();
@@ -26,6 +32,8 @@ Result<void> recheck(MetadataTransaction& tx, const RequestContext& context, Clo
         return ErrorCode::Unauthenticated;
     return {};
 }
+
+/// 同时核对空间归属和从根到节点的活动路径，避免通过旧标识访问已回收内容。
 Result<NodeDetails> visibleNode(MetadataReadSnapshot& snapshot, const Principal& principal, NodeId id) {
     auto node = snapshot.nodes().find(id);
     if (!node) return node.error();
@@ -35,8 +43,7 @@ Result<NodeDetails> visibleNode(MetadataReadSnapshot& snapshot, const Principal&
     if (!space.value()) return ErrorCode::IntegrityError;
     // 读与创建具有相同的空间可见性；管理员也不能访问他人的私有空间。
     if (auto visible = requireCreatePermission(principal, *space.value()); !visible) return visible.error();
-    const auto pathTarget = std::holds_alternative<DirectoryContent>(node.value()->content) ?
-        std::optional<NodeId>{id} : node.value()->metadata.parentId;
+    const auto pathTarget = std::holds_alternative<DirectoryContent>(node.value()->content) ? std::optional<NodeId>{ id } : node.value()->metadata.parentId;
     if (!pathTarget) return ErrorCode::IntegrityError;
     auto path = snapshot.nodes().findActiveDirectoryPath(space.value()->id, *pathTarget);
     if (!path) return path.error();
@@ -45,7 +52,7 @@ Result<NodeDetails> visibleNode(MetadataReadSnapshot& snapshot, const Principal&
         return ErrorCode::IntegrityError;
     return std::move(*node.value());
 }
-}
+}  // namespace
 Result<std::optional<PasswordSnapshot>> IdentityService::prepareLogin(const LoginName& login) {
     auto opened = store_.beginRead();
     if (!opened) return opened.error();
@@ -53,10 +60,11 @@ Result<std::optional<PasswordSnapshot>> IdentityService::prepareLogin(const Logi
     return opened.value()->users().findPassword(login);
 }
 Result<LoginResult> IdentityService::completeLogin(RequestId request, const LoginCommand& command,
-                                                  const std::optional<PasswordSnapshot>& snapshot, bool verified) {
+                                                   const std::optional<PasswordSnapshot>& snapshot, bool verified) {
     if (command.mode != CredentialMode::Bearer && command.mode != CredentialMode::Cookie) return ErrorCode::InvalidArgument;
     if (!verified || !snapshot) return ErrorCode::InvalidCredentials;
     // 禁用账户也要复核验密期间的变化，无需准备会话凭据。
+    // 密码计算期间账户可能被重新启用或重建。只有原快照仍匹配时，才能告知调用者账户已禁用。
     if (!snapshot->enabled) {
         auto read = store_.beginRead();
         if (!read) return read.error();
@@ -83,17 +91,24 @@ Result<LoginResult> IdentityService::completeLogin(RequestId request, const Logi
     const auto now = clock_.now();
     auto expiry = later(now, 7 * 86400);
     if (!expiry) return expiry.error();
+    // 同一账户的并发登录可能同时完成验密。把名额检查和会话插入放在同一写事务内，
+    // 否则两次登录都可能拿到最后一个名额。
     auto count = tx->sessions().countActive(snapshot->userId, now);
     if (!count) return count.error();
     if (count.value().value() >= kMaxActiveSessions) return ErrorCode::SessionLimitReached;
-    if (auto inserted = tx->sessions().insert({token.value().digest, snapshot->userId, snapshot->authEpoch, command.mode, now, expiry.value()}); !inserted) return inserted.error();
-    if (auto audited = tx->identityAudit().append({request, now, SessionCreated{snapshot->userId}}); !audited) return audited.error();
-    LoginResult result{std::move(token.value().text), expiry.value(), std::move(*user.value())};
+    if (auto inserted = tx->sessions().insert(
+            { token.value().digest, snapshot->userId, snapshot->authEpoch, command.mode, now, expiry.value() });
+        !inserted)
+        return inserted.error();
+    if (auto audited = tx->identityAudit().append({ request, now, SessionCreated{ snapshot->userId } }); !audited) return audited.error();
+    LoginResult result{ std::move(token.value().text), expiry.value(), std::move(*user.value()) };
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
 }
 Result<UserProfile> IdentityService::registerUser(RequestId request, const RegisterCommand& command, EncodedPasswordHash hash) {
-    auto userId = ids_.nextUser(); auto spaceId = ids_.nextSpace(); auto rootId = ids_.nextNode();
+    auto userId = ids_.nextUser();
+    auto spaceId = ids_.nextSpace();
+    auto rootId = ids_.nextNode();
     if (!userId) return userId.error();
     if (!spaceId) return spaceId.error();
     if (!rootId) return rootId.error();
@@ -110,29 +125,32 @@ Result<UserProfile> IdentityService::registerUser(RequestId request, const Regis
     if (!count) return count.error();
     if (count.value().value() >= settings.value()->maxUsers.value()) return ErrorCode::UserLimitReached;
     const auto now = clock_.now();
+    // 邀请码消耗与开户、空间和额度共用一次提交。后续任一步失败都不能单独消耗名额。
     auto invite = tx->invites().consume(digest.value(), now);
     if (!invite) return invite.error();
     if (auto counted = tx->nodeAccounting().chargeUsed(NodeCount::from(1).value()); !counted) return counted.error();
-    NewUser user{{userId.value(), command.login, command.displayName, UserRole::Member, true, AuthEpoch{}, Revision{}, now, now},
-        std::move(hash), PasswordVersion{}};
+    NewUser user{ { userId.value(), command.login, command.displayName, UserRole::Member, true, AuthEpoch{}, Revision{}, now, now },
+                  std::move(hash),
+                  PasswordVersion{} };
     if (auto inserted = tx->users().insert(user); !inserted) return inserted.error();
-    if (auto inserted = tx->spaces().insert({spaceId.value(), SpaceKind::Private, userId.value(), rootId.value()}); !inserted) return inserted.error();
-    if (auto inserted = tx->nodes().insertRoot({rootId.value(), spaceId.value(), userId.value(), now}); !inserted) return inserted.error();
-    QuotaSnapshot privateQuota{{settings.value()->defaultPrivate, {ByteCount{}, NodeCount::from(1).value()}, {}}, Revision{}};
-    if (auto inserted = tx->quotas().insert(SpaceQuota{spaceId.value()}, privateQuota); !inserted) return inserted.error();
+    if (auto inserted = tx->spaces().insert({ spaceId.value(), SpaceKind::Private, userId.value(), rootId.value() }); !inserted) return inserted.error();
+    if (auto inserted = tx->nodes().insertRoot({ rootId.value(), spaceId.value(), userId.value(), now }); !inserted) return inserted.error();
+    QuotaSnapshot privateQuota{ { settings.value()->defaultPrivate, { ByteCount{}, NodeCount::from(1).value() }, {} }, Revision{} };
+    if (auto inserted = tx->quotas().insert(SpaceQuota{ spaceId.value() }, privateQuota); !inserted) return inserted.error();
     auto spaces = tx->spaces().listAccessible(userId.value());
     if (!spaces) return spaces.error();
     bool publicFound = false;
-    for (const auto& space : spaces.value()) if (space.kind == SpaceKind::Public) {
-        if (publicFound) return ErrorCode::IntegrityError;
-        publicFound = true;
-        QuotaSnapshot contribution{{settings.value()->defaultContribution, {}, {}}, Revision{}};
-        if (auto inserted = tx->quotas().insert(PublicContributionQuota{space.id, userId.value()}, contribution); !inserted) return inserted.error();
-    }
+    for (const auto& space : spaces.value())
+        if (space.kind == SpaceKind::Public) {
+            if (publicFound) return ErrorCode::IntegrityError;
+            publicFound = true;
+            QuotaSnapshot contribution{ { settings.value()->defaultContribution, {}, {} }, Revision{} };
+            if (auto inserted = tx->quotas().insert(PublicContributionQuota{ space.id, userId.value() }, contribution); !inserted) return inserted.error();
+        }
     if (!publicFound) return ErrorCode::IntegrityError;
     const auto checkedAt = clock_.now();
     if (checkedAt >= invite.value().expiresAt) return ErrorCode::InviteUnavailable;
-    if (auto audited = tx->identityAudit().append({request, checkedAt, UserRegistered{userId.value(), invite.value().id}}); !audited) return audited.error();
+    if (auto audited = tx->identityAudit().append({ request, checkedAt, UserRegistered{ userId.value(), invite.value().id } }); !audited) return audited.error();
     UserProfile result = std::move(user.profile);
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
@@ -157,7 +175,7 @@ Result<void> IdentityService::execute(const RequestContext& context, LogoutComma
     auto changed = tx->sessions().revoke(context.credential, user.value().userId, clock_.now());
     if (!changed) return changed.error();
     if (changed.value()) {
-        if (auto audited = tx->identityAudit().append({context.requestId, clock_.now(), SessionRevoked{user.value().userId}}); !audited) return audited.error();
+        if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), SessionRevoked{ user.value().userId } }); !audited) return audited.error();
     }
     return tx->commit();
 }
@@ -174,7 +192,7 @@ Result<CurrentUserView> IdentityService::execute(const RequestContext& context, 
     auto settings = snapshot->settings().get();
     if (!settings) return settings.error();
     if (!settings.value()) return ErrorCode::IntegrityError;
-    return CurrentUserView{std::move(*profile.value()), settings.value()->instanceId};
+    return CurrentUserView{ std::move(*profile.value()), settings.value()->instanceId };
 }
 Result<CreatedInvite> IdentityService::execute(const RequestContext& context, CreateInviteCommand command) {
     if (!protection_) return ErrorCode::InternalError;
@@ -196,15 +214,19 @@ Result<CreatedInvite> IdentityService::execute(const RequestContext& context, Cr
     const auto now = clock_.now();
     auto expiry = later(now, command.validFor.value());
     if (!expiry) return expiry.error();
-    InviteInfo info{id.value(), user.value().userId, now, expiry.value(), command.maxUses, InviteUseCount{}, std::nullopt};
-    if (auto inserted = tx->invites().insert({info, token.value().digest, sealed.value()}); !inserted) return inserted.error();
+    InviteInfo info{ id.value(), user.value().userId, now, expiry.value(), command.maxUses, InviteUseCount{}, std::nullopt };
+    if (auto inserted = tx->invites().insert({ info, token.value().digest, sealed.value() }); !inserted) return inserted.error();
     if (auto valid = recheck(*tx, context, clock_, user.value()); !valid) return valid.error();
-    if (auto audited = tx->identityAudit().append({context.requestId, clock_.now(), InviteCreated{user.value().userId, id.value()}}); !audited) return audited.error();
-    CreatedInvite result{info, std::move(token.value().text)};
+    if (auto audited = tx->identityAudit().append(
+            { context.requestId, clock_.now(), InviteCreated{ user.value().userId, id.value() } });
+        !audited)
+        return audited.error();
+    CreatedInvite result{ info, std::move(token.value().text) };
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
 }
 namespace {
+/// 核对密钥所属实例和邀请可见性，已隐藏的记录不能用于回看。
 template <class View>
 Result<InviteHistoryRecord> visibleInvite(View& view, InviteId id, const InviteProtection& protection) {
     auto binding = readInviteBinding(view);
@@ -258,7 +280,7 @@ Result<RevealedInvite> IdentityService::execute(const RequestContext& context, R
 }
 
 Result<InviteVisibility> IdentityService::execute(const RequestContext& context, HideInviteCommand command,
-                                                 const Principal* batchActor) {
+                                                  const Principal* batchActor) {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();
     auto tx = std::move(opened).value();
@@ -289,7 +311,10 @@ Result<void> IdentityService::execute(const RequestContext& context, RevokeInvit
     if (!changed) return changed.error();
     if (auto valid = recheck(*tx, context, clock_, user.value()); !valid) return valid.error();
     if (changed.value()) {
-        if (auto audited = tx->identityAudit().append({context.requestId, clock_.now(), InviteRevoked{user.value().userId, command.id}}); !audited) return audited.error();
+        if (auto audited = tx->identityAudit().append(
+                { context.requestId, clock_.now(), InviteRevoked{ user.value().userId, command.id } });
+            !audited)
+            return audited.error();
     }
     return tx->commit();
 }
@@ -304,15 +329,15 @@ Result<std::vector<SpaceView>> IdentityService::execute(const RequestContext& co
     if (!spaces) return spaces.error();
     std::vector<SpaceView> result;
     for (auto& space : spaces.value()) {
-        auto quota = snapshot->quotas().get(SpaceQuota{space.id});
+        auto quota = snapshot->quotas().get(SpaceQuota{ space.id });
         if (!quota) return quota.error();
         std::optional<QuotaSnapshot> contribution;
         if (space.kind == SpaceKind::Public) {
-            auto found = snapshot->quotas().get(PublicContributionQuota{space.id, user.value().userId});
+            auto found = snapshot->quotas().get(PublicContributionQuota{ space.id, user.value().userId });
             if (!found) return found.error();
             contribution = found.value();
         }
-        result.push_back({std::move(space), quota.value(), contribution});
+        result.push_back({ std::move(space), quota.value(), contribution });
     }
     return result;
 }

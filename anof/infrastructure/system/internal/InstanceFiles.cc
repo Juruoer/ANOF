@@ -1,5 +1,4 @@
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
-
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,17 +24,26 @@ OwnedFd& OwnedFd::operator=(OwnedFd&& other) noexcept {
 
 ErrorCode filesystemError(int error) noexcept {
     switch (error) {
-    case ENOENT: return ErrorCode::NotFound;
-    case ELOOP: case ENOTDIR: case EISDIR: return ErrorCode::IntegrityError;
-    case ENOSPC: case EDQUOT: return ErrorCode::StorageFull;
-    case ENAMETOOLONG: return ErrorCode::InvalidArgument;
-    default: return ErrorCode::InternalError;
+    case ENOENT:
+        return ErrorCode::NotFound;
+    case ELOOP:
+    case ENOTDIR:
+    case EISDIR:
+        return ErrorCode::IntegrityError;
+    case ENOSPC:
+    case EDQUOT:
+        return ErrorCode::StorageFull;
+    case ENAMETOOLONG:
+        return ErrorCode::InvalidArgument;
+    default:
+        return ErrorCode::InternalError;
     }
 }
 
 namespace {
+/// 私有目录要求本人独占，祖先目录允许由系统管理的粘滞目录。
 Result<void> directoryPermissions(int fd, bool privateDirectory) {
-    struct stat status{};
+    struct stat status {};
     if (::fstat(fd, &status) != 0) return filesystemError(errno);
     if (!S_ISDIR(status.st_mode)) return ErrorCode::IntegrityError;
     const auto permissions = status.st_mode & 07777;
@@ -47,8 +55,9 @@ Result<void> directoryPermissions(int fd, bool privateDirectory) {
     }
     return {};
 }
-}
+}  // namespace
 
+/// 逐级禁止跟随链接，privateFinal 决定末级是否必须为私有目录。
 static Result<InstanceRoot> openDirectory(const std::filesystem::path& root, bool privateFinal) {
     if (!root.is_absolute() || root.native().find('\0') != std::string::npos) return ErrorCode::InvalidArgument;
     std::vector<std::string> components;
@@ -72,8 +81,8 @@ static Result<InstanceRoot> openDirectory(const std::filesystem::path& root, boo
     return InstanceRoot{ std::move(absolute), std::move(current) };
 }
 
-Result<InstanceRoot> openInstanceRoot(const std::filesystem::path& root) { return openDirectory(root,true); }
-Result<InstanceRoot> openControlledDirectory(const std::filesystem::path& root) { return openDirectory(root,false); }
+Result<InstanceRoot> openInstanceRoot(const std::filesystem::path& root) { return openDirectory(root, true); }
+Result<InstanceRoot> openControlledDirectory(const std::filesystem::path& root) { return openDirectory(root, false); }
 
 Result<InstanceDirectories> openInstanceDirectories(const std::filesystem::path& root) {
     auto opened = openInstanceRoot(root);
@@ -93,7 +102,7 @@ Result<void> validateContentDirectory(const struct stat& held, const struct stat
 }
 
 Result<std::array<OwnedFd, 3>> openContentDirectories(int anof) {
-    struct stat base{};
+    struct stat base {};
     if (::fstat(anof, &base) != 0) return filesystemError(errno);
     std::array<OwnedFd, 3> result;
     const char* names[] = { "uploads", "objects", "quarantine" };
@@ -102,7 +111,8 @@ Result<std::array<OwnedFd, 3>> openContentDirectories(int anof) {
         if (result[i].get() < 0) return filesystemError(errno);
         auto valid = directoryPermissions(result[i].get(), true);
         if (!valid) return valid.error();
-        struct stat held{}, named{};
+        struct stat held {
+        }, named{};
         if (::fstat(result[i].get(), &held) || ::fstatat(anof, names[i], &named, AT_SYMLINK_NOFOLLOW)) return filesystemError(errno);
         valid = validateContentDirectory(held, named, base.st_dev);
         if (!valid) return valid.error();
@@ -111,7 +121,7 @@ Result<std::array<OwnedFd, 3>> openContentDirectories(int anof) {
 }
 
 Result<void> validatePrivateFile(int fd, bool writable) {
-    struct stat status{};
+    struct stat status {};
     if (::fstat(fd, &status) != 0) return filesystemError(errno);
     const auto permissions = status.st_mode & 07777;
     if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || status.st_nlink != 1 ||
@@ -132,7 +142,8 @@ Result<OwnedFd> openPrivateFile(int directory, const char* name, bool writable) 
     if (file.get() < 0) return filesystemError(errno);
     valid = validatePrivateFile(file.get(), writable);
     if (!valid) return valid.error();
-    struct stat before{}, after{};
+    struct stat before {
+    }, after{};
     if (::fstat(inspected.get(), &before) != 0 || ::fstat(file.get(), &after) != 0) return filesystemError(errno);
     if (before.st_dev != after.st_dev || before.st_ino != after.st_ino) return ErrorCode::IntegrityError;
     return file;

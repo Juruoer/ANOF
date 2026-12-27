@@ -1,4 +1,3 @@
-#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
@@ -9,9 +8,13 @@
 
 #include <cstdlib>
 #include <stdexcept>
+
+#include "PlainContentFixture.h"
 namespace anof::infrastructure::sqlite {
+/// 允许测试初始化中间状态，生产登记仍须检查初始状态及容量。
 Result<void> seedTransferUpload(SqliteTransactionContext&, const Upload&);
 namespace testing {
+/// 在同一测试连接装载上传依赖的基础元数据。
 Result<void> seedTransferMetadata(SqliteConnection&, const anof::testing::MetadataSeed&);
 SqliteTestTransferBackend::SqliteTestTransferBackend() {
     char pattern[] = "/tmp/anof-transfer-db-XXXXXX";
@@ -38,7 +41,9 @@ Result<void> SqliteTestTransferBackend::reset(const anof::testing::TransferSeed&
     auto base = seedTransferMetadata(*c.value(), seed.metadata);
     if (!base) return base.error();
     const auto& s = seed.storage;
-    auto storage = detail::one(context, detail::write(context, "INSERT INTO storage_accounting VALUES(1,?1,?2,?3,?4)", { s.budget.value(), s.retained.value(), s.reserved.value(), s.revision.value() }));
+    auto storage = detail::one(
+        context, detail::write(context, "INSERT INTO storage_accounting VALUES(1,?1,?2,?3,?4)",
+                               { s.budget.value(), s.retained.value(), s.reserved.value(), s.revision.value() }));
     if (!storage) return storage.error();
     for (const auto& upload : seed.uploads) {
         auto inserted = seedTransferUpload(context, upload);
@@ -64,7 +69,9 @@ Result<std::vector<TransferEvent>> SqliteTestTransferBackend::readTransferAudit(
     SqliteTransactionContext context(*c.value(), active);
     auto begun = context.beginRead();
     if (!begun) return begun.error();
-    auto q = detail::query(context, "SELECT kind,request_id,actor_id,upload_id,occurred_at,failure FROM transfer_audit_events ORDER BY sequence");
+    auto q = detail::query(
+        context,
+        "SELECT kind,request_id,actor_id,upload_id,occurred_at,failure FROM transfer_audit_events ORDER BY sequence");
     if (!q) return q.error();
     std::vector<TransferEvent> out;
     for (;;) {
@@ -104,5 +111,7 @@ Result<std::vector<TransferEvent>> SqliteTestTransferBackend::readTransferAudit(
 }  // namespace testing
 }  // namespace anof::infrastructure::sqlite
 namespace anof::testing {
-std::unique_ptr<TestTransferBackend> makeTestTransferBackend() { return std::make_unique<infrastructure::sqlite::testing::SqliteTestTransferBackend>(); }
+std::unique_ptr<TestTransferBackend> makeTestTransferBackend() {
+    return std::make_unique<infrastructure::sqlite::testing::SqliteTestTransferBackend>();
+}
 }  // namespace anof::testing

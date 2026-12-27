@@ -1,3 +1,5 @@
+// 验证注销任务的阶段推进、重入和数据清理约束。
+
 #define BOOST_TEST_MODULE AnofAccountDeletionContract
 #include <tests/persistence_contract/TestAccountDeletionBackend.h>
 
@@ -18,6 +20,7 @@ T checked(Result<T> result) {
 }
 }  // namespace
 
+// 注销受理与会话撤销必须一起回滚。
 BOOST_AUTO_TEST_CASE(acceptance_and_session_revocation_roll_back_together) {
     auto backend = makeTestAccountDeletionBackend();
     BOOST_REQUIRE(backend);
@@ -46,6 +49,7 @@ BOOST_AUTO_TEST_CASE(acceptance_and_session_revocation_roll_back_together) {
     BOOST_CHECK_EQUAL(audit.completed, 0U);
 }
 
+// 受阻任务重连后仍存在，完成后保留历史身份。
 BOOST_AUTO_TEST_CASE(blocked_task_survives_reopen_and_completion_keeps_historical_identity) {
     auto backend = makeTestAccountDeletionBackend();
     BOOST_REQUIRE(backend);
@@ -97,6 +101,7 @@ BOOST_AUTO_TEST_CASE(blocked_task_survives_reopen_and_completion_keeps_historica
     BOOST_CHECK_EQUAL(audit.completed, 1U);
 }
 
+// 受理后继续占用登录名，复用时须分配新身份。
 BOOST_AUTO_TEST_CASE(login_reservation_outlives_acceptance_and_reuse_requires_a_new_identity) {
     auto backend = makeTestAccountDeletionBackend();
     BOOST_REQUIRE(backend);

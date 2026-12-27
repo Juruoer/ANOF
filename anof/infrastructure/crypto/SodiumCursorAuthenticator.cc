@@ -10,6 +10,7 @@ Result<CursorTag> detail::authenticateCursor(const std::array<unsigned char, kCu
     if (payload.empty() || payload.size() > kListingCursorPayloadBytes) return ErrorCode::InvalidArgument;
     detail::SecretBuffer<crypto_auth_hmacsha256_state, 1> state;
     CursorTag tag{};
+    // 认证域包含约定的末尾零字节，不能改用按空字符截断的字符串长度。
     const auto& domain = kCursorAuthenticationDomain;
     if (crypto_auth_hmacsha256_init(state.bytes.data(), key.data(), key.size()) != 0 ||
         crypto_auth_hmacsha256_update(state.bytes.data(),
@@ -21,6 +22,7 @@ Result<CursorTag> detail::authenticateCursor(const std::array<unsigned char, kCu
     return tag;
 }
 namespace {
+/// 为同一次启动内的分页游标生成并验证认证标签。创建时生成密钥，签名和验证须使用同一认证器。
 class SodiumCursorAuthenticator final : public CursorAuthenticator {
 public:
     SodiumCursorAuthenticator() { randombytes_buf(key_.bytes.data(), key_.bytes.size()); }

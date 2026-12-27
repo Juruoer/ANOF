@@ -1,10 +1,13 @@
+// 验证下载条件、范围响应和真实文件在写端阻塞时的清理。
+
 #define BOOST_TEST_MODULE HttpDownloadIntegration
 #include <anof/transport/http/internal/DownloadState.h>
 #include <muduox/net/http/HttpServer.h>
-#include <tests/integration/DownloadFixture.h>
 #include <tests/integration/ContentRuntimeFixture.h>
+#include <tests/integration/DownloadFixture.h>
 
 namespace anof::http::internal {
+/// 仅供测试观察下载写端状态，实际传输仍通过真实连接。
 struct DownloadStateTestAccess {
     static bool blocked(const DownloadState& s) { return s.waiting_ == DownloadState::Wait::Write; }
     static std::size_t pending(const DownloadState& s) { return s.buffer_ ? s.buffer_->size - s.blockOffset_ : 0; }
@@ -29,6 +32,8 @@ std::string get(Fixture& f, const Json& upload, const std::string& token, int st
     return wire;
 }
 }  // namespace
+
+// 验证真实文件的条件请求、范围读取及重启一致性。
 BOOST_AUTO_TEST_CASE(real_content_conditions_ranges_and_restart) {
     Fixture f;
     f.start();
@@ -60,6 +65,8 @@ BOOST_AUTO_TEST_CASE(real_content_conditions_ranges_and_restart) {
     f.start();
     BOOST_CHECK_EQUAL(body(get(f, upload, token, 200)), "abc");
 }
+
+// 返回条件响应前必须先通过授权与对象检查。
 BOOST_AUTO_TEST_CASE(authorization_and_object_validation_precede_conditions) {
     Fixture f;
     f.start();
@@ -86,6 +93,8 @@ BOOST_AUTO_TEST_CASE(authorization_and_object_validation_precede_conditions) {
         if (head) BOOST_CHECK(body(wire).empty());
     }
 }
+
+// 空文件可下载，目录不能作为正文返回。
 BOOST_AUTO_TEST_CASE(empty_content_and_directory_rejection) {
     for (bool encrypted : { false, true }) {
         ContentFixture f(encrypted);
@@ -100,12 +109,16 @@ BOOST_AUTO_TEST_CASE(empty_content_and_directory_rejection) {
 
 // 独立组件 listener 限制真实 writer 水位；复用实例的真实 SQLite、磁盘及身份端口。
 // 生产 HttpApi 路由由上面的真实实例案例验证，此夹具没有伪造读取或 writer。
+
+// 真实磁盘读取在写端阻塞后应继续推进，停用账户时释放资源。
 BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup) {
     using namespace muduox::net;
     using State = anof::http::internal::DownloadState;
     using Access = anof::http::internal::DownloadStateTestAccess;
     constexpr std::size_t length = 8 * 1024 * 1024;
-    enum class Action { Complete, Disable, Delete };
+    enum class Action { Complete,
+                        Disable,
+                        Delete };
     for (bool encrypted : { false, true }) {
         for (auto action : { Action::Complete, Action::Disable, Action::Delete }) {
             const bool cancel = action != Action::Complete;
@@ -120,7 +133,12 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
             for (const auto& item : spaces["items"])
                 if (item["kind"] == "private") space = item;
             auto upload = f.call("POST", "/api/v1/uploads", 201,
-                                 { { "client_upload_id", "10000000-0000-4000-8000-000000000001" }, { "space_id", space["id"] }, { "parent_id", space["root_node_id"] }, { "name", "large" }, { "length", std::to_string(length) } }, token);
+                                 { { "client_upload_id", "10000000-0000-4000-8000-000000000001" },
+                                   { "space_id", space["id"] },
+                                   { "parent_id", space["root_node_id"] },
+                                   { "name", "large" },
+                                   { "length", std::to_string(length) } },
+                                 token);
             auto url = "/api/v1/uploads/" + upload["id"].get<std::string>();
             const std::string chunk(65536, 'x');
             for (std::size_t offset = 0; offset < length; offset += chunk.size()) {
@@ -146,7 +164,9 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
                 HttpServer server(&f.loop, InetAddress(0, true), "real-disk-download");
                 std::weak_ptr<State> state;
                 server.setHttpStreamCallback([&](const auto& input, const auto& writer) {
-                    auto value = std::make_shared<State>(f.server->transferDispatcher(), context(token), OpenDownloadCommand{ node(upload), false }, input.headers(), [] { return true; }, writer);
+                    auto value = std::make_shared<State>(
+                        f.server->transferDispatcher(), context(token), OpenDownloadCommand{ node(upload), false },
+                        input.headers(), [] { return true; }, writer);
                     state = value;
                     return value->callbacks();
                 });

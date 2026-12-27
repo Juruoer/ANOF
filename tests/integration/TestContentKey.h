@@ -1,12 +1,15 @@
-#pragma once
-#include <boost/test/unit_test.hpp>
-#include <filesystem>
-#include <cstdlib>
+// 为受保护内容测试准备独立于实例目录的密钥文件。
 
-#include <fstream>
+#pragma once
 #include <sys/stat.h>
 
+#include <boost/test/unit_test.hpp>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+
 namespace {
+/// 在实例目录之外准备可选的临时密钥，由夹具析构负责清理。
 struct TestKey {
     std::filesystem::path home, key;
     explicit TestKey(bool encrypted) {

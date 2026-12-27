@@ -11,15 +11,16 @@ constexpr auto fixed = kContentHeaderBytes + kContentSealBytes;
 constexpr std::int64_t blocks(std::int64_t n) { return n / block + (n % block != 0); }
 // 即使按每个字节占一条记录估算，文件、索引和旧尾槽之和也可用有符号 64 位表示。
 static_assert(kMaxFileBytes < (std::numeric_limits<std::int64_t>::max() - fixed - block - record) /
-                                 (1 + record + kContentVersionBytes));
+                                  (1 + record + kContentVersionBytes));
 ByteCount bytes(std::int64_t n) { return ByteCount::from(n).value(); }
-}
+}  // namespace
 Result<ContentCharge> contentCharge(ContentFormat format, FileLength length) {
     const auto n = length.value();
     if (format == ContentFormat::Plain) return ContentCharge{ bytes(n), {}, bytes(n), bytes(n) };
     if (format != ContentFormat::XChaCha20Poly1305V1) return ErrorCode::InvalidArgument;
     const auto file = fixed + n + blocks(n) * record;
     const auto index = blocks(n) * kContentVersionBytes;
+    // 旧尾块必须既未填满，又至少留一个原文字节可续写。空文件和单字节文件无需备用槽。
     const auto spare = n <= 1 ? 0 : record + std::min(block - 1, n - 1);
     return ContentCharge{ bytes(file), bytes(index), bytes(file + index), bytes(file + index + spare) };
 }
@@ -31,6 +32,7 @@ Result<ContentLayout> contentLayout(const ContentCheckpoint& p) {
         return ContentLayout{ bytes(d), {}, 0 };
     }
     if (p.content.format != ContentFormat::XChaCha20Poly1305V1) return ErrorCode::IntegrityError;
+    // 传完后最后一个短块也进入主文件。即使还未封口，也不能把它继续算在尾槽里。
     const auto tail = d < n ? d % block : 0;
     if (tail ? (p.slot != TailSlot::A && p.slot != TailSlot::B) : p.slot != TailSlot::None)
         return ErrorCode::IntegrityError;
@@ -47,6 +49,7 @@ Result<VersionRange> contentRange(const ContentCheckpoint& p, UploadOffset start
     if (count > kTransferBlockBytes || start.value() > p.confirmed.value() ||
         static_cast<std::int64_t>(count) > p.confirmed.value() - start.value()) return ErrorCode::InvalidArgument;
     if (!count || p.content.format == ContentFormat::Plain) return VersionRange{};
+    // 只读一个字节也需要认证它所在的整块。首块向下取整，右端按开区间向上取整。
     const auto first = start.value() / block;
     return VersionRange{ first, static_cast<std::size_t>(blocks(start.value() + static_cast<std::int64_t>(count)) - first) };
 }
@@ -68,6 +71,7 @@ Result<ContentCheckpoint> confirmContentPatch(const ContentCheckpoint& old, Uplo
     if (end <= start || end > old.content.length.value() || end - start > kMaxPatchBytes) return ErrorCode::InvalidArgument;
     ContentCheckpoint next{ old.content, patch.end, patch.slot };
     if (!contentLayout(next)) return ErrorCode::IntegrityError;
+    // 新尾块不能覆盖旧检查点仍引用的槽，否则确认事务回滚后将失去可恢复的前缀。
     if (patch.slot != TailSlot::None && patch.slot != (old.slot == TailSlot::A ? TailSlot::B : TailSlot::A))
         return ErrorCode::IntegrityError;
     VersionRange changed{};
@@ -86,6 +90,7 @@ Result<std::array<std::uint8_t, 32>> contentPrefix(const ContentDescriptor& c) {
 }
 Result<void> requireContentCapacity(ByteCount free, ByteCount unwritten, ByteCount reservation, ByteCount margin) {
     auto left = free.value();
+    // 逐项扣减而不先求总和，避免几个本身合法的字节数相加时溢出。
     for (auto amount : { unwritten, reservation, margin }) {
         if (amount.value() > left) return ErrorCode::StorageFull;
         left -= amount.value();

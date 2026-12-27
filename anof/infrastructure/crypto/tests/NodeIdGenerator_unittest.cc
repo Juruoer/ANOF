@@ -1,3 +1,5 @@
+// 对照固定输入和生产采样核对节点标识的位布局。
+
 #define BOOST_TEST_MODULE NodeIdGenerator
 #include <anof/infrastructure/crypto/SodiumNodeIdGenerator.h>
 #include <anof/infrastructure/crypto/internal/NodeUuid.h>
@@ -25,6 +27,7 @@ void checkV4(const NodeId& id) {
 
 }  // namespace
 
+// 固定输入可重复编码，全零输入也不能生成空标识。
 BOOST_AUTO_TEST_CASE(deterministic_formatting_and_non_nil) {
     std::array<unsigned char, 16> bytes{};
     auto zero = detail::nodeIdFromRandomBytes(bytes);
@@ -43,6 +46,7 @@ BOOST_AUTO_TEST_CASE(deterministic_formatting_and_non_nil) {
     checkV4(sequence.value());
 }
 
+// 用掩码边界确认其余随机位完整保留。
 BOOST_AUTO_TEST_CASE(version_variant_masks_preserve_other_bits) {
     // 穷举两个被修改字节各自的全部输入，其余字节保持已知非零模式。
     constexpr char hex[] = "0123456789abcdef";
@@ -61,6 +65,7 @@ BOOST_AUTO_TEST_CASE(version_variant_masks_preserve_other_bits) {
     }
 }
 
+// 用有限生产样本核对格式与重复情况。
 BOOST_AUTO_TEST_CASE(bounded_production_sample) {
     auto generator = makeSodiumNodeIdGenerator();
     BOOST_REQUIRE(generator);
@@ -75,6 +80,7 @@ BOOST_AUTO_TEST_CASE(bounded_production_sample) {
     }
 }
 
+// 多次构造生成器须接受库已经初始化。
 BOOST_AUTO_TEST_CASE(repeated_factory_initialization) {
     for (int i = 0; i < 3; ++i) {
         auto generator = makeSodiumNodeIdGenerator();

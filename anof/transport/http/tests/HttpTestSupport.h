@@ -1,10 +1,12 @@
+// 为回环 HTTP 测试提供独立客户端、可控字节额度和误投检测。
+
 #pragma once
-#include <tests/support/AdminResourceDispatcherFixture.h>
-#include <tests/support/TransferCapacityDispatcherFixture.h>
 #include <anof/application/ports/AccountDeletionDispatcher.h>
 #include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/HttpApi.h>
 #include <sys/socket.h>
+#include <tests/support/AdminResourceDispatcherFixture.h>
+#include <tests/support/TransferCapacityDispatcherFixture.h>
 #include <unistd.h>
 
 #include <boost/test/unit_test.hpp>
@@ -20,14 +22,17 @@ inline InstanceConfiguration developmentConfiguration() {
     value.developmentHttp = true;
     return value;
 }
+/// 用连接和交换序号生成可复算的测试请求标识。
 class Identity final : public RequestIdentity {
 public:
     RequestId forExchange(std::uint64_t connection, std::uint64_t request) const override {
         char value[37];
-        std::snprintf(value, sizeof value, "%08x-0000-4000-8000-%012llx", static_cast<unsigned>(connection), static_cast<unsigned long long>(request));
+        std::snprintf(value, sizeof value, "%08x-0000-4000-8000-%012llx", static_cast<unsigned>(connection),
+                      static_cast<unsigned long long>(request));
         return RequestId::parse(value).value();
     }
 };
+/// 用固定凭据隔离 HTTP 提取逻辑与真实会话算法。
 class Codec final : public SessionTokenCodec {
 public:
     mutable int calls = 0;
@@ -37,7 +42,7 @@ public:
         return SessionDigest(SessionDigest::Bytes{});
     }
 };
-// 现有 mkdir/health 不应提交身份任务；误调用立即使测试失败。
+/// 其他业务测试一旦进入任一身份重载就报告路由错误。
 class UnexpectedIdentityDispatcher final : public IdentityDispatcher, public AccountDeletionDispatcher {
 public:
     TaskSubmission submit(RequestContext, RequestAccountDeletion, Completion<AccountDeletionStatus>) override {
@@ -105,6 +110,7 @@ public:
         return SubmitError::InternalError;
     }
 };
+/// 在不应打开流的场景捕获意外传输操作。
 class UnexpectedTransferDispatcher final : public TransferDispatcher {
 public:
     TaskSubmission submit(RequestContext, OpenDownloadCommand, Completion<OpenedDownload>) override {
@@ -140,6 +146,7 @@ public:
         return SubmitError::InternalError;
     }
 };
+/// 让误投至文件管理端口的请求立即暴露。
 class UnexpectedDriveDispatcher final : public DriveDispatcher {
 public:
     TaskSubmission submit(RequestContext, UpdateNodeCommand, Completion<NodeDetails>) override {
@@ -160,24 +167,29 @@ public:
     }
 };
 inline const auto browseInstance = InstanceId::parse("70000000-0000-4000-8000-000000000001").value();
+/// 构造带调用者、查询上下文和末项位置的续页样本。
 template <class F, class Id>
 BoundListingCursor<F, Id> listingCursor(UserId user, ListingScope scope, ListingOrder<F> order, ListingKey key, Id id,
-                                        std::optional<SpaceId> space = {}, std::optional<NodeId> parent = {}, std::optional<NodeId> root = {}, std::optional<SearchText> search = {}, std::optional<UtcTime> asOf = {}) {
+                                        std::optional<SpaceId> space = {}, std::optional<NodeId> parent = {},
+                                        std::optional<NodeId> root = {}, std::optional<SearchText> search = {},
+                                        std::optional<UtcTime> asOf = {}) {
     return { { browseInstance, user, scope, space, parent, root, search, asOf }, order, PageSize::from(100).value(), { std::move(key), id } };
 }
-// 仅测试使用：保留原始payload映射，模拟签名失效、密钥轮换和运行错误；不提供生产密码学。
+/// 控制单流额度和可选共享余额，保留一次待唤醒通知。
 struct CreditGate {
     std::size_t available = kTransferBlockBytes;
     std::size_t charged = 0;
     std::shared_ptr<std::size_t> sharedBytes;
     bool cancelled = false;
     std::function<void()> wake;
+    /// 先移出待执行回调再唤醒，允许回调内再次申请额度。
     void resume(std::size_t credit) {
         available = credit;
         auto callback = std::move(wake);
         if (callback) callback();
     }
 };
+/// 记录实际结算量，禁止上一笔尚未结算就再次借用。
 class GateAllowance final : public TransferByteAllowance {
 public:
     explicit GateAllowance(std::shared_ptr<CreditGate> gate) : gate_(std::move(gate)) {}
@@ -188,33 +200,55 @@ public:
         if (!grant_) gate_->wake = std::move(wake);
         return grant_;
     }
+    /// 只扣除已接纳部分，未使用的授权不消耗共享余额。
     void settle(std::size_t accepted) override {
         BOOST_REQUIRE(accepted <= grant_);
         if (gate_->sharedBytes) *gate_->sharedBytes -= accepted;
         gate_->charged += accepted;
         grant_ = 0;
     }
-    void cancel() override { gate_->cancelled = true; gate_->wake = {}; grant_ = 0; }
+    void cancel() override {
+        gate_->cancelled = true;
+        gate_->wake = {};
+        grant_ = 0;
+    }
+
 private:
     std::shared_ptr<CreditGate> gate_;
     std::size_t grant_ = 0;
 };
+/// 将各策略命令分派给用例设置的回调，另持有容量和管理员资源替身。
 struct PolicyFixture final : TransferPolicyDispatcher {
     anof::testing::TransferCapacityDispatcherFixture capacity;
     anof::testing::AdminResourceDispatcherFixture resources;
     std::function<TaskSubmission(RequestContext, GetUploadConcurrency, Completion<UploadConcurrencyView>)> getUploadConcurrency;
-    TaskSubmission submit(RequestContext ctx, GetUploadConcurrency cmd, Completion<UploadConcurrencyView> done) override { return getUploadConcurrency(ctx, std::move(cmd), std::move(done)); }
+    TaskSubmission submit(RequestContext ctx, GetUploadConcurrency cmd,
+                          Completion<UploadConcurrencyView> done) override {
+        return getUploadConcurrency(ctx, std::move(cmd), std::move(done));
+    }
     std::function<TaskSubmission(RequestContext, SetUploadConcurrency, Completion<UploadConcurrencyView>)> setUploadConcurrency;
-    TaskSubmission submit(RequestContext ctx, SetUploadConcurrency cmd, Completion<UploadConcurrencyView> done) override { return setUploadConcurrency(ctx, std::move(cmd), std::move(done)); }
+    TaskSubmission submit(RequestContext ctx, SetUploadConcurrency cmd,
+                          Completion<UploadConcurrencyView> done) override {
+        return setUploadConcurrency(ctx, std::move(cmd), std::move(done));
+    }
     std::function<TaskSubmission(RequestContext, GetRateDefaults, Completion<RateDefaultsView>)> getRateDefaults;
-    TaskSubmission submit(RequestContext ctx, GetRateDefaults cmd, Completion<RateDefaultsView> done) override { return getRateDefaults(ctx, std::move(cmd), std::move(done)); }
+    TaskSubmission submit(RequestContext ctx, GetRateDefaults cmd, Completion<RateDefaultsView> done) override {
+        return getRateDefaults(ctx, std::move(cmd), std::move(done));
+    }
     std::function<TaskSubmission(RequestContext, SetRateDefaults, Completion<RateDefaultsView>)> setRateDefaults;
-    TaskSubmission submit(RequestContext ctx, SetRateDefaults cmd, Completion<RateDefaultsView> done) override { return setRateDefaults(ctx, std::move(cmd), std::move(done)); }
+    TaskSubmission submit(RequestContext ctx, SetRateDefaults cmd, Completion<RateDefaultsView> done) override {
+        return setRateDefaults(ctx, std::move(cmd), std::move(done));
+    }
     std::function<TaskSubmission(RequestContext, GetUserRates, Completion<UserRatesView>)> getUserRates;
-    TaskSubmission submit(RequestContext ctx, GetUserRates cmd, Completion<UserRatesView> done) override { return getUserRates(ctx, std::move(cmd), std::move(done)); }
+    TaskSubmission submit(RequestContext ctx, GetUserRates cmd, Completion<UserRatesView> done) override {
+        return getUserRates(ctx, std::move(cmd), std::move(done));
+    }
     std::function<TaskSubmission(RequestContext, SetUserRates, Completion<UserRatesView>)> setUserRates;
-    TaskSubmission submit(RequestContext ctx, SetUserRates cmd, Completion<UserRatesView> done) override { return setUserRates(ctx, std::move(cmd), std::move(done)); }
+    TaskSubmission submit(RequestContext ctx, SetUserRates cmd, Completion<UserRatesView> done) override {
+        return setUserRates(ctx, std::move(cmd), std::move(done));
+    }
 };
+/// 通过载荷到标签的映射模拟游标认证与故障，不能用于生产签名。
 class CursorFixture final : public CursorAuthenticator {
 public:
     mutable std::map<std::string, CursorTag> tags;
@@ -235,6 +269,7 @@ public:
         return it != tags.end() && it->second == tag;
     }
 };
+/// 捕获应经其他调度器处理的浏览调用。
 class UnexpectedBrowseDispatcher final : public BrowseDispatcher {
 public:
     TaskSubmission submit(RequestContext, BrowseChildrenCommand, Completion<BrowseNodePage>) override {
@@ -282,6 +317,8 @@ public:
         return SubmitError::InternalError;
     }
 };
+/// 为测试建立回环连接，分次读取到有界缓冲。
+/// 实例独占描述符，不应复制。
 struct Client {
     int fd;
     std::string bytes;
@@ -296,10 +333,12 @@ struct Client {
         }
     }
     ~Client() { ::close(fd); }
+    /// 向回环连接发送一条小请求，要求一次写入全部字节，短写直接判为夹具失败。
     void send(const std::string& text) {
         const auto sent = ::send(fd, text.data(), text.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
         BOOST_REQUIRE_EQUAL(sent, static_cast<ssize_t>(text.size()));
     }
+    /// 非阻塞地读到暂时无数据，区分稍后继续与连接已结束。
     void read() {
         char buffer[4096];
         for (;;) {

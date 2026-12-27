@@ -1,3 +1,5 @@
+// 提供按需启用的停机诊断，区分各组件到达停止条件的时刻。
+
 #pragma once
 
 #include <unistd.h>
@@ -7,11 +9,13 @@
 #include <cstdlib>
 
 namespace anof::runtime::internal {
+/// 检查是否启用本地停机时序诊断。
 inline bool shutdownTraceEnabled() noexcept {
     static const bool enabled = std::getenv("ANOF_SHUTDOWN_TRACE") != nullptr;
     return enabled;
 }
-// 按需诊断：只记录固定事件、对象标识和状态，不读取凭据或业务数据。
+
+/// 按需诊断：只记录固定事件、对象标识和状态，不读取凭据或业务数据。
 inline void shutdownTrace(const char* component, const char* event, const void* object = nullptr,
                           long a = -1, long b = -1, long c = -1) noexcept {
     if (!shutdownTraceEnabled()) return;

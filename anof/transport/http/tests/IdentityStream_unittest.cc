@@ -1,3 +1,5 @@
+// 验证异步控制请求的有界缓冲、唯一完成和取消后的资源归属。
+
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE IdentityStream
 #include <anof/transport/http/AccountResponse.h>
@@ -22,15 +24,26 @@ using ReadJob = Fake::TypedJob<GetMeCommand, CurrentUserView>;
 using LoginJob = Fake::TypedJob<LoginCommand, LoginResult, RequestId>;
 using LogoutJob = Fake::TypedJob<LogoutCommand, void>;
 UserProfile user() {
-    return { UserId::parse("40000000-0000-4000-8000-000000000001").value(), LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member, true, AuthEpoch::from(1).value(), Revision::from(1).value(), UtcTime{}, UtcTime{} };
+    return { UserId::parse("40000000-0000-4000-8000-000000000001").value(),
+             LoginName::parse("alice").value(),
+             DisplayName::parse("家庭").value(),
+             UserRole::Member,
+             true,
+             AuthEpoch::from(1).value(),
+             Revision::from(1).value(),
+             UtcTime{},
+             UtcTime{} };
 }
 std::string payload() { return R"({"login":"Alice","password":"example-only-password","credential_mode":"bearer"})"; }
 std::string request(std::string body = {}, bool close = true) {
-    return "POST /test HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n" + body;
+    return "POST /test HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(body.size()) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n" + body;
 }
 void status(const std::string& wire, const char* expected) { BOOST_CHECK(wire.find(std::string("HTTP/1.1 ") + expected + "\r\n") == 0); }
+/// 可注入解析器、格式化器和异常的回环服务，允许直接观察缓冲清理。
 class Fixture {
 public:
+    /// 在同一服务上分别驱动无正文读取、带秘密的登录和无返回值操作。
     enum class Mode { Read,
                       Login,
                       Logout };
@@ -58,20 +71,56 @@ public:
             const RequestContext context{ { SessionDigest(SessionDigest::Bytes{}), CredentialMode::Bearer }, id };
             HttpStreamCallback stream;
             if (mode == Mode::Read) {
-                stream = makeIdentityStream<GetMeCommand, CurrentUserView>(dispatcher, context, RequestBody::None, [this](std::string_view) -> Parsed<GetMeCommand> {
+                stream = makeIdentityStream<GetMeCommand, CurrentUserView>(
+                    dispatcher, context, RequestBody::None,
+                    [this](std::string_view) -> Parsed<GetMeCommand> {
                         if (throwParse) throw std::runtime_error("Injected parser failure");
-                        return GetMeCommand{}; }, [this](CurrentUserView&& result, RequestId requestId) -> Result<JsonResponse> {
+                        return GetMeCommand{};
+                    },
+                    [this](CurrentUserView&& result, RequestId requestId) -> Result<JsonResponse> {
                         ++formatCalls;
                         if (throwFormat) throw std::runtime_error("Injected formatter failure");
                         if (invalidFormat) return ErrorCode::InternalError;
                         auto response = currentUserResponse(result, requestId);
-                        if (largeBytes || oversizedFormat) response.value().body = nlohmann::json{{"data", std::string(oversizedFormat ? kMaxIdentityResponseBytes : largeBytes, 's')}}.dump();
-                        return response; }, [this] { if (throwReady) throw std::runtime_error("Injected ready failure"); return ready; }, mapError);
+                        if (largeBytes || oversizedFormat)
+                            response.value().body = nlohmann::json{
+                                { "data", std::string(oversizedFormat ? kMaxIdentityResponseBytes : largeBytes, 's') }
+                            }.dump();
+                        return response;
+                    },
+                    [this] {
+                        if (throwReady) throw std::runtime_error("Injected ready failure");
+                        return ready;
+                    },
+                    mapError);
             } else if (mode == Mode::Login) {
                 const auto source = std::get<AuthenticationSource>(readAuthenticationSource(metadata));
-                stream = makeIdentityStream<LoginCommand, LoginResult>(dispatcher, id, RequestBody::Json, [this, source](std::string_view body) { observedBody = body; return parseLoginJson(body, source); }, [this](LoginResult&& result, RequestId requestId) { ++formatCalls; return loginResponse(std::move(result), requestId); }, [this] { if (throwReady) throw std::runtime_error("Injected ready failure"); return ready; });
+                stream = makeIdentityStream<LoginCommand, LoginResult>(
+                    dispatcher, id, RequestBody::Json,
+                    [this, source](std::string_view body) {
+                        observedBody = body;
+                        return parseLoginJson(body, source);
+                    },
+                    [this](LoginResult&& result, RequestId requestId) {
+                        ++formatCalls;
+                        return loginResponse(std::move(result), requestId);
+                    },
+                    [this] {
+                        if (throwReady) throw std::runtime_error("Injected ready failure");
+                        return ready;
+                    });
             } else {
-                stream = makeIdentityStream<LogoutCommand, void>(dispatcher, context, RequestBody::None, [](std::string_view) -> Parsed<LogoutCommand> { return LogoutCommand{}; }, [this](RequestId requestId) -> Result<JsonResponse> { ++formatCalls; return noContentResponse(requestId); }, [this] { if (throwReady) throw std::runtime_error("Injected ready failure"); return ready; });
+                stream = makeIdentityStream<LogoutCommand, void>(
+                    dispatcher, context, RequestBody::None,
+                    [](std::string_view) -> Parsed<LogoutCommand> { return LogoutCommand{}; },
+                    [this](RequestId requestId) -> Result<JsonResponse> {
+                        ++formatCalls;
+                        return noContentResponse(requestId);
+                    },
+                    [this] {
+                        if (throwReady) throw std::runtime_error("Injected ready failure");
+                        return ready;
+                    });
             }
             auto decision = HttpRequestDecision::streaming([this, stream](const auto& head, const auto& writer) {
                 writers.push_back(writer);
@@ -86,7 +135,9 @@ public:
             decision.attributes().restrictBodyLimit(128 * 1024).restrictBodyTimeout(bodySeconds).restrictResponseTimeout(responseSeconds);
             return decision;
         });
-        if (failHeaders) server.setResponseHeaderPolicy([](const auto&, auto, auto, auto&) { throw std::runtime_error("Injected header policy failure"); });
+        if (failHeaders)
+            server.setResponseHeaderPolicy(
+                [](const auto&, auto, auto, auto&) { throw std::runtime_error("Injected header policy failure"); });
         server.start();
     }
     void until(const std::function<bool()>& done,
@@ -116,6 +167,7 @@ public:
 };
 }  // namespace
 
+// 取走前缀和取消都要擦除原缓冲中仍持有的数据。
 BOOST_AUTO_TEST_CASE(bufferClearsConsumedAndCancelledBytesWithoutReallocation) {
     internal::ExchangeBuffer buffer(12);
     BOOST_REQUIRE(buffer.append("secret-value"));
@@ -132,6 +184,7 @@ BOOST_AUTO_TEST_CASE(bufferClearsConsumedAndCancelledBytesWithoutReallocation) {
     BOOST_CHECK_EQUAL(buffer.take(64), "new");
     BOOST_CHECK_THROW(buffer.take(0), std::invalid_argument);
 }
+// 无正文操作也只允许一次投递，等待异步结果后再回复。
 BOOST_AUTO_TEST_CASE(bodylessRequestSubmitsOnceAndCompletesLater) {
     Fixture fixture;
     fixture.duplicateComplete = true;
@@ -153,6 +206,7 @@ BOOST_AUTO_TEST_CASE(bodylessRequestSubmitsOnceAndCompletesLater) {
     BOOST_CHECK(!job->command);
     fixture.until([&] { return fixture.writers.front().expired(); });
 }
+// 命令独立拥有输入，可交付只能移动的业务结果。
 BOOST_AUTO_TEST_CASE(jsonBodyIsOwnedAndMoveOnlyResultIsDelivered) {
     Fixture fixture(Fixture::Mode::Login);
     Client client(fixture.server.listenAddress());
@@ -182,6 +236,7 @@ BOOST_AUTO_TEST_CASE(jsonBodyIsOwnedAndMoveOnlyResultIsDelivered) {
     BOOST_CHECK_EQUAL(json["access_token"].get<std::string>(), std::string(43, 'A'));
     BOOST_CHECK(!job->command && !job->result);
 }
+// 无返回值的任务成功时只发送 204。
 BOOST_AUTO_TEST_CASE(voidCompletionProducesEmpty204) {
     Fixture fixture(Fixture::Mode::Logout);
     Client client(fixture.server.listenAddress());
@@ -194,9 +249,13 @@ BOOST_AUTO_TEST_CASE(voidCompletionProducesEmpty204) {
     status(client.bytes, "204 No Content");
     BOOST_CHECK(client.bytes.substr(client.bytes.find("\r\n\r\n") + 4).empty());
 }
+// 同步拒绝或服务未就绪时不能留下等待回调的任务。
 BOOST_AUTO_TEST_CASE(rejectionsAndNotReadyDoNotComplete) {
     Fixture fixture;
-    for (const auto& item : { std::pair{ SubmitError::QueueFull, "503 Service Unavailable" }, std::pair{ SubmitError::Stopping, "503 Service Unavailable" }, std::pair{ SubmitError::RateLimited, "429 Too Many Requests" }, std::pair{ SubmitError::InternalError, "500 Internal Server Error" } }) {
+    for (const auto& item : { std::pair{ SubmitError::QueueFull, "503 Service Unavailable" },
+                              std::pair{ SubmitError::Stopping, "503 Service Unavailable" },
+                              std::pair{ SubmitError::RateLimited, "429 Too Many Requests" },
+                              std::pair{ SubmitError::InternalError, "500 Internal Server Error" } }) {
         fixture.dispatcher.rejection = item.first;
         status(fixture.exchange(request()), item.second);
     }
@@ -206,6 +265,7 @@ BOOST_AUTO_TEST_CASE(rejectionsAndNotReadyDoNotComplete) {
     BOOST_CHECK(fixture.dispatcher.jobs.empty());
     BOOST_CHECK_EQUAL(fixture.dispatcher.deliveries, 0);
 }
+// 正文不合法或携带尾部字段时不能启动业务操作。
 BOOST_AUTO_TEST_CASE(invalidBodyAndTrailersNeverSubmit) {
     {
         Fixture fixture;
@@ -215,9 +275,13 @@ BOOST_AUTO_TEST_CASE(invalidBodyAndTrailersNeverSubmit) {
     Fixture fixture(Fixture::Mode::Login);
     status(fixture.exchange(request("{}")), "400 Bad Request");
     status(fixture.exchange(request(std::string(kMaxJsonBytes + 1, 'x'))), "413 Content Too Large");
-    status(fixture.exchange("POST /test HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\nX-Test: yes\r\n\r\n"), "400 Bad Request");
+    status(
+        fixture.exchange(
+            "POST /test HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\nX-Test: yes\r\n\r\n"),
+        "400 Bad Request");
     BOOST_CHECK(fixture.dispatcher.jobs.empty());
 }
+// 大于 writer 单次上限的响应分块发送且内容完整。
 BOOST_AUTO_TEST_CASE(largeResponseIsSentInMultipleWriterSizedChunks) {
     Fixture fixture;
     fixture.largeBytes = 180 * 1024;
@@ -234,6 +298,7 @@ BOOST_AUTO_TEST_CASE(largeResponseIsSentInMultipleWriterSizedChunks) {
     BOOST_CHECK(client.bytes.find("Content-Length: " + std::to_string(expected.size())) != std::string::npos);
     fixture.until([&] { return fixture.writers.front().expired(); });
 }
+// 密码计算时超时应阻止任务进入最终事务。
 BOOST_AUTO_TEST_CASE(timeoutDuringPasswordWorkCancelsBeforeFinalPhase) {
     Fixture fixture(Fixture::Mode::Login, 0.03);
     Client client(fixture.server.listenAddress());
@@ -252,6 +317,7 @@ BOOST_AUTO_TEST_CASE(timeoutDuringPasswordWorkCancelsBeforeFinalPhase) {
     BOOST_CHECK_EQUAL(fixture.formatCalls, 0);
     BOOST_CHECK(!job->command);
 }
+// 强停不能撤销运行中的事务，迟到的秘密结果不再发送。
 BOOST_AUTO_TEST_CASE(runningFinalTransactionSurvivesHttpStopAndLateSecretIsDiscarded) {
     Fixture fixture(Fixture::Mode::Login);
     Client client(fixture.server.listenAddress());
@@ -273,6 +339,7 @@ BOOST_AUTO_TEST_CASE(runningFinalTransactionSurvivesHttpStopAndLateSecretIsDisca
     BOOST_CHECK(client.bytes.find(std::string(43, 'A')) == std::string::npos);
     BOOST_CHECK(!job->command && !job->result);
 }
+// 排队任务取消后仍交付一次通知，期间容量保持占用。
 BOOST_AUTO_TEST_CASE(queuedCancellationCompletesOnceAndCapacityWaitsForDelivery) {
     Fixture fixture;
     fixture.dispatcher.capacity = 1;
@@ -297,6 +364,7 @@ BOOST_AUTO_TEST_CASE(queuedCancellationCompletesOnceAndCapacityWaitsForDelivery)
     fixture.until([&] { second.read(); return second.eof; });
     status(second.bytes, "200 OK");
 }
+// 连续请求不共享任务状态或请求标识。
 BOOST_AUTO_TEST_CASE(keepAliveRequestsHaveSeparateStateAndIds) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -315,9 +383,13 @@ BOOST_AUTO_TEST_CASE(keepAliveRequestsHaveSeparateStateAndIds) {
     BOOST_CHECK(client.bytes.find(second->context.requestId.toString()) != std::string::npos);
     BOOST_CHECK_EQUAL(fixture.formatCalls, 2);
 }
+// 业务失败时不能执行成功格式化回调。
 BOOST_AUTO_TEST_CASE(errorResultsNeverInvokeSuccessFormatter) {
     Fixture fixture;
-    for (const auto& item : { std::pair{ ErrorCode::RateLimited, "429 Too Many Requests" }, std::pair{ ErrorCode::SessionLimitReached, "409 Conflict" }, std::pair{ ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error" }, std::pair{ ErrorCode::Unauthenticated, "401 Unauthorized" } }) {
+    for (const auto& item : { std::pair{ ErrorCode::RateLimited, "429 Too Many Requests" },
+                              std::pair{ ErrorCode::SessionLimitReached, "409 Conflict" },
+                              std::pair{ ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error" },
+                              std::pair{ ErrorCode::Unauthenticated, "401 Unauthorized" } }) {
         Client client(fixture.server.listenAddress());
         client.send(request());
         const auto count = fixture.dispatcher.jobs.size();
@@ -330,6 +402,7 @@ BOOST_AUTO_TEST_CASE(errorResultsNeverInvokeSuccessFormatter) {
     }
     BOOST_CHECK_EQUAL(fixture.formatCalls, 0);
 }
+// 格式转换失败或正文过大均不得发出成功表示。
 BOOST_AUTO_TEST_CASE(formattingFailureAndOversizeTerminateWithoutSuccess) {
     for (int mode = 0; mode < 3; ++mode) {
         Fixture fixture;
@@ -348,6 +421,7 @@ BOOST_AUTO_TEST_CASE(formattingFailureAndOversizeTerminateWithoutSuccess) {
         fixture.until([&] { return fixture.writers.front().expired(); });
     }
 }
+// 收体超时和响应头策略失败均需释放交换状态。
 BOOST_AUTO_TEST_CASE(bodyTimeoutAndHeaderPolicyFailureReleaseState) {
     {
         Fixture fixture(Fixture::Mode::Login, 30, 0.02);
@@ -370,6 +444,7 @@ BOOST_AUTO_TEST_CASE(bodyTimeoutAndHeaderPolicyFailureReleaseState) {
     fixture.until([&] { return fixture.writers.front().expired(); });
 }
 
+// 核对测试句柄在不同阶段的取消结果和归还容量时点。
 BOOST_AUTO_TEST_CASE(fixtureHandlesRespectPhaseCancellationAndDeferredCapacity) {
     Fixture fixture;
     auto id = RequestId::parse("50000000-0000-4000-8000-000000000001").value();
@@ -412,6 +487,7 @@ BOOST_AUTO_TEST_CASE(fixtureHandlesRespectPhaseCancellationAndDeferredCapacity) 
     BOOST_CHECK_EQUAL(fixture.dispatcher.cancellations, cancels);
     BOOST_CHECK(!fixture.dispatcher.jobs.back()->cancelled);
 }
+// 投递前异常或半途断连后不能残留请求状态。
 BOOST_AUTO_TEST_CASE(preAdmissionExceptionsAndPartialDisconnectReleaseHttpState) {
     for (int mode = 0; mode < 3; ++mode) {
         Fixture fixture;
@@ -431,6 +507,7 @@ BOOST_AUTO_TEST_CASE(preAdmissionExceptionsAndPartialDisconnectReleaseHttpState)
     fixture.until([&] { return fixture.writers.front().expired(); });
     BOOST_CHECK(fixture.dispatcher.jobs.empty());
 }
+// 宽限期内可以交付已接纳结果，停止通知只能一次。
 BOOST_AUTO_TEST_CASE(gracefulStopAllowsAcceptedCompletionAndNotifiesOnce) {
     Fixture fixture(Fixture::Mode::Login);
     Client client(fixture.server.listenAddress());
@@ -451,6 +528,7 @@ BOOST_AUTO_TEST_CASE(gracefulStopAllowsAcceptedCompletionAndNotifiesOnce) {
     BOOST_CHECK_EQUAL(fixture.dispatcher.cancellations, 0);
     fixture.until([&] { return fixture.writers.front().expired(); });
 }
+// 结果已排队但交换先取消时不得格式化秘密。
 BOOST_AUTO_TEST_CASE(readyCompletionAfterCancellationDoesNotFormatSecret) {
     Fixture fixture(Fixture::Mode::Login);
     Client client(fixture.server.listenAddress());
@@ -471,6 +549,7 @@ BOOST_AUTO_TEST_CASE(readyCompletionAfterCancellationDoesNotFormatSecret) {
     BOOST_CHECK(!job->result && !job->command);
     fixture.until([&] { return fixture.writers.front().expired(); });
 }
+// 错误任务 ID 须中止交换，随后到达的正确结果也不能写出。
 BOOST_AUTO_TEST_CASE(wrongTaskIdentityAbortsAndDiscardsEventualResult) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -478,7 +557,8 @@ BOOST_AUTO_TEST_CASE(wrongTaskIdentityAbortsAndDiscardsEventualResult) {
     fixture.until([&] { return fixture.dispatcher.jobs.size() == 1; });
     auto job = fixture.job<ReadJob>();
     // 故障注入：dispatcher 违反任务身份契约，不能把结果送入当前交换。
-    job->completion({ job->id + 1, Result<CurrentUserView>(CurrentUserView{ user(), InstanceId::parse("70000000-0000-4000-8000-000000000001").value() }) });
+    job->completion({ job->id + 1, Result<CurrentUserView>(CurrentUserView{
+                                       user(), InstanceId::parse("70000000-0000-4000-8000-000000000001").value() }) });
     fixture.until([&] { client.read(); return client.eof; });
     BOOST_CHECK(job->cancelled);
     fixture.dispatcher.release(job);
@@ -487,6 +567,7 @@ BOOST_AUTO_TEST_CASE(wrongTaskIdentityAbortsAndDiscardsEventualResult) {
     BOOST_CHECK(client.bytes.find("200 OK") == std::string::npos);
     fixture.until([&] { return fixture.writers.front().expired(); });
 }
+// 重复调用旧闭包时，同连接的新请求必须继续等待自身结果。
 BOOST_AUTO_TEST_CASE(duplicateOldCompletionCannotWriteToNextKeepAliveExchange) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -498,7 +579,8 @@ BOOST_AUTO_TEST_CASE(duplicateOldCompletionCannotWriteToNextKeepAliveExchange) {
     fixture.dispatcher.release(first);
     fixture.until([&] { return fixture.dispatcher.jobs.size() == 2; });
     // 故障注入：合法完成已交付后再次调用旧闭包，下一交换必须保持等待。
-    duplicate({ first->id, Result<CurrentUserView>(CurrentUserView{ user(), InstanceId::parse("70000000-0000-4000-8000-000000000001").value() }) });
+    duplicate({ first->id, Result<CurrentUserView>(CurrentUserView{
+                               user(), InstanceId::parse("70000000-0000-4000-8000-000000000001").value() }) });
     BOOST_CHECK_EQUAL(fixture.formatCalls, 1);
     auto second = fixture.job<ReadJob>(1);
     second->result.emplace(ErrorCode::Forbidden);
@@ -511,6 +593,7 @@ BOOST_AUTO_TEST_CASE(duplicateOldCompletionCannotWriteToNextKeepAliveExchange) {
     BOOST_CHECK(client.bytes.find("HTTP/1.1 403 Forbidden") != std::string::npos);
     fixture.until([&] { return fixture.writers[0].expired() && fixture.writers[1].expired(); });
 }
+// 操作专用错误映射只作用于已接纳任务的失败。
 BOOST_AUTO_TEST_CASE(operationMapperChangesOnlyAcceptedBusinessErrors) {
     Fixture fixture;
     fixture.mapError = quotaUpdateError;
@@ -522,7 +605,9 @@ BOOST_AUTO_TEST_CASE(operationMapperChangesOnlyAcceptedBusinessErrors) {
     fixture.dispatcher.release(job);
     fixture.until([&] { client.read(); return client.eof; });
     status(client.bytes, "409 Conflict");
-    BOOST_CHECK_EQUAL(nlohmann::json::parse(client.bytes.substr(client.bytes.find("\r\n\r\n") + 4))["error"]["code"].get<std::string>(), "QUOTA_EXCEEDED");
+    BOOST_CHECK_EQUAL(nlohmann::json::parse(client.bytes.substr(client.bytes.find("\r\n\r\n") + 4))["error"]["code"]
+                          .get<std::string>(),
+                      "QUOTA_EXCEEDED");
     BOOST_CHECK_EQUAL(fixture.formatCalls, 0);
     fixture.dispatcher.rejection = SubmitError::QueueFull;
     status(fixture.exchange(request()), "503 Service Unavailable");

@@ -1,3 +1,5 @@
+// 验证离线管理操作与在线实例的互斥、恢复及错误处理。
+
 #define BOOST_TEST_MODULE OfflineMaintenance
 #include <anof/application/ports/DriveMetadataStore.h>
 #include <anof/infrastructure/crypto/SodiumMaintenanceDigest.h>
@@ -12,9 +14,9 @@
 #include <apps/anof/MaintenancePlanJson.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
-#include <tests/integration/LocalCommandProcess.h>
 #include <tests/integration/DriveFixture.h>
 #include <tests/integration/InitializedInstance.h>
+#include <tests/integration/LocalCommandProcess.h>
 using namespace anof;
 using namespace anof::testing;
 using namespace anof::testing::cli;
@@ -67,6 +69,8 @@ struct Fixture {
     }
 };
 }  // namespace
+
+// 离线调整用户上限须持锁、校验并持久化。
 BOOST_AUTO_TEST_CASE(offline_user_limit_is_locked_checked_and_persistent) {
     Fixture f;
     auto initial = f.run({ "users", "limit", "show" });
@@ -91,6 +95,8 @@ BOOST_AUTO_TEST_CASE(offline_user_limit_is_locked_checked_and_persistent) {
     BOOST_CHECK_EQUAL(f.run({ "users", "limit", "show" }, 3).at("code"), "BUSY");
     BOOST_CHECK_EQUAL(f.run({ "users", "limit", "set", "--max-users", "2" }, 3).at("code"), "BUSY");
 }
+
+// 读取配置时复用安全检查和实例锁。
 BOOST_AUTO_TEST_CASE(config_uses_existing_safe_configuration_and_lock) {
     Fixture f;
     auto config = f.run({ "config", "show" });
@@ -111,6 +117,8 @@ BOOST_AUTO_TEST_CASE(config_uses_existing_safe_configuration_and_lock) {
     auto busy = f.run({ "config", "show" }, 3);
     BOOST_CHECK_EQUAL(busy.at("code"), "BUSY");
 }
+
+// 检查报告和修复计划要遵守格式且不能覆盖已有文件。
 BOOST_AUTO_TEST_CASE(fsck_jsonl_and_external_plan_are_strict_and_non_overwriting) {
     Fixture f;
     auto plan = f.temp.path / "plan.json", report = f.temp.path / "report.jsonl";
@@ -136,10 +144,12 @@ BOOST_AUTO_TEST_CASE(fsck_jsonl_and_external_plan_are_strict_and_non_overwriting
     Process noConfirm(f.cmd({ "fsck", "--apply-plan", plan.string(), "--backup-dir", (f.temp.path / "original").string() }));
     noConfirm.finish(2);
     BOOST_CHECK(!std::filesystem::exists(f.temp.path / "original"));
-    struct stat st{};
+    struct stat st {};
     BOOST_REQUIRE_EQUAL(::stat(report.c_str(), &st), 0);
     BOOST_CHECK_EQUAL(st.st_mode & 0777, 0600);
 }
+
+// 将备份恢复到新目录并执行完整检查。
 BOOST_AUTO_TEST_CASE(backup_restore_new_directory_and_full_fsck) {
     Fixture f;
     const auto backup = f.temp.path / "backup", restored = f.temp.path / "restored";
@@ -161,6 +171,8 @@ BOOST_AUTO_TEST_CASE(backup_restore_new_directory_and_full_fsck) {
     BOOST_REQUIRE(statement.value()->step().value());
     BOOST_CHECK_EQUAL(statement.value()->integer(0).value(), 0);
 }
+
+// 拒绝备份运行中的实例并保留既有目标。
 BOOST_AUTO_TEST_CASE(backup_rejects_live_source_and_preserves_existing_destination) {
     Fixture f;
     const auto backup = f.temp.path / "backup";
@@ -184,6 +196,7 @@ BOOST_AUTO_TEST_CASE(backup_rejects_live_source_and_preserves_existing_destinati
     restore.finish(0);
 }
 
+// 标记异常或存在额外文件时不得发布恢复目录。
 BOOST_AUTO_TEST_CASE(restore_rejects_invalid_marker_and_extra_files_without_publishing) {
     Fixture f;
     const auto backup = f.temp.path / "backup";
@@ -210,6 +223,7 @@ BOOST_AUTO_TEST_CASE(restore_rejects_invalid_marker_and_extra_files_without_publ
     sourceCheck.finish(0);
 }
 
+// 管理员重置仅接受终端输入并记录审计。
 BOOST_AUTO_TEST_CASE(administrator_reset_is_terminal_only_and_audited) {
     Fixture f;
     Process rejected(f.cmd({ "admin", "reset-password", "--password", "must-not-log" }));
@@ -228,6 +242,8 @@ BOOST_AUTO_TEST_CASE(administrator_reset_is_terminal_only_and_audited) {
     BOOST_REQUIRE(q.value()->step().value());
     BOOST_CHECK_EQUAL(q.value()->integer(0).value(), 1);
 }
+
+// 孤儿修复计划可再次执行，备份排除行为须显式选择。
 BOOST_AUTO_TEST_CASE(orphan_plan_apply_reentry_and_explicit_backup_exclusion) {
     Fixture f;
     auto orphan = f.root / ".anof/uploads/12345678-1234-4234-8234-123456789abc.part";
@@ -251,11 +267,13 @@ BOOST_AUTO_TEST_CASE(orphan_plan_apply_reentry_and_explicit_backup_exclusion) {
     BOOST_CHECK_EQUAL(backed.at("exclusions").at("quarantine_objects"), "1");
 }
 
+// 真实服务日志不泄露请求目标、凭据或底层库原文。
 BOOST_AUTO_TEST_CASE(real_serve_logs_hide_targets_credentials_and_library_messages) {
     Fixture f;
     Process server({ "serve", "--root", f.root.string() });
     auto port = server.port();
-    const std::string request = "GET /never-log-this-path?token=never-log-this-query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer never-log-this-bearer\r\nCookie: secret=never-log-this-cookie\r\nConnection: close\r\n\r\n";
+    const std::string request =
+        "GET /never-log-this-path?token=never-log-this-query HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer never-log-this-bearer\r\nCookie: secret=never-log-this-cookie\r\nConnection: close\r\n\r\n";
     exchangeHttp(port, request);
     server.stop();
     BOOST_CHECK(server.out.find("never-log-this") == std::string::npos);
@@ -274,6 +292,8 @@ BOOST_AUTO_TEST_CASE(real_serve_logs_hide_targets_credentials_and_library_messag
     }
     BOOST_CHECK(access);
 }
+
+// 中断重置后恢复终端，报告失败不能改写已确认结果。
 BOOST_AUTO_TEST_CASE(reset_interrupt_restores_terminal_and_report_failure_preserves_confirmed_outcome) {
     Fixture f;
     Process interrupted(f.cmd({ "admin", "reset-password" }), true);
@@ -287,6 +307,7 @@ BOOST_AUTO_TEST_CASE(reset_interrupt_restores_terminal_and_report_failure_preser
     BOOST_CHECK_EQUAL(error.at("stage"), "report");
 }
 
+// 备份保留共享及回收站内容，凭据清理只影响副本。
 BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_copy_credentials) {
     anof::testing::drive::Fixture drive;
     Temp artifacts;
@@ -307,14 +328,20 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     file(object, bytes);
     BOOST_REQUIRE_EQUAL(::chmod(object.c_str(), 0600), 0);
     auto node = drive.node(*uploaded.resultNodeId);
-    auto copy = anof::testing::drive::take(drive.service().execute(*drive.admin, CopyNodeCommand{ node.metadata.id, NodeCondition{ node.metadata.id, node.metadata.revision }, drive.personal->id, drive.personal->rootNodeId, "copy" }));
+    auto copy = anof::testing::drive::take(drive.service().execute(
+        *drive.admin, CopyNodeCommand{ node.metadata.id, NodeCondition{ node.metadata.id, node.metadata.revision },
+                                       drive.personal->id, drive.personal->rootNodeId, "copy" }));
     anof::testing::drive::take(drive.service().execute(*drive.admin, TrashNodeCommand{ copy.metadata.id, NodeCondition{ copy.metadata.id, copy.metadata.revision } }));
     auto active = drive.createUpload(drive.personal->rootNodeId, "unfinished", 3);
     auto part = drive.root / ".anof/uploads" / (active.id.toString() + ".part");
     file(part, "");
     BOOST_REQUIRE_EQUAL(::chmod(part.c_str(), 0600), 0);
     auto creatingClient = OperationId::parse(anof::testing::drive::take(drive.resources.transferIds->uploadId()).toString()).value();
-    auto creating = drive.uploads().create(*drive.admin, { creatingClient, { drive.personal->id, { drive.personal->rootNodeId, "creating" }, FileLength::from(0).value(), {} } }, ByteCount::from(1048576).value(), {});
+    auto creating = drive.uploads().create(
+        *drive.admin,
+        { creatingClient,
+          { drive.personal->id, { drive.personal->rootNodeId, "creating" }, FileLength::from(0).value(), {} } },
+        ByteCount::from(1048576).value(), {});
     BOOST_REQUIRE(creating);
     const auto creatingId = creating.value().upload.id;
     auto invite = anof::testing::issueTestInvite(drive.root, *drive.admin);
@@ -363,7 +390,7 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
         BOOST_REQUIRE(split != std::string::npos);
         return wire.substr(split + 4);
     };
-    const auto body = Json{{ "login", "administrator" }, { "password", "fixture-password-only" }, { "credential_mode", "bearer" }}.dump();
+    const auto body = Json{ { "login", "administrator" }, { "password", "fixture-password-only" }, { "credential_mode", "bearer" } }.dump();
     const auto auth = call("POST", "/api/v1/auth/sessions", "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n", body, 201);
     const auto header = "Authorization: Bearer " + Json::parse(auth).at("access_token").get<std::string>() + "\r\n";
     const auto path = "/api/v1/nodes/" + node.metadata.id.toString();
@@ -373,9 +400,12 @@ BOOST_AUTO_TEST_CASE(real_content_backup_preserves_shared_trash_and_clears_only_
     BOOST_CHECK(server.out.find("fixture-password-only") == std::string::npos);
 }
 
+// 离线重置替换密码散列并撤销既有会话。
 BOOST_AUTO_TEST_CASE(local_reset_revokes_existing_session_and_replaces_hash) {
     anof::testing::drive::Fixture drive;
-    LoginCommand command{ LoginName::parse("administrator").value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Cookie, AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
+    LoginCommand command{ LoginName::parse("administrator").value(),
+                          PasswordInput::parse("fixture-password-only").value(), CredentialMode::Cookie,
+                          AuthenticationSource::ipv4({ 127, 0, 0, 1 }) };
     auto snapshot = drive.identity().prepareLogin(command.login);
     BOOST_REQUIRE(snapshot && snapshot.value());
     auto cookie = drive.identity().completeLogin(anof::testing::drive::request(), command, snapshot.value(), true);
@@ -410,6 +440,7 @@ BOOST_AUTO_TEST_CASE(local_reset_revokes_existing_session_and_replaces_hash) {
     BOOST_CHECK(verified.value());
 }
 
+// 只读报告被管道阻塞时仍能中断退出。
 BOOST_AUTO_TEST_CASE(readonly_report_blocked_by_pipe_can_be_interrupted_without_hanging) {
     Fixture f;
     auto report = f.temp.path / "interrupted-report.jsonl";
@@ -447,6 +478,7 @@ BOOST_AUTO_TEST_CASE(readonly_report_blocked_by_pipe_can_be_interrupted_without_
     BOOST_CHECK_EQUAL(error.at("code"), "CANCELLED");
 }
 
+// 用户上限不能降到现有注册占用以下。
 BOOST_AUTO_TEST_CASE(offline_user_limit_rejects_less_than_registration_occupancy) {
     testing::drive::Fixture source;
     source.member("member");

@@ -1,12 +1,21 @@
+// 编排每类加密记录的附加认证数据，绑定内容身份、用途、位置和长度。
+
 #pragma once
 #include <anof/domain/transfer/Content.h>
 
 #include <algorithm>
 
 namespace anof {
-enum class ContentRecord : std::uint8_t { Envelope = 0, Tail = 1, Seal = 2, Main = 3 };
+/// 标识受保护记录的用途，避免在不同位置混用记录。
+enum class ContentRecord : std::uint8_t { Envelope = 0,
+                                          Tail = 1,
+                                          Seal = 2,
+                                          Main = 3 };
+
+/// 携带参与认证的公开字段，编码顺序必须与读取端一致。
 using ContentAssociatedData = std::array<std::uint8_t, 49>;
-// 只编码公开字段。尾记录必须在声明终点之前，最后的短块也属于主文件。
+
+/// 只编码公开字段。尾记录必须在声明终点之前，最后的短块也属于主文件。
 inline Result<ContentAssociatedData> contentAssociatedData(const ContentDescriptor& content, ContentRecord role,
                                                            std::int64_t index, std::int64_t size) {
     const auto prefix = contentPrefix(content);

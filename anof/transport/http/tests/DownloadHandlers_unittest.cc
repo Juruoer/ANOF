@@ -1,24 +1,30 @@
+// 以回环下载和可控读取流验证短写、等待额度及中止清理。
+
 #define BOOST_TEST_MODULE DownloadHandlers
-#include <nlohmann/json.hpp>
 #include <iostream>
+#include <nlohmann/json.hpp>
 
 #include "DownloadTestSupport.h"
 using namespace anof;
 using namespace anof::http;
 using namespace anof::http::testing;
 namespace {
-void status(const std::string& wire, int code) { BOOST_CHECK_MESSAGE(wire.find("HTTP/1.1 " + std::to_string(code) + " ") == 0, wire.substr(0, 1024)); }
+void status(const std::string& wire, int code) {
+    BOOST_CHECK_MESSAGE(wire.find("HTTP/1.1 " + std::to_string(code) + " ") == 0, wire.substr(0, 1024));
+}
 std::string body(const std::string& wire) {
     auto p = wire.find("\r\n\r\n");
     return p == std::string::npos ? std::string{} : wire.substr(p + 4);
 }
 const std::string etag = "\"sha256-" + std::string(64, 'a') + "\"";
+/// 发出内容请求并等待打开任务入队，不提前交付文件描述。
 void submitted(DownloadFixture& f, Client& c, std::string input = contentRequest()) {
     const auto count = f.dispatcher.jobs.size();
     c.send(input);
     f.until([&] { return f.dispatcher.jobs.size() == count + 1; });
 }
 }  // namespace
+// 逐块延后读取时只复用一个缓冲，累计消费等于实际输出。
 BOOST_AUTO_TEST_CASE(fullGetDelayedReadsReuseOneBlockAndReportExactConsumption) {
     DownloadFixture f;
     Client c(f.server.listenAddress());
@@ -46,9 +52,13 @@ BOOST_AUTO_TEST_CASE(fullGetDelayedReadsReuseOneBlockAndReportExactConsumption) 
     BOOST_CHECK_EQUAL(g->consumedBytes, 100000);
     BOOST_CHECK(g->cancelled && g->destroyed);
     BOOST_CHECK(!g->cancellation);
-    for (auto value : { "Content-Length: 100000", "content-type: application/octet-stream", "accept-ranges: bytes", "cache-control: private,no-store", "x-content-type-options: nosniff", "filename=\"download\"; filename*=UTF-8''%" }) BOOST_CHECK(c.bytes.find(value) != std::string::npos);
+    for (auto value : { "Content-Length: 100000", "content-type: application/octet-stream", "accept-ranges: bytes",
+                        "cache-control: private,no-store", "x-content-type-options: nosniff",
+                        "filename=\"download\"; filename*=UTF-8''%" })
+        BOOST_CHECK(c.bytes.find(value) != std::string::npos);
     BOOST_CHECK(c.bytes.find("x-request-id: " + f.job()->context.requestId.toString()) != std::string::npos);
 }
+// HEAD 和空文件不读取，单范围从求值后的起点开始。
 BOOST_AUTO_TEST_CASE(headAndEmptyFileNeverPullAndRangeUsesResolvedOffset) {
     for (int mode = 0; mode < 3; ++mode) {
         DownloadFixture f;
@@ -69,6 +79,7 @@ BOOST_AUTO_TEST_CASE(headAndEmptyFileNeverPullAndRangeUsesResolvedOffset) {
         }
     }
 }
+// 条件已决定无正文时在首次读取前释放流并抑制无关头。
 BOOST_AUTO_TEST_CASE(conditionsCancelBeforeAnyPullAndSuppressCorrectHeaders) {
     for (bool head : { false, true })
         for (int mode = 0; mode < 4; ++mode) {
@@ -88,13 +99,15 @@ BOOST_AUTO_TEST_CASE(conditionsCancelBeforeAnyPullAndSuppressCorrectHeaders) {
             if (!head) BOOST_CHECK(g->cancelled && g->destroyed);
             if (head || mode == 0 || mode == 3) BOOST_CHECK(body(c.bytes).empty());
             if (mode == 0)
-                for (auto field : { "Content-Length:", "content-type:", "content-disposition:" }) BOOST_CHECK(c.bytes.find(field) == std::string::npos);
+                for (auto field : { "Content-Length:", "content-type:", "content-disposition:" })
+                    BOOST_CHECK(c.bytes.find(field) == std::string::npos);
             if (mode == 3 && !head) {
                 BOOST_CHECK(c.bytes.find("Content-Length: 0") != std::string::npos);
                 BOOST_CHECK(c.bytes.find("content-range: bytes */100000") != std::string::npos);
             }
         }
 }
+// 先授权再求值条件，失败时不能用响应头探测文件信息。
 BOOST_AUTO_TEST_CASE(authorizedOpenPrecedesConditionAndHiddenMetadataErrors) {
     for (bool head : { false, true })
         for (auto error : { ErrorCode::NotFound, ErrorCode::Unauthenticated, ErrorCode::Forbidden, ErrorCode::InternalError }) {
@@ -108,12 +121,14 @@ BOOST_AUTO_TEST_CASE(authorizedOpenPrecedesConditionAndHiddenMetadataErrors) {
             status(c.bytes, error == ErrorCode::NotFound ? 404 : error == ErrorCode::Unauthenticated ? 401
                                                              : error == ErrorCode::Forbidden         ? 403
                                                                                                      : 500);
-            for (auto field : { "etag:", "content-range:", "content-disposition:", "accept-ranges:" }) BOOST_CHECK(c.bytes.find(field) == std::string::npos);
+            for (auto field : { "etag:", "content-range:", "content-disposition:", "accept-ranges:" })
+                BOOST_CHECK(c.bytes.find(field) == std::string::npos);
             BOOST_CHECK(c.bytes.find("content-type: application/json") != std::string::npos);
             BOOST_CHECK(c.bytes.find("Content-Length:") != std::string::npos);
             BOOST_CHECK(body(c.bytes).empty() == head);
         }
 }
+// 协议或准入拒绝应在打开任务之前结束。
 BOOST_AUTO_TEST_CASE(protocolRejectionsAndAdmissionDoNotSubmit) {
     DownloadFixture f;
     status(f.exchange(uploadRequest("GET", contentPath + "?x=1")), 400);
@@ -132,6 +147,7 @@ BOOST_AUTO_TEST_CASE(protocolRejectionsAndAdmissionDoNotSubmit) {
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
+// 响应已开始后读取失败、短读或拒绝都只能中止，不能追加 JSON。
 BOOST_AUTO_TEST_CASE(readFailuresShortReadsAndRejectionAbortWithoutJson) {
     for (int mode = 0; mode < 4; ++mode) {
         DownloadFixture f;
@@ -155,6 +171,7 @@ BOOST_AUTO_TEST_CASE(readFailuresShortReadsAndRejectionAbortWithoutJson) {
         BOOST_CHECK_EQUAL(g->consumedBytes, mode == 3 ? 65536 : 0);
     }
 }
+// 打开或读取期间收到运行时取消，重复清理仍须安全。
 BOOST_AUTO_TEST_CASE(runtimeCancellationBeforeStartAndDuringPendingReadIsIdempotent) {
     for (bool immediate : { false, true }) {
         DownloadFixture f;
@@ -174,6 +191,7 @@ BOOST_AUTO_TEST_CASE(runtimeCancellationBeforeStartAndDuringPendingReadIsIdempot
         BOOST_CHECK(!g->cancellation);
     }
 }
+// 超时和强停后归还迟到的打开结果及文件块。
 BOOST_AUTO_TEST_CASE(timeoutAndForcedStopRetireLateOpenAndReadResults) {
     for (bool timeout : { false, true })
         for (bool reading : { false, true }) {
@@ -202,6 +220,7 @@ BOOST_AUTO_TEST_CASE(timeoutAndForcedStopRetireLateOpenAndReadResults) {
             BOOST_CHECK_EQUAL(g->consumedBytes, 0);
         }
 }
+// 连接断开应分别处理排队打开和运行中的读取。
 BOOST_AUTO_TEST_CASE(disconnectCancelsQueuedOpenAndRunningRead) {
     for (bool reading : { false, true }) {
         HttpApiOptions options;
@@ -224,6 +243,7 @@ BOOST_AUTO_TEST_CASE(disconnectCancelsQueuedOpenAndRunningRead) {
             BOOST_CHECK(f.job()->cancelled);
     }
 }
+// 宽限期可完成已接纳打开，复用连接不能沿用旧条件。
 BOOST_AUTO_TEST_CASE(acceptedOpenCompletesDuringGraceAndKeepAliveDoesNotReuseConditions) {
     DownloadFixture f;
     Client c(f.server.listenAddress());
@@ -241,6 +261,7 @@ BOOST_AUTO_TEST_CASE(acceptedOpenCompletesDuringGraceAndKeepAliveDoesNotReuseCon
     BOOST_CHECK_EQUAL(body(c.bytes.substr(boundary)), "abc");
     BOOST_CHECK_EQUAL(second->consumedBytes, 3);
 }
+// 真实 writer 受阻时保留未写块尾，恢复和取消都不重复读取。
 BOOST_AUTO_TEST_CASE(realWriterWouldBlockRecoveryAndCancellationHoldReturnedBlock) {
     for (bool cancel : { false, true }) {
         DownloadFixture f({}, true);
@@ -268,7 +289,8 @@ BOOST_AUTO_TEST_CASE(realWriterWouldBlockRecoveryAndCancellationHoldReturnedBloc
             if (cancel) g->cancelFromRuntime();
             return true;
         });
-        std::cout << "real download WouldBlock: accepted=" << sent << " lastAccepted=" << (65536 - pending) << " pending=" << pending << " pulls=" << pulls << " cancel=" << cancel << '\n';
+        std::cout << "real download WouldBlock: accepted=" << sent << " lastAccepted=" << (65536 - pending)
+                  << " pending=" << pending << " pulls=" << pulls << " cancel=" << cancel << '\n';
         f.until([&] {c.read();return c.eof; });
         status(c.bytes, 200);
         if (cancel) {
@@ -284,6 +306,7 @@ BOOST_AUTO_TEST_CASE(realWriterWouldBlockRecoveryAndCancellationHoldReturnedBloc
         BOOST_CHECK(!g->cancellation);
     }
 }
+// 内容响应使用独立期限，超时后可重新获得准入名额。
 BOOST_AUTO_TEST_CASE(contentDeadlineIsIndependentOfJsonAndAdmissionSlotReturns) {
     HttpApiOptions options;
     options.maxInFlight = 1;
@@ -306,6 +329,7 @@ BOOST_AUTO_TEST_CASE(contentDeadlineIsIndependentOfJsonAndAdmissionSlotReturns) 
     f.until([&] {next.read();return next.eof; });
     status(next.bytes, 200);
 }
+// 启动前发现描述无效应生成错误表示，HEAD 仍不发送正文。
 BOOST_AUTO_TEST_CASE(invalidDescriptorBeforeStartUsesJsonAndHeadSuppressesBody) {
     for (bool head : { false, true }) {
         DownloadFixture f;
@@ -321,6 +345,7 @@ BOOST_AUTO_TEST_CASE(invalidDescriptorBeforeStartUsesJsonAndHeadSuppressesBody) 
         BOOST_CHECK_EQUAL(g->pulls, 0);
     }
 }
+// 报告已消费字节时同步取消，正在使用的流不能提前销毁。
 BOOST_AUTO_TEST_CASE(runtimeCancellationMayReenterFromConsumed) {
     DownloadFixture f;
     Client c(f.server.listenAddress());
@@ -336,6 +361,7 @@ BOOST_AUTO_TEST_CASE(runtimeCancellationMayReenterFromConsumed) {
     BOOST_CHECK(!g->cancellation);
 }
 
+// 范围请求等候速率额度时不得推进，取消后撤销唤醒。
 BOOST_AUTO_TEST_CASE(rangeWaitsForCreditAndDropsWakeOnCancellation) {
     for (bool cancel : { false, true }) {
         DownloadFixture f;
@@ -359,6 +385,7 @@ BOOST_AUTO_TEST_CASE(rangeWaitsForCreditAndDropsWakeOnCancellation) {
     }
 }
 
+// 个人下载并发满额返回 429，实例拒绝返回 503。
 BOOST_AUTO_TEST_CASE(downloadAdmissionDistinguishesAccountAndInstance) {
     DownloadFixture f;
     for (auto [error, http, code] : { std::tuple{ ErrorCode::DownloadConcurrencyLimitReached, 429, "DOWNLOAD_CONCURRENCY_LIMIT_REACHED" },
@@ -376,6 +403,7 @@ BOOST_AUTO_TEST_CASE(downloadAdmissionDistinguishesAccountAndInstance) {
     }
 }
 
+// 绝对期限或停止到达时清理仍在等待的额度。
 BOOST_AUTO_TEST_CASE(downloadDeadlineAndStopCancelPendingAllowance) {
     for (bool stop : { false, true }) {
         DownloadFixture f({ 128, 15, 30, 300, 60, 0.3 });

@@ -1,3 +1,5 @@
+// 验证下载范围、读取资格、背压与取消后的文件释放。
+
 #define BOOST_TEST_MODULE DownloadExecutorIntegration
 #include <tests/integration/DownloadFixture.h>
 
@@ -24,6 +26,8 @@ Result<OwnedTransferBlock> pull(Fixture& f, DownloadStream& stream, UploadOffset
     return std::move(*result);
 }
 }  // namespace
+
+// 分段读取按写端确认推进，内容访问资格须覆盖整个读取期。
 BOOST_AUTO_TEST_CASE(read_range_consumption_and_pin_lifetime) {
     Fixture f;
     f.start();
@@ -63,6 +67,8 @@ BOOST_AUTO_TEST_CASE(read_range_consumption_and_pin_lifetime) {
     BOOST_CHECK(executor(f).blobPinned(blob));
     BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).blobPinned(blob); }));
 }
+
+// 仅取元数据不占正文名额，下载满载不应阻塞上传。
 BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_download_limit_leaves_upload_capacity) {
     Fixture f;
     f.start();
@@ -82,15 +88,25 @@ BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_download_limit_leaves_uploa
     BOOST_CHECK(zero);
     // 两条下载占满账户下载名额，上传仍有独立的方向名额。
     auto pending = f.call("POST", "/api/v1/uploads", 201,
-                          { { "client_upload_id", "10000000-0000-4000-8000-000000000002" }, { "space_id", upload["space_id"] }, { "parent_id", upload["parent_id"] }, { "name", "second" }, { "length", "1" } }, token);
+                          { { "client_upload_id", "10000000-0000-4000-8000-000000000002" },
+                            { "space_id", upload["space_id"] },
+                            { "parent_id", upload["parent_id"] },
+                            { "name", "second" },
+                            { "length", "1" } },
+                          token);
     std::optional<Result<PatchPreparation>> patch;
-    auto submission = f.server->transferDispatcher().submit(context(token), PreparePatchCommand{ UploadId::parse(pending["id"].get<std::string>()).value(), UploadOffset{}, ByteCount::from(1).value() },
-                                                            [&](TaskCompletion<PatchPreparation> c) { patch = std::move(std::get<Result<PatchPreparation>>(c.outcome)); });
+    auto submission = f.server->transferDispatcher().submit(
+        context(token),
+        PreparePatchCommand{ UploadId::parse(pending["id"].get<std::string>()).value(), UploadOffset{},
+                             ByteCount::from(1).value() },
+        [&](TaskCompletion<PatchPreparation> c) { patch = std::move(std::get<Result<PatchPreparation>>(c.outcome)); });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submission));
     BOOST_REQUIRE(drive(f.loop, [&] { return patch.has_value(); }));
     BOOST_REQUIRE(*patch);
     BOOST_CHECK(std::holds_alternative<PreparedPatch>(patch->value()));
 }
+
+// 取消排队读取后仍有完成通知，随后释放对象引用。
 BOOST_AUTO_TEST_CASE(cancel_queued_read_retires_pin_and_keeps_completion) {
     Fixture f;
     f.start();
@@ -110,6 +126,8 @@ BOOST_AUTO_TEST_CASE(cancel_queued_read_retires_pin_and_keeps_completion) {
     opened.value().stream.reset();
     BOOST_REQUIRE(drive(f.loop, [&] { return completed && !executor(f).blobPinned(opened.value().descriptor.blob.id); }));
 }
+
+// 元数据返回成功前也必须核对损坏对象与空文件。
 BOOST_AUTO_TEST_CASE(corrupt_and_empty_objects_are_checked_before_metadata_success) {
     Fixture f;
     f.start();
@@ -128,6 +146,8 @@ BOOST_AUTO_TEST_CASE(corrupt_and_empty_objects_are_checked_before_metadata_succe
     BOOST_CHECK(read.error().code == ErrorCode::IntegrityError);
     // 仅清理本测试故障现场；不重启损坏实例。
 }
+
+// 空对象提供有效描述，不能发起越过末尾的读取。
 BOOST_AUTO_TEST_CASE(empty_object_has_descriptor_and_never_reads_past_eof) {
     Fixture f;
     f.start();
@@ -144,6 +164,8 @@ BOOST_AUTO_TEST_CASE(empty_object_has_descriptor_and_never_reads_past_eof) {
     BOOST_REQUIRE(!directory);
     BOOST_CHECK(directory.error().code == ErrorCode::NotAFile);
 }
+
+// 登出不打断已打开下载，停用账户则必须停止读取。
 BOOST_AUTO_TEST_CASE(logout_does_not_revoke_open_read_but_disable_does) {
     Fixture f;
     f.start();
@@ -171,6 +193,7 @@ BOOST_AUTO_TEST_CASE(logout_does_not_revoke_open_read_but_disable_does) {
     BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).blobPinned(opened.value().descriptor.blob.id); }));
 }
 
+// 停止须等已接纳的读取结束，并在实例解锁前释放对象。
 BOOST_AUTO_TEST_CASE(stop_waits_for_accepted_pull_and_releases_pin_before_unlock) {
     Fixture f;
     f.start();
@@ -195,6 +218,7 @@ BOOST_AUTO_TEST_CASE(stop_waits_for_accepted_pull_and_releases_pin_before_unlock
     BOOST_REQUIRE(locks.value()->acquire(f.root));
 }
 
+// 上下行各占满十六个名额，关闭文件完成前不能提前归还。
 BOOST_AUTO_TEST_CASE(sixteen_streams_per_direction_hold_slots_until_stop_drains_file_closes) {
     TransferPolicySettings settings;
     settings.instanceMax = TransferCount::from(16).value();
@@ -221,14 +245,17 @@ BOOST_AUTO_TEST_CASE(sixteen_streams_per_direction_hold_slots_until_stop_drains_
     std::vector<PreparedPatch> patches;
     for (int i = 0; i < 16; ++i) {
         auto pending = f.call("POST", "/api/v1/uploads", 201,
-            { { "client_upload_id", "10000000-0000-4000-8000-0000000000" + std::to_string(10 + i) },
-              { "space_id", upload["space_id"] }, { "parent_id", upload["parent_id"] },
-              { "name", "pending-" + std::to_string(i) }, { "length", "1" } }, token);
+                              { { "client_upload_id", "10000000-0000-4000-8000-0000000000" + std::to_string(10 + i) },
+                                { "space_id", upload["space_id"] },
+                                { "parent_id", upload["parent_id"] },
+                                { "name", "pending-" + std::to_string(i) },
+                                { "length", "1" } },
+                              token);
         auto key = UploadId::parse(pending["id"].get<std::string>()).value();
         std::optional<Result<PatchPreparation>> patch;
         auto submitted = f.server->transferDispatcher().submit(context(token),
-            PreparePatchCommand{ key, {}, ByteCount::from(1).value() },
-            [&](TaskCompletion<PatchPreparation> c) { patch = std::move(std::get<Result<PatchPreparation>>(c.outcome)); });
+                                                               PreparePatchCommand{ key, {}, ByteCount::from(1).value() },
+                                                               [&](TaskCompletion<PatchPreparation> c) { patch = std::move(std::get<Result<PatchPreparation>>(c.outcome)); });
         BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submitted));
         BOOST_REQUIRE(drive(f.loop, [&] { return patch.has_value(); }));
         BOOST_REQUIRE(*patch);

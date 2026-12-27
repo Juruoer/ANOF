@@ -1,13 +1,16 @@
+// 核对批次输入、停止信号和逐项结果的公共约定。
+
 #include <anof/application/batch/BatchProgress.h>
 #define BOOST_TEST_MODULE AnofBatchContract
 #include <anof/application/ports/BatchDispatcher.h>
-#include <tests/support/BatchExecutionFixture.h>
 #include <tests/support/BatchDispatcherFixture.h>
+#include <tests/support/BatchExecutionFixture.h>
 
 #include <boost/test/unit_test.hpp>
 
 using namespace anof;
 
+// 批量目标保留顺序并在执行前拒绝重复项。
 BOOST_AUTO_TEST_CASE(targets_preserve_order_and_reject_duplicates_before_execution) {
     auto first = InviteId::parse("abcdef00-0000-4000-8000-000000000001").value();
     auto same = InviteId::parse("ABCDEF00-0000-4000-8000-000000000001").value();
@@ -22,6 +25,7 @@ BOOST_AUTO_TEST_CASE(targets_preserve_order_and_reject_duplicates_before_executi
     BOOST_CHECK(targets.value().items()[1].id == second);
 }
 
+// 校验游标绑定条件和续查位置。
 BOOST_AUTO_TEST_CASE(cursor_binding_and_position) {
     const auto instance = InstanceId::parse("00000000-0000-4000-8000-000000000001").value();
     const auto actor = UserId::parse(instance.toString()).value();
@@ -39,6 +43,7 @@ BOOST_AUTO_TEST_CASE(cursor_binding_and_position) {
     BOOST_CHECK(!deletionListAfter(query, instance, actor));
 }
 
+// 检查不同目标的上限以及共享停止信号。
 BOOST_AUTO_TEST_CASE(maximum_distinct_targets_and_shared_stop_signal) {
     std::vector<InviteTarget> targets;
     for (std::size_t i = 0; i < kBatchItemLimit; ++i) {
@@ -67,6 +72,7 @@ BOOST_AUTO_TEST_CASE(maximum_distinct_targets_and_shared_stop_signal) {
     BOOST_CHECK_EQUAL(fixture.started, 1U);
 }
 
+// 预算耗尽或提交结果不明时保留已有结果。
 BOOST_AUTO_TEST_CASE(batch_budget_and_uncertain_commit_preserve_prior_outcomes) {
     auto makeId = [](int n) { return InviteId::parse("00000000-0000-4000-8000-00000000000" + std::to_string(n)).value(); };
     const auto targets = BatchItems<InviteTarget>::from({ { makeId(1) }, { makeId(2) }, { makeId(3) } }).value();
@@ -93,6 +99,7 @@ BOOST_AUTO_TEST_CASE(batch_budget_and_uncertain_commit_preserve_prior_outcomes) 
     }
 }
 
+// 传输夹具同时暴露两种必需的调度端口。
 BOOST_AUTO_TEST_CASE(transport_fixture_exposes_both_required_dispatchers) {
     testing::BatchDispatcherFixture fixture;
     fixture.list = [](RequestContext, ListDeletions, Completion<BoundDeletionPage>) -> TaskSubmission {

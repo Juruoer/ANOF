@@ -1,3 +1,5 @@
+// 验证元数据任务从接纳到回调退出的容量、取消、异常与停机语义。
+
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE AnofRuntime
 #include <anof/runtime/AnofRuntime.h>
@@ -19,6 +21,8 @@ using namespace anof::runtime;
 namespace {
 
 // 只为测试协调确定的先后关系；超时自动释放 worker，避免失败测试永久卡住。
+
+/// 等待工作线程进入指定位置再放行，避免依赖线程调度速度。
 struct Gate {
     std::mutex mutex;
     std::condition_variable changed;
@@ -47,6 +51,7 @@ bool drive(muduox::net::EventLoop& loop, const std::function<bool()>& done,
     return anof::test::waitFor(loop, done, 3, file, line);
 }
 
+/// 在测试线程与工作线程之间共享阶段信号、线程身份和资源销毁计数。
 struct Tracking {
     Gate first;
     Gate second;
@@ -64,6 +69,7 @@ struct Tracking {
     std::thread::id worker;
 };
 
+/// 将析构线程与工厂所在的线程比对，检查资源是否被错误地带回事件循环。
 struct Owned {
     std::shared_ptr<Tracking> tracking;
     explicit Owned(std::shared_ptr<Tracking> data) : tracking(std::move(data)) {}
@@ -133,6 +139,7 @@ CreateDirectoryCommand command() {
              NodeId::parse("20000000-0000-4000-8000-000000000001").value(), "directory" };
 }
 
+/// 让测试控制工作线程的进度，同时在所属循环观察通知与停机。
 struct Fixture {
     muduox::net::EventLoop loop;
     std::shared_ptr<Tracking> tracking = std::make_shared<Tracking>();
@@ -165,6 +172,7 @@ void rejected(const TaskSubmission& submission, SubmitError expected) {
 
 }  // namespace
 
+// 无效容量和错误生命周期阶段不能接纳任务。
 BOOST_AUTO_TEST_CASE(invalid_capacity_and_lifecycle_rejections) {
     muduox::net::EventLoop loop;
     BOOST_CHECK_THROW((MetadataExecutor(loop, { 0, 1 })), std::invalid_argument);
@@ -180,6 +188,7 @@ BOOST_AUTO_TEST_CASE(invalid_capacity_and_lifecycle_rejections) {
     BOOST_CHECK(!called);
 }
 
+// 资源在工作线程内创建和销毁，完成通知稍后在所属循环交付。
 BOOST_AUTO_TEST_CASE(deferred_owner_loop_delivery_and_worker_resource_lifetime) {
     std::unique_ptr<TaskHandle> handle;
     auto data = std::make_shared<Tracking>();
@@ -215,6 +224,7 @@ BOOST_AUTO_TEST_CASE(deferred_owner_loop_delivery_and_worker_resource_lifetime) 
     BOOST_CHECK(!data->wrongThread.load());
 }
 
+// 工作线程取走排队项后，尚未消费的结果仍应占用完成名额。
 BOOST_AUTO_TEST_CASE(pending_and_unretired_limits_are_independent) {
     Fixture f({ 1, 1 });
     f.tracking->blockFirst = true;
@@ -251,6 +261,7 @@ BOOST_AUTO_TEST_CASE(pending_and_unretired_limits_are_independent) {
     BOOST_CHECK_EQUAL(f.executor.snapshot().outstanding, 0U);
 }
 
+// 显式取消能阻止排队任务启动，单纯销毁句柄不会取消。
 BOOST_AUTO_TEST_CASE(cancel_before_start_wins_and_handle_destruction_does_not_cancel) {
     Fixture f({ 2, 32 });
     f.tracking->blockFirst = true;
@@ -275,6 +286,7 @@ BOOST_AUTO_TEST_CASE(cancel_before_start_wins_and_handle_destruction_does_not_ca
     BOOST_CHECK_EQUAL(f.tracking->calls.load(), 2);
 }
 
+// 停机撤销排队项，但必须保留运行中的工作和清理机会。
 BOOST_AUTO_TEST_CASE(stop_cancels_waiting_tasks_but_preserves_running_and_cleanup) {
     Fixture f({ 2, 1 });
     f.tracking->blockFirst = true;
@@ -304,6 +316,7 @@ BOOST_AUTO_TEST_CASE(stop_cancels_waiting_tasks_but_preserves_running_and_cleanu
     BOOST_CHECK_EQUAL(f.tracking->destroyed.load(), 3);
 }
 
+// 业务代码或回调抛出异常后，工作线程与任务名额仍可继续使用。
 BOOST_AUTO_TEST_CASE(execute_and_callback_exceptions_do_not_lose_capacity_or_worker) {
     Fixture f({ 2, 1 });
     f.tracking->throwFirst = true;
@@ -328,6 +341,7 @@ BOOST_AUTO_TEST_CASE(execute_and_callback_exceptions_do_not_lose_capacity_or_wor
     BOOST_CHECK_EQUAL(f.tracking->calls.load(), 2);
 }
 
+// 工厂失败或返回残缺资源时，启动失败通知后仍要完成清理。
 BOOST_AUTO_TEST_CASE(failed_factory_and_invalid_resources_complete_startup_cleanup) {
     for (int mode = 0; mode < 3; ++mode) {
         Fixture f;
@@ -346,6 +360,7 @@ BOOST_AUTO_TEST_CASE(failed_factory_and_invalid_resources_complete_startup_clean
     }
 }
 
+// 启动期间请求停止后，初始化成功也不能重新开放准入。
 BOOST_AUTO_TEST_CASE(stop_during_startup_never_reopens_admission) {
     Fixture f;
     f.tracking->blockStartup = true;
@@ -364,6 +379,7 @@ BOOST_AUTO_TEST_CASE(stop_during_startup_never_reopens_admission) {
     BOOST_CHECK_EQUAL(f.tracking->destroyed.load(), 3);
 }
 
+// 完成闭包在事件循环释放，回调内请求停止不能重复通知。
 BOOST_AUTO_TEST_CASE(completion_closure_is_destroyed_on_loop_and_can_stop_reentrantly) {
     Fixture f;
     f.start();
@@ -375,6 +391,7 @@ BOOST_AUTO_TEST_CASE(completion_closure_is_destroyed_on_loop_and_can_stop_reentr
     BOOST_CHECK(destroyedOn == std::this_thread::get_id());
 }
 
+// 重复唤醒应合并，积压结果分批交付以便其他事件运行。
 BOOST_AUTO_TEST_CASE(pump_coalesces_notifications_and_yields_between_batches) {
     muduox::net::EventLoop loop;
     int calls = 0, idle = 0;
@@ -391,6 +408,7 @@ BOOST_AUTO_TEST_CASE(pump_coalesces_notifications_and_yields_between_batches) {
     BOOST_CHECK_GE(idle, 1);
 }
 
+// 消费中及刚进入空闲时到达的新通知都不能丢失。
 BOOST_AUTO_TEST_CASE(pump_notify_during_drain_and_after_idle_cannot_lose_wakeup) {
     muduox::net::EventLoop loop;
     int calls = 0;
@@ -408,6 +426,7 @@ BOOST_AUTO_TEST_CASE(pump_notify_during_drain_and_after_idle_cannot_lose_wakeup)
     BOOST_REQUIRE(drive(loop, [&] { return calls == 3 && pump.idle(); }));
 }
 
+// 首次投递抛出异常后，已保留的工作仍可由后续唤醒完成。
 BOOST_AUTO_TEST_CASE(pump_preserves_work_when_post_throws) {
     muduox::net::EventLoop loop;
     int posts = 0, delivered = 0;
@@ -422,6 +441,7 @@ BOOST_AUTO_TEST_CASE(pump_preserves_work_when_post_throws) {
     BOOST_CHECK_EQUAL(posts, 3);
 }
 
+// 只有 HTTP 清理和元数据线程都结束后才能报告停止。
 BOOST_AUTO_TEST_CASE(runtime_waits_for_both_http_and_metadata_barriers) {
     for (bool httpFirst : { false, true }) {
         muduox::net::EventLoop loop;
@@ -454,6 +474,7 @@ BOOST_AUTO_TEST_CASE(runtime_waits_for_both_http_and_metadata_barriers) {
     }
 }
 
+// 初始化失败或从未启动监听时也应进入不可重启的终态。
 BOOST_AUTO_TEST_CASE(runtime_failed_start_and_stop_without_http_are_terminal) {
     muduox::net::EventLoop loop;
     AnofRuntime runtime(loop);
@@ -470,6 +491,7 @@ BOOST_AUTO_TEST_CASE(runtime_failed_start_and_stop_without_http_are_terminal) {
     BOOST_CHECK(rejectedStart.state() == RuntimeState::Stopped);
 }
 
+// 默认单轮仅消费 32 项，剩余结果留给后续调度。
 BOOST_AUTO_TEST_CASE(default_drain_batch_is_bounded_to_32_completions) {
     Fixture f({ 33, 32 });
     f.tracking->blockFirst = true;
@@ -492,6 +514,7 @@ BOOST_AUTO_TEST_CASE(default_drain_batch_is_bounded_to_32_completions) {
     BOOST_REQUIRE(drive(f.loop, [&] { return iterations.size() == 34; }));
 }
 
+// 取消和启动竞争时，只允许与胜出方一致的一次结果。
 BOOST_AUTO_TEST_CASE(cancel_and_worker_start_race_has_one_consistent_terminal_result) {
     // 四次有界竞争只验证两种合法终态，不依靠次数或时序保证某一方取胜。
     for (int trial = 0; trial < 4; ++trial) {
@@ -517,6 +540,7 @@ BOOST_AUTO_TEST_CASE(cancel_and_worker_start_race_has_one_consistent_terminal_re
     }
 }
 
+// 请求已过期可以丢弃迟到结果，仍须归还任务名额。
 BOOST_AUTO_TEST_CASE(late_result_can_discard_expired_request_and_still_retire) {
     Fixture f;
     f.tracking->blockFirst = true;
@@ -537,6 +561,7 @@ BOOST_AUTO_TEST_CASE(late_result_can_discard_expired_request_and_still_retire) {
     BOOST_CHECK_EQUAL(f.executor.snapshot().outstanding, 0U);
 }
 
+// 停止通知抛出异常不能使运行时重新接纳任务。
 BOOST_AUTO_TEST_CASE(runtime_stop_notification_failure_does_not_reopen_state) {
     muduox::net::EventLoop loop;
     AnofRuntime runtime(loop);
@@ -545,6 +570,7 @@ BOOST_AUTO_TEST_CASE(runtime_stop_notification_failure_does_not_reopen_state) {
     BOOST_CHECK_EQUAL(runtime.notificationExceptions(), 1U);
 }
 
+// 线程局部析构仍被阻塞时，事件循环不能提前等待线程结束。
 BOOST_AUTO_TEST_CASE(stop_does_not_join_until_thread_local_cleanup_has_exited) {
     Fixture f;
     f.tracking->blockThreadExit = true;

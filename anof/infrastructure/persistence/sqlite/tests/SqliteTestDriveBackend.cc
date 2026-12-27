@@ -1,4 +1,3 @@
-#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/SqliteBrowseRepositories.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
@@ -10,9 +9,13 @@
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
+
+#include "PlainContentFixture.h"
 namespace anof::infrastructure::sqlite {
+/// 只为局部测试装载任意合法上传阶段，不提供生产新建入口。
 Result<void> seedTransferUpload(SqliteTransactionContext&, const Upload&);
 namespace testing {
+/// 借用当前装载事务，按种子给定的历史路径建立目录证据。
 Result<void> seedDriveMetadata(SqliteConnection&, const anof::testing::DriveSeed&);
 SqliteTestDriveBackend::SqliteTestDriveBackend() {
     char pattern[] = "/tmp/anof-drive-db-XXXXXX";
@@ -25,7 +28,9 @@ SqliteTestDriveBackend::~SqliteTestDriveBackend() {
     std::filesystem::remove_all(root_, ec);
 }
 Result<void> SqliteTestDriveBackend::reset(const anof::testing::DriveSeed& seed) {
-    if (!validateNodeAccounting(seed.nodeAccounting) || seed.nodeAccounting.used.value() != static_cast<std::int64_t>(seed.transfer.metadata.nodes.size())) return ErrorCode::IntegrityError;
+    if (!validateNodeAccounting(seed.nodeAccounting) ||
+        seed.nodeAccounting.used.value() != static_cast<std::int64_t>(seed.transfer.metadata.nodes.size()))
+        return ErrorCode::IntegrityError;
     std::int64_t reservations = 0;
     for (const auto& u : seed.transfer.uploads)
         if (static_cast<int>(u.state) < 5) ++reservations;
@@ -36,13 +41,17 @@ Result<void> SqliteTestDriveBackend::reset(const anof::testing::DriveSeed& seed)
         if (!validateBlobRecord(b) || !records.emplace(b.content.id, b).second) return ErrorCode::IntegrityError;
     for (const auto& b : seed.transfer.metadata.blobs) {
         auto it = records.find(b.id);
-        if (it == records.end() || it->second.content.size.value() != b.size.value() || it->second.content.sha256.bytes() != b.sha256) return ErrorCode::IntegrityError;
+        if (it == records.end() || it->second.content.size.value() != b.size.value() ||
+            it->second.content.sha256.bytes() != b.sha256)
+            return ErrorCode::IntegrityError;
     }
     std::map<NodeId, TrashId> membership;
     for (auto p : seed.memberships)
         if (!membership.emplace(p).second) return ErrorCode::IntegrityError;
     for (const auto& pair : membership)
-        if (std::none_of(seed.transfer.metadata.nodes.begin(), seed.transfer.metadata.nodes.end(), [&](const auto& n) { return n.metadata.id == pair.first; })) return ErrorCode::IntegrityError;
+        if (std::none_of(seed.transfer.metadata.nodes.begin(), seed.transfer.metadata.nodes.end(),
+                         [&](const auto& n) { return n.metadata.id == pair.first; }))
+            return ErrorCode::IntegrityError;
     ByteCount retained, reserved;
     for (const auto& b : seed.blobRecords) {
         auto next = retained.add(b.chargedBytes.value());
@@ -79,10 +88,14 @@ Result<void> SqliteTestDriveBackend::reset(const anof::testing::DriveSeed& seed)
         if (!saved) return saved.error();
     }
     const auto& s = seed.transfer.storage;
-    auto r = detail::one(ctx, detail::write(ctx, "INSERT INTO storage_accounting VALUES(1,?1,?2,?3,?4)", { s.budget.value(), s.retained.value(), s.reserved.value(), s.revision.value() }));
+    auto r =
+        detail::one(ctx, detail::write(ctx, "INSERT INTO storage_accounting VALUES(1,?1,?2,?3,?4)",
+                                       { s.budget.value(), s.retained.value(), s.reserved.value(), s.revision.value() }));
     if (!r) return r.error();
     const auto& n = seed.nodeAccounting;
-    r = detail::one(ctx, detail::write(ctx, "UPDATE node_accounting SET used_nodes=?1,reserved_nodes=?2,revision=?3 WHERE singleton=1", { n.used.value(), n.reserved.value(), n.revision.value() }));
+    r = detail::one(
+        ctx, detail::write(ctx, "UPDATE node_accounting SET used_nodes=?1,reserved_nodes=?2,revision=?3 WHERE singleton=1",
+                           { n.used.value(), n.reserved.value(), n.revision.value() }));
     if (!r) return r.error();
     for (const auto& u : seed.transfer.uploads) {
         r = seedTransferUpload(ctx, u);
@@ -90,7 +103,9 @@ Result<void> SqliteTestDriveBackend::reset(const anof::testing::DriveSeed& seed)
     }
     auto owners = c.value()->execute(plainUploadOwners);
     if (!owners) return owners.error();
-    auto consistent = detail::query(ctx, "SELECT NOT EXISTS(SELECT 1 FROM blobs b WHERE (b.state=0 AND ((b.unreferenced_at IS NULL)<>EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))) OR (b.state=1 AND (EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id) OR EXISTS(SELECT 1 FROM uploads u WHERE u.pending_blob_id=b.id AND (u.state IN (3,4) OR u.cleanup_pending=1)))))");
+    auto consistent = detail::query(
+        ctx,
+        "SELECT NOT EXISTS(SELECT 1 FROM blobs b WHERE (b.state=0 AND ((b.unreferenced_at IS NULL)<>EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id))) OR (b.state=1 AND (EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id) OR EXISTS(SELECT 1 FROM uploads u WHERE u.pending_blob_id=b.id AND (u.state IN (3,4) OR u.cleanup_pending=1)))))");
     if (!consistent) return consistent.error();
     auto row = consistent.value()->step();
     if (!row || !row.value() || consistent.value()->integer(0).value() != 1) return ErrorCode::IntegrityError;
@@ -108,7 +123,9 @@ Result<std::vector<DriveEvent>> SqliteTestDriveBackend::readDriveAudit() {
     SqliteTransactionContext ctx(*c.value(), active);
     auto begin = ctx.beginRead();
     if (!begin) return begin.error();
-    auto q = detail::query(ctx, "SELECT request_id,observed_at,actor_id,maintenance,kind,first_id,second_id,third_id FROM drive_audit_events ORDER BY sequence");
+    auto q = detail::query(
+        ctx,
+        "SELECT request_id,observed_at,actor_id,maintenance,kind,first_id,second_id,third_id FROM drive_audit_events ORDER BY sequence");
     if (!q) return q.error();
     std::vector<DriveEvent> out;
     for (;;) {

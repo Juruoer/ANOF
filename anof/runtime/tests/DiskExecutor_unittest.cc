@@ -1,3 +1,5 @@
+// 验证磁盘线程的独立队列、清理名额和启动失败回收。
+
 #define BOOST_TEST_MODULE DiskExecutor
 #include <anof/runtime/DiskExecutor.h>
 #include <muduox/net/EventLoop.h>
@@ -72,6 +74,8 @@ struct Fixture {
     }
 };
 }  // namespace
+
+// 普通队列满时两条磁盘线程仍能执行清理，已取消任务也交付完成通知。
 BOOST_AUTO_TEST_CASE(two_lanes_reserve_cleanup_and_retire_cancelled_completions) {
     Fixture f;
     unsigned callbacks = 0, cancelled = 0;
@@ -100,6 +104,8 @@ BOOST_AUTO_TEST_CASE(two_lanes_reserve_cleanup_and_retire_cancelled_completions)
     BOOST_CHECK_EQUAL(cancelled, 1);
     BOOST_CHECK_EQUAL(f.disk.snapshot().outstanding, 0);
 }
+
+// 一条线程初始化失败时，停止通知必须等另一条线程退出。
 BOOST_AUTO_TEST_CASE(startup_failure_waits_for_both_thread_exits) {
     muduox::net::EventLoop loop;
     DiskExecutor disk(loop);

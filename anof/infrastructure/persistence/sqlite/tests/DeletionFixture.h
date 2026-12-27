@@ -1,3 +1,5 @@
+// 建立含管理员、成员与私有空间的注销测试实例。
+
 #pragma once
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -8,14 +10,24 @@
 #include <fstream>
 
 namespace anof::infrastructure::sqlite::testing {
+/// 为共享契约和局部故障测试建立可从新连接再次检查的实例。
 struct DeletionFixture {
     std::filesystem::path root;
     anof::testing::DeletionFixtureAccounts accounts;
-    DeletionFixture() : accounts{ bootstrapId<UserId>(2),
-                                  { bootstrapId<UserId>(8), LoginName::parse("member").value(), DisplayName::parse("Member").value(), UserRole::Member, true, {}, {}, UtcTime{ std::chrono::microseconds{ 200 } }, UtcTime{ std::chrono::microseconds{ 200 } } },
-                                  bootstrapId<SpaceId>(9),
-                                  { SessionDigest(std::array<std::uint8_t, 32>{}), CredentialMode::Bearer },
-                                  UtcTime{ std::chrono::microseconds{ 200 } } } {
+    DeletionFixture()
+        : accounts{ bootstrapId<UserId>(2),
+                    { bootstrapId<UserId>(8),
+                      LoginName::parse("member").value(),
+                      DisplayName::parse("Member").value(),
+                      UserRole::Member,
+                      true,
+                      {},
+                      {},
+                      UtcTime{ std::chrono::microseconds{ 200 } },
+                      UtcTime{ std::chrono::microseconds{ 200 } } },
+                    bootstrapId<SpaceId>(9),
+                    { SessionDigest(std::array<std::uint8_t, 32>{}), CredentialMode::Bearer },
+                    UtcTime{ std::chrono::microseconds{ 200 } } } {
         char path[] = "/tmp/anof-deletion-XXXXXX";
         auto* p = mkdtemp(path);
         BOOST_REQUIRE(p);
@@ -46,10 +58,16 @@ struct DeletionFixture {
         BOOST_REQUIRE(tx.value()->spaces().insert({ accounts.privateSpace, SpaceKind::Private, accounts.member.id, bootstrapId<NodeId>(10) }));
         BOOST_REQUIRE(tx.value()->nodes().insertRoot({ bootstrapId<NodeId>(10), accounts.privateSpace, accounts.member.id, accounts.now }));
         const QuotaDelta limit{ ByteCount::from(100000).value(), NodeCount::from(10000).value() };
-        BOOST_REQUIRE(tx.value()->quotas().insert(SpaceQuota{ accounts.privateSpace }, { { limit, { {}, NodeCount::from(1).value() }, {} }, {} }));
+        BOOST_REQUIRE(tx.value()->quotas().insert(SpaceQuota{ accounts.privateSpace },
+                                                  { { limit, { {}, NodeCount::from(1).value() }, {} }, {} }));
         BOOST_REQUIRE(tx.value()->quotas().insert(PublicContributionQuota{ seed.publicSpaceId, accounts.member.id }, { { limit, {}, {} }, {} }));
         BOOST_REQUIRE(tx.value()->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
-        BOOST_REQUIRE(tx.value()->sessions().insert({ accounts.memberSession.digest, accounts.member.id, {}, CredentialMode::Bearer, accounts.now, accounts.now + std::chrono::hours(1) }));
+        BOOST_REQUIRE(tx.value()->sessions().insert({ accounts.memberSession.digest,
+                                                      accounts.member.id,
+                                                      {},
+                                                      CredentialMode::Bearer,
+                                                      accounts.now,
+                                                      accounts.now + std::chrono::hours(1) }));
         BOOST_REQUIRE(tx.value()->commit());
     }
     std::filesystem::path database() const { return root / ".anof/metadata.sqlite3"; }

@@ -1,3 +1,5 @@
+// 验证实例锁的跨进程互斥、路径约束和描述符释放。
+
 #define BOOST_TEST_MODULE InstanceLock
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
@@ -18,6 +20,7 @@ using namespace anof::infrastructure::system;
 namespace fs = std::filesystem;
 
 namespace {
+/// 构造受控实例根，并在每个场景结束后移除测试目录。
 struct Fixture {
     fs::path base;
     fs::path root;
@@ -65,6 +68,7 @@ int waitChild(pid_t pid) {
     return WEXITSTATUS(status);
 }
 
+/// 经 exec 排除继承描述符对竞争结果的影响。
 int execProbe(const fs::path& root, bool success, const std::vector<int>& descriptors = {}) {
     std::vector<std::string> arguments{ INSTANCE_LOCK_PROBE, root.string(), success ? "1" : "0" };
     for (int fd : descriptors) arguments.push_back(std::to_string(fd));
@@ -83,10 +87,12 @@ int execProbe(const fs::path& root, bool success, const std::vector<int>& descri
 }
 }  // namespace
 
+// 租约存续期间保持排他性，释放后仍沿用原锁文件。
 BOOST_AUTO_TEST_CASE(lease_owns_lock_and_preserves_file_identity) {
     Fixture f;
     f.file(f.lock());
-    struct stat before{}, after{};
+    struct stat before {
+    }, after{};
     BOOST_REQUIRE(::stat(f.lock().c_str(), &before) == 0);
     auto first = f.provider->acquire(f.root / ".");
     BOOST_REQUIRE(first);
@@ -105,11 +111,13 @@ BOOST_AUTO_TEST_CASE(lease_owns_lock_and_preserves_file_identity) {
     BOOST_CHECK_EQUAL(content, "preserve");
 }
 
+// 新锁权限受限，重复取得不得替换文件。
 BOOST_AUTO_TEST_CASE(created_lock_is_private_and_reused) {
     Fixture f;
     auto first = f.provider->acquire(f.root);
     BOOST_REQUIRE(first);
-    struct stat before{}, after{};
+    struct stat before {
+    }, after{};
     BOOST_REQUIRE(::stat(f.lock().c_str(), &before) == 0);
     BOOST_CHECK_EQUAL(before.st_mode & 07777, 0600);
     BOOST_CHECK_EQUAL(before.st_uid, ::geteuid());
@@ -120,6 +128,7 @@ BOOST_AUTO_TEST_CASE(created_lock_is_private_and_reused) {
     BOOST_CHECK_EQUAL(before.st_ino, after.st_ino);
 }
 
+// 子进程先关闭继承的租约，再验证独立加锁的竞争结果。
 BOOST_AUTO_TEST_CASE(fork_acquisition_is_independent_after_closing_inherited_lease) {
     Fixture f;
     auto first = f.provider->acquire(f.root);
@@ -137,6 +146,7 @@ BOOST_AUTO_TEST_CASE(fork_acquisition_is_independent_after_closing_inherited_lea
     BOOST_CHECK_EQUAL(execProbe(f.root, true), 0);
 }
 
+// 执行新程序后根目录、实例目录和锁描述符均不应泄漏。
 BOOST_AUTO_TEST_CASE(all_lease_descriptors_close_on_exec) {
     Fixture f;
     auto first = f.provider->acquire(f.root);
@@ -154,6 +164,7 @@ BOOST_AUTO_TEST_CASE(all_lease_descriptors_close_on_exec) {
     BOOST_CHECK_EQUAL(execProbe(f.root, false, descriptors), 0);
 }
 
+// 拒绝缺失、非规范及含链接的实例路径。
 BOOST_AUTO_TEST_CASE(invalid_missing_and_symlink_paths) {
     Fixture f;
     f.reject("", ErrorCode::InvalidArgument);
@@ -171,6 +182,7 @@ BOOST_AUTO_TEST_CASE(invalid_missing_and_symlink_paths) {
     BOOST_CHECK(!fs::exists(f.lock()));
 }
 
+// 目录类型和权限须逐级满足实例约束。
 BOOST_AUTO_TEST_CASE(directory_permissions_and_wrong_types) {
     Fixture f;
     for (auto path : { f.base, f.root, f.root / ".anof" }) {
@@ -186,6 +198,7 @@ BOOST_AUTO_TEST_CASE(directory_permissions_and_wrong_types) {
     f.reject(f.root, ErrorCode::IntegrityError);
 }
 
+// 异常锁文件不得被截断或按普通锁使用。
 BOOST_AUTO_TEST_CASE(unsafe_lock_files_never_open_or_truncate) {
     Fixture f;
     f.file(f.lock(), 0644);
@@ -210,6 +223,7 @@ BOOST_AUTO_TEST_CASE(unsafe_lock_files_never_open_or_truncate) {
     BOOST_CHECK_EQUAL(fs::file_size(f.base / "target"), 8U);
 }
 
+// 反复加锁失败不能耗尽描述符。
 BOOST_AUTO_TEST_CASE(failure_paths_do_not_leak_descriptors) {
     Fixture f;
     const auto before = fdCount();
@@ -226,6 +240,7 @@ BOOST_AUTO_TEST_CASE(failure_paths_do_not_leak_descriptors) {
     BOOST_CHECK_EQUAL(fdCount(), before);
 }
 
+// 私有文件检查与租约来源检查应各自生效。
 BOOST_AUTO_TEST_CASE(private_file_access_and_foreign_lease) {
     Fixture f;
     auto lease = f.provider->acquire(f.root);
@@ -247,6 +262,7 @@ BOOST_AUTO_TEST_CASE(private_file_access_and_foreign_lease) {
     BOOST_CHECK(rejected.error().code == ErrorCode::InvalidArgument);
 }
 
+// 区分路径无效、权限不足及其他文件系统错误。
 BOOST_AUTO_TEST_CASE(filesystem_error_categories) {
     BOOST_CHECK(detail::filesystemError(ENOENT) == ErrorCode::NotFound);
     BOOST_CHECK(detail::filesystemError(ELOOP) == ErrorCode::IntegrityError);
@@ -255,6 +271,7 @@ BOOST_AUTO_TEST_CASE(filesystem_error_categories) {
     BOOST_CHECK(detail::filesystemError(EACCES) == ErrorCode::InternalError);
 }
 
+// 严格掩码产生的文件保留原状，失败路径释放锁资源。
 BOOST_AUTO_TEST_CASE(restrictive_umask_failure_preserves_file_and_releases_resources) {
     Fixture f;
     const pid_t pid = ::fork();
@@ -268,7 +285,7 @@ BOOST_AUTO_TEST_CASE(restrictive_umask_failure_preserves_file_and_releases_resou
         ::_exit(!result && result.error().code == ErrorCode::IntegrityError && fdCount() == before ? 0 : 1);
     }
     BOOST_CHECK_EQUAL(waitChild(pid), 0);
-    struct stat status{};
+    struct stat status {};
     BOOST_REQUIRE(::stat(f.lock().c_str(), &status) == 0);
     BOOST_CHECK_EQUAL(status.st_mode & 07777, 0);
     BOOST_REQUIRE(::chmod(f.lock().c_str(), 0600) == 0);

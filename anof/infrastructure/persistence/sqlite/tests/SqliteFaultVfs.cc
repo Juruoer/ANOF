@@ -6,6 +6,7 @@
 
 namespace anof::infrastructure::sqlite::testing {
 
+/// 将包装文件与真实文件关联，仅标记日志文件用于一次性拦截。
 struct SqliteFaultVfs::File {
     sqlite3_file base{};
     sqlite3_file* real = nullptr;
@@ -16,6 +17,7 @@ struct SqliteFaultVfs::File {
     static const sqlite3_io_methods methods;
 };
 
+// 未命中的调用继续转给本机文件实现，避免模拟锁或缓存行为。
 const sqlite3_io_methods SqliteFaultVfs::File::methods{
     2,
     [](sqlite3_file* file) {
@@ -115,8 +117,14 @@ SqliteFaultVfs::SqliteFaultVfs() : underlying_(sqlite3_vfs_find(nullptr)) {
     vfs_.pAppData = this;
     vfs_.xOpen = open;
     vfs_.xDelete = [](sqlite3_vfs* v, const char* name, int sync) { auto* b = underlying(v); return b->xDelete(b, name, sync); };
-    vfs_.xAccess = [](sqlite3_vfs* v, const char* name, int flags, int* result) { auto* b = underlying(v); return b->xAccess(b, name, flags, result); };
-    vfs_.xFullPathname = [](sqlite3_vfs* v, const char* name, int size, char* result) { auto* b = underlying(v); return b->xFullPathname(b, name, size, result); };
+    vfs_.xAccess = [](sqlite3_vfs* v, const char* name, int flags, int* result) {
+        auto* b = underlying(v);
+        return b->xAccess(b, name, flags, result);
+    };
+    vfs_.xFullPathname = [](sqlite3_vfs* v, const char* name, int size, char* result) {
+        auto* b = underlying(v);
+        return b->xFullPathname(b, name, size, result);
+    };
     vfs_.xDlOpen = [](sqlite3_vfs* v, const char* name) { auto* b = underlying(v); return b->xDlOpen(b, name); };
     vfs_.xDlError = [](sqlite3_vfs* v, int size, char* message) { auto* b = underlying(v); b->xDlError(b, size, message); };
     vfs_.xDlSym = [](sqlite3_vfs* v, void* handle, const char* name) { auto* b = underlying(v); return b->xDlSym(b, handle, name); };
@@ -124,7 +132,10 @@ SqliteFaultVfs::SqliteFaultVfs() : underlying_(sqlite3_vfs_find(nullptr)) {
     vfs_.xRandomness = [](sqlite3_vfs* v, int size, char* result) { auto* b = underlying(v); return b->xRandomness(b, size, result); };
     vfs_.xSleep = [](sqlite3_vfs* v, int duration) { auto* b = underlying(v); return b->xSleep(b, duration); };
     vfs_.xCurrentTime = [](sqlite3_vfs* v, double* result) { auto* b = underlying(v); return b->xCurrentTime(b, result); };
-    vfs_.xGetLastError = [](sqlite3_vfs* v, int size, char* message) { auto* b = underlying(v); return b->xGetLastError ? b->xGetLastError(b, size, message) : 0; };
+    vfs_.xGetLastError = [](sqlite3_vfs* v, int size, char* message) {
+        auto* b = underlying(v);
+        return b->xGetLastError ? b->xGetLastError(b, size, message) : 0;
+    };
     if (sqlite3_vfs_register(&vfs_, 1) != SQLITE_OK) throw std::runtime_error("Cannot register SQLite fault VFS");
 }
 

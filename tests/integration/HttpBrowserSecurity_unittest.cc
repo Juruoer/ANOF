@@ -1,3 +1,5 @@
+// 通过真实 HTTP 请求验证同源保护、Cookie 与凭据模式隔离。
+
 #define BOOST_TEST_MODULE HttpBrowserSecurityIntegration
 #include <anof/application/ports/AccountDeletionStore.h>
 #include <tests/integration/HttpInstanceFixture.h>
@@ -21,6 +23,8 @@ std::string cookieHeader(const std::string& wire) {
     return "Cookie: " + value.substr(0, value.find(';')) + "\r\n";
 }
 void cleared(const std::string& wire) { BOOST_CHECK(header(wire, "set-cookie").find("Max-Age=0") != std::string::npos); }
+
+/// 在真实 HTTP 实例上组合来源、Cookie 和防伪凭据。
 struct BrowserFixture : Fixture {
     BrowserFixture() : Fixture(1048576, true) {}
     std::string send(std::string method, std::string path, const Json& data = nullptr, std::string headers = {}, std::string token = {}, std::string source = "203.0.113.1") {
@@ -43,6 +47,8 @@ struct BrowserFixture : Fixture {
     }
 };
 }  // namespace
+
+// 真实会话必须遵守凭据模式、同源与写保护，退出结果在重启后保持。
 BOOST_AUTO_TEST_CASE(real_sessions_modes_origin_csrf_logout_and_restart) {
     BrowserFixture f;
     f.start();
@@ -83,6 +89,8 @@ BOOST_AUTO_TEST_CASE(real_sessions_modes_origin_csrf_logout_and_restart) {
     auto direct = f.exchange(request("GET", "/api/v1/users/me", nullptr, token));
     status(direct, 400);
 }
+
+// Cookie 注册后验证私有空间隔离和改密后的认证代次。
 BOOST_AUTO_TEST_CASE(cookie_registration_private_visibility_and_password_epoch) {
     BrowserFixture f;
     f.start();
@@ -108,7 +116,10 @@ BOOST_AUTO_TEST_CASE(cookie_registration_private_visibility_and_password_epoch) 
     status(f.send("GET", "/api/v1/nodes/" + privateRoot, nullptr, two), 404);
     auto me = f.send("GET", "/api/v1/users/me", nullptr, one);
     status(me, 200);
-    auto changed = f.send("POST", "/api/v1/users/me/password", { { "current_password", "fixture-password-only" }, { "new_password", "changed-fixture-password" } }, one + same + "If-Match: " + header(me, "etag") + "\r\n", {}, "203.0.113.2");
+    auto changed =
+        f.send("POST", "/api/v1/users/me/password",
+               { { "current_password", "fixture-password-only" }, { "new_password", "changed-fixture-password" } },
+               one + same + "If-Match: " + header(me, "etag") + "\r\n", {}, "203.0.113.2");
     status(changed, 204);
     cleared(changed);
     status(f.send("GET", "/api/v1/users/me", nullptr, one), 401);
@@ -137,6 +148,8 @@ BOOST_AUTO_TEST_CASE(cookie_registration_private_visibility_and_password_epoch) 
     f.cookieLogin("cookie_two", "203.0.113.9");
     status(f.send("GET", "/api/v1/users/me", nullptr, two), 401);
 }
+
+// 登录提交未知时不覆盖现有 Cookie，不泄露新凭据也不重试。
 BOOST_AUTO_TEST_CASE(cookie_unknown_login_commit_preserves_cookie_without_exposing_secret_or_retrying) {
     BrowserFixture f;
     f.start({}, true);
@@ -160,6 +173,8 @@ BOOST_AUTO_TEST_CASE(cookie_unknown_login_commit_preserves_cookie_without_exposi
     BOOST_REQUIRE(count);
     BOOST_CHECK_EQUAL(count.value().value(), 1);
 }
+
+// 经过可信代理的真实来源应参与登录限流。
 BOOST_AUTO_TEST_CASE(forwarded_source_controls_real_login_limiter) {
     BrowserFixture f;
     f.start();
@@ -173,6 +188,7 @@ BOOST_AUTO_TEST_CASE(forwarded_source_controls_real_login_limiter) {
     status(f.send("POST", "/api/v1/auth/sessions", data, same, {}, "203.0.113.2, 203.0.113.1"), 400);
 }
 
+// 改密确认丢失时即使旧代次已失效也不能宣称回滚。
 BOOST_AUTO_TEST_CASE(cookie_password_unknown_commit_revokes_epoch_without_claiming_rollback) {
     BrowserFixture f;
     f.start();
@@ -181,7 +197,10 @@ BOOST_AUTO_TEST_CASE(cookie_password_unknown_commit_revokes_epoch_without_claimi
     status(me, 200);
     f.stop();
     f.start({}, true);
-    auto changed = f.send("POST", "/api/v1/users/me/password", { { "current_password", "fixture-password-only" }, { "new_password", "changed-fixture-password" } }, cookie + same + "If-Match: " + header(me, "etag") + "\r\n");
+    auto changed =
+        f.send("POST", "/api/v1/users/me/password",
+               { { "current_password", "fixture-password-only" }, { "new_password", "changed-fixture-password" } },
+               cookie + same + "If-Match: " + header(me, "etag") + "\r\n");
     status(changed, 500);
     cleared(changed);
     BOOST_CHECK_EQUAL(body(changed)["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
@@ -195,6 +214,8 @@ BOOST_AUTO_TEST_CASE(cookie_password_unknown_commit_revokes_epoch_without_claimi
     status(loggedIn, 201);
     status(f.send("GET", "/api/v1/users/me", nullptr, cookieHeader(loggedIn)), 200);
 }
+
+// 停止期间等待口令线程退出，不向已结束请求签发会话。
 BOOST_AUTO_TEST_CASE(cookie_shutdown_waits_for_password_worker_and_does_not_issue_session) {
     BrowserFixture f;
     f.start([&]() -> Result<PasswordWorkerResources> {
@@ -235,6 +256,8 @@ BOOST_AUTO_TEST_CASE(cookie_shutdown_waits_for_password_worker_and_does_not_issu
     BOOST_REQUIRE(count);
     BOOST_CHECK_EQUAL(count.value().value(), 0);
 }
+
+// 按配置绑定 IPv6 回环并实际处理请求。
 BOOST_AUTO_TEST_CASE(instance_server_honors_configured_ipv6_loopback) {
     Fixture f(1048576, false, "::1");
     f.start();
@@ -245,6 +268,7 @@ BOOST_AUTO_TEST_CASE(instance_server_honors_configured_ipv6_loopback) {
     f.stop();
 }
 
+// 持续请求不能延长 Cookie 会话的绝对有效期。
 BOOST_AUTO_TEST_CASE(cookie_session_has_absolute_expiry_without_request_renewal) {
     BrowserFixture f;
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -262,6 +286,7 @@ BOOST_AUTO_TEST_CASE(cookie_session_has_absolute_expiry_without_request_renewal)
     cleared(logout);
 }
 
+// 本人注销同时撤销两种会话并阻止竞态登录。
 BOOST_AUTO_TEST_CASE(self_deletion_revokes_cookie_bearer_and_racing_login) {
     BrowserFixture f;
     f.start();
@@ -281,7 +306,7 @@ BOOST_AUTO_TEST_CASE(self_deletion_revokes_cookie_bearer_and_racing_login) {
                          "X-Forwarded-For: 203.0.113.4\r\nX-Forwarded-Proto: https\r\n");
     login.replace(login.find("Host: localhost"), 15, "Host: cloud.test");
     concurrent.send(login);
-    auto accepted = f.send("POST", "/api/v1/users/me/deletion", {{"current_password", "fixture-password-only"}},
+    auto accepted = f.send("POST", "/api/v1/users/me/deletion", { { "current_password", "fixture-password-only" } },
                            cookie + same + "If-Match: " + header(me, "etag") + "\r\n", {}, "203.0.113.2");
     status(accepted, 202);
     cleared(accepted);
@@ -295,9 +320,11 @@ BOOST_AUTO_TEST_CASE(self_deletion_revokes_cookie_bearer_and_racing_login) {
         status(concurrent.bytes, 401);
     }
     status(f.send("GET", "/api/v1/admin/users/" + body(member).at("id").get<std::string>() + "/deletion",
-                  nullptr, admin), 200);
+                  nullptr, admin),
+           200);
 }
 
+// 管理员批次回执与重启后的注销分页应相符。
 BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
     BrowserFixture f;
     f.controlledUtc = std::make_shared<std::atomic<std::int64_t>>(
@@ -310,13 +337,13 @@ BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
         return body(wire);
     };
     const std::string list = "/api/v1/admin/user-deletions";
-    const auto invite = call("POST", "/api/v1/admin/invites", 201, {{"max_uses", 5}}, admin + same);
+    const auto invite = call("POST", "/api/v1/admin/invites", 201, { { "max_uses", 5 } }, admin + same);
     auto member = [&](const char* name) {
         return call("POST", "/api/v1/auth/register", 201, registration(name, invite.at("token")), same);
     };
     const auto alice = member("alice"), bob = member("bob"), carol = member("carol");
     auto target = [](const Json& u) -> Json {
-        return {{"user_id", u.at("id")}, {"if_match", "\"user-" + u.at("id").get<std::string>() + "-" + u.at("revision").get<std::string>() + "\""}};
+        return { { "user_id", u.at("id") }, { "if_match", "\"user-" + u.at("id").get<std::string>() + "-" + u.at("revision").get<std::string>() + "\"" } };
     };
     auto aliceCookie = f.cookieLogin("alice", "203.0.113.3");
     auto bobCookie = f.cookieLogin("bob", "203.0.113.4");
@@ -324,14 +351,14 @@ BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
     call("GET", list, 401, nullptr, {});
     call("GET", list, 403, nullptr, aliceCookie);
     const auto disabled = call("POST", "/api/v1/admin/users/batch/disable", 200,
-                               {{"items", {target(me), target(bob)}}}, admin + same);
+                               { { "items", { target(me), target(bob) } } }, admin + same);
     BOOST_CHECK(disabled.at("items").at(0).at("code") == "FORBIDDEN");
     BOOST_CHECK(disabled.at("items").at(1).at("outcome") == "SUCCEEDED");
     call("GET", "/api/v1/users/me", 401, nullptr, bobCookie);
     const auto currentBob = call("GET", "/api/v1/admin/users/" + bob.at("id").get<std::string>(), 200, nullptr, admin);
     auto stale = target(carol);
     stale["if_match"] = target(bob).at("if_match");
-    Json batch{{"items", {target(alice), target(me), stale, target(currentBob.at("user"))}}, {"current_password", "incorrect-password"}};
+    Json batch{ { "items", { target(alice), target(me), stale, target(currentBob.at("user")) } }, { "current_password", "incorrect-password" } };
     for (int i = 0; i < 3; ++i)
         call("POST", list + "/batch", 403, batch, admin + same, "203.0.113.5");
     batch["current_password"] = "fixture-password-only";
@@ -346,7 +373,7 @@ BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
     call("GET", "/api/v1/users/me", 401, nullptr, aliceCookie);
     call("GET", "/api/v1/users/me", 200, nullptr, admin);
     auto carolCookie = f.cookieLogin("carol", "203.0.113.7");
-    call("POST", "/api/v1/users/me/deletion", 202, {{"current_password", "fixture-password-only"}},
+    call("POST", "/api/v1/users/me/deletion", 202, { { "current_password", "fixture-password-only" } },
          carolCookie + same + "If-Match: " + target(carol).at("if_match").get<std::string>() + "\r\n");
 
     f.stop();
@@ -357,7 +384,7 @@ BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
         BOOST_REQUIRE(std::chrono::steady_clock::now() < deadline);
     const auto reused = member("alice");
     BOOST_CHECK(reused.at("id") != alice.at("id"));
-    std::vector<std::string> ids{alice.at("id"), bob.at("id"), carol.at("id")};
+    std::vector<std::string> ids{ alice.at("id"), bob.at("id"), carol.at("id") };
     std::sort(ids.begin(), ids.end());
     const auto firstPage = list + "?state=COMPLETED&limit=1";
     auto path = firstPage;
@@ -376,7 +403,7 @@ BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
             path = firstPage + "&cursor=" + cursor;
         }
     }
-    const Json revoke{{"items", {{{"invite_id", alice.at("id")}}, {{"invite_id", invite.at("invite").at("id")}}}}};
+    const Json revoke{ { "items", { { { "invite_id", alice.at("id") } }, { { "invite_id", invite.at("invite").at("id") } } } } };
     for (int i = 0; i < 2; ++i) {
         auto result = call("POST", "/api/v1/admin/invites/batch/revoke", 200, revoke, admin + same);
         BOOST_CHECK(result.at("items")[0].at("code") == "NOT_FOUND");
@@ -384,6 +411,7 @@ BOOST_AUTO_TEST_CASE(admin_batch_receipts_and_deletion_pages_survive_restart) {
     }
 }
 
+// 受阻任务在列表与单项查询中显示相同状态。
 BOOST_AUTO_TEST_CASE(blocked_deletion_list_matches_individual_task) {
     Fixture f;
     f.start();
@@ -400,10 +428,10 @@ BOOST_AUTO_TEST_CASE(blocked_deletion_list_matches_individual_task) {
         auto tx = store.beginDeletionWrite();
         BOOST_REQUIRE(tx);
         const auto now = resources.value().clock->now();
-        auto accepted = tx.value()->deletions().accept({memberId, Revision::from(std::stoll(member.at("revision").get<std::string>())).value(),
-            UserId::parse(admin.at("id").get<std::string>()).value(), RequestId::parse("12345678-1234-4234-8234-123456789abc").value(), now});
+        auto accepted = tx.value()->deletions().accept({ memberId, Revision::from(std::stoll(member.at("revision").get<std::string>())).value(),
+                                                         UserId::parse(admin.at("id").get<std::string>()).value(), RequestId::parse("12345678-1234-4234-8234-123456789abc").value(), now });
         BOOST_REQUIRE(accepted);
-        BOOST_REQUIRE(tx.value()->deletions().block({memberId, accepted.value().revision}, DeletionBlockReason::IntegrityError, now));
+        BOOST_REQUIRE(tx.value()->deletions().block({ memberId, accepted.value().revision }, DeletionBlockReason::IntegrityError, now));
         BOOST_REQUIRE(tx.value()->commit());
     }
     auto page = f.call("GET", "/api/v1/admin/user-deletions?state=BLOCKED", 200, nullptr, token);

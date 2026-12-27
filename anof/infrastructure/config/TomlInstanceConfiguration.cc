@@ -1,20 +1,20 @@
+#include <anof/application/maintenance/PrepareInstance.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
-#include <anof/application/maintenance/PrepareInstance.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
-
-#include <toml++/toml.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <string_view>
+#include <toml++/toml.hpp>
 
 namespace anof::infrastructure::config {
 namespace {
 
+/// 从持锁实例读取并解析启动配置。只在 load 期间借用租约，返回值独立于文件及解析树。
 class TomlInstanceConfigurationLoader final : public InstanceConfigurationLoader {
     bool content_;
 
@@ -37,8 +37,9 @@ public:
         }
     }
 };
-}
+}  // namespace
 
+/// 按规范绝对路径读入完整配置，拒绝从缺失字段推导恢复参数。
 static Result<InstanceConfiguration> loadExplicit(const std::filesystem::path& path, bool content) {
     if (!path.is_absolute() || path.lexically_normal() != path || path.filename().empty()) return ErrorCode::InvalidArgument;
     auto parent = system::detail::openControlledDirectory(path.parent_path());

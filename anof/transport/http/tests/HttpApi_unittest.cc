@@ -1,6 +1,8 @@
+// 核对服务器装配、准入寿命、路由边界和请求观测。
+
 #include <tests/support/BatchDispatcherFixture.h>
-#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
+#include <tests/support/InviteHistoryFixture.h>
 #define BOOST_TEST_MODULE HttpApi
 #include <anof/transport/http/HttpApi.h>
 #include <muduox/net/EventLoop.h>
@@ -21,6 +23,7 @@ using namespace anof::http;
 using namespace muduox::net;
 namespace {
 using namespace anof::http::testing;
+/// 在回环服务上控制就绪状态和并发上限，分别收集提交与结束记录。
 class Fixture {
 public:
     EventLoop loop;
@@ -43,13 +46,23 @@ public:
     HttpApi api;
     HttpServer server;
     explicit Fixture(std::size_t limit = 128)
-        : api(codec, identity, [this] { return ready; }, [this](RequestContext owned, const HttpRequest&, const auto&) {
+        : api(
+              codec, identity, [this] { return ready; },
+              [this](RequestContext owned, const HttpRequest&, const auto&) {
                   ++entered;
                   context = owned;
                   HttpStreamCallbacks callbacks;
                   callbacks.body = [](auto part) { return part.size(); };
                   callbacks.cancel = [this] { ++cancelled; };
-                  return callbacks; }, identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { [this](auto record) { committed.push_back(std::move(record)); }, [this](auto record) { finished.push_back(std::move(record)); } }, { limit, 15, 30 }), server(&loop, InetAddress(0, true), "anof-http-test") {
+                  return callbacks;
+              },
+              identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher,
+              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors,
+              developmentConfiguration(),
+              { [this](auto record) { committed.push_back(std::move(record)); },
+                [this](auto record) { finished.push_back(std::move(record)); } },
+              { limit, 15, 30 }),
+          server(&loop, InetAddress(0, true), "anof-http-test") {
         api.configure(server);
         server.start();
     }
@@ -83,6 +96,7 @@ void status(const std::string& response, const std::string& line) {
 }
 }  // namespace
 
+// 健康探针使用服务端生成的关联标识，忽略客户端自报值。
 BOOST_AUTO_TEST_CASE(healthAndServerIdentity) {
     Fixture fixture;
     auto live = fixture.exchange(get("/health/live?token=secret"));
@@ -107,6 +121,7 @@ BOOST_AUTO_TEST_CASE(healthAndServerIdentity) {
     BOOST_CHECK_EQUAL(fixture.committed.size(), 4);
     BOOST_CHECK_EQUAL(fixture.finished.size(), 4);
 }
+// 区分路径缺失与方法不允许，核对允许的方法集合。
 BOOST_AUTO_TEST_CASE(routingAndMethodPolicy) {
     Fixture fixture;
     status(fixture.exchange(get("/unknown")), "404 Not Found");
@@ -122,6 +137,7 @@ BOOST_AUTO_TEST_CASE(routingAndMethodPolicy) {
     BOOST_CHECK(response.find("allow: POST\r\n") != std::string::npos);
     BOOST_CHECK_EQUAL(fixture.entered, 0);
 }
+// 仅凭请求头即可拒绝时不等待正文也不回复继续发送。
 BOOST_AUTO_TEST_CASE(headRejectionDoesNotWaitForBodyOrSendContinue) {
     Fixture fixture;
     const std::pair<std::string, std::string> cases[] = {
@@ -148,6 +164,7 @@ BOOST_AUTO_TEST_CASE(headRejectionDoesNotWaitForBodyOrSendContinue) {
     status(fixture.exchange(post("Authorization: Bearer test-token\r\nContent-Type: application/json\r\n")), "503 Service Unavailable");
     BOOST_CHECK_EQUAL(fixture.entered, 0);
 }
+// 在途名额必须保留到交换结束，不能在路由选择后提前归还。
 BOOST_AUTO_TEST_CASE(admissionRetainedUntilExchangeEnds) {
     Fixture fixture(1);
     Client pending(fixture.server.listenAddress());
@@ -165,6 +182,7 @@ BOOST_AUTO_TEST_CASE(admissionRetainedUntilExchangeEnds) {
     status(fixture.exchange(get("/health/live")), "200 OK");
     BOOST_CHECK_EQUAL(fixture.entered, 1);
 }
+// 框架直接产生的协议错误即使没有 JSON 也能形成终态观测。
 BOOST_AUTO_TEST_CASE(protocolErrorsAreObservedWithoutJsonEnvelope) {
     Fixture fixture;
     const auto response = fixture.exchange("GET /health/live HTTP/1.1\r\nHost: localhost\r\nContent-Length: invalid\r\n\r\n");
@@ -176,14 +194,35 @@ BOOST_AUTO_TEST_CASE(protocolErrorsAreObservedWithoutJsonEnvelope) {
     BOOST_CHECK_EQUAL(*fixture.finished[0].status, 400);
     BOOST_CHECK(response.find("x-request-id: " + fixture.finished[0].requestId.toString()) != std::string::npos);
 }
+// 拒绝无效配置，同一个入口不能重复安装。
 BOOST_AUTO_TEST_CASE(configurationIsValidatedAndInstalledOnce) {
     Fixture fixture;
     BOOST_CHECK_THROW(fixture.api.configure(fixture.server), std::logic_error);
-    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, {}, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher, fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity, fixture.policy.resources, fixture.cursors, developmentConfiguration()), std::invalid_argument);
-    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, [] { return true; }, {}, fixture.identityDispatcher, fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity, fixture.policy.resources, fixture.cursors, developmentConfiguration()), std::invalid_argument);
-    BOOST_CHECK_THROW(HttpApi(fixture.codec, fixture.identity, [] { return true; }, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher, fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity, fixture.policy.resources, fixture.cursors, developmentConfiguration(), {}, { 129, 15, 30 }), std::invalid_argument);
+    BOOST_CHECK_THROW(
+        HttpApi(
+            fixture.codec, fixture.identity, {}, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; },
+            fixture.identityDispatcher, fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher,
+            fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy,
+            fixture.policy.capacity, fixture.policy.resources, fixture.cursors, developmentConfiguration()),
+        std::invalid_argument);
+    BOOST_CHECK_THROW(
+        HttpApi(
+            fixture.codec, fixture.identity, [] { return true; }, {}, fixture.identityDispatcher,
+            fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher,
+            fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity,
+            fixture.policy.resources, fixture.cursors, developmentConfiguration()),
+        std::invalid_argument);
+    BOOST_CHECK_THROW(
+        HttpApi(
+            fixture.codec, fixture.identity, [] { return true; },
+            [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher,
+            fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher,
+            fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity,
+            fixture.policy.resources, fixture.cursors, developmentConfiguration(), {}, { 129, 15, 30 }),
+        std::invalid_argument);
 }
 
+// 复用同一连接时每个请求都应获得独立标识。
 BOOST_AUTO_TEST_CASE(keepAliveIdsArePerExchange) {
     Fixture fixture;
     const auto response = fixture.exchange("GET /health/live HTTP/1.1\r\nHost: localhost\r\n\r\n" + get("/health/ready"));
@@ -198,9 +237,11 @@ BOOST_AUTO_TEST_CASE(keepAliveIdsArePerExchange) {
     BOOST_CHECK(first.outcome == HttpExchangeOutcome::Completed);
     BOOST_CHECK(second.outcome == HttpExchangeOutcome::Completed);
 }
+// 替换端点处理器后仍然执行原路由的正文上限。
 BOOST_AUTO_TEST_CASE(routeBodyLimitSurvivesEndpointBinding) {
     Fixture fixture;
-    const auto response = fixture.exchange("POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 65537\r\nExpect: 100-continue\r\n\r\n");
+    const auto response = fixture.exchange(
+        "POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 65537\r\nExpect: 100-continue\r\n\r\n");
     status(response, "413 Content Too Large");
     BOOST_CHECK(response.find("100 Continue") == std::string::npos);
     BOOST_CHECK_EQUAL(fixture.entered, 0);
@@ -208,6 +249,7 @@ BOOST_AUTO_TEST_CASE(routeBodyLimitSurvivesEndpointBinding) {
     BOOST_CHECK_EQUAL(*fixture.finished[0].status, 413);
 }
 
+// 观测只暴露静态模板，不记录路径标识或查询值。
 BOOST_AUTO_TEST_CASE(trace_routes_are_static_templates_without_identifiers_or_queries) {
     Fixture f;
     f.exchange(get("/api/v1/nodes/secret-node?token=secret-query"));

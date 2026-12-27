@@ -22,7 +22,10 @@ MaintenanceFailure failure(const MaintenanceContext& c, ErrorCode code, Maintena
     return { error, stage, c.operationId, outcome, MaintenanceReportStatus::Incomplete, {}, {} };
 }
 Result<std::optional<MaintenanceRun>> readRun(SqliteTransactionContext& c, MaintenanceRunId id) {
-    auto q = detail::query(c, "SELECT id,plan_id,instance_id,plan_digest,created_at,updated_at,completed,revision FROM maintenance_runs WHERE id=?1", { id.toString() });
+    auto q = detail::query(
+        c,
+        "SELECT id,plan_id,instance_id,plan_digest,created_at,updated_at,completed,revision FROM maintenance_runs WHERE id=?1",
+        { id.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return c.fail(row.error());
@@ -35,13 +38,18 @@ Result<std::optional<MaintenanceRun>> readRun(SqliteTransactionContext& c, Maint
     auto ct = readTime(s, 4), ut = readTime(s, 5);
     auto complete = readBoolean(s, 6);
     auto rev = readQuantity<Revision>(s, 7);
-    if (!rid || !plan || !instance || !hash || !ct || !ut || !complete || !rev || ut.value() < ct.value()) return c.fail(ErrorCode::IntegrityError);
+    if (!rid || !plan || !instance || !hash || !ct || !ut || !complete || !rev || ut.value() < ct.value())
+        return c.fail(ErrorCode::IntegrityError);
     auto digest = Sha256::parse(hash.value());
     if (!digest) return c.fail(ErrorCode::IntegrityError);
-    return std::optional<MaintenanceRun>{ { rid.value(), plan.value(), instance.value(), digest.value(), ct.value(), ut.value(), complete.value(), rev.value() } };
+    return std::optional<MaintenanceRun>{ { rid.value(), plan.value(), instance.value(), digest.value(), ct.value(),
+                                            ut.value(), complete.value(), rev.value() } };
 }
 Result<std::optional<MaintenanceActionRecord>> readAction(SqliteTransactionContext& c, MaintenanceRunId run, MaintenanceActionId id) {
-    auto q = detail::query(c, "SELECT action_index,payload,expected_postcondition,state,evidence,created_at,updated_at,revision,kind FROM maintenance_actions WHERE run_id=?1 AND id=?2", { run.toString(), id.toString() });
+    auto q = detail::query(
+        c,
+        "SELECT action_index,payload,expected_postcondition,state,evidence,created_at,updated_at,revision,kind FROM maintenance_actions WHERE run_id=?1 AND id=?2",
+        { run.toString(), id.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row) return c.fail(row.error());
@@ -55,7 +63,13 @@ Result<std::optional<MaintenanceActionRecord>> readAction(SqliteTransactionConte
         auto hash = Sha256::parse(s.text(2).value()).value();
         auto state = s.integer(3).value();
         if (state < 0 || state > 2 || static_cast<std::int64_t>(p.index()) != s.integer(8).value()) return c.fail(ErrorCode::IntegrityError);
-        MaintenanceActionRecord a{ index, { id, p, hash }, static_cast<MaintenanceActionState>(state), {}, readTime(s, 5).value(), readTime(s, 6).value(), readQuantity<Revision>(s, 7).value() };
+        MaintenanceActionRecord a{ index,
+                                   { id, p, hash },
+                                   static_cast<MaintenanceActionState>(state),
+                                   {},
+                                   readTime(s, 5).value(),
+                                   readTime(s, 6).value(),
+                                   readQuantity<Revision>(s, 7).value() };
         if (!s.isNull(4).value()) {
             auto serializedEvidence = Json::parse(s.boundedTextView(4, 16384).value());
             a.resultEvidence = evidence(serializedEvidence);
@@ -76,7 +90,8 @@ Result<std::optional<MaintenanceActionRecord>> readAction(SqliteTransactionConte
     }
 }
 Result<void> verifyRecordedAccounting(SqliteTransactionContext& c) {
-    auto q = detail::query(c, R"SQL(SELECT
+    auto q = detail::query(
+        c, R"SQL(SELECT
       NOT EXISTS(SELECT 1 FROM space_quotas q WHERE
         used_bytes != (SELECT coalesce(sum(b.size),0) FROM nodes n JOIN blobs b ON b.id=n.blob_id WHERE n.space_id=q.space_id) OR
         used_nodes != (SELECT count(*) FROM nodes n WHERE n.space_id=q.space_id) OR
@@ -89,7 +104,7 @@ Result<void> verifyRecordedAccounting(SqliteTransactionContext& c) {
         reserved_nodes != (SELECT count(*) FROM uploads u WHERE u.space_id=q.space_id AND u.user_id=q.user_id AND u.state<5))
       AND (SELECT retained_bytes FROM storage_accounting WHERE singleton=1)=coalesce((SELECT sum(charged_bytes) FROM blobs),0)+coalesce((SELECT sum(charged_bytes) FROM quarantine_entries),0)
       AND (SELECT reserved_bytes FROM storage_accounting WHERE singleton=1)= )SQL" +
-                                  std::string("(SELECT coalesce(sum(reserved),0) FROM contents WHERE upload_id IS NOT NULL)") + R"SQL(
+               std::string("(SELECT coalesce(sum(reserved),0) FROM contents WHERE upload_id IS NOT NULL)") + R"SQL(
       AND (SELECT used_nodes FROM node_accounting WHERE singleton=1)=(SELECT count(*) FROM nodes)
       AND (SELECT reserved_nodes FROM node_accounting WHERE singleton=1)=(SELECT count(*) FROM uploads WHERE state<5))SQL");
     if (!q) return q.error();
@@ -103,7 +118,9 @@ Result<void> verifyRecordedAccounting(SqliteTransactionContext& c) {
 Result<Sha256> accountingDigest(SqliteTransactionContext& c, bool update) {
     auto shape = verifyDriveMembership(c.connection());
     if (!shape) return c.fail(shape.error());
-    auto topology = detail::query(c, "WITH RECURSIVE active(id,depth) AS (SELECT root_node_id,0 FROM spaces UNION ALL SELECT n.id,a.depth+1 FROM active a JOIN nodes n ON n.parent_id=a.id WHERE n.trashed=0 AND a.depth<128) SELECT (SELECT count(*) FROM active)=(SELECT count(*) FROM nodes WHERE trashed=0) AND NOT EXISTS(SELECT 1 FROM spaces s WHERE NOT EXISTS(SELECT 1 FROM space_quotas q WHERE q.space_id=s.id)) AND NOT EXISTS(SELECT 1 FROM nodes n JOIN spaces s ON s.id=n.space_id WHERE s.kind=1 AND NOT EXISTS(SELECT 1 FROM public_contribution_quotas q WHERE q.space_id=s.id AND q.user_id=n.created_by))");
+    auto topology = detail::query(
+        c,
+        "WITH RECURSIVE active(id,depth) AS (SELECT root_node_id,0 FROM spaces UNION ALL SELECT n.id,a.depth+1 FROM active a JOIN nodes n ON n.parent_id=a.id WHERE n.trashed=0 AND a.depth<128) SELECT (SELECT count(*) FROM active)=(SELECT count(*) FROM nodes WHERE trashed=0) AND NOT EXISTS(SELECT 1 FROM spaces s WHERE NOT EXISTS(SELECT 1 FROM space_quotas q WHERE q.space_id=s.id)) AND NOT EXISTS(SELECT 1 FROM nodes n JOIN spaces s ON s.id=n.space_id WHERE s.kind=1 AND NOT EXISTS(SELECT 1 FROM public_contribution_quotas q WHERE q.space_id=s.id AND q.user_id=n.created_by))");
     if (!topology) return topology.error();
     auto consistent = topology.value()->step();
     if (!consistent || !consistent.value() || topology.value()->integer(0).value() != 1) return c.fail(ErrorCode::IntegrityError);
@@ -144,14 +161,30 @@ Result<Sha256> accountingDigest(SqliteTransactionContext& c, bool update) {
             if (update) {
                 Result<std::int64_t> saved = ErrorCode::InternalError;
                 if (table == 0)
-                    saved = detail::write(c, "UPDATE space_quotas SET used_bytes=?1,used_nodes=?2,reserved_bytes=?3,reserved_nodes=?4,revision=revision+1 WHERE space_id=?5 AND revision<9223372036854775807", { s.integer(1).value(), s.integer(2).value(), s.integer(3).value(), s.integer(4).value(), s.text(0).value() });
+                    saved = detail::write(
+                        c,
+                        "UPDATE space_quotas SET used_bytes=?1,used_nodes=?2,reserved_bytes=?3,reserved_nodes=?4,revision=revision+1 WHERE space_id=?5 AND revision<9223372036854775807",
+                        { s.integer(1).value(), s.integer(2).value(), s.integer(3).value(), s.integer(4).value(),
+                          s.text(0).value() });
                 else if (table == 1)
-                    saved = detail::write(c, "UPDATE public_contribution_quotas SET used_bytes=?1,used_nodes=?2,reserved_bytes=?3,reserved_nodes=?4,revision=revision+1 WHERE space_id=?5 AND user_id=?6 AND revision<9223372036854775807", { s.integer(2).value(), s.integer(3).value(), s.integer(4).value(), s.integer(5).value(), s.text(0).value(), s.text(1).value() });
+                    saved = detail::write(
+                        c,
+                        "UPDATE public_contribution_quotas SET used_bytes=?1,used_nodes=?2,reserved_bytes=?3,reserved_nodes=?4,revision=revision+1 WHERE space_id=?5 AND user_id=?6 AND revision<9223372036854775807",
+                        { s.integer(2).value(), s.integer(3).value(), s.integer(4).value(), s.integer(5).value(),
+                          s.text(0).value(), s.text(1).value() });
                 else {
                     auto sum = ByteCount::from(s.integer(0).value()).value().add(s.integer(1).value());
                     if (!sum) return c.fail(sum.error());
-                    saved = detail::write(c, "UPDATE storage_accounting SET retained_bytes=?1,reserved_bytes=?2,revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807", { sum.value().value(), s.integer(2).value() });
-                    auto n = detail::one(c, detail::write(c, "UPDATE node_accounting SET used_nodes=?1,reserved_nodes=?2,revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807", { s.integer(3).value(), s.integer(4).value() }));
+                    saved = detail::write(
+                        c,
+                        "UPDATE storage_accounting SET retained_bytes=?1,reserved_bytes=?2,revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807",
+                        { sum.value().value(), s.integer(2).value() });
+                    auto n = detail::one(
+                        c,
+                        detail::write(
+                            c,
+                            "UPDATE node_accounting SET used_nodes=?1,reserved_nodes=?2,revision=revision+1 WHERE singleton=1 AND revision<9223372036854775807",
+                            { s.integer(3).value(), s.integer(4).value() }));
                     if (!n) return n.error();
                 }
                 auto result = detail::one(c, saved);

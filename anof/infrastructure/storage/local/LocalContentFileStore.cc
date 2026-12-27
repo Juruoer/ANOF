@@ -1,3 +1,5 @@
+// 本文件按确认点和块版本处理内容，底层定位读写与目录同步见 LocalTransferFileStore.cc。
+
 #include <anof/application/ports/ContentPatchCleanup.h>
 #include <anof/domain/transfer/ContentEncoding.h>
 #include <anof/infrastructure/crypto/internal/ContentProtection.h>
@@ -23,9 +25,11 @@ using Byte = unsigned char;
 constexpr auto block = kContentBlockBytes;
 static_assert(sizeof(off_t) >= 8 && crypto_aead_xchacha20poly1305_ietf_NPUBBYTES == kContentVersionBytes);
 static_assert(crypto_aead_xchacha20poly1305_ietf_ABYTES + kContentVersionBytes == kContentRecordOverhead);
+/// 在受 guard 保护的调用内保留内容错误类别并终止当前操作。
 void require(bool ok, Error code = Error::Integrity) {
     if (!ok) throw code;
 }
+/// 将同步工作中的内容异常和分配失败转回端口结果。
 template <class T, class F>
 ContentResult<T> guard(F work) {
     try {
@@ -38,6 +42,7 @@ ContentResult<T> guard(F work) {
         return Error::Integrity;
     }
 }
+/// 取出文件操作结果并保留效果未知等需要调用方复核的错误。
 template <class T>
 T take(FileResult<T> result) {
     if (auto* e = std::get_if<TransferFileError>(&result)) {
@@ -58,12 +63,15 @@ T take(FileResult<T> result) {
     }
     return std::move(std::get<T>(result));
 }
+/// 在已验证的内部路径取领域值，转换失败按证据矛盾处理。
 template <class T>
 T checked(Result<T> result) {
     require(result.hasValue());
     return std::move(result).value();
 }
+/// 主密钥和每份内容的数据密钥分别持有，离开作用域自动擦除。
 using Key = crypto::detail::ContentKey;
+/// 向调用方预留的记录写入新随机数、密文和标签，返回本次版本。
 BlockVersion encrypt(Byte* output, const Key& key, const ContentAssociatedData& aad, const Byte* input, std::size_t size) {
     BlockVersion nonce{};
     randombytes_buf(nonce.data(), nonce.size());
@@ -74,6 +82,7 @@ BlockVersion encrypt(Byte* output, const Key& key, const ContentAssociatedData& 
             n == size + 16);
     return nonce;
 }
+/// 按指定用途验证记录，认证通过后才能使用输出区。
 void decrypt(Byte* output, const Key& key, const ContentAssociatedData& aad, const Byte* input, std::size_t size, Error error) {
     unsigned long long n = 0;
     require(!crypto_aead_xchacha20poly1305_ietf_decrypt(output, &n, nullptr, input + kContentVersionBytes, size + 16,
@@ -81,20 +90,27 @@ void decrypt(Byte* output, const Key& key, const ContentAssociatedData& aad, con
                 n == size,
             error);
 }
+/// 为同一实例的内容句柄共享底层文件仓储和身份检查。
+/// 每个句柄持有上下文，调用方须让租约和保护对象存活到最后一个句柄释放。
 struct Context {
     std::unique_ptr<IO> io;
     const Protection& protection;
     const InstanceLease& lease;
+    /// 操作前复核实例租约与描述符要求的内容格式。
     void validate(const ContentDescriptor& c) const {
         require(system::detail::validateInstanceLease(lease).hasValue());
         require(c.format == protection.identity.format, Error::BindingMismatch);
     }
+    /// 按主文件或槽位采样，只有确实不存在才能返回空证据。
     std::optional<FileEvidence> evidence(const TransferFileKey& key, TailSlot slot) {
         auto result = io->openPart(key, false, slot);
         if (auto* error = std::get_if<TransferFileError>(&result); error && *error == TransferFileError::NotFound) return {};
         return take(io->stat(*take(std::move(result)))).evidence;
     }
 };
+/// 在创建线程上按固定的内容确认点读取、追加或恢复文件，Port 决定向调用方开放的操作。
+/// 追加后先同步候选数据，再将增量交给元数据事务。明确提交后由追加句柄凭回执清理旧槽。
+/// 提交结果未知时保留现有尾槽，重开后以持久确认点决定恢复范围。
 template <class Port>
 class FileStream : public Port {
     std::shared_ptr<Context> ctx_;
@@ -118,14 +134,17 @@ class FileStream : public Port {
 
     bool encrypted() const { return point_.content.format != ContentFormat::Plain; }
     bool temporary() const { return std::holds_alternative<TemporaryFile>(key_); }
+    /// 拒绝跨线程或已经结束的操作，再核对内容绑定。
     void valid() const {
         require(!closed_ && (access_ != ContentAccess::Append || owner_ == std::this_thread::get_id()));
         ctx_->validate(point_.content);
     }
+    /// 用内容描述、记录用途和块位置限定认证数据。
     ContentAssociatedData aad(ContentRecord role, std::int64_t index, std::int64_t size) const {
         return checked(contentAssociatedData(point_.content, role, index, size));
     }
     std::int64_t position(std::int64_t index) const { return checked(contentBlockPosition(point_.content, index)).value(); }
+    /// 分别采集主文件和两个槽的状态，保留缺失信息。
     ContentObservation observation() {
         ContentObservation result{ take(io_.stat(*main_)).evidence };
         if (temporary()) {
@@ -134,7 +153,7 @@ class FileStream : public Port {
         }
         return result;
     }
-    // stat checks the held descriptor against its original directory entry.
+    /// 从仍持有的句柄核对新旧槽，未使用的槽须保持缺失。
     ContentObservation patchObservation() {
         ContentObservation result{ take(io_.stat(*main_)).evidence };
         auto slot = [&](TailSlot name) -> std::optional<FileEvidence> {
@@ -147,15 +166,18 @@ class FileStream : public Port {
         result.slotB = slot(TailSlot::B);
         return result;
     }
+    /// 按确认点选择记录位置，只有版本和认证均通过才能使用明文。
     void readBlock(std::int64_t index, const BlockVersion& version) {
         const auto size = std::min(block, point_.confirmed.value() - index * block);
         const bool tail = point_.slot != TailSlot::None && index == layout_.versions - 1;
         require(size > 0 && (!tail || tail_));
         take(io_.load(tail ? *tail_ : *main_, tail ? 0 : position(index), record_.data(), static_cast<std::size_t>(size + 40)));
+        // 同一位置的旧密文也可能通过认证，必须另核对数据库确认的版本。
         require(!sodium_memcmp(version.data(), record_.data(), version.size()), Error::Authentication);
         decrypt(plain_.bytes.data(), dek_, aad(tail ? ContentRecord::Tail : ContentRecord::Main, index, size),
                 record_.data(), static_cast<std::size_t>(size), Error::Authentication);
     }
+    /// 把缓冲区写成新版本，未完成的尾块独占新槽，主文件只在末尾追加。
     void flush(std::int64_t size, TailSlot slot) {
         auto index = changed_.first + static_cast<std::int64_t>(changed_.versions.size());
         const bool tail = slot != TailSlot::None;
@@ -177,8 +199,17 @@ class FileStream : public Port {
     }
 
 public:
-    FileStream(std::shared_ptr<Context> ctx, TransferFileKey key, ContentCheckpoint point, ContentAccess access, const VersionWindow& old)
-        : ctx_(std::move(ctx)), io_(*ctx_->io), key_(key), point_(point), access_(access), layout_(checked(contentLayout(point))), end_(point.confirmed.value()), changed_{ point.content.id, encrypted() ? end_ / block : 0, {} } {
+    /// 按访问模式验证布局和文件头，续写前须带上已确认尾块的版本。
+    FileStream(std::shared_ptr<Context> ctx, TransferFileKey key, ContentCheckpoint point, ContentAccess access,
+               const VersionWindow& old)
+        : ctx_(std::move(ctx)),
+          io_(*ctx_->io),
+          key_(key),
+          point_(point),
+          access_(access),
+          layout_(checked(contentLayout(point))),
+          end_(point.confirmed.value()),
+          changed_{ point.content.id, encrypted() ? end_ / block : 0, {} } {
         valid();
         const bool append = access == ContentAccess::Append;
         const bool recover = access == ContentAccess::Recover;
@@ -192,7 +223,9 @@ public:
         main_ = take(io_.open(key, access != ContentAccess::Read));
         auto observed = observation();
         auto bytes = observed.main.size.value();
+        // 未封口上传在崩溃后可能多写了数据。只有恢复句柄可容忍后缀，短于已确认前缀始终是损坏。
         require(recover && !point.seal ? bytes >= layout_.mainBytes.value() : bytes == layout_.mainBytes.value());
+        // 旧槽和候选槽可能同时存在，恢复时只按持久确认点选择读取位置。
         if (!recover || point.seal || !encrypted()) {
             require(observed.slotA.has_value() == (point.slot == TailSlot::A));
             require(observed.slotB.has_value() == (point.slot == TailSlot::B));
@@ -220,6 +253,7 @@ public:
     ContentResult<ContentObservation> observe() override {
         return guard<ContentObservation>([&] { valid(); return observation(); });
     }
+    /// 从指定位置读取并验证完整范围。任一块失败会清空输出并关闭本次读取。
     ContentStatus read(UploadOffset at, std::size_t count, const VersionWindow& window, TransferBlock& out) override {
         out.size = 0;
         auto result = guard<std::monostate>([&] {
@@ -242,6 +276,7 @@ public:
                 }
                 require(done == count);
             }
+            // 随机读取可跳过中间块，只有连续前缀能作为封口和恢复的依据。
             if (access_ != ContentAccess::Read && at.value() == verified_) {
                 crypto_hash_sha256_update(&hash_, out.bytes.data(), count);
                 verified_ += static_cast<std::int64_t>(count);
@@ -250,11 +285,13 @@ public:
             return std::monostate{};
         });
         if (std::holds_alternative<Error>(result)) {
+            // 跨块请求可能已复制前几块，后续认证失败必须一并清除，避免调用方消费部分明文。
             sodium_memzero(out.bytes.data(), out.bytes.size());
             closed_ = true;
         }
         return result;
     }
+    /// 暂存不满块的原文，整块写出后仍须同步并提交确认点。
     ContentStatus write(UploadOffset at, const TransferBlock& input) override {
         return guard<std::monostate>([&] {
             valid();
@@ -280,6 +317,7 @@ public:
             return std::monostate{};
         });
     }
+    /// 结束追加并同步文件和目录，返回供数据库确认的候选增量。
     ContentResult<ContentPatch> syncPatch(UploadGeneration generation) override {
         return guard<ContentPatch>([&] {
             valid();
@@ -287,6 +325,7 @@ public:
             require(access_ == ContentAccess::Append && end_ > point_.confirmed.value());
             auto slot = TailSlot::None;
             if (encrypted() && end_ % block) {
+                // 确认点提交前旧槽仍是恢复依据，只有到达声明长度才把最后的短块写进主文件。
                 if (end_ < point_.content.length.value()) slot = point_.slot == TailSlot::A ? TailSlot::B : TailSlot::A;
                 flush(end_ % block, slot);
             }
@@ -300,9 +339,11 @@ public:
     }
 
 protected:
+    /// 根据已提交的回执清理旧尾槽。原追加句柄只能尝试一次，失败后须重新打开并恢复。
     ContentStatus finish(const CommittedContentPatch& receipt) {
         return guard<std::monostate>([&] {
             require(!finished_);
+            // 在核对回执前消费机会，避免在不确定的目录现场重复删除。
             finished_ = true;
             require(synced_ && owner_ == std::this_thread::get_id());
             ctx_->validate(point_.content);
@@ -315,6 +356,7 @@ protected:
     }
 
 public:
+    /// 完整顺序验证且摘要一致后才能写入并同步封口。
     ContentStatus sealAndSync(const Sha256& digest) override {
         return guard<std::monostate>([&] {
             valid();
@@ -331,6 +373,7 @@ public:
             return take(io_.syncData(*main_));
         });
     }
+    /// 对已经符合恢复结果的文件补同步，不再次截断。
     ContentStatus syncEvidence() {
         return guard<std::monostate>([&] {
             valid();
@@ -340,6 +383,7 @@ public:
             return take(io_.syncUploads());
         });
     }
+    /// 以数据库确认的前缀为下界，验证全部前缀后才截断和回收非活动槽。
     ContentStatus reconcileAndSync() override {
         return guard<std::monostate>([&] {
             valid();
@@ -353,6 +397,7 @@ public:
             if (tail_) take(io_.syncData(*tail_));
             auto actual = take(io_.stat(*main_)).size;
             require(actual.value() >= layout_.mainBytes.value());
+            // 上次截断可能已改变长度却未达到持久化要求，长度相等也要同步。
             if (actual == layout_.mainBytes)
                 take(io_.syncData(*main_));
             else
@@ -366,14 +411,18 @@ public:
     }
 };
 using Stream = FileStream<ContentFile>;
+/// 为追加句柄单独暴露提交后清理能力。
 class AppendStream final : public FileStream<ContentAppendFile> {
 public:
     using FileStream::FileStream;
     ContentStatus finishCommittedPatch(const CommittedContentPatch& receipt) override { return finish(receipt); }
 };
 
+/// 在同一实例内打开上传与对象句柄，负责内容发布和清理。
+/// 移动前核对封口，移动后可按现场补做同步。元数据中的归属由调用方另行提交。
 class Files final : public ContentFileStore {
     std::shared_ptr<Context> ctx_;
+    /// 核对封口及文件布局，正文逐块验证由读取路径承担。
     void verify(const TransferFileKey& key, const ContentCheckpoint& p) {
         require(p.seal.has_value());
         Stream stream(ctx_, key, p, ContentAccess::Read, { p.content.id, 0, {} });
@@ -381,6 +430,7 @@ class Files final : public ContentFileStore {
 
 public:
     explicit Files(std::shared_ptr<Context> ctx) : ctx_(std::move(ctx)) {}
+    /// 分页识别上传主文件和两种尾槽，未知项保留供维护判断。
     ContentResult<Page<ContentInventoryEntry, InventoryCursor>> contentInventory(
         InventoryArea area, PageSize size, std::optional<InventoryCursor> cursor) override {
         return guard<Page<ContentInventoryEntry, InventoryCursor>>([&] {
@@ -404,6 +454,7 @@ public:
             return result;
         });
     }
+    /// 拒绝沿用遗留尾槽，为新上传独占创建主文件。
     ContentStatus createContent(UploadId id, const ContentDescriptor& c) override {
         return guard<std::monostate>([&] {
             ctx_->validate(c);
@@ -423,6 +474,7 @@ public:
             return take(ctx_->io->syncUploads());
         });
     }
+    /// 根据用途创建普通或可确认清理的追加句柄。
     ContentResult<std::unique_ptr<ContentFile>> openContent(const TransferFileKey& key, const ContentCheckpoint& p,
                                                             ContentAccess access, const VersionWindow& window) override {
         return guard<std::unique_ptr<ContentFile>>([&]() -> std::unique_ptr<ContentFile> {
@@ -430,12 +482,14 @@ public:
             return std::make_unique<Stream>(ctx_, key, p, access, window);
         });
     }
+    /// 验证临时文件的封口后不覆盖地移动到对象目录。
     ContentStatus publishContent(UploadId id, BlobId blob, const ContentCheckpoint& p) override {
         return guard<std::monostate>([&] {
             verify(TemporaryFile{ id }, p);
             return take(ctx_->io->publish(id, blob));
         });
     }
+    /// 复核已移动的对象及源槽缺失，再补齐发布所需同步。
     ContentStatus syncPublishedContent(UploadId id, BlobId blob, const ContentCheckpoint& p) override {
         return guard<std::monostate>([&] {
             verify(ObjectFile{ blob }, p);
@@ -443,6 +497,7 @@ public:
             return take(ctx_->io->syncPublication(id, blob));
         });
     }
+    /// 先核对加密头归属，临时文件清理时先移除槽再移除主文件。
     ContentStatus removeContent(const TransferFileKey& key, const ContentDescriptor& c) override {
         return guard<std::monostate>([&] {
             ctx_->validate(c);
@@ -466,13 +521,14 @@ public:
         });
     }
 };
+/// 在打开底层目录前拒绝待初始化实例及不匹配的内容绑定。
 std::shared_ptr<Context> openContext(const InstanceLease& lease, const ContentProtection& protection,
                                      const std::shared_ptr<detail::FileOperations>& ops) {
     auto* owner = dynamic_cast<const Protection*>(&protection);
     require(owner && owner->identity.valid(), Error::BindingMismatch);
     require(system::detail::validateInstanceLease(lease).hasValue());
     int dir = checked(system::detail::instanceDirectory(lease));
-    struct stat pending{};
+    struct stat pending {};
     require(::fstatat(dir, "initialization.pending", &pending, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT);
     auto fd = checked(system::detail::openPrivateFile(dir, "instance.json", false));
     auto text = checked(system::detail::readBoundedFile(fd.get(), 4096, ErrorCode::IntegrityError));
@@ -486,6 +542,7 @@ std::shared_ptr<Context> openContext(const InstanceLease& lease, const ContentPr
     return std::make_shared<Context>(Context{ std::unique_ptr<IO>(io), *owner, lease });
 }
 
+/// 仅转发容量和增量摘要能力，避免上层绕过内容格式访问文件。
 class Utilities final : public TransferUtilities {
     std::shared_ptr<Context> ctx_;
 
@@ -502,6 +559,7 @@ public:
     }
 };
 
+/// 创建绑定实例的内容文件仓储。工厂保存操作表，打开仓储时才借用具体实例的租约与保护对象。
 class Factory final : public ContentFileFactory {
     std::shared_ptr<detail::FileOperations> ops_;
 
@@ -533,6 +591,7 @@ Result<std::unique_ptr<ContentFileFactory>> makeLocalContentFileFactory() {
 
 namespace anof::infrastructure::storage::detail {
 namespace {
+/// 累积离线检查的摘要，退出时清理计算状态。
 struct Digest {
     crypto_hash_sha256_state state;
     Digest() { crypto_hash_sha256_init(&state); }
@@ -544,9 +603,11 @@ struct Digest {
         return Sha256(bytes);
     }
 };
+/// 仅在存在性一致且已有文件证据均相同时视为同一现场。
 bool same(const std::optional<FileEvidence>& a, const std::optional<FileEvidence>& b) {
     return bool(a) == bool(b) && (!a || system::maintenance::same(*a, *b));
 }
+/// 移动取出结果或将内容错误交给外围检查统一处理。
 template <class T>
 T unwrap(ContentResult<T> result) {
     if (auto* e = std::get_if<ContentError>(&result)) throw *e;
@@ -554,7 +615,8 @@ T unwrap(ContentResult<T> result) {
 }
 }  // namespace
 // 备份树没有运行时锁文件或 uploads 目录。只读打开已定位的对象，版本只取自规范化数据库。
-Result<void> verifyStoredContent(const MaintenanceContext& c, int fd, const BackupContent& entry, const ContentProtection& keys, sqlite::detail::OfflineContent& db) {
+Result<void> verifyStoredContent(const MaintenanceContext& c, int fd, const BackupContent& entry,
+                                 const ContentProtection& keys, sqlite::detail::OfflineContent& db) {
     try {
         const auto& b = entry.blob;
         auto p = checked(db.checkpoint(ObjectFile{ b.id }));
@@ -589,25 +651,33 @@ Result<void> verifyStoredContent(const MaintenanceContext& c, int fd, const Back
                 record.data() + prefix.size(), 32, Error::Envelope);
         Digest hash;
         for (std::int64_t i = 0; i < layout.versions;) {
-            auto versions = checked(db.versions(p.content.id, { i, static_cast<std::size_t>(std::min<std::int64_t>(kContentWindowLimit, layout.versions - i)) }));
+            auto versions = checked(db.versions(p.content.id, { i, static_cast<std::size_t>(std::min<std::int64_t>(
+                                                                       kContentWindowLimit, layout.versions - i)) }));
             for (const auto& v : versions.versions) {
                 auto n = std::min(block, b.size.value() - i * block);
                 read(static_cast<std::size_t>(n + 40));
                 require(!sodium_memcmp(v.data(), record.data(), v.size()));
-                decrypt(plain.bytes.data(), dek, checked(contentAssociatedData(p.content, ContentRecord::Main, i, n)), record.data(), static_cast<std::size_t>(n), Error::Authentication);
+                decrypt(plain.bytes.data(), dek, checked(contentAssociatedData(p.content, ContentRecord::Main, i, n)),
+                        record.data(), static_cast<std::size_t>(n), Error::Authentication);
                 hash.append(plain.bytes.data(), static_cast<std::size_t>(n));
                 ++i;
             }
         }
         read(kContentSealBytes);
-        decrypt(plain.bytes.data(), dek, checked(contentAssociatedData(p.content, ContentRecord::Seal, layout.versions, 32)), record.data(), 32, Error::Authentication);
+        decrypt(plain.bytes.data(), dek,
+                checked(contentAssociatedData(p.content, ContentRecord::Seal, layout.versions, 32)), record.data(), 32,
+                Error::Authentication);
         require(hash.finish() == b.sha256 && !sodium_memcmp(plain.bytes.data(), b.sha256.bytes().data(), 32));
         return {};
     } catch (ContentError) {
         return ErrorCode::IntegrityError;
     }
 }
-Result<ContentObservation> checkContent(const MaintenanceContext& c, const InstanceLease& lease, const ContentProtection& keys, const TransferFileKey& key, const ContentCheckpoint& expected, InspectionMode mode, const TruncateUnconfirmedTail* tail, const MaintenanceEvidenceBinding* binding, ContentReader* capture) {
+Result<ContentObservation> checkContent(const MaintenanceContext& c, const InstanceLease& lease,
+                                        const ContentProtection& keys, const TransferFileKey& key,
+                                        const ContentCheckpoint& expected, InspectionMode mode,
+                                        const TruncateUnconfirmedTail* tail, const MaintenanceEvidenceBinding* binding,
+                                        ContentReader* capture) {
     try {
         require(!c.cancelled.load() && system::detail::validateInstanceLease(lease).hasValue());
         std::unique_ptr<sqlite::detail::OfflineContent> db;
@@ -616,18 +686,22 @@ Result<ContentObservation> checkContent(const MaintenanceContext& c, const Insta
         else
             require(checked(capture->contentBinding()) == keys.binding());
         auto p = db ? checked(db->checkpoint(key)) : checked(std::visit([&](const auto& file) { return capture->checkpoint(file.id); }, key));
-        require(p.content.id == expected.content.id && p.content.format == expected.content.format && p.content.length == expected.content.length &&
-                p.confirmed == expected.confirmed && p.slot == expected.slot && p.seal == expected.seal);
+        require(p.content.id == expected.content.id && p.content.format == expected.content.format &&
+                p.content.length == expected.content.length && p.confirmed == expected.confirmed &&
+                p.slot == expected.slot && p.seal == expected.seal);
         if (tail) checked(db->intent(*tail, binding));
         auto store = unwrap(checked(makeLocalContentFileFactory())->open(lease, keys));
-        auto file = unwrap(store->openContent(key, p, std::holds_alternative<TemporaryFile>(key) ? ContentAccess::Recover : ContentAccess::Read, { p.content.id, 0, {} }));
+        auto file = unwrap(store->openContent(
+            key, p, std::holds_alternative<TemporaryFile>(key) ? ContentAccess::Recover : ContentAccess::Read,
+            { p.content.id, 0, {} }));
         auto before = unwrap(file->observe());
         if (tail) {
             auto a = tail->slotA, b = tail->slotB;
             if (binding) {
                 if (p.slot != TailSlot::A) a.reset();
                 if (p.slot != TailSlot::B) b.reset();
-                require(before.main.size == checked(contentLayout(p)).mainBytes && before.main.device == tail->before.device && before.main.inode == tail->before.inode);
+                require(before.main.size == checked(contentLayout(p)).mainBytes &&
+                        before.main.device == tail->before.device && before.main.inode == tail->before.inode);
             } else
                 require(system::maintenance::same(tail->before, before.main));
             require(same(before.slotA, a) && same(before.slotB, b));
@@ -640,9 +714,11 @@ Result<ContentObservation> checkContent(const MaintenanceContext& c, const Insta
             unwrap(file->read(at, 1, window, last));
             sodium_memzero(&last, sizeof(last));
         }
+        // 完整检查按窗口读取，索引版本与明文摘要分别约束修复动作和封口。
         if (mode == InspectionMode::Full) {
             Digest hash, versions;
             TransferBlock buffer;
+            /// 保护完整检查临时使用的原文块，取消、认证失败和正常返回均须清除。
             struct Wipe {
                 TransferBlock& b;
                 ~Wipe() { sodium_memzero(&b, sizeof(b)); }
@@ -665,8 +741,11 @@ Result<ContentObservation> checkContent(const MaintenanceContext& c, const Insta
         require(system::maintenance::same(before.main, after.main) && same(before.slotA, after.slotA) && same(before.slotB, after.slotB));
         if (tail) {
             require(!c.cancelled.load());
+            // 从检查到执行可能已有变化，改文件前重新核对数据库中的动作意图。
             checked(db->intent(*tail, binding));
-            if (std::holds_alternative<ContentError>(binding ? dynamic_cast<Stream&>(*file).syncEvidence() : file->reconcileAndSync())) return ErrorCode::CommitOutcomeUnknown;
+            if (std::holds_alternative<ContentError>(binding ? dynamic_cast<Stream&>(*file).syncEvidence()
+                                                             : file->reconcileAndSync()))
+                return ErrorCode::CommitOutcomeUnknown;
             // 重新打开，排除废槽残留，核对主文件长度。
             auto fresh = unwrap(store->openContent(key, p, ContentAccess::Read, { p.content.id, 0, {} }));
             return unwrap(fresh->observe());

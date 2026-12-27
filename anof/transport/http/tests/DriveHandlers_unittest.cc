@@ -1,3 +1,5 @@
+// 沿实际文件操作路由检查命令选择、条件保留和停止时的交付。
+
 #define BOOST_TEST_MODULE DriveHandlers
 #include <nlohmann/json.hpp>
 
@@ -11,6 +13,7 @@ void status(const std::string& wire, int code) { BOOST_CHECK_MESSAGE(wire.find("
 std::string body(const std::string& wire) { return wire.substr(wire.find("\r\n\r\n") + 4); }
 template <typename C, typename V, typename F>
 void visitJob(DriveFixture& f, std::size_t index, F action) { action(f.job<C, V>(index)); }
+/// 按用例中的操作编号选择预期命令，交由同一个检查函数处理。
 template <typename F>
 void visit(DriveFixture& f, int operation, std::size_t index, F action) {
     switch (operation) {
@@ -40,10 +43,12 @@ void visit(DriveFixture& f, int operation, std::size_t index, F action) {
         break;
     }
 }
+/// 为不同操作准备与命令匹配的成功结果。
 void success(DriveFixture& f, int operation, std::size_t index = 0) {
     visit(f, operation, index, [&](auto job) {
         using C = decltype(job->command);
-        if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyNodeCommand> || std::is_same_v<C, RestoreOriginalPathCommand>)
+        if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyNodeCommand> ||
+                      std::is_same_v<C, RestoreOriginalPathCommand>)
             job->result.emplace(driveNodeView());
         else if constexpr (std::is_same_v<C, TrashNodeCommand>)
             job->result.emplace(driveTrashView());
@@ -58,18 +63,22 @@ void success(DriveFixture& f, int operation, std::size_t index = 0) {
         f.dispatcher.queue.release(job);
     });
 }
+/// 等待请求真正入队，可选地传入类型不匹配的合法条件。
 void submit(DriveFixture& f, Client& c, int operation, std::size_t index = 0, bool wrong = false, bool close = true) {
     c.send(driveRequest(operation, wrong, close));
     f.until([&] { c.read(); return f.dispatcher.queue.jobs.size() == index + 1 || c.eof; });
-    BOOST_REQUIRE_MESSAGE(f.dispatcher.queue.jobs.size() == index + 1, "Request must reach the authorized application condition check; response: " << c.bytes);
+    BOOST_REQUIRE_MESSAGE(f.dispatcher.queue.jobs.size() == index + 1,
+                          "Request must reach the authorized application condition check; response: " << c.bytes);
 }
 }  // namespace
+// 逐条核对八条路径的命令类型、成功状态、位置和表示。
 BOOST_AUTO_TEST_CASE(allEightOverloadsSuccessHeadersAndBodies) {
     DriveFixture f;
     for (int operation = 0; operation < 8; ++operation) {
         Client c(f.server.listenAddress());
         submit(f, c, operation, static_cast<std::size_t>(operation));
-        visit(f, operation, static_cast<std::size_t>(operation), [](auto job) { BOOST_CHECK(job->context.credential.mode == CredentialMode::Bearer); });
+        visit(f, operation, static_cast<std::size_t>(operation),
+              [](auto job) { BOOST_CHECK(job->context.credential.mode == CredentialMode::Bearer); });
         success(f, operation, static_cast<std::size_t>(operation));
         f.until([&] {c.read();return c.eof; });
         status(c.bytes, operation == 1 ? 201 : operation == 4 ? 204
@@ -95,6 +104,7 @@ BOOST_AUTO_TEST_CASE(allEightOverloadsSuccessHeadersAndBodies) {
     BOOST_CHECK((f.job<BrowseTrashCommand, BrowseTrashPage>(7)->command.root == driveNode));
     BOOST_CHECK((std::get<TrashCondition>(f.job<RestoreOriginalPathCommand, NodeDetails>(3)->command.expected).id == driveTrash));
 }
+// 复制应返回副本元数据，目录树错误与提交未知保持区别。
 BOOST_AUTO_TEST_CASE(copyFileReturnsNewMetadataAndTreeErrorsPreserveOutcome) {
     DriveFixture f;
     Client client(f.server.listenAddress());
@@ -126,6 +136,7 @@ BOOST_AUTO_TEST_CASE(copyFileReturnsNewMetadataAndTreeErrorsPreserveOutcome) {
         BOOST_CHECK(next.bytes.find("location:") == std::string::npos);
     }
 }
+// 五种写操作均保留合法但种类不符的条件，不能在授权前返回 412。
 BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
     for (int operation = 0; operation < 5; ++operation)
         for (auto error : { ErrorCode::Unauthenticated, ErrorCode::NotFound, ErrorCode::Forbidden, ErrorCode::PreconditionFailed }) {
@@ -134,9 +145,15 @@ BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
             submit(f, c, operation, 0, true);
             visit(f, operation, 0, [&](auto job) {
                 using C = decltype(job->command);
-                if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyNodeCommand> || std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, PurgeTrashCommand>) {
+                if constexpr (std::is_same_v<C, UpdateNodeCommand> || std::is_same_v<C, CopyNodeCommand> ||
+                              std::is_same_v<C, TrashNodeCommand> || std::is_same_v<C, PurgeTrashCommand>) {
                     BOOST_CHECK(std::holds_alternative<NodeCondition>(job->command.condition) == (operation >= 3));
-                    std::visit([](auto value) {BOOST_CHECK_EQUAL(value.id.toString(),driveNode.toString());BOOST_CHECK_EQUAL(value.revision.value(),3); }, job->command.condition);
+                    std::visit(
+                        [](auto value) {
+                            BOOST_CHECK_EQUAL(value.id.toString(), driveNode.toString());
+                            BOOST_CHECK_EQUAL(value.revision.value(), 3);
+                        },
+                        job->command.condition);
                 }
                 if constexpr (std::is_same_v<C, RestoreOriginalPathCommand>) {
                     BOOST_REQUIRE(std::holds_alternative<NodeCondition>(job->command.expected));
@@ -155,6 +172,7 @@ BOOST_AUTO_TEST_CASE(allFiveWritesPreserveWrongKindUntilApplicationResult) {
             BOOST_CHECK(Json::parse(body(c.bytes))["error"]["details"].empty());
         }
 }
+// 凭据、条件或正文格式有误时不占用执行容量。
 BOOST_AUTO_TEST_CASE(strictInputAndSecurityRejectWithoutDispatcher) {
     DriveFixture f;
     for (int operation = 0; operation < 8; ++operation) {
@@ -183,13 +201,29 @@ BOOST_AUTO_TEST_CASE(strictInputAndSecurityRejectWithoutDispatcher) {
     status(f.exchange(uploadRequest("GET", "/api/v1/search?space_id=" + uploadSpace.toString() + "&q=x&q=y")), 400);
     status(f.exchange(uploadRequest("HEAD", trashPath)), 405);
     for (const auto& tag : { nodeTag, trashTag }) {
-        for (const auto& body : { std::string("{\"name\":\"alternate\"}"), std::string("{\"parent_id\":\"") + uploadParent.toString() + "\"}" })
-            status(f.exchange(uploadRequest("POST", trashPath + "/restore", body, "Content-Type: application/json\r\nIf-Match: " + tag + "\r\n")), 400);
+        for (const auto& body : { std::string("{\"name\":\"alternate\"}"),
+                                  std::string("{\"parent_id\":\"") + uploadParent.toString() + "\"}" })
+            status(f.exchange(uploadRequest("POST", trashPath + "/restore", body,
+                                            "Content-Type: application/json\r\nIf-Match: " + tag + "\r\n")),
+                   400);
     }
     BOOST_CHECK(f.dispatcher.queue.jobs.empty());
 }
+// 对照权限、树约束、存储不足与提交未知的线上状态。
 BOOST_AUTO_TEST_CASE(newErrorsUnknownCommitAndMetadataStorageFull) {
-    const std::pair<ErrorCode, int> errors[] = { { ErrorCode::ParentNotDirectory, 409 }, { ErrorCode::NameConflict, 409 }, { ErrorCode::DepthLimitExceeded, 409 }, { ErrorCode::QuotaExceeded, 403 }, { ErrorCode::CrossSpaceMove, 409 }, { ErrorCode::DirectoryCycle, 409 }, { ErrorCode::TreeLimitExceeded, 409 }, { ErrorCode::NodeLimitReached, 409 }, { ErrorCode::RestoreTargetUnavailable, 409 }, { ErrorCode::QueryLimitExceeded, 503 }, { ErrorCode::StorageFull, 507 }, { ErrorCode::CommitOutcomeUnknown, 500 }, { ErrorCode::Retryable, 503 } };
+    const std::pair<ErrorCode, int> errors[] = { { ErrorCode::ParentNotDirectory, 409 },
+                                                 { ErrorCode::NameConflict, 409 },
+                                                 { ErrorCode::DepthLimitExceeded, 409 },
+                                                 { ErrorCode::QuotaExceeded, 403 },
+                                                 { ErrorCode::CrossSpaceMove, 409 },
+                                                 { ErrorCode::DirectoryCycle, 409 },
+                                                 { ErrorCode::TreeLimitExceeded, 409 },
+                                                 { ErrorCode::NodeLimitReached, 409 },
+                                                 { ErrorCode::RestoreTargetUnavailable, 409 },
+                                                 { ErrorCode::QueryLimitExceeded, 503 },
+                                                 { ErrorCode::StorageFull, 507 },
+                                                 { ErrorCode::CommitOutcomeUnknown, 500 },
+                                                 { ErrorCode::Retryable, 503 } };
     DriveFixture f;
     for (int operation : { 0, 3 })
         for (auto [error, code] : errors) {
@@ -204,6 +238,7 @@ BOOST_AUTO_TEST_CASE(newErrorsUnknownCommitAndMetadataStorageFull) {
             if (error == ErrorCode::CommitOutcomeUnknown) BOOST_CHECK_EQUAL(json["error"]["code"], "COMMIT_OUTCOME_UNKNOWN");
         }
 }
+// 逐个操作拒绝投递时都不能等待完成回调。
 BOOST_AUTO_TEST_CASE(allOverloadsQueueFullAndStoppingRejectWithoutCallback) {
     DriveFixture f;
     for (auto error : { SubmitError::QueueFull, SubmitError::Stopping, SubmitError::RateLimited })
@@ -213,6 +248,7 @@ BOOST_AUTO_TEST_CASE(allOverloadsQueueFullAndStoppingRejectWithoutCallback) {
         }
     BOOST_CHECK(f.dispatcher.queue.jobs.empty());
 }
+// 超时、断连或强停后仍能消费写结果且不再发送。
 BOOST_AUTO_TEST_CASE(timeoutDisconnectAndForcedStopConsumeLateWriteResults) {
     for (int operation : { 2, 3, 5 })
         for (int mode = 0; mode < 3; ++mode)
@@ -235,6 +271,7 @@ BOOST_AUTO_TEST_CASE(timeoutDisconnectAndForcedStopConsumeLateWriteResults) {
                 BOOST_CHECK(c.bytes.find("location:") == std::string::npos);
             }
 }
+// 宽限期允许已接纳写入完成，新请求必须重新检查就绪。
 BOOST_AUTO_TEST_CASE(graceAllowsAcceptedWriteAndNewRequestsCheckReady) {
     DriveFixture f;
     f.ready = false;
@@ -249,6 +286,7 @@ BOOST_AUTO_TEST_CASE(graceAllowsAcceptedWriteAndNewRequestsCheckReady) {
     f.until([&] {c.read();return c.eof&&f.stopped; });
     status(c.bytes, 200);
 }
+// 复用连接时各路由共用在途上限，名额随交换结束归还。
 BOOST_AUTO_TEST_CASE(keepAliveAndBoundedAdmissionAreSharedWithExistingRoutes) {
     HttpApiOptions options;
     options.maxInFlight = 1;
@@ -266,6 +304,7 @@ BOOST_AUTO_TEST_CASE(keepAliveAndBoundedAdmissionAreSharedWithExistingRoutes) {
     status(c.bytes.substr(boundary), 200);
     BOOST_CHECK_EQUAL(Json::parse(body(c.bytes.substr(boundary)))["id"], driveTrash.toString());
 }
+// 复制的内容完整性错误有专用机器码，不改变其他文件操作的映射。
 BOOST_AUTO_TEST_CASE(copyIntegrityErrorIsDistinctFromOtherDriveFailures) {
     DriveFixture f;
     for (int operation : { 0, 1 }) {

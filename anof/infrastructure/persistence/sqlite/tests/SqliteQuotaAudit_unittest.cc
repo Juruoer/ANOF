@@ -1,3 +1,5 @@
+// 组合两类额度、节点更新和审计，验证竞争及故障下的原子性。
+
 #define BOOST_TEST_MODULE AnofSqliteQuotaAudit
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
@@ -31,6 +33,7 @@ void errorIs(const Result<T>& result, ErrorCode expected) {
     BOOST_CHECK(result.error().code == expected);
 }
 
+/// 固定目录创建、额度归属及审计所用的一组身份。
 struct Scenario {
     UserId user = id<UserId>(1);
     SpaceId space = id<SpaceId>(1);
@@ -39,14 +42,19 @@ struct Scenario {
     UtcTime now{ std::chrono::microseconds{ 1234567 } };
     QuotaScope scope = SpaceQuota{ space };
     QuotaScope contribution = PublicContributionQuota{ space, user };
-    MetadataSeed seed{
-        { { { user, UserRole::Administrator, AuthEpoch{} }, true } }, {}, { { space, SpaceKind::Public, std::nullopt, root } }, {}, { { { root, space, std::nullopt, "", user, Revision{}, now, now }, std::nullopt, false } }, { { scope, { amount(100, 10), amount(10, 1), amount(20, 2) } }, { contribution, { amount(100, 10), amount(10, 1), amount(20, 2) } } }
-    };
+    MetadataSeed seed{ { { { user, UserRole::Administrator, AuthEpoch{} }, true } },
+                       {},
+                       { { space, SpaceKind::Public, std::nullopt, root } },
+                       {},
+                       { { { root, space, std::nullopt, "", user, Revision{}, now, now }, std::nullopt, false } },
+                       { { scope, { amount(100, 10), amount(10, 1), amount(20, 2) } },
+                         { contribution, { amount(100, 10), amount(10, 1), amount(20, 2) } } } };
     NewDirectory directory() const { return { child, space, root, "child", user, now }; }
     DirectoryCreatedEvent event() const { return { user, space, child, root, id<RequestId>(10), now }; }
 };
 
 // 同库覆盖公共空间、管理员贡献、普通成员贡献及私有空间，观察相互隔离。
+/// 分别建立私有和贡献额度，允许独立改变各自使用量。
 Scenario accountQuotas() {
     Scenario s;
     const auto member = id<UserId>(2);
@@ -89,6 +97,7 @@ void execute(SqliteTestMetadataBackend& backend, const std::string& sql) {
     BOOST_REQUIRE(connection.value()->execute(sql));
 }
 
+/// 暂存扣费、目录及父版本，提交和故障时点由测试决定。
 void stage(MetadataTransaction& transaction, const Scenario& s) {
     BOOST_REQUIRE(transaction.quotas().chargeUsed(s.scope, amount(0, 1)));
     BOOST_REQUIRE(transaction.quotas().chargeUsed(s.contribution, amount(0, 1)));
@@ -96,6 +105,7 @@ void stage(MetadataTransaction& transaction, const Scenario& s) {
     BOOST_REQUIRE(transaction.nodes().advanceRevision(s.root, Revision{}, s.now));
 }
 
+/// 从后端独立核对所有相关行，不能只检查事务返回码。
 void checkRolledBack(SqliteTestMetadataBackend& backend, const Scenario& s) {
     auto node = backend.readNode(s.child);
     BOOST_REQUIRE(node);
@@ -116,6 +126,7 @@ void checkRolledBack(SqliteTestMetadataBackend& backend, const Scenario& s) {
 
 }  // namespace
 
+// 私有和贡献额度均按字节与节点双维扣减，原有预留保持不变。
 BOOST_AUTO_TEST_CASE(both_quota_scopes_charge_bytes_and_nodes_without_changing_reservations) {
     Scenario s;
     SqliteTestMetadataBackend backend;
@@ -138,6 +149,7 @@ BOOST_AUTO_TEST_CASE(both_quota_scopes_charge_bytes_and_nodes_without_changing_r
     }
 }
 
+// 私有空间操作无需借用公共贡献额度。
 BOOST_AUTO_TEST_CASE(private_space_charging_needs_no_public_contribution_row) {
     Scenario s;
     s.seed.spaces[0].kind = SpaceKind::Private;
@@ -157,6 +169,7 @@ BOOST_AUTO_TEST_CASE(private_space_charging_needs_no_public_contribution_row) {
     BOOST_CHECK(events.value().empty());
 }
 
+// 任一维超额都不能单独扣减另一维。
 BOOST_AUTO_TEST_CASE(either_dimension_exceeding_quota_does_not_partially_charge) {
     for (const auto delta : { amount(71, 0), amount(1, 8) }) {
         Scenario s;
@@ -170,6 +183,7 @@ BOOST_AUTO_TEST_CASE(either_dimension_exceeding_quota_does_not_partially_charge)
     }
 }
 
+// 用合成数量检查整数边界，不创建对应大小的文件。
 BOOST_AUTO_TEST_CASE(quota_int64_boundaries_are_checked_without_content_files) {
     const auto maximum = std::numeric_limits<std::int64_t>::max();
     for (const std::int64_t boundary : { 2147483648LL, 4294967296LL, 1099511627776LL, 9223372036854775807LL }) {
@@ -195,6 +209,7 @@ BOOST_AUTO_TEST_CASE(quota_int64_boundaries_are_checked_without_content_files) {
     }
 }
 
+// 缺少应有额度或持久计数损坏时必须停止。
 BOOST_AUTO_TEST_CASE(missing_and_corrupt_quota_rows_are_integrity_errors) {
     const char* corruptions[] = {
         "DELETE FROM space_quotas",
@@ -221,6 +236,7 @@ BOOST_AUTO_TEST_CASE(missing_and_corrupt_quota_rows_are_integrity_errors) {
     errorIs(tx->quotas().chargeUsed(PublicContributionQuota{ s.space, id<UserId>(99) }, amount(0, 1)), ErrorCode::IntegrityError);
 }
 
+// 账户上限变更只影响目标范围，已用与预留原样保留。
 BOOST_AUTO_TEST_CASE(account_quota_limits_preserve_counters_and_isolate_each_scope) {
     const auto s = accountQuotas();
     for (const auto& target : s.seed.quotas) {
@@ -262,6 +278,7 @@ BOOST_AUTO_TEST_CASE(account_quota_limits_preserve_counters_and_isolate_each_sco
     }
 }
 
+// 空闲额度可设为零，两维也应接受可表示的最大值。
 BOOST_AUTO_TEST_CASE(account_quota_limits_support_zero_and_int64_maximum) {
     auto s = accountQuotas();
     // 仅验证仓储数值边界；零计数种子不代表完整实例初始化状态。
@@ -291,6 +308,7 @@ BOOST_AUTO_TEST_CASE(account_quota_limits_support_zero_and_int64_maximum) {
     }
 }
 
+// 版本达到上限时允许同值请求，实际变化必须失败。
 BOOST_AUTO_TEST_CASE(account_quota_revision_overflow_allows_noop_but_rejects_changes) {
     const auto s = accountQuotas();
     SqliteTestMetadataBackend backend;
@@ -317,6 +335,7 @@ BOOST_AUTO_TEST_CASE(account_quota_revision_overflow_allows_noop_but_rejects_cha
     }
 }
 
+// 额度缺行或占用求和溢出均不能按空闲处理。
 BOOST_AUTO_TEST_CASE(account_quota_missing_rows_and_occupied_overflow_fail_closed) {
     const auto s = accountQuotas();
     for (const auto& target : s.seed.quotas) {
@@ -343,6 +362,7 @@ BOOST_AUTO_TEST_CASE(account_quota_missing_rows_and_occupied_overflow_fail_close
     }
 }
 
+// 先扣费会推进版本，随后使用旧版本的设置请求须失败。
 BOOST_AUTO_TEST_CASE(charge_before_limit_update_invalidates_expected_revision) {
     const auto s = accountQuotas();
     for (const auto& target : s.seed.quotas) {
@@ -369,6 +389,7 @@ BOOST_AUTO_TEST_CASE(charge_before_limit_update_invalidates_expected_revision) {
     }
 }
 
+// 先修改上限时后续扣费必须按新的两维余量判断。
 BOOST_AUTO_TEST_CASE(limit_update_before_charge_enforces_current_limit_in_both_dimensions) {
     const auto s = accountQuotas();
     for (const auto& target : s.seed.quotas) {
@@ -400,6 +421,7 @@ BOOST_AUTO_TEST_CASE(limit_update_before_charge_enforces_current_limit_in_both_d
     }
 }
 
+// 审计字段应完整保留，同一请求身份可以关联多条事件。
 BOOST_AUTO_TEST_CASE(audit_preserves_fields_and_request_id_is_not_an_idempotency_key) {
     Scenario s;
     SqliteTestMetadataBackend backend;
@@ -427,12 +449,16 @@ BOOST_AUTO_TEST_CASE(audit_preserves_fields_and_request_id_is_not_an_idempotency
     BOOST_CHECK(events.value()[1].occurredAt == second.occurredAt);
 }
 
+// 审计失败须撤销之前的两类扣费、目录和父版本。
 BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_prior_charges_node_and_revision) {
     for (int failure = 0; failure != 3; ++failure) {
         Scenario s;
         SqliteTestMetadataBackend backend;
         BOOST_REQUIRE(backend.reset(s.seed));
-        if (failure == 1) execute(backend, "CREATE TRIGGER test_audit_failure BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END");
+        if (failure == 1)
+            execute(
+                backend,
+                "CREATE TRIGGER test_audit_failure BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END");
         if (failure == 2) execute(backend, "CREATE TRIGGER test_audit_ignore BEFORE INSERT ON audit_events BEGIN SELECT RAISE(IGNORE); END");
         auto store = connect(backend);
         auto tx = begin(*store);
@@ -445,6 +471,7 @@ BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_prior_charges_node_and_revision) {
     }
 }
 
+// 忽略更新的触发器不能产生虚假的扣费成功。
 BOOST_AUTO_TEST_CASE(ignored_quota_update_cannot_report_a_charge) {
     Scenario s;
     SqliteTestMetadataBackend backend;
@@ -457,6 +484,7 @@ BOOST_AUTO_TEST_CASE(ignored_quota_update_cannot_report_a_charge) {
     checkRolledBack(backend, s);
 }
 
+// 两个独立连接不能重复使用最后一个节点名额。
 BOOST_AUTO_TEST_CASE(two_connections_cannot_spend_the_last_node_twice) {
     Scenario s;
     s.seed.quotas[0].state = { amount(100, 2), amount(10, 1), amount(0, 0) };
@@ -482,6 +510,7 @@ BOOST_AUTO_TEST_CASE(two_connections_cannot_spend_the_last_node_twice) {
     BOOST_REQUIRE(child && child.value());
 }
 
+// 重置夹具隔离前一轮状态，文件和已删除节点仍可完整读回。
 BOOST_AUTO_TEST_CASE(fixture_resets_isolates_and_round_trips_file_and_trashed_metadata) {
     Scenario s;
     const auto blob = id<BlobId>(1);
@@ -512,6 +541,7 @@ BOOST_AUTO_TEST_CASE(fixture_resets_isolates_and_round_trips_file_and_trashed_me
     BOOST_CHECK(!std::filesystem::exists(savedPath.parent_path().parent_path()));
 }
 
+// 种子中后续记录非法时，先前已写入的行一起回滚。
 BOOST_AUTO_TEST_CASE(invalid_seed_rolls_back_earlier_rows) {
     Scenario s;
     s.seed.quotas[0].state.used.nodes = NodeCount::from(99).value();

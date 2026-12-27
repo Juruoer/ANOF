@@ -1,4 +1,3 @@
-#include "PlainContentFixture.h"
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTrashRepository.h>
@@ -14,10 +13,12 @@
 #include <set>
 #include <stdexcept>
 
+#include "PlainContentFixture.h"
+
 namespace anof::infrastructure::sqlite::testing {
 namespace {
 
-// 绑定失败时绝不 step；所有值仍通过参数绑定进入测试库。
+/// 核对参数绑定和语句完成状态，防止种子只写入部分字段。
 Result<void> finish(SqliteStatement& statement, std::initializer_list<Result<void>> bindings) {
     for (const auto& binding : bindings)
         if (!binding) return binding.error();
@@ -27,7 +28,9 @@ Result<void> finish(SqliteStatement& statement, std::initializer_list<Result<voi
     return {};
 }
 
-Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::MetadataSeed& seed, const anof::testing::DriveSeed* drive = nullptr, bool transfer = false) {
+/// 借用外层装载事务，允许节点按非拓扑顺序给出，提交前仍须满足外键。
+Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::MetadataSeed& seed,
+                          const anof::testing::DriveSeed* drive = nullptr, bool transfer = false) {
     // 节点种子顺序不必按拓扑排序；所有外键仍须在提交时成立。
     auto deferred = connection.execute("PRAGMA defer_foreign_keys=ON");
     if (!deferred) return deferred.error();
@@ -56,7 +59,8 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
         if (expiry == std::numeric_limits<std::int64_t>::min()) return ErrorCode::IntegrityError;
         auto result = finish(s, { s.bindBlob(1, session.digest.bytes().data(), session.digest.bytes().size()),
                                   s.bindText(2, session.userId.toString()), s.bindInt64(3, session.authEpoch.value()),
-                                  s.bindInt64(4, session.expiresAt.time_since_epoch().count()), s.bindInt64(5, session.revoked ? 1 : 0), s.bindInt64(6, expiry - 1) });
+                                  s.bindInt64(4, session.expiresAt.time_since_epoch().count()),
+                                  s.bindInt64(5, session.revoked ? 1 : 0), s.bindInt64(6, expiry - 1) });
         if (!result) return result.error();
     }
     for (const auto& space : seed.spaces) {
@@ -64,27 +68,48 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
         if (!p) return p.error();
         auto& s = *p.value();
         if (space.kind != SpaceKind::Private && space.kind != SpaceKind::Public) return ErrorCode::IntegrityError;
-        auto result = finish(s, { s.bindText(1, space.id.toString()), s.bindInt64(2, space.kind == SpaceKind::Public ? 1 : 0),
-                                  space.ownerId ? s.bindText(3, space.ownerId->toString()) : s.bindNull(3), s.bindText(4, space.rootNodeId.toString()) });
+        auto result =
+            finish(s, { s.bindText(1, space.id.toString()), s.bindInt64(2, space.kind == SpaceKind::Public ? 1 : 0),
+                        space.ownerId ? s.bindText(3, space.ownerId->toString()) : s.bindNull(3),
+                        s.bindText(4, space.rootNodeId.toString()) });
         if (!result) return result.error();
     }
     for (const auto& blob : seed.blobs) {
-        BlobRecord record{ { blob.id, FileLength::from(blob.size.value()).value(), Sha256(blob.sha256) }, BlobState::Available, {}, {}, {}, {}, {}, blob.size, {} };
+        BlobRecord record{ { blob.id, FileLength::from(blob.size.value()).value(), Sha256(blob.sha256) },
+                           BlobState::Available,
+                           {},
+                           {},
+                           {},
+                           {},
+                           {},
+                           blob.size,
+                           {} };
         if (drive) {
             auto it = std::find_if(drive->blobRecords.begin(), drive->blobRecords.end(), [&](const auto& b) { return b.content.id == blob.id; });
             if (it == drive->blobRecords.end()) return ErrorCode::IntegrityError;
             record = *it;
         }
-        auto p = SqliteStatement::prepare(connection, "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes) VALUES(?10,0,?1,?2,?3,?4,?5,?6,?7,?8,?9,?2)");
+        auto p = SqliteStatement::prepare(
+            connection,
+            "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,unreferenced_at,delete_started_at,charged_bytes) VALUES(?10,0,?1,?2,?3,?4,?5,?6,?7,?8,?9,?2)");
         if (!p) return p.error();
         auto& q = *p.value();
-        auto r = finish(q, { q.bindText(1, blob.id.toString()), q.bindInt64(2, blob.size.value()), q.bindBlob(3, blob.sha256.data(), 32), q.bindInt64(4, static_cast<int>(record.state)), q.bindInt64(5, record.createdAt.time_since_epoch().count()), q.bindInt64(6, record.updatedAt.time_since_epoch().count()), q.bindInt64(7, record.revision.value()), record.unreferencedAt ? q.bindInt64(8, record.unreferencedAt->time_since_epoch().count()) : q.bindNull(8), record.deleteStartedAt ? q.bindInt64(9, record.deleteStartedAt->time_since_epoch().count()) : q.bindNull(9), q.bindText(10, record.content.contentId ? record.content.contentId->toString() : blob.id.toString()) });
+        auto r = finish(
+            q,
+            { q.bindText(1, blob.id.toString()), q.bindInt64(2, blob.size.value()), q.bindBlob(3, blob.sha256.data(), 32),
+              q.bindInt64(4, static_cast<int>(record.state)), q.bindInt64(5, record.createdAt.time_since_epoch().count()),
+              q.bindInt64(6, record.updatedAt.time_since_epoch().count()), q.bindInt64(7, record.revision.value()),
+              record.unreferencedAt ? q.bindInt64(8, record.unreferencedAt->time_since_epoch().count()) : q.bindNull(8),
+              record.deleteStartedAt ? q.bindInt64(9, record.deleteStartedAt->time_since_epoch().count()) : q.bindNull(9),
+              q.bindText(10, record.content.contentId ? record.content.contentId->toString() : blob.id.toString()) });
         if (!r) return r.error();
     }
     auto owners = connection.execute(plainBlobOwners);
     if (!owners) return owners.error();
     for (const auto& node : seed.nodes) {
-        auto p = SqliteStatement::prepare(connection, "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at,trash_entry_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,?12)");
+        auto p = SqliteStatement::prepare(
+            connection,
+            "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at,trash_entry_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,?12)");
         if (!p) return p.error();
         auto& s = *p.value();
         const auto& n = node.metadata;
@@ -94,12 +119,14 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
                 if (pair.first == n.id) membership = pair.second;
             if (node.trashed != bool(membership)) return ErrorCode::IntegrityError;
         }
-        auto result = finish(s, { s.bindText(1, n.id.toString()), s.bindText(2, n.spaceId.toString()),
-                                  n.parentId ? s.bindText(3, n.parentId->toString()) : s.bindNull(3), s.bindText(4, n.name),
-                                  s.bindInt64(5, node.blobId ? 1 : 0), s.bindText(6, n.createdBy.toString()),
-                                  node.blobId ? s.bindText(7, node.blobId->toString()) : s.bindNull(7), s.bindInt64(8, n.revision.value()),
-                                  s.bindInt64(9, drive && node.trashed ? 1 : 0), s.bindInt64(10, n.createdAt.time_since_epoch().count()),
-                                  s.bindInt64(11, n.updatedAt.time_since_epoch().count()), membership ? s.bindText(12, membership->toString()) : s.bindNull(12) });
+        auto result = finish(
+            s, { s.bindText(1, n.id.toString()), s.bindText(2, n.spaceId.toString()),
+                 n.parentId ? s.bindText(3, n.parentId->toString()) : s.bindNull(3), s.bindText(4, n.name),
+                 s.bindInt64(5, node.blobId ? 1 : 0), s.bindText(6, n.createdBy.toString()),
+                 node.blobId ? s.bindText(7, node.blobId->toString()) : s.bindNull(7), s.bindInt64(8, n.revision.value()),
+                 s.bindInt64(9, drive && node.trashed ? 1 : 0), s.bindInt64(10, n.createdAt.time_since_epoch().count()),
+                 s.bindInt64(11, n.updatedAt.time_since_epoch().count()),
+                 membership ? s.bindText(12, membership->toString()) : s.bindNull(12) });
         if (!result) return result.error();
     }
     // 窄Metadata种子的trashed根映射为完整当前回收站条目，后代一起入站。
@@ -134,7 +161,13 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
             if (!p) return p.error();
             auto& q = *p.value();
             auto& n = root.metadata;
-            auto saved = finish(q, { q.bindText(1, n.id.toString()), q.bindText(2, n.spaceId.toString()), q.bindText(3, n.id.toString()), q.bindText(4, n.parentId->toString()), q.bindText(5, n.name), q.bindInt64(6, root.blobId ? 1 : 0), q.bindText(7, n.createdBy.toString()), q.bindInt64(8, at.time_since_epoch().count()), q.bindInt64(9, expiry.value().time_since_epoch().count()), q.bindInt64(10, static_cast<std::int64_t>(members.size())), q.bindInt64(11, bytes.value()), sole ? q.bindText(12, sole->toString()) : q.bindNull(12) });
+            auto saved = finish(
+                q, { q.bindText(1, n.id.toString()), q.bindText(2, n.spaceId.toString()), q.bindText(3, n.id.toString()),
+                     q.bindText(4, n.parentId->toString()), q.bindText(5, n.name), q.bindInt64(6, root.blobId ? 1 : 0),
+                     q.bindText(7, n.createdBy.toString()), q.bindInt64(8, at.time_since_epoch().count()),
+                     q.bindInt64(9, expiry.value().time_since_epoch().count()),
+                     q.bindInt64(10, static_cast<std::int64_t>(members.size())), q.bindInt64(11, bytes.value()),
+                     sole ? q.bindText(12, sole->toString()) : q.bindNull(12) });
             if (!saved) return saved.error();
             // 窄 Metadata 夹具仅模拟根直属节点在本事务入站，不加载历史 DriveSeed。
             // 非直属节点没有显式历史路径，拒绝猜造；完整历史种子走 DriveSeed::trashPaths。
@@ -145,7 +178,9 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
             saved = finish(*path.value(), { path.value()->bindText(1, n.id.toString()), path.value()->bindText(2, n.name) });
             if (!saved) return saved.error();
             for (auto id : members) {
-                auto u = SqliteStatement::prepare(connection, "UPDATE nodes SET trashed=1,trash_entry_id=?1,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END WHERE id=?2");
+                auto u = SqliteStatement::prepare(
+                    connection,
+                    "UPDATE nodes SET trashed=1,trash_entry_id=?1,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END WHERE id=?2");
                 if (!u) return u.error();
                 saved = finish(*u.value(), { u.value()->bindText(1, n.id.toString()), u.value()->bindText(2, id.toString()) });
                 if (!saved) return saved.error();
@@ -154,7 +189,11 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
     for (const auto& quota : seed.quotas) {
         const auto* contribution = std::get_if<PublicContributionQuota>(&quota.scope);
         const auto space = contribution ? contribution->spaceId : std::get<SpaceQuota>(quota.scope).spaceId;
-        auto p = SqliteStatement::prepare(connection, contribution ? "INSERT INTO public_contribution_quotas(space_id, limit_bytes, limit_nodes, used_bytes, used_nodes, reserved_bytes, reserved_nodes, user_id, revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)" : "INSERT INTO space_quotas VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)");
+        auto p = SqliteStatement::prepare(
+            connection,
+            contribution
+                ? "INSERT INTO public_contribution_quotas(space_id, limit_bytes, limit_nodes, used_bytes, used_nodes, reserved_bytes, reserved_nodes, user_id, revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)"
+                : "INSERT INTO space_quotas VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)");
         if (!p) return p.error();
         auto& s = *p.value();
         if (contribution) {
@@ -186,8 +225,12 @@ SqliteTestMetadataBackend::~SqliteTestMetadataBackend() {
 
 std::filesystem::path SqliteTestMetadataBackend::databasePath() const { return directory_ / "database" / "metadata.sqlite3"; }
 
-Result<void> seedDriveMetadata(SqliteConnection& c, const anof::testing::DriveSeed& seed) { return seedDatabase(c, seed.transfer.metadata, &seed); }
+/// 为目录契约使用提供显式回收站路径的种子。
+Result<void> seedDriveMetadata(SqliteConnection& c, const anof::testing::DriveSeed& seed) {
+    return seedDatabase(c, seed.transfer.metadata, &seed);
+}
 
+/// 为传输契约补入明文实例设置及内容绑定。
 Result<void> seedTransferMetadata(SqliteConnection& c, const anof::testing::MetadataSeed& seed) { return seedDatabase(c, seed, nullptr, true); }
 
 Result<void> SqliteTestMetadataBackend::reset(const anof::testing::MetadataSeed& seed) {
@@ -205,7 +248,8 @@ Result<void> SqliteTestMetadataBackend::reset(const anof::testing::MetadataSeed&
     if (!begun) return begun.error();
     auto seeded = seedDatabase(*connection.value(), seed);
     if (!seeded) return seeded.error();
-    auto storage = connection.value()->execute("INSERT INTO invite_key VALUES(1,randomblob(32));INSERT INTO storage_accounting VALUES(1,100000,0,0,1)");
+    auto storage = connection.value()->execute(
+        "INSERT INTO invite_key VALUES(1,randomblob(32));INSERT INTO storage_accounting VALUES(1,100000,0,0,1)");
     if (!storage) return storage.error();
     // 失败和异常退出时连接析构回滚；提交失败也不会残留半份 seed。
     return connection.value()->commit();
@@ -236,8 +280,11 @@ Result<std::optional<anof::testing::NodeSeed>> SqliteTestMetadataBackend::readNo
     auto blobNull = s.isNull(8);
     auto trashed = readBoolean(s, 9);
     auto kind = s.integer(10);
-    if (!storedId || !space || !parentNull || !name || !creator || !revision || !created || !updated || !blobNull || !trashed || !kind) return ErrorCode::IntegrityError;
-    if (storedId.value() != nodeId || (kind.value() != 0 && kind.value() != 1) || (kind.value() == 1) == blobNull.value()) return ErrorCode::IntegrityError;
+    if (!storedId || !space || !parentNull || !name || !creator || !revision || !created || !updated || !blobNull ||
+        !trashed || !kind)
+        return ErrorCode::IntegrityError;
+    if (storedId.value() != nodeId || (kind.value() != 0 && kind.value() != 1) || (kind.value() == 1) == blobNull.value())
+        return ErrorCode::IntegrityError;
     std::optional<NodeId> parent;
     if (!parentNull.value()) {
         auto value = readId<NodeId>(s, 2);
@@ -250,7 +297,11 @@ Result<std::optional<anof::testing::NodeSeed>> SqliteTestMetadataBackend::readNo
         if (!value) return value.error();
         blob = value.value();
     }
-    return std::optional<anof::testing::NodeSeed>{ { { storedId.value(), space.value(), parent, name.value(), creator.value(), revision.value(), created.value(), updated.value() }, blob, trashed.value() } };
+    return std::optional<anof::testing::NodeSeed>{ { { storedId.value(), space.value(), parent, name.value(),
+                                                       creator.value(), revision.value(), created.value(),
+                                                       updated.value() },
+                                                     blob,
+                                                     trashed.value() } };
 }
 
 Result<QuotaState> SqliteTestMetadataBackend::readQuota(const QuotaScope& scope) {
@@ -258,7 +309,11 @@ Result<QuotaState> SqliteTestMetadataBackend::readQuota(const QuotaScope& scope)
     if (!connection) return connection.error();
     const auto* contribution = std::get_if<PublicContributionQuota>(&scope);
     const auto space = contribution ? contribution->spaceId : std::get<SpaceQuota>(scope).spaceId;
-    auto p = SqliteStatement::prepare(*connection.value(), contribution ? "SELECT limit_bytes, limit_nodes, used_bytes, used_nodes, reserved_bytes, reserved_nodes FROM public_contribution_quotas WHERE space_id=?1 AND user_id=?2" : "SELECT limit_bytes, limit_nodes, used_bytes, used_nodes, reserved_bytes, reserved_nodes FROM space_quotas WHERE space_id=?1");
+    auto p = SqliteStatement::prepare(
+        *connection.value(),
+        contribution
+            ? "SELECT limit_bytes, limit_nodes, used_bytes, used_nodes, reserved_bytes, reserved_nodes FROM public_contribution_quotas WHERE space_id=?1 AND user_id=?2"
+            : "SELECT limit_bytes, limit_nodes, used_bytes, used_nodes, reserved_bytes, reserved_nodes FROM space_quotas WHERE space_id=?1");
     if (!p) return p.error();
     auto& s = *p.value();
     auto bound = s.bindText(1, space.toString());
@@ -299,7 +354,9 @@ Result<std::vector<DirectoryCreatedEvent>> SqliteTestMetadataBackend::readAudit(
         auto request = readId<RequestId>(s, 4);
         auto occurred = readTime(s, 5);
         auto action = s.text(6);
-        if (!actor || !space || !node || !parent || !request || !occurred || !action || action.value() != "directory_created") return ErrorCode::IntegrityError;
+        if (!actor || !space || !node || !parent || !request || !occurred || !action ||
+            action.value() != "directory_created")
+            return ErrorCode::IntegrityError;
         events.push_back({ actor.value(), space.value(), node.value(), parent.value(), request.value(), occurred.value() });
     }
 }

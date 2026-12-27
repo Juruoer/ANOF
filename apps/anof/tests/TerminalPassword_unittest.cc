@@ -1,3 +1,5 @@
+// 通过伪终端检查输入保密性、异常恢复及真实初始化。
+
 #define BOOST_TEST_MODULE TerminalPassword
 #include <apps/anof/Init.h>
 #include <apps/anof/TerminalPassword.h>
@@ -86,6 +88,8 @@ struct TerminalChild {
     }
 };
 }  // namespace
+
+// 两次输入均不回显，确认成功后恢复终端属性。
 BOOST_AUTO_TEST_CASE(confirm_without_echo_and_restore) {
     TerminalChild child;
     child.until("Administrator password: ");
@@ -96,6 +100,8 @@ BOOST_AUTO_TEST_CASE(confirm_without_echo_and_restore) {
     child.send("a-secret-password\n");
     child.finish(0);
 }
+
+// 密码不一致或输入被中断时也要恢复终端。
 BOOST_AUTO_TEST_CASE(mismatch_and_interrupt_restore_terminal) {
     {
         TerminalChild child;
@@ -113,6 +119,8 @@ BOOST_AUTO_TEST_CASE(mismatch_and_interrupt_restore_terminal) {
         child.finish(2);
     }
 }
+
+// 过长输入必须被拒绝且不能泄露到终端输出。
 BOOST_AUTO_TEST_CASE(oversized_line_is_rejected_without_echo) {
     TerminalChild child;
     child.until("Administrator password: ");
@@ -121,6 +129,7 @@ BOOST_AUTO_TEST_CASE(oversized_line_is_rejected_without_echo) {
     BOOST_CHECK(child.output.find(std::string(20, 'x')) == std::string::npos);
 }
 
+// 通过伪终端提供口令，确认初始化命令创建可用的实例。
 BOOST_AUTO_TEST_CASE(init_command_creates_real_instance_from_terminal_input) {
     char pattern[] = "/tmp/anof-init-command-XXXXXX";
     const auto* root = ::mkdtemp(pattern);

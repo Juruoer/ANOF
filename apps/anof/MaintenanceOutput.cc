@@ -114,6 +114,14 @@ const char* maintenanceStatusName(MaintenanceReportStatus v) noexcept {
     return "incomplete";
 }
 nlohmann::json maintenanceFailureData(const MaintenanceFailure& f) {
-    return { { "type", "result" }, { "report_format", kMaintenanceReportFormat }, { "code", maintenanceErrorName(f.code) }, { "stage", maintenanceStageName(f.stage) }, { "operation_id", f.operationId.toString() }, { "outcome", maintenanceOutcomeName(f.outcome) }, { "report_status", maintenanceStatusName(f.reportStatus) }, { "artifact", f.artifact ? nlohmann::json(f.artifact->string()) : nlohmann::json(nullptr) }, { "action_id", f.action ? nlohmann::json(f.action->toString()) : nlohmann::json(nullptr) } };
+    return { { "type", "result" },
+             { "report_format", kMaintenanceReportFormat },
+             { "code", maintenanceErrorName(f.code) },
+             { "stage", maintenanceStageName(f.stage) },
+             { "operation_id", f.operationId.toString() },
+             { "outcome", maintenanceOutcomeName(f.outcome) },
+             { "report_status", maintenanceStatusName(f.reportStatus) },
+             { "artifact", f.artifact ? nlohmann::json(f.artifact->string()) : nlohmann::json(nullptr) },
+             { "action_id", f.action ? nlohmann::json(f.action->toString()) : nlohmann::json(nullptr) } };
 }
 }  // namespace anof::app

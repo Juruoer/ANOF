@@ -1,3 +1,5 @@
+// 用已知向量和故障函数检查请求身份的输入布局与失败处理。
+
 #define BOOST_TEST_MODULE RequestIdentity
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
 #include <anof/infrastructure/crypto/internal/RequestIdDerivation.h>
@@ -14,6 +16,7 @@ using namespace anof::infrastructure::crypto;
 
 namespace {
 
+/// 独立保存派生输入与期望结果，避免用待测编码反推答案。
 struct Vector {
     int pattern;
     std::uint64_t connection;
@@ -52,6 +55,7 @@ detail::RequestIdentitySeed seedFor(int pattern) {
     return seed;
 }
 
+/// 截取实际送入散列函数的完整输入供布局断言使用。
 int inspectInput(unsigned char* output, const unsigned char* input, unsigned long long length) {
     BOOST_REQUIRE_EQUAL(length, 66U);
     BOOST_CHECK(std::string_view(reinterpret_cast<const char*>(input), 18) == "ANOF/request-id/v1");
@@ -68,6 +72,7 @@ int failedHash(unsigned char*, const unsigned char*, unsigned long long) { retur
 
 }  // namespace
 
+// 以已知向量核对不同种子和交换序号的边界。
 BOOST_AUTO_TEST_CASE(known_answers_with_seed_and_exchange_boundaries) {
     BOOST_REQUIRE(detail::initializeSodium());
     for (const auto& vector : vectors) {
@@ -77,12 +82,14 @@ BOOST_AUTO_TEST_CASE(known_answers_with_seed_and_exchange_boundaries) {
     }
 }
 
+// 逐字节检查域前缀、种子及大端序号的位置。
 BOOST_AUTO_TEST_CASE(exact_prefix_seed_and_big_endian_layout) {
     BOOST_REQUIRE(detail::initializeSodium());
     auto id = detail::deriveRequestId(seedFor(1), 0x0102030405060708ULL, 0x1112131415161718ULL, inspectInput);
     BOOST_CHECK_EQUAL(id.toString(), "00000000-0000-0000-0000-000000000001");
 }
 
+// 截断部分全零时即使后半段非零也要修正。
 BOOST_AUTO_TEST_CASE(zero_correction_uses_only_first_sixteen_bytes) {
     detail::RequestIdentityDigest digest{};
     BOOST_CHECK_EQUAL(detail::requestIdFromDigest(digest).toString(), "00000000-0000-0000-0000-000000000001");
@@ -92,6 +99,7 @@ BOOST_AUTO_TEST_CASE(zero_correction_uses_only_first_sixteen_bytes) {
     BOOST_CHECK_EQUAL(detail::requestIdFromDigest(digest).toString(), "01000000-0000-0000-0000-000000000000");
 }
 
+// 格式化只截断和分组，不能改写摘要中的版本位。
 BOOST_AUTO_TEST_CASE(formatting_preserves_version_variant_and_truncates) {
     detail::RequestIdentityDigest digest{};
     for (std::size_t i = 0; i < digest.size(); ++i) digest[i] = static_cast<unsigned char>(i);
@@ -100,12 +108,14 @@ BOOST_AUTO_TEST_CASE(formatting_preserves_version_variant_and_truncates) {
     BOOST_CHECK_EQUAL(detail::requestIdFromDigest(digest).toString(), "ffffffff-ffff-ffff-ffff-ffffffffffff");
 }
 
+// 派生失败必须传播异常，禁止生成占位身份。
 BOOST_AUTO_TEST_CASE(hash_failure_has_no_fallback_id) {
     BOOST_REQUIRE(detail::initializeSodium());
     BOOST_CHECK_THROW(detail::deriveRequestId(seedFor(0), 0, 0, failedHash), std::runtime_error);
     BOOST_CHECK_THROW(detail::deriveRequestId(seedFor(0), 0, 0, nullptr), std::runtime_error);
 }
 
+// 同一提供者对同一交换可重现结果，并接受序号边界。
 BOOST_AUTO_TEST_CASE(production_provider_reuses_seed_and_handles_boundaries) {
     auto provider = makeSodiumRequestIdentity();
     BOOST_REQUIRE(provider);
@@ -123,6 +133,7 @@ BOOST_AUTO_TEST_CASE(production_provider_reuses_seed_and_handles_boundaries) {
     BOOST_CHECK(last == provider.value()->forExchange(maximum, maximum));
 }
 
+// 不同启动种子应隔离相同交换序号。
 BOOST_AUTO_TEST_CASE(independent_production_providers) {
     auto first = makeSodiumRequestIdentity();
     auto second = makeSodiumRequestIdentity();

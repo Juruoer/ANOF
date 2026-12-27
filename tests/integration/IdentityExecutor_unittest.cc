@@ -1,3 +1,5 @@
+// 控制口令计算和元数据阶段，验证身份任务的取消与资源回收。
+
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE IdentityExecutorIntegration
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
@@ -20,6 +22,8 @@ bool drive(muduox::net::EventLoop& loop, const std::function<bool()>& done,
            const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
     return anof::test::waitFor(loop, done, 4, file, line);
 }
+
+/// 将密码工作暂停到测试放行，期间可以独立推进元数据操作。
 struct Gate {
     std::mutex mutex;
     std::condition_variable cv;
@@ -33,6 +37,8 @@ struct Gate {
         cv.notify_all();
     }
 };
+
+/// 在口令计算边界等待测试信号，便于插入禁用、改密或取消请求。
 struct GatedHasher : PasswordHasher {
     std::unique_ptr<PasswordHasher> inner;
     Gate& gate;
@@ -119,6 +125,8 @@ struct Fixture {
     }
 };
 }  // namespace
+
+// 密码校验期间元数据仍可用，取消登录后不得签发会话。
 BOOST_AUTO_TEST_CASE(password_work_does_not_hold_metadata_and_cancel_prevents_session) {
     Fixture f;
     f.gate.block = true;
@@ -137,8 +145,16 @@ BOOST_AUTO_TEST_CASE(password_work_does_not_hold_metadata_and_cancel_prevents_se
     BOOST_REQUIRE(std::holds_alternative<SubmitError>(full));
     BOOST_CHECK(std::get<SubmitError>(full) == SubmitError::QueueFull);
     bool metadataRan = false;
-    auto other = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
-        auto tx = resources.metadata->beginWrite(); if (!tx) return tx.error(); return tx.value()->commit(); }, [&](TaskCompletion<void> result) { BOOST_REQUIRE(std::get<Result<void>>(result.outcome)); metadataRan = true; });
+    auto other = f.metadata.submitOperation(
+        [](MetadataWorkerResources& resources) -> Result<void> {
+            auto tx = resources.metadata->beginWrite();
+            if (!tx) return tx.error();
+            return tx.value()->commit();
+        },
+        [&](TaskCompletion<void> result) {
+            BOOST_REQUIRE(std::get<Result<void>>(result.outcome));
+            metadataRan = true;
+        });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(other));
     BOOST_REQUIRE(drive(f.loop, [&] { return metadataRan; }));
     BOOST_CHECK(std::get<AcceptedTask>(submitted).handle->cancelBeforeStart() == CancelBeforeStartResult::Cancelled);
@@ -158,6 +174,8 @@ BOOST_AUTO_TEST_CASE(password_work_does_not_hold_metadata_and_cancel_prevents_se
         BOOST_REQUIRE(count); BOOST_CHECK_EQUAL(count.value().value(), 0); return {}; }, [&](auto) { checked = true; });
     BOOST_REQUIRE(drive(f.loop, [&] { return checked; }));
 }
+
+// 用真实口令跑通邀请、注册和查询，并验证未知用户也执行占位校验。
 BOOST_AUTO_TEST_CASE(real_login_invite_register_read_and_dummy_verify) {
     Fixture f;
     f.start();
@@ -189,6 +207,8 @@ BOOST_AUTO_TEST_CASE(real_login_invite_register_read_and_dummy_verify) {
     BOOST_CHECK(std::get<SubmitError>(limited) == SubmitError::RateLimited);
     BOOST_REQUIRE(f.execute<void>(context, LogoutCommand{}));
 }
+
+// 密码服务启动失败应单独上报，元数据服务仍能独立停机。
 BOOST_AUTO_TEST_CASE(password_factory_failure_is_reported_and_stops_without_stopping_metadata) {
     Fixture f;
     bool reported = false, stopped = false;
@@ -198,6 +218,8 @@ BOOST_AUTO_TEST_CASE(password_factory_failure_is_reported_and_stops_without_stop
     BOOST_CHECK(reported);
     BOOST_CHECK(f.metadata.snapshot().state == MetadataExecutorState::Ready);
 }
+
+// 回调结束前保留密码名额，回调抛错也不能拖住后续任务。
 BOOST_AUTO_TEST_CASE(completion_retains_password_slot_and_callback_exception_is_isolated) {
     Fixture f;
     f.start();
@@ -227,6 +249,8 @@ ChangePasswordCommand changeCommand(const UserProfile& user, bool correct = true
              PasswordInput::parse("replacement-password-only").value(), AuthenticationSource::ipv4({ 127, 0, 0, address }) };
 }
 }  // namespace
+
+// 账户操作和改密复用已启动的工作线程。
 BOOST_AUTO_TEST_CASE(account_dispatch_and_password_change_use_existing_workers) {
     Fixture f;
     f.start();
@@ -254,6 +278,8 @@ BOOST_AUTO_TEST_CASE(account_dispatch_and_password_change_use_existing_workers) 
     BOOST_REQUIRE(loggedIn);
     BOOST_CHECK_EQUAL(loggedIn.value().user.revision.value(), 3);
 }
+
+// 已认证用户输错旧密码也要受队列和尝试频率限制。
 BOOST_AUTO_TEST_CASE(password_change_wrong_password_is_bounded_and_rate_limited_after_authentication) {
     Fixture f;
     f.start();
@@ -279,6 +305,8 @@ BOOST_AUTO_TEST_CASE(password_change_wrong_password_is_bounded_and_rate_limited_
     BOOST_CHECK(rejected.error().code == ErrorCode::Unauthenticated);
     BOOST_CHECK_EQUAL(f.gate.calls.load(), 3);
 }
+
+// 改密期间允许其他写入，恢复执行后拒绝过期快照。
 BOOST_AUTO_TEST_CASE(password_change_gate_allows_metadata_and_rejects_stale_revision) {
     Fixture f;
     f.start();
@@ -296,7 +324,9 @@ BOOST_AUTO_TEST_CASE(password_change_gate_allows_metadata_and_rejects_stale_revi
     auto full = f.identity.submit(context, changeCommand(login.value().user), [](auto) { BOOST_FAIL("Rejected task completed"); });
     BOOST_REQUIRE(std::holds_alternative<SubmitError>(full));
     BOOST_CHECK(std::get<SubmitError>(full) == SubmitError::QueueFull);
-    auto renamed = f.execute<UserProfile>(context, UpdateDisplayNameCommand{ UserCondition{ login.value().user.id, login.value().user.revision }, DisplayName::parse("Concurrent rename").value() });
+    auto renamed = f.execute<UserProfile>(
+        context, UpdateDisplayNameCommand{ UserCondition{ login.value().user.id, login.value().user.revision },
+                                           DisplayName::parse("Concurrent rename").value() });
     BOOST_REQUIRE(renamed);
     BOOST_CHECK(!completed);
     f.gate.release();
@@ -305,6 +335,8 @@ BOOST_AUTO_TEST_CASE(password_change_gate_allows_metadata_and_rejects_stale_revi
     BOOST_CHECK(completed->error().code == ErrorCode::PreconditionFailed);
     BOOST_REQUIRE(f.execute<CurrentUserView>(context, GetMeCommand{}));
 }
+
+// 取消改密并停机时仍要等密码线程退出。
 BOOST_AUTO_TEST_CASE(password_change_cancel_and_shutdown_wait_for_password_worker) {
     Fixture f;
     f.start();
@@ -329,16 +361,28 @@ BOOST_AUTO_TEST_CASE(password_change_cancel_and_shutdown_wait_for_password_worke
     BOOST_CHECK_EQUAL(completed, 1);
     BOOST_CHECK_EQUAL(f.gate.hashes.load(), 0);
     bool checked = false;
-    auto verification = f.metadata.submitOperation([&](MetadataWorkerResources& resources) -> Result<void> {
-        auto read = resources.metadata->beginRead(); if (!read) return read.error();
-        auto active = read.value()->authorization().requireActiveSession(context.credential, resources.clock->now());
-        if (!active) return active.error();
-        auto user = read.value()->users().find(login.value().user.id); if (!user) return user.error();
-        BOOST_REQUIRE(user.value()); BOOST_CHECK_EQUAL(user.value()->revision.value(), 1); return {}; }, [&](TaskCompletion<void> result) { BOOST_REQUIRE(std::get<Result<void>>(result.outcome)); checked = true; });
+    auto verification = f.metadata.submitOperation(
+        [&](MetadataWorkerResources& resources) -> Result<void> {
+            auto read = resources.metadata->beginRead();
+            if (!read) return read.error();
+            auto active =
+                read.value()->authorization().requireActiveSession(context.credential, resources.clock->now());
+            if (!active) return active.error();
+            auto user = read.value()->users().find(login.value().user.id);
+            if (!user) return user.error();
+            BOOST_REQUIRE(user.value());
+            BOOST_CHECK_EQUAL(user.value()->revision.value(), 1);
+            return {};
+        },
+        [&](TaskCompletion<void> result) {
+            BOOST_REQUIRE(std::get<Result<void>>(result.outcome));
+            checked = true;
+        });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(verification));
     BOOST_REQUIRE(drive(f.loop, [&] { return checked; }));
 }
 
+// 通过现有有界队列完成 Cookie 登录和当前用户查询。
 BOOST_AUTO_TEST_CASE(cookie_login_and_current_user_use_the_existing_bounded_workers) {
     Fixture f;
     f.start();
@@ -363,6 +407,7 @@ BOOST_AUTO_TEST_CASE(cookie_login_and_current_user_use_the_existing_bounded_work
     BOOST_CHECK(!f.execute<CurrentUserView>(context, GetMeCommand{}));
 }
 
+// 管理员代办注销时验证操作者密码，保留管理员会话。
 BOOST_AUTO_TEST_CASE(administrator_deletion_verifies_callers_password_and_keeps_admin_session) {
     Fixture f;
     f.start();
@@ -372,24 +417,24 @@ BOOST_AUTO_TEST_CASE(administrator_deletion_verifies_callers_password_and_keeps_
     BOOST_REQUIRE(codec);
     auto digest = codec.value()->digestBearer(admin.value().accessToken.view());
     BOOST_REQUIRE(digest);
-    RequestContext ctx{{digest.value(), CredentialMode::Bearer}, request()};
-    auto invite = f.execute<CreatedInvite>(ctx, CreateInviteCommand{InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value()});
+    RequestContext ctx{ { digest.value(), CredentialMode::Bearer }, request() };
+    auto invite = f.execute<CreatedInvite>(ctx, CreateInviteCommand{ InviteUseLimit{}, InviteLifetimeSeconds::from(3600).value() });
     BOOST_REQUIRE(invite);
-    auto source = AuthenticationSource::ipv4({127, 0, 0, 3});
-    auto member = f.execute<UserProfile>(request(), RegisterCommand{LoginName::parse("remove_member").value(),
-        DisplayName::parse("Member").value(), PasswordInput::parse("member-only-password").value(),
-        InviteTokenText::parse(invite.value().token.view()).value(), source});
+    auto source = AuthenticationSource::ipv4({ 127, 0, 0, 3 });
+    auto member = f.execute<UserProfile>(request(), RegisterCommand{ LoginName::parse("remove_member").value(),
+                                                                     DisplayName::parse("Member").value(), PasswordInput::parse("member-only-password").value(),
+                                                                     InviteTokenText::parse(invite.value().token.view()).value(), source });
     BOOST_REQUIRE(member);
     auto id = member.value().id;
     auto remove = [&](const char* password) {
-        return f.execute<AccountDeletionStatus>(ctx, RequestAccountDeletion{DeleteManagedAccount{id},
-            UserCondition{id, member.value().revision}, PasswordInput::parse(password).value(), source});
+        return f.execute<AccountDeletionStatus>(ctx, RequestAccountDeletion{ DeleteManagedAccount{ id },
+                                                                             UserCondition{ id, member.value().revision }, PasswordInput::parse(password).value(), source });
     };
     auto denied = remove("member-only-password");
     BOOST_REQUIRE(!denied);
     BOOST_CHECK(denied.error().code == ErrorCode::Forbidden);
     BOOST_REQUIRE(remove("fixture-password-only"));
-    auto status = f.execute<AccountDeletionStatus>(ctx, GetAccountDeletion{id});
+    auto status = f.execute<AccountDeletionStatus>(ctx, GetAccountDeletion{ id });
     BOOST_REQUIRE(status);
     BOOST_CHECK(std::holds_alternative<ProcessingDeletion>(status.value().progress));
     auto replay = remove("fixture-password-only");
@@ -397,6 +442,7 @@ BOOST_AUTO_TEST_CASE(administrator_deletion_verifies_callers_password_and_keeps_
     BOOST_CHECK(replay.error().code == ErrorCode::PreconditionFailed);
 }
 
+// 提交结果不明时后续任务必须等新连接就绪。
 BOOST_AUTO_TEST_CASE(metadata_jobs_wait_for_a_fresh_connection_after_an_unknown_commit) {
     Fixture f;
     f.start();
@@ -412,11 +458,9 @@ BOOST_AUTO_TEST_CASE(metadata_jobs_wait_for_a_fresh_connection_after_an_unknown_
             return open();
         };
         resources.needsFreshConnection = true;
-        return ErrorCode::CommitOutcomeUnknown;
-    }, [&](auto completion) {
+        return ErrorCode::CommitOutcomeUnknown; }, [&](auto completion) {
         BOOST_CHECK(std::get<Result<void>>(completion.outcome).error().code == ErrorCode::CommitOutcomeUnknown);
-        armed = true;
-    });
+        armed = true; });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submitted));
     BOOST_REQUIRE(drive(f.loop, [&] { return armed; }));
     auto unavailable = f.execute<LoginResult>(request(), command());
@@ -432,8 +476,8 @@ UserProfile batchMember(Fixture& f, const RequestContext& ctx, const char* name,
     auto invite = f.execute<CreatedInvite>(ctx, CreateInviteCommand{ {}, InviteLifetimeSeconds::from(3600).value() });
     BOOST_REQUIRE(invite);
     auto user = f.execute<UserProfile>(request(), RegisterCommand{ LoginName::parse(name).value(), DisplayName::parse(name).value(),
-        PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.value().token.view()).value(),
-        AuthenticationSource::ipv4({ 127, 0, 0, address }) });
+                                                                   PasswordInput::parse("fixture-password-only").value(), InviteTokenText::parse(invite.value().token.view()).value(),
+                                                                   AuthenticationSource::ipv4({ 127, 0, 0, address }) });
     BOOST_REQUIRE(user);
     return user.value();
 }
@@ -444,6 +488,7 @@ UserTargets batchUsers(std::initializer_list<UserProfile> users) {
 }
 }  // namespace
 
+// 批量管理只验一次密码，保留逐项结果并可查询任务。
 BOOST_AUTO_TEST_CASE(managed_batch_once_only_password_partial_results_and_task_listing) {
     Fixture f;
     f.start();
@@ -460,7 +505,7 @@ BOOST_AUTO_TEST_CASE(managed_batch_once_only_password_partial_results_and_task_l
     const auto source = AuthenticationSource::ipv4({ 127, 0, 0, 4 });
     auto remove = [&](UserTargets targets, const char* password) {
         return f.execute<BatchReply<UserId, AccountDeletionStatus>>(ctx,
-            DeleteUsersBatch{ std::move(targets), PasswordInput::parse(password).value(), source, {} });
+                                                                    DeleteUsersBatch{ std::move(targets), PasswordInput::parse(password).value(), source, {} });
     };
     auto before = f.gate.calls.load();
     auto wrong = remove(batchUsers({ first, second }), "incorrect-password");
@@ -485,8 +530,7 @@ BOOST_AUTO_TEST_CASE(managed_batch_once_only_password_partial_results_and_task_l
     BOOST_REQUIRE(remaining);
     BOOST_CHECK(!remaining.value().user.enabled);
     auto finish = f.execute<BatchReply<UserId, AccountDeletionStatus>>(ctx,
-        DeleteUsersBatch{ batchUsers({ second }), PasswordInput::parse("fixture-password-only").value(),
-                          AuthenticationSource::ipv4({ 127, 0, 0, 5 }), {} });
+                                                                       DeleteUsersBatch{ batchUsers({ second }), PasswordInput::parse("fixture-password-only").value(), AuthenticationSource::ipv4({ 127, 0, 0, 5 }), {} });
     BOOST_REQUIRE(finish);
     BOOST_CHECK(std::holds_alternative<AccountDeletionStatus>(finish.value()[0].outcome));
     auto page = f.execute<BoundDeletionPage>(ctx, list).value();
@@ -502,6 +546,7 @@ BOOST_AUTO_TEST_CASE(managed_batch_once_only_password_partial_results_and_task_l
     BOOST_CHECK(invalid.error().code == ErrorCode::InvalidArgument);
 }
 
+// 批量撤销保留各项结果且要求管理员权限。
 BOOST_AUTO_TEST_CASE(revocation_batch_preserves_results_and_admin_authorization) {
     Fixture f;
     f.start();
@@ -526,6 +571,7 @@ BOOST_AUTO_TEST_CASE(revocation_batch_preserves_results_and_admin_authorization)
     }
 }
 
+// 连续提交注销任务时逐项复核操作者身份。
 BOOST_AUTO_TEST_CASE(deletion_batch_rechecks_caller_between_commits) {
     Fixture f;
     f.start();
@@ -537,15 +583,13 @@ BOOST_AUTO_TEST_CASE(deletion_batch_rechecks_caller_between_commits) {
     // The notification runs on the loop before scheduling the next target.
     f.identity.setUserDisabledObserver([&](UserId id, bool confirmed) {
         BOOST_CHECK(id == first.id && confirmed);
-        auto update = f.identity.submit(ctx, UpdateDisplayNameCommand{ UserCondition{ login.user.id, login.user.revision },
-            DisplayName::parse("Changed administrator").value() }, [&](TaskCompletion<UserProfile> done) {
+        auto update = f.identity.submit(ctx, UpdateDisplayNameCommand{ UserCondition{ login.user.id, login.user.revision }, DisplayName::parse("Changed administrator").value() }, [&](TaskCompletion<UserProfile> done) {
             changed = bool(std::get<Result<UserProfile>>(done.outcome));
         });
         BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(update));
     });
     auto result = f.execute<BatchReply<UserId, AccountDeletionStatus>>(ctx,
-        DeleteUsersBatch{ batchUsers({ first, second, login.user }), PasswordInput::parse("fixture-password-only").value(),
-                          AuthenticationSource::ipv4({ 127, 0, 0, 4 }), {} });
+                                                                       DeleteUsersBatch{ batchUsers({ first, second, login.user }), PasswordInput::parse("fixture-password-only").value(), AuthenticationSource::ipv4({ 127, 0, 0, 4 }), {} });
     BOOST_REQUIRE(result);
     BOOST_CHECK(std::holds_alternative<AccountDeletionStatus>(result.value()[0].outcome));
     BOOST_CHECK(std::get<BatchRejected>(result.value()[1].outcome).code == ErrorCode::Unauthenticated);
@@ -554,6 +598,7 @@ BOOST_AUTO_TEST_CASE(deletion_batch_rechecks_caller_between_commits) {
     BOOST_REQUIRE(f.execute<AdminUserView>(ctx, GetUserCommand{ second.id }));
 }
 
+// 批量禁用失去提交回执后停止处理余项。
 BOOST_AUTO_TEST_CASE(disable_batch_stops_on_lost_commit_acknowledgement) {
     Fixture f;
     f.start();
@@ -567,8 +612,7 @@ BOOST_AUTO_TEST_CASE(disable_batch_stops_on_lost_commit_acknowledgement) {
         if (id != first.id) return;
         auto arm = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
             resources.metadata = std::make_unique<testing::UnknownStore>(std::move(resources.metadata));
-            return {};
-        }, [](auto done) { BOOST_CHECK(std::get<Result<void>>(done.outcome)); });
+            return {}; }, [](auto done) { BOOST_CHECK(std::get<Result<void>>(done.outcome)); });
         BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(arm));
     });
     auto result = f.execute<BatchReply<UserId>>(ctx, DisableUsersBatch{ batchUsers({ first, second, last }), {} });
@@ -586,6 +630,7 @@ BOOST_AUTO_TEST_CASE(disable_batch_stops_on_lost_commit_acknowledgement) {
     BOOST_CHECK(f.execute<AdminUserView>(ctx, GetUserCommand{ last.id }).value().user.enabled);
 }
 
+// 隐藏邀请按输入顺序返回，重复操作遵守可见性规则。
 BOOST_AUTO_TEST_CASE(invite_history_dispatch_preserves_batch_order_and_repeat_visibility) {
     Fixture f;
     f.start();
@@ -638,6 +683,7 @@ BOOST_AUTO_TEST_CASE(invite_history_dispatch_preserves_batch_order_and_repeat_vi
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
 }
 
+// 邀请操作提交结果不明时换连接并终止本批。
 BOOST_AUTO_TEST_CASE(invite_unknown_commit_reopens_connection_and_stops_the_batch) {
     Fixture f;
     f.start();
@@ -655,8 +701,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_commit_reopens_connection_and_stops_the_batc
         bool ready = false;
         auto job = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
             resources.metadata = std::make_unique<testing::UnknownStore>(std::move(resources.metadata));
-            return {};
-        }, [&](auto done) { ready = bool(std::get<Result<void>>(done.outcome)); });
+            return {}; }, [&](auto done) { ready = bool(std::get<Result<void>>(done.outcome)); });
         BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
         BOOST_REQUIRE(drive(f.loop, [&] { return ready; }));
     };
@@ -667,7 +712,8 @@ BOOST_AUTO_TEST_CASE(invite_unknown_commit_reopens_connection_and_stops_the_batc
     BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ first }));
     arm();
     auto batch = f.execute<BatchReply<InviteId>>(ctx, HideInvitesBatch{
-        BatchItems<InviteTarget>::from({ { first }, { last } }).value(), {} });
+                                                          BatchItems<InviteTarget>::from({ { first }, { last } }).value(),
+                                                          {} });
     BOOST_REQUIRE(batch);
     BOOST_REQUIRE_EQUAL(batch.value().size(), 2U);
     BOOST_CHECK(std::holds_alternative<BatchCommitUnknown>(batch.value()[0].outcome));
@@ -678,6 +724,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_commit_reopens_connection_and_stops_the_batc
     BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ last }));
 }
 
+// 验密期间禁用账户，直到下次密码正确才允许告知禁用状态。
 BOOST_AUTO_TEST_CASE(disabling_during_password_verification_does_not_disclose_state_until_next_correct_login) {
     Fixture f;
     f.start();
@@ -709,6 +756,7 @@ BOOST_AUTO_TEST_CASE(disabling_during_password_verification_does_not_disclose_st
     BOOST_CHECK_EQUAL(f.gate.verified.load(), 4U);
 }
 
+// 管理查询与其他命令共用容量，停机时等已受理任务退出。
 BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_after_stop) {
     Fixture f;
     f.start();
@@ -730,8 +778,7 @@ BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_afte
         std::unique_lock<std::mutex> lock(f.gate.mutex);
         ++f.gate.calls;
         if (!f.gate.cv.wait_for(lock, std::chrono::seconds(3), [&] { return f.gate.released; })) return ErrorCode::InternalError;
-        return {};
-    }, [](auto result) { BOOST_CHECK(std::get<Result<void>>(result.outcome)); });
+        return {}; }, [](auto result) { BOOST_CHECK(std::get<Result<void>>(result.outcome)); });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(block));
     BOOST_REQUIRE(drive(f.loop, [&] { return f.metadata.snapshot().running; }));
     unsigned cancelled = 0, completed = 0;
@@ -763,6 +810,7 @@ BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_afte
     BOOST_CHECK_EQUAL(completed, 7U);
 }
 
+// 管理写入结果不明时换连接读取，禁止自动重放。
 BOOST_AUTO_TEST_CASE(admin_resource_unknown_write_forces_fresh_read_without_replay) {
     Fixture f;
     f.start();
@@ -786,8 +834,7 @@ BOOST_AUTO_TEST_CASE(admin_resource_unknown_write_forces_fresh_read_without_repl
             ++*reopens;
             return open();
         };
-        return {};
-    }, [](auto result) { BOOST_REQUIRE(std::get<Result<void>>(result.outcome)); });
+        return {}; }, [](auto result) { BOOST_REQUIRE(std::get<Result<void>>(result.outcome)); });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(install));
     // 同值仍提交读过条件的事务，不向生产格式写候选审计事件。
     auto unknown = run(SetQuotaDefaults{ initial.tag, initial.value });

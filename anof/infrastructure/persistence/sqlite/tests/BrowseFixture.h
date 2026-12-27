@@ -1,3 +1,5 @@
+// 为多种列表排序、历史可见性和审计测试提供可重连的数据库。
+
 #pragma once
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStoreInternal.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
@@ -7,6 +9,8 @@
 #include <cstdlib>
 #include <filesystem>
 namespace anof::infrastructure::sqlite::testing {
+/// 为浏览测试提供共用临时库。测试可用独立连接植入异常，再从业务快照核对结果。
+/// 业务读写共用同一仓储，结束前一笔事务或快照后再打开下一笔。
 struct BrowseFixture {
     std::filesystem::path root;
     std::unique_ptr<SqliteConnection> db;
@@ -28,6 +32,7 @@ struct BrowseFixture {
         db.reset();
         std::filesystem::remove_all(root);
     }
+    /// 装载列表排序与权限测试共用的初始账户和空间。
     void seed() {
         auto seed = bootstrapSeed();
         auto nodes = initialNodeAccounting(seed);
@@ -43,29 +48,37 @@ struct BrowseFixture {
         BOOST_REQUIRE(tx.settings().insertBootstrap({ seed.identity.instanceId, seed.identity.operationId, seed.createdAt, seed.maxUsers,
                                                       seed.quotas.privateSpace, seed.quotas.contribution, Revision{} }));
         BOOST_REQUIRE(tx.insertContentBinding(seed.identity.content));
-        const QuotaSnapshot quota{ { seed.quotas.privateSpace, { ByteCount{}, NodeCount::from(1).value() }, { ByteCount{}, NodeCount{} } }, Revision{} };
-        for (auto space : { Space{ seed.publicSpaceId, SpaceKind::Public, std::nullopt, seed.publicRootId }, Space{ seed.privateSpaceId, SpaceKind::Private, seed.adminUserId, seed.privateRootId } }) {
+        const QuotaSnapshot quota{
+            { seed.quotas.privateSpace, { ByteCount{}, NodeCount::from(1).value() }, { ByteCount{}, NodeCount{} } },
+            Revision{}
+        };
+        for (auto space : { Space{ seed.publicSpaceId, SpaceKind::Public, std::nullopt, seed.publicRootId },
+                            Space{ seed.privateSpaceId, SpaceKind::Private, seed.adminUserId, seed.privateRootId } }) {
             BOOST_REQUIRE(tx.spaces().insert(space));
             BOOST_REQUIRE(tx.nodes().insertRoot({ space.rootNodeId, space.id, seed.adminUserId, seed.createdAt }));
             BOOST_REQUIRE(tx.quotas().insert(SpaceQuota{ space.id }, quota));
         }
         BOOST_REQUIRE(tx.quotas().insert(PublicContributionQuota{ seed.publicSpaceId, seed.adminUserId }, quota));
-        BOOST_REQUIRE(tx.identityAudit().append({ seed.requestId, seed.createdAt, InstanceInitialized{ seed.adminUserId, seed.identity.instanceId } }));
+        BOOST_REQUIRE(tx.identityAudit().append(
+            { seed.requestId, seed.createdAt, InstanceInitialized{ seed.adminUserId, seed.identity.instanceId } }));
         BOOST_REQUIRE(db->execute("INSERT INTO storage_accounting VALUES(1,1024,0,0,1)"));
         BOOST_REQUIRE(db->execute("INSERT INTO node_accounting VALUES(1," + std::to_string(nodes.value().used.value()) + ",0,1)"));
         BOOST_REQUIRE(tx.commit());
     }
+    /// 重新打开数据库以区分持久状态与连接内状态。
     void reconnect() {
         store.reset();
         auto opened = SqliteConnection::open(root / "db");
         BOOST_REQUIRE(opened);
         store = std::make_unique<detail::MetadataStoreImpl>(std::move(opened).value(), bootstrapBudget);
     }
+    /// 打开浏览写事务，提交或销毁后才能再次借用仓储。
     std::unique_ptr<BrowseTransaction> write() {
         auto tx = store->beginBrowseWrite();
         BOOST_REQUIRE(tx);
         return std::move(tx).value();
     }
+    /// 打开浏览快照，返回对象须在夹具销毁前释放。
     std::unique_ptr<BrowseReadSnapshot> read() {
         auto snap = store->beginBrowseRead();
         BOOST_REQUIRE(snap);
@@ -82,6 +95,7 @@ struct BrowseFixture {
         return value.value();
     }
 };
+/// 由固定序号生成可预测排序的领域标识。
 template <class T>
 T browseId(unsigned n) {
     char text[37];

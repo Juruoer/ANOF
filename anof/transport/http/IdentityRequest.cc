@@ -1,14 +1,14 @@
 #include <anof/transport/http/IdentityRequest.h>
 #include <anof/transport/http/RequestCredentials.h>
 #include <anof/transport/http/internal/FlatJson.h>
-#include <muduox/net/http/HttpQueryParams.h>
 #include <arpa/inet.h>
+#include <muduox/net/http/HttpQueryParams.h>
 
 namespace anof::http {
 using internal::FieldType;
 using internal::FlatJson;
 Parsed<RegistrationRequest> parseRegisterJson(std::string_view body, AuthenticationSource source) {
-    FlatJson json{{"login"}, {"display_name"}, {"password"}, {"invite_token"}, {"credential_mode", FieldType::Text, false}};
+    FlatJson json{ { "login" }, { "display_name" }, { "password" }, { "invite_token" }, { "credential_mode", FieldType::Text, false } };
     if (auto error = json.parse(body)) return *error;
     auto login = LoginName::parse(json[0].text);
     auto display = DisplayName::parse(json[1].text);
@@ -16,28 +16,31 @@ Parsed<RegistrationRequest> parseRegisterJson(std::string_view body, Authenticat
     auto invite = InviteTokenText::parse(json[3].text);
     if (!login || !display || !password || !invite) return ProtocolError::InvalidArgument;
     if (json[4].seen && json[4].text != "bearer" && json[4].text != "cookie") return ProtocolError::InvalidArgument;
-    return RegistrationRequest{{std::move(login).value(), std::move(display).value(), std::move(password).value(), std::move(invite).value(), source}, json[4].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer};
+    return RegistrationRequest{ { std::move(login).value(), std::move(display).value(), std::move(password).value(),
+                                  std::move(invite).value(), source },
+                                json[4].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer };
 }
 Parsed<LoginCommand> parseLoginJson(std::string_view body, AuthenticationSource source) {
-    FlatJson json{{"login"}, {"password"}, {"credential_mode"}};
+    FlatJson json{ { "login" }, { "password" }, { "credential_mode" } };
     if (auto error = json.parse(body)) return *error;
     auto login = LoginName::parse(json[0].text);
     auto password = PasswordInput::parse(json[1].text);
     if (!login || !password || (json[2].text != "bearer" && json[2].text != "cookie")) return ProtocolError::InvalidArgument;
-    return LoginCommand{std::move(login).value(), std::move(password).value(), json[2].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer, source};
+    return LoginCommand{ std::move(login).value(), std::move(password).value(),
+                         json[2].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer, source };
 }
 Parsed<CreateInviteCommand> parseCreateInviteJson(std::string_view body) {
-    FlatJson json{{"max_uses", FieldType::Integer, false}, {"valid_for_seconds", FieldType::Integer, false}};
+    FlatJson json{ { "max_uses", FieldType::Integer, false }, { "valid_for_seconds", FieldType::Integer, false } };
     if (auto error = json.parse(body)) return *error;
     auto uses = InviteUseLimit::from(json[0].seen ? json[0].integer : 1);
     auto lifetime = InviteLifetimeSeconds::from(json[1].seen ? json[1].integer : 604800);
     if (!uses || !lifetime) return ProtocolError::InvalidArgument;
-    return CreateInviteCommand{uses.value(), lifetime.value()};
+    return CreateInviteCommand{ uses.value(), lifetime.value() };
 }
 Parsed<GetNodeCommand> parseGetNode(std::string_view id) {
     auto value = NodeId::parse(id);
     if (!value) return ProtocolError::InvalidArgument;
-    return GetNodeCommand{value.value()};
+    return GetNodeCommand{ value.value() };
 }
 Parsed<RevealInviteCommand> parseRevealInvite(std::string_view body, InviteId id) {
     FlatJson json{};
@@ -45,7 +48,7 @@ Parsed<RevealInviteCommand> parseRevealInvite(std::string_view body, InviteId id
     return RevealInviteCommand{ id };
 }
 Parsed<HideInviteCommand> parseHideInvite(std::string_view body, InviteId id) {
-    FlatJson json{{ "hidden", FieldType::Boolean }};
+    FlatJson json{ { "hidden", FieldType::Boolean } };
     if (auto error = json.parse(body)) return *error;
     if (!json[0].boolean) return ProtocolError::InvalidArgument;
     return HideInviteCommand{ id };
@@ -53,7 +56,7 @@ Parsed<HideInviteCommand> parseHideInvite(std::string_view body, InviteId id) {
 Parsed<RevokeInviteCommand> parseRevokeInvite(std::string_view id) {
     auto value = InviteId::parse(id);
     if (!value) return ProtocolError::InvalidArgument;
-    return RevokeInviteCommand{value.value()};
+    return RevokeInviteCommand{ value.value() };
 }
 std::optional<ProtocolError> validateAnonymousCredentials(const muduox::net::HttpHeaders& headers) {
     if (headers.contains("authorization")) return ProtocolError::InvalidArgument;
@@ -64,7 +67,8 @@ std::optional<ProtocolError> validateAnonymousCredentials(const muduox::net::Htt
 std::optional<ProtocolError> validateBodylessHeaders(const muduox::net::HttpHeaders& headers) {
     using Single = muduox::net::HttpHeaders::SingleStatus;
     const auto length = headers.getSingle("content-length");
-    if (headers.contains("transfer-encoding") || headers.contains("trailer") || length.status == Single::Multiple) return ProtocolError::InvalidArgument;
+    if (headers.contains("transfer-encoding") || headers.contains("trailer") || length.status == Single::Multiple)
+        return ProtocolError::InvalidArgument;
     if (length.status == Single::Unique) {
         // HTTP OWS 和前导零由框架定界允许；这里只允许数值零。
         auto value = length.value;
@@ -79,7 +83,7 @@ std::optional<ProtocolError> validateBodylessContent(std::string_view body, cons
     return std::nullopt;
 }
 std::optional<ProtocolError> validateNoQuery(std::string_view query) {
-    const auto parsed = muduox::net::parseHttpQuery(query, muduox::net::HttpQueryMode::Percent, {8192, 0, 0});
+    const auto parsed = muduox::net::parseHttpQuery(query, muduox::net::HttpQueryMode::Percent, { 8192, 0, 0 });
     if (std::holds_alternative<muduox::net::HttpQueryError>(parsed)) return ProtocolError::InvalidArgument;
     return std::nullopt;
 }

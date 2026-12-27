@@ -3,36 +3,45 @@
 
 namespace anof {
 namespace {
+/// 将用户上传覆盖与实例上限合并，保留配置值以便核对条件更新。
 Result<UploadConcurrencyView> concurrency(TransferPolicyReader& r, InstanceId instance, UserId user,
                                           const TransferPolicySettings& cfg) {
     auto v = r.uploadLimit(user);
     if (!v) return v.error();
-    return UploadConcurrencyView{{instance, user, v.value().revision, cfg.defaultUploads, cfg.instanceMax},
-        v.value().value, resolveAdmission(cfg, v.value().value, {}, {}).uploads};
+    return UploadConcurrencyView{ { instance, user, v.value().revision, cfg.defaultUploads, cfg.instanceMax },
+                                  v.value().value,
+                                  resolveAdmission(cfg, v.value().value, {}, {}).uploads };
 }
+
+/// 单独解析下载并发数，避免沿用同一账户的上传名额。
 Result<DownloadConcurrencyView> downloadConcurrency(TransferPolicyReader& r, InstanceId instance, UserId user,
-                                          const TransferPolicySettings& cfg) {
+                                                    const TransferPolicySettings& cfg) {
     auto* repo = dynamic_cast<DownloadConcurrencyReader*>(&r);
     if (!repo) return ErrorCode::InternalError;
     auto v = repo->downloadLimit(user);
     if (!v) return v.error();
-    return DownloadConcurrencyView{{instance, user, v.value().revision, cfg.downloadsPerUser, cfg.instanceDownloads},
-        v.value().value, resolveAdmission(cfg, {}, {}, {}, v.value().value).downloads};
+    return DownloadConcurrencyView{ { instance, user, v.value().revision, cfg.downloadsPerUser, cfg.instanceDownloads },
+                                    v.value().value,
+                                    resolveAdmission(cfg, {}, {}, {}, v.value().value).downloads };
 }
+
+/// 以启动配置为基础，逐方向应用在线默认速率。
 Result<RateDefaultsView> defaults(TransferPolicyReader& r, InstanceId instance, const TransferPolicySettings& cfg) {
     auto v = r.instanceRates();
     if (!v) return v.error();
-    return RateDefaultsView{{instance, v.value().revision, cfg.defaultRates}, v.value().value,
-                            resolveRates(cfg.defaultRates, v.value().value)};
+    return RateDefaultsView{ { instance, v.value().revision, cfg.defaultRates }, v.value().value, resolveRates(cfg.defaultRates, v.value().value) };
 }
+
+/// 先解析默认值，再合并个人速率，同时保留两层设置的版本。
 Result<UserRatesView> rates(TransferPolicyReader& r, InstanceId instance, UserId user, const TransferPolicySettings& cfg) {
     auto d = defaults(r, instance, cfg);
     if (!d) return d.error();
     auto v = r.userRates(user);
     if (!v) return v.error();
-    return UserRatesView{{d.value().tag, user, v.value().revision}, d.value().effective, v.value().value,
-                         resolveRates(d.value().effective, v.value().value)};
+    return UserRatesView{ { d.value().tag, user, v.value().revision }, d.value().effective, v.value().value, resolveRates(d.value().effective, v.value().value) };
 }
+
+/// 除在线版本外还要核对启动配置，否则重启后旧条件可能指向不同的默认速率。
 bool matches(const RateDefaultsTag& a, const RateDefaultsTag& b) {
     return a.instance == b.instance && a.revision == b.revision && a.configured.upload == b.configured.upload &&
            a.configured.download == b.configured.download;
@@ -53,7 +62,7 @@ Result<TransferAdmissionPolicy> readAdmission(TransferPolicyReader& r, UserId us
     return resolveAdmission(cfg, limit.value().value, d.value().value, u.value().value, download.value().value);
 }
 
-template<class View, class F>
+template <class View, class F>
 Result<View> PolicyService::read(const RequestContext& ctx, bool admin, F f) {
     auto opened = store_.beginTransferRead();
     if (!opened) return opened.error();
@@ -68,7 +77,7 @@ Result<View> PolicyService::read(const RequestContext& ctx, bool admin, F f) {
     if (!repo) return ErrorCode::InternalError;
     return f(*repo, id.value()->instanceId, actor.value().userId);
 }
-template<class View, class F>
+template <class View, class F>
 Result<View> PolicyService::write(const RequestContext& ctx, F f) {
     auto opened = store_.beginTransferWrite();
     if (!opened) return opened.error();
@@ -81,8 +90,9 @@ Result<View> PolicyService::write(const RequestContext& ctx, F f) {
     if (!id.value()) return ErrorCode::IntegrityError;
     auto* repo = dynamic_cast<TransferPolicyRepository*>(&tx);
     if (!repo) return ErrorCode::InternalError;
-    auto v = f(*repo, id.value()->instanceId, PolicyChangeActor{actor.value().userId, ctx.requestId, clock_.now()});
+    auto v = f(*repo, id.value()->instanceId, PolicyChangeActor{ actor.value().userId, ctx.requestId, clock_.now() });
     if (!v) return v.error();
+    // 条件更新可能已经落在当前事务中。会话在此期间到期时，连同审计一起放弃。
     auto check = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
     if (!check) return check.error();
     if (check.value().role != actor.value().role || check.value().userId != actor.value().userId ||

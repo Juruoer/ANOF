@@ -1,12 +1,16 @@
+// 包装浏览仓储，在历史写入、审计和提交边界注入失败。
+
 #pragma once
 #include <anof/application/ports/BrowseMetadataStore.h>
 namespace anof::testing::browse {
-// 在真实SQLite事务外注入审计失败/提交确认丢失，不模拟数据库回滚或自动重试。
+/// 在真实SQLite事务外注入审计失败/提交确认丢失，不模拟数据库回滚或自动重试。
 struct FaultStore : BrowseMetadataStore {
     BrowseMetadataStore& inner;
     bool auditFailure = false, unknownCommit = false;
     unsigned commits = 0, hiddenAudits = 0;
     explicit FaultStore(BrowseMetadataStore& s) : inner(s) {}
+
+    /// 将仓储访问转交给同一个被测事务，仅在指定边界改变结果。
     struct Transaction : BrowseTransaction, BrowseAuditRepository, DriveAuditRepository {
         std::unique_ptr<BrowseTransaction> tx;
         FaultStore& owner;
@@ -43,6 +47,8 @@ struct FaultStore : BrowseMetadataStore {
             if (!written) return written;
             return owner.auditFailure ? Result<void>{ ErrorCode::InternalError } : Result<void>{};
         }
+
+        /// 按注入条件返回故障，用底层状态区分真实写入与调用方看到的结果。
         Result<void> commit() override {
             ++owner.commits;
             auto result = tx->commit();

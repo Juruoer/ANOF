@@ -1,6 +1,5 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
-
 #include <sqlite3.h>
 
 namespace anof::infrastructure::sqlite {
@@ -9,8 +8,8 @@ Result<void> SqliteAuditRepository::append(const DirectoryCreatedEvent& event) {
     auto ready = context_.requireOpen();
     if (!ready) return ready.error();
     auto prepared = SqliteStatement::prepare(context_.connection(),
-        "INSERT INTO audit_events(actor_id, space_id, node_id, parent_id, request_id, action, occurred_at) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, 'directory_created', ?6)");
+                                             "INSERT INTO audit_events(actor_id, space_id, node_id, parent_id, request_id, action, occurred_at) "
+                                             "VALUES (?1, ?2, ?3, ?4, ?5, 'directory_created', ?6)");
     if (!prepared) return context_.fail(prepared.error());
     auto& statement = *prepared.value();
     auto bound = statement.bindText(1, event.actor.toString());

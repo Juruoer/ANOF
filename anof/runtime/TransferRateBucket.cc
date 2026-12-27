@@ -6,12 +6,12 @@
 
 namespace anof::runtime {
 namespace {
+// 单轮最多分配一个调度单位，空闲时间不能累积为无界突发。
 constexpr std::size_t quantum = 65536;
-}
+}  // namespace
 TransferRateBucket::TransferRateBucket(muduox::net::EventLoop& loop, TransferRate rate, TransferByteAllowance::Now now,
                                        std::shared_ptr<TransferRateBucket> instance)
-    : loop_(loop), now_(std::move(now)), last_(now_()), rate_(static_cast<double>(rate.value()) * 1024),
-      instance_(instance && instance->rate_ ? std::move(instance) : nullptr) {}
+    : loop_(loop), now_(std::move(now)), last_(now_()), rate_(static_cast<double>(rate.value()) * 1024), instance_(instance && instance->rate_ ? std::move(instance) : nullptr) {}
 TransferRateBucket::~TransferRateBucket() {
     if (timer_) loop_.cancel(*timer_);
 }

@@ -6,7 +6,9 @@
 #include <new>
 namespace anof::infrastructure::crypto {
 namespace {
+/// 同一套随机采样分别实现三个用途不同的标识端口。
 class Generator final : public TransferIdGenerator, public DriveIdGenerator, public MaintenanceIdGenerator {
+    /// 目标类型须接受规范的 UUID 文本。
     template <class T>
     Result<T> next() {
         std::array<unsigned char, 16> bytes{};

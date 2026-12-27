@@ -1,9 +1,9 @@
-#include <anof/application/ports/UploadCapacityRepository.h>
-#include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/browse/BrowseService.h>
 #include <anof/application/ports/DriveMetadataStore.h>
-#include <anof/application/transfer/UploadService.h>
+#include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/transfer/PolicyService.h>
+#include <anof/application/transfer/TransferRecovery.h>
+#include <anof/application/transfer/UploadService.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 
 #include <cstdio>
@@ -21,25 +21,33 @@ void traceFailure(const char* stage, Error error, const Upload& before, const Up
                                                                                                                                   : "Other";
     try {
         const auto id = before.id.toString();
-        std::fprintf(stderr, "ANOF_TRANSFER_DIAGNOSTIC upload_id=%s stage=%s error=%s error_value=%d created_us=%lld previous_progress_us=%lld attempted_progress_us=%lld terminal_us=%lld generation=%lld offset=%lld\n",
-                     id.c_str(), stage, code, static_cast<int>(error.code),
-                     static_cast<long long>(before.createdAt.time_since_epoch().count()),
-                     static_cast<long long>(before.lastProgressAt.time_since_epoch().count()),
-                     static_cast<long long>(attemptedProgress.value_or(after.lastProgressAt).time_since_epoch().count()),
-                     static_cast<long long>(after.terminalAt ? after.terminalAt->time_since_epoch().count() : -1),
-                     static_cast<long long>(before.generation.value()), static_cast<long long>(after.durableOffset.value()));
+        std::fprintf(
+            stderr,
+            "ANOF_TRANSFER_DIAGNOSTIC upload_id=%s stage=%s error=%s error_value=%d created_us=%lld previous_progress_us=%lld attempted_progress_us=%lld terminal_us=%lld generation=%lld offset=%lld\n",
+            id.c_str(), stage, code, static_cast<int>(error.code),
+            static_cast<long long>(before.createdAt.time_since_epoch().count()),
+            static_cast<long long>(before.lastProgressAt.time_since_epoch().count()),
+            static_cast<long long>(attemptedProgress.value_or(after.lastProgressAt).time_since_epoch().count()),
+            static_cast<long long>(after.terminalAt ? after.terminalAt->time_since_epoch().count() : -1),
+            static_cast<long long>(before.generation.value()), static_cast<long long>(after.durableOffset.value()));
     } catch (...) {
     }  // 诊断分配失败不得替换原始业务错误。
 }
+
+/// 按标识加载上传。指定所有者时，把其他账户的任务和不存在的任务统一报为未找到。
 Result<Upload> require(UploadReader& rows, UploadId id, std::optional<UserId> owner = {}) {
     auto row = rows.find(id);
     if (!row) return row.error();
     if (!row.value() || (owner && row.value()->userId != *owner)) return ErrorCode::NotFound;
     return std::move(*row.value());
 }
+
+/// 在当前快照内用实际时间校验会话，不沿用请求进入队列时的授权结果。
 Result<Principal> authenticate(AuthorizationReader& auth, const RequestContext& ctx, Clock& clock) {
     return auth.requireActiveSession(ctx.credential, clock.now());
 }
+
+/// 后台发布没有原请求会话，须核实取消标记和账户是否仍启用。
 Result<Principal> background(UserReader& users, const Upload& upload) {
     if (upload.cancelRequested) return ErrorCode::UploadTerminated;
     auto user = users.find(upload.userId);
@@ -48,6 +56,8 @@ Result<Principal> background(UserReader& users, const Upload& upload) {
     if (!user.value()->enabled) return ErrorCode::UploadTerminated;
     return Principal{ user.value()->id, user.value()->role, user.value()->authEpoch };
 }
+
+/// 根据登记时的空间和上传人定位账目，公共空间还要结算个人贡献。
 Result<std::vector<QuotaScope>> scopes(SpaceReader& spaces, const Upload& u) {
     auto space = spaces.find(u.original.spaceId);
     if (!space) return space.error();
@@ -74,15 +84,34 @@ Result<void> target(TransferTransaction& tx, const Principal& actor, SpaceId spa
     if (!path) return path.error();
     return validateDirectoryParent(*space.value(), destination.parentId, path.value());
 }
+
+/// 检查目标下是否已有同名节点，返回成功不代表为本任务保留名称。
 Result<void> availableName(NodeReader& nodes, SpaceId space, const UploadTarget& target) {
     auto exists = nodes.activeNameExists(space, target.parentId, target.name);
     if (!exists) return exists.error();
     if (exists.value()) return ErrorCode::NameConflict;
     return {};
 }
+
+/// 一个上传预留一个节点，逻辑字节按原文总长计算，与已经写入的偏移无关。
 QuotaDelta reservation(const Upload& u) {
     return { ByteCount::from(u.original.length.value()).value(), NodeCount::from(1).value() };
 }
+
+// 进入取消、过期或失败终态时，在原事务中归还逻辑额度和节点名额。
+// 暂存文件可能仍在磁盘上，物理预留要等 confirmCleanup 另行释放。
+Result<void> releaseLogicalReservation(TransferTransaction& tx, const Upload& u) {
+    auto charge = scopes(tx.spaces(), u);
+    if (!charge) return charge.error();
+    const auto delta = reservation(u);
+    for (const auto& scope : charge.value()) {
+        auto released = tx.quotas().releaseReservation(scope, delta);
+        if (!released) return released.error();
+    }
+    return tx.nodeAccounting().releaseReservation(delta.nodes);
+}
+
+/// 同时确定终态时间和最早遗忘时间，避免只填其中一项。
 Result<void> finishAt(Upload& u, UtcTime now, UploadDays retention) {
     auto until = earliestForgetTime(now, retention);
     if (!until) return until.error();
@@ -90,6 +119,8 @@ Result<void> finishAt(Upload& u, UtcTime now, UploadDays retention) {
     u.forgetAfter = until.value();
     return {};
 }
+
+/// 以不倒退的进度时刻刷新空闲期限，仍受登记时固定的绝对期限约束。
 Result<void> progress(Upload& u, UtcTime now) {
     now = nondecreasingEventTime(now, u.createdAt, u.lastProgressAt);
     if (!u.deadline) return ErrorCode::IntegrityError;
@@ -102,6 +133,9 @@ Result<void> progress(Upload& u, UtcTime now) {
     u.expiresAt = expiry.value();
     return {};
 }
+
+/// 按旧状态、代次和偏移更新并提交。传入请求上下文时必须同时提供时钟。
+/// 只在确认提交后返回新代次，提交结果未知时由调用者重新读取任务。
 Result<Upload> save(TransferTransaction& tx, const Upload& old, Upload next, const RequestContext* ctx = nullptr,
                     Clock* clock = nullptr) {
     auto generation = old.generation.add(1);
@@ -123,6 +157,8 @@ Result<Upload> save(TransferTransaction& tx, const Upload& old, Upload next, con
     }
     return next;
 }
+
+/// 核对任务是否允许继续。已经开始提交的任务必须先查明发布结果，不能按普通空闲超时终止。
 Result<void> active(const Upload& u, UtcTime now) {
     if (isTerminal(u.state))
         return u.state == UploadState::Completed ? ErrorCode::UploadStateConflict : ErrorCode::UploadTerminated;
@@ -130,6 +166,8 @@ Result<void> active(const Upload& u, UtcTime now) {
         return ErrorCode::UploadTerminated;
     return {};
 }
+
+/// 将持久状态与本次解析的展示信息组合，省去内部文件位置和并发控制字段。
 UploadView wire(InstanceId instance, const Upload& u, UploadPresentation presentation) {
     return { instance, u.id,
              u.clientUploadId, u.original.spaceId,
@@ -146,6 +184,8 @@ Result<InstanceId> instance(SettingsReader& settings) {
     if (!value.value()) return ErrorCode::IntegrityError;
     return value.value()->instanceId;
 }
+
+/// 将传输事件追加到当前事务，提交由执行状态变化的调用方控制。
 Result<void> audit(TransferTransaction& tx, const Upload& u, TransferEventKind kind, RequestId request, UtcTime now) {
     return tx.transferAudit().append({ kind, request, u.userId, u.id, now, u.lastError });
 }
@@ -176,6 +216,7 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
     auto& tx = *begun.value();
     auto actor = authenticate(tx.authorization(), ctx, clock_);
     if (!actor) return actor.error();
+    // 预查和登记之间可能已有相同请求提交。先处理重放，再检查同名和容量，避免把自己的结果当成冲突。
     auto existing = tx.uploads().findByClientId(actor.value().userId, command.clientUploadId);
     if (!existing) return existing.error();
     if (existing.value()) {
@@ -188,6 +229,7 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
     }
     auto valid = target(tx, actor.value(), command.parameters.spaceId, command.parameters.target);
     if (!valid) return valid.error();
+    // 这里提前报告现有重名，不预占名称。校验和传输期间其他请求仍可能先发布。
     auto name = availableName(tx.nodes(), command.parameters.spaceId, command.parameters.target);
     if (!name) return name.error();
     auto id = ids_.uploadId();
@@ -231,13 +273,15 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
         if (!allowPrune || (reason != ErrorCode::UserUploadRecordLimit && reason != ErrorCode::InstanceUploadRecordLimit))
             return inserted.error();
         begun.value().reset();
+        // 释放失败的登记事务后单独清一批历史。只重试一次，重新鉴权和查重，即使登记失败也保留清理结果。
         std::optional<UserId> owner;
         if (reason == ErrorCode::UserUploadRecordLimit) owner = u.userId;
         auto pruned = forgetTerminalUploads(store_, clock_.now(), uploads_.pruneBatch, owner);
         if (!pruned) return pruned.error();
         return registerUpload(ctx, command, free, margin, false);
     }
-    auto physical = reservation(u).bytes;
+    // 逻辑额度按原文计量，物理预留必须按当前实例格式另算。
+    ByteCount physical;
     {
         auto binding = content->contentBinding();
         if (!binding) return binding.error();
@@ -300,14 +344,7 @@ Result<Upload> UploadService::refresh(const RequestContext& ctx, UploadId id) {
     if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
         return ended.error();
     u.cleanupPending = true;
-    auto charge = scopes(tx.spaces(), u);
-    if (!charge) return charge.error();
-    for (const auto& scope : charge.value()) {
-        auto released = tx.quotas().releaseReservation(scope, reservation(u));
-        if (!released) return released.error();
-    }
-    auto counted = tx.nodeAccounting().releaseReservation(reservation(u).nodes);
-    if (!counted) return counted.error();
+    if (auto released = releaseLogicalReservation(tx, u); !released) return released.error();
     auto event = audit(tx, u, u.cancelRequested ? TransferEventKind::Cancel : TransferEventKind::Expire, ctx.requestId,
                        clock_.now());
     if (!event) return event.error();
@@ -390,6 +427,7 @@ Result<Upload> UploadService::commitPatch(const RequestContext& ctx, const Uploa
             return ErrorCode::IntegrityError;
         auto before = repo->checkpoint(patch.upload.id);
         if (!before) return before.error();
+        // 先由事务内的检查点推导新状态。磁盘线程只知道候选数据已经同步，不能决定哪个尾槽有效。
         auto point = confirmContentPatch(before.value(), old.value().generation, *patch.synced);
         if (!point) return point.error();
         pending.emplace(CommittedContentPatch{ old.value().id, old.value().generation, point.value(), patch.synced->changed });
@@ -401,6 +439,7 @@ Result<Upload> UploadService::commitPatch(const RequestContext& ctx, const Uploa
     auto moved = progress(next, clock_.now());
     if (!moved) return moved.error();
     auto saved = save(tx, old.value(), next, &ctx, &clock_);
+    // 回执必须携带条件更新后的代次。即便已写入索引，提交结果未知时也不能授权删旧槽。
     if (saved && pending) {
         pending->generation = saved.value().generation;
         receipt = std::move(pending);
@@ -467,14 +506,7 @@ Result<Upload> UploadService::recordVerification(UploadId id, UploadGeneration g
         if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
             return ended.error();
         u.cleanupPending = true;
-        auto charge = scopes(tx.spaces(), u);
-        if (!charge) return charge.error();
-        for (const auto& scope : charge.value()) {
-            auto r = tx.quotas().releaseReservation(scope, reservation(u));
-            if (!r) return r.error();
-        }
-        auto counted = tx.nodeAccounting().releaseReservation(reservation(u).nodes);
-        if (!counted) return counted.error();
+        if (auto released = releaseLogicalReservation(tx, u); !released) return released.error();
         auto event = audit(tx, u, TransferEventKind::Fail, request, clock_.now());
         if (!event) return event.error();
     } else {
@@ -541,7 +573,8 @@ Result<Upload> UploadService::commitPublish(UploadId id, UploadGeneration genera
     if (!valid) return valid.error();
     const auto publishedAt = nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt);
     Blob blob{ *u.pendingBlobId, u.original.length, *u.actualSha256 };
-    auto retained = reservation(u).bytes;
+    // 发布后不再需要备用尾槽，保留量可能小于登记时的预留量。
+    ByteCount retained;
     auto* repo = dynamic_cast<ContentRepository*>(&tx);
     if (!repo) return ErrorCode::InternalError;
     {
@@ -566,6 +599,8 @@ Result<Upload> UploadService::commitPublish(UploadId id, UploadGeneration genera
                                         {} });
     if (!inserted) return inserted.error();
     {
+        // 先建立对象再移交内容索引。任一步出错都必须连同下面的节点与账目一起回滚，
+        // 否则恢复时可能既找不到上传的检查点，也找不到能访问该内容的节点。
         auto published = repo->publishContent(id, generation, blob.id);
         if (!published) return published.error();
     }
@@ -642,14 +677,7 @@ Result<Upload> UploadService::cancel(const RequestContext& ctx, UploadId id) {
     if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
         return ended.error();
     u.lastError = TransferFailure::UploadCancelled;
-    auto charge = scopes(tx.spaces(), u);
-    if (!charge) return charge.error();
-    for (const auto& scope : charge.value()) {
-        auto r = tx.quotas().releaseReservation(scope, reservation(u));
-        if (!r) return r.error();
-    }
-    auto counted = tx.nodeAccounting().releaseReservation(reservation(u).nodes);
-    if (!counted) return counted.error();
+    if (auto released = releaseLogicalReservation(tx, u); !released) return released.error();
     auto event = audit(tx, u, TransferEventKind::Cancel, ctx.requestId, clock_.now());
     if (!event) return event.error();
     return save(tx, old.value(), u, &ctx, &clock_);
@@ -671,14 +699,7 @@ Result<Upload> UploadService::terminate(UploadId id, UploadGeneration generation
     if (auto ended = finishAt(u, nondecreasingEventTime(clock_.now(), u.createdAt, u.lastProgressAt), uploads_.time.retention); !ended)
         return ended.error();
     u.lastError = failure;
-    auto charge = scopes(tx.spaces(), u);
-    if (!charge) return charge.error();
-    for (const auto& scope : charge.value()) {
-        auto r = tx.quotas().releaseReservation(scope, reservation(u));
-        if (!r) return r.error();
-    }
-    auto counted = tx.nodeAccounting().releaseReservation(reservation(u).nodes);
-    if (!counted) return counted.error();
+    if (auto released = releaseLogicalReservation(tx, u); !released) return released.error();
     auto event = audit(tx, u,
                        state == UploadState::Expired     ? TransferEventKind::Expire
                        : state == UploadState::Cancelled ? TransferEventKind::Cancel
@@ -695,7 +716,8 @@ Result<Upload> UploadService::confirmCleanup(UploadId id, UploadGeneration gener
     if (!old) return old.error();
     if (old.value().generation != generation || !isTerminal(old.value().state)) return ErrorCode::Conflict;
     if (!old.value().cleanupPending) return old.value();
-    auto physical = reservation(old.value()).bytes;
+    ByteCount physical;
+    // 释放索引前先取得原格式的预留量，不能把逻辑文件长度当作加密内容的占用。
     {
         auto* repo = dynamic_cast<ContentRepository*>(&tx);
         if (!repo) return ErrorCode::InternalError;

@@ -1,9 +1,11 @@
+// 模拟数据库已完成写入但调用方未能确认提交的情况。
+
 #pragma once
 
 #include <anof/application/ports/TransferMetadataStore.h>
 
 namespace anof::testing {
-// The real transaction commits; only its acknowledgement is replaced.
+/// The real transaction commits; only its acknowledgement is replaced.
 struct UnknownTransaction : TransferTransaction {
     std::unique_ptr<MetadataTransaction> inner;
     explicit UnknownTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)) {}
@@ -22,11 +24,15 @@ struct UnknownTransaction : TransferTransaction {
     SettingsRepository& settings() override { return inner->settings(); }
     AuditRepository& directoryAudit() override { return inner->directoryAudit(); }
     IdentityAuditRepository& identityAudit() override { return inner->identityAudit(); }
+
+    /// 向调用方模拟提交结果不明，底层效果由后续读取核实。
     Result<void> commit() override {
         auto result = inner->commit();
         return result ? Result<void>{ ErrorCode::CommitOutcomeUnknown } : result;
     }
 };
+
+/// 在真实存储外模拟提交结果不明，便于重连后核对效果。
 struct UnknownStore final : MetadataStore {
     std::unique_ptr<MetadataStore> owned;
     MetadataStore& inner;

@@ -1,5 +1,7 @@
-#include <anof/runtime/AdminResourceExecutor.h>
+// 检查 HTTP 创建目录在请求错误、提交和实例生命周期中的可见效果。
+
 #include <anof/infrastructure/crypto/SodiumCursorAuthenticator.h>
+#include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/BrowseExecutor.h>
 #include <anof/runtime/DriveExecutor.h>
 #include <anof/runtime/IdentityExecutor.h>
@@ -250,7 +252,16 @@ struct Fixture {
     }
     void start(double responseSeconds = 30) {
         BOOST_REQUIRE(backend->reset(seed));
-        api = std::make_unique<HttpApi>(*codec, *identity, [this] { return runtime.ready(); }, handler.stream(), identities, identities, identities, uploads, files, browse, identities, files, uploads, uploads, adminResources, *cursors, [] { InstanceConfiguration c; c.developmentHttp = true; return c; }(), HttpObservation{ {}, [this](auto value) { record(finished, std::move(value)); } }, HttpApiOptions{ 4, 15, responseSeconds });
+        api = std::make_unique<HttpApi>(
+            *codec, *identity, [this] { return runtime.ready(); }, handler.stream(), identities, identities, identities,
+            uploads, files, browse, identities, files, uploads, uploads, adminResources, *cursors,
+            [] {
+                InstanceConfiguration c;
+                c.developmentHttp = true;
+                return c;
+            }(),
+            HttpObservation{ {}, [this](auto value) { record(finished, std::move(value)); } },
+            HttpApiOptions{ 4, 15, responseSeconds });
         api->configure(server);
         BOOST_REQUIRE(runtime.start([this]() -> Result<MetadataWorkerResources> {
             auto store = backend->connect();
@@ -327,6 +338,7 @@ void error(const std::string& response, int code, const char* name) {
     BOOST_CHECK_EQUAL(body(response)["error"]["code"].get<std::string>(), name);
 }
 
+// 真实凭据创建的目录身份和重名结果在重开后保持。
 BOOST_AUTO_TEST_CASE(real_credentials_success_identity_and_duplicate_are_durable) {
     Fixture f;
     f.start();
@@ -364,6 +376,7 @@ BOOST_AUTO_TEST_CASE(real_credentials_success_identity_and_duplicate_are_durable
     BOOST_CHECK_EQUAL(f.backend->readQuota(SpaceQuota{ f.space }).value().used.nodes.value(), 2);
 }
 
+// 检查会话有效性和私有空间隔离。
 BOOST_AUTO_TEST_CASE(session_state_and_private_isolation) {
     for (int scenario = 0; scenario < 6; ++scenario) {
         Fixture f;
@@ -383,6 +396,7 @@ BOOST_AUTO_TEST_CASE(session_state_and_private_isolation) {
     }
 }
 
+// 公共空间同时扣两本账，第二笔失败必须撤销第一笔。
 BOOST_AUTO_TEST_CASE(public_quota_charges_both_scopes_and_rolls_back_on_second_failure) {
     for (bool full : { false, true }) {
         Fixture f;
@@ -401,6 +415,7 @@ BOOST_AUTO_TEST_CASE(public_quota_charges_both_scopes_and_rolls_back_on_second_f
     }
 }
 
+// 无效令牌在投递前拒绝，管理员也受额度约束。
 BOOST_AUTO_TEST_CASE(invalid_token_is_rejected_before_dispatch_and_admin_has_no_quota_bypass) {
     Fixture f;
     f.seed.quotas[3].state.limit = amount(0);
@@ -416,6 +431,7 @@ BOOST_AUTO_TEST_CASE(invalid_token_is_rejected_before_dispatch_and_admin_has_no_
     BOOST_CHECK_EQUAL(f.backend->readQuota(PublicContributionQuota{ f.publicSpace, f.admin }).value().used.nodes.value(), 0);
 }
 
+// 再次授权或审计失败时回滚全部写入。
 BOOST_AUTO_TEST_CASE(second_authorization_and_audit_failure_rollback_every_write) {
     for (auto fault : { Fault::ExpireSecondCheck, Fault::Audit }) {
         Fixture f;
@@ -433,6 +449,7 @@ BOOST_AUTO_TEST_CASE(second_authorization_and_audit_failure_rollback_every_write
     }
 }
 
+// 提交未知不重试，响应不能声称已回滚。
 BOOST_AUTO_TEST_CASE(unknown_commit_is_not_retried_and_wire_does_not_claim_rollback) {
     for (auto fault : { Fault::UnknownRollback, Fault::UnknownCommit }) {
         Fixture f;
@@ -449,6 +466,7 @@ BOOST_AUTO_TEST_CASE(unknown_commit_is_not_retried_and_wire_does_not_claim_rollb
     }
 }
 
+// 响应可能先超时，后续真实提交及迟到回调仍须收尾。
 BOOST_AUTO_TEST_CASE(response_timeout_can_precede_real_commit_and_late_completion) {
     Fixture f;
     f.control.blocked = true;
@@ -469,6 +487,7 @@ BOOST_AUTO_TEST_CASE(response_timeout_can_precede_real_commit_and_late_completio
     f.durable(1);
 }
 
+// 满队列停机撤销排队项，HTTP 清理不代表工作线程已退出。
 BOOST_AUTO_TEST_CASE(full_queue_stop_cancels_queued_and_http_barrier_does_not_stop_worker) {
     Fixture f;
     f.control.blocked = true;
@@ -501,6 +520,7 @@ BOOST_AUTO_TEST_CASE(full_queue_stop_cancels_queued_and_http_barrier_does_not_st
     BOOST_CHECK_EQUAL(f.control.begins.load(), 1);
 }
 
+// 暂停消费回执时，已提交任务仍能占满完成容量。
 BOOST_AUTO_TEST_CASE(real_commits_fill_completion_capacity_until_loop_drains) {
     Fixture f;
     f.start();
@@ -549,6 +569,7 @@ BOOST_AUTO_TEST_CASE(real_commits_fill_completion_capacity_until_loop_drains) {
     BOOST_CHECK_EQUAL(f.backend->readNode(f.root).value()->metadata.revision.value(), 3);
 }
 
+// 超时后原请求实际提交，重新创建应作为新请求遇到重名。
 BOOST_AUTO_TEST_CASE(retry_after_timeout_and_late_commit_is_a_new_conflicting_request) {
     Fixture f;
     f.control.blocked = true;
@@ -579,6 +600,7 @@ BOOST_AUTO_TEST_CASE(retry_after_timeout_and_late_commit_is_a_new_conflicting_re
     BOOST_CHECK_EQUAL(f.backend->readNode(f.root).value()->metadata.revision.value(), 2);
 }
 
+// 工作线程退出不能跳过 HTTP 资源清理。
 BOOST_AUTO_TEST_CASE(worker_barrier_does_not_skip_http_cleanup) {
     Fixture f;
     f.start();

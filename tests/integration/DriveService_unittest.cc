@@ -1,3 +1,5 @@
+// 核对复制、移动、回收、恢复和清除对引用、额度与上传历史的影响。
+
 #define BOOST_TEST_MODULE DriveServiceIntegration
 #include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/PolicyService.h>
@@ -15,6 +17,8 @@ void error(Result<T> r, ErrorCode code) {
     BOOST_CHECK(r.error().code == code);
 }
 }  // namespace
+
+// 核对改名、移动、无变化、旧版本、目录环及私有目标的处理。
 BOOST_AUTO_TEST_CASE(rename_move_noop_stale_cycle_and_private_target) {
     Fixture f;
     auto s = f.service();
@@ -36,6 +40,8 @@ BOOST_AUTO_TEST_CASE(rename_move_noop_stale_cycle_and_private_target) {
     f.reopen();
     BOOST_CHECK_EQUAL(f.node(moved.metadata.id).metadata.name, "moved");
 }
+
+// 复制后再回收、恢复和清除，物理用量与上传历史应保持一致。
 BOOST_AUTO_TEST_CASE(copy_trash_restore_purge_preserves_physical_and_upload_history) {
     Fixture f;
     auto s = f.service();
@@ -74,6 +80,8 @@ BOOST_AUTO_TEST_CASE(copy_trash_restore_purge_preserves_physical_and_upload_hist
     BOOST_CHECK_EQUAL(gc.pendingObjects.value(), 1);
     BOOST_CHECK_EQUAL(take(r->nodeAccounting().get()).used.value(), 2);
 }
+
+// 混合创建者的公共子树按整体授权，回收列表不得泄露他人记录。
 BOOST_AUTO_TEST_CASE(public_mixed_ownership_is_atomic_and_trash_pages_are_private) {
     Fixture f;
     auto s = f.service();
@@ -94,6 +102,8 @@ BOOST_AUTO_TEST_CASE(public_mixed_ownership_is_atomic_and_trash_pages_are_privat
     BOOST_CHECK_EQUAL(take(r->quotas().get(SpaceQuota{ f.common->id })).state.used.nodes.value(), 1);
     BOOST_CHECK_EQUAL(take(r->nodeAccounting().get()).used.value(), 3);
 }
+
+// 核对恢复时父目录缺失、目标冲突与续页绑定。
 BOOST_AUTO_TEST_CASE(restore_missing_parent_conflict_and_seek_binding) {
     Fixture f;
     auto s = f.service();
@@ -110,6 +120,8 @@ BOOST_AUTO_TEST_CASE(restore_missing_parent_conflict_and_seek_binding) {
     error(f.browse().execute(*f.admin, RestoreOriginalPathCommand{ pt.entry.id, tag(pt) }), ErrorCode::NameConflict);
     BOOST_REQUIRE(s.execute(*f.admin, PurgeTrashCommand{ pt.entry.id, tag(pt) }));
 }
+
+// 父目录被隐藏不破坏已收数据，准备发布时可另选位置。
 BOOST_AUTO_TEST_CASE(upload_receiving_survives_hidden_parent_and_ready_target_can_change) {
     Fixture f;
     auto s = f.service();
@@ -136,6 +148,8 @@ BOOST_AUTO_TEST_CASE(upload_receiving_survives_hidden_parent_and_ready_target_ca
     auto r = take(f.store().beginDriveRead());
     BOOST_CHECK_EQUAL(take(r->nodeAccounting().get()).reserved.value(), 0);
 }
+
+// 取消、失败和过期只归还一次节点预留。
 BOOST_AUTO_TEST_CASE(upload_cancel_failure_and_expiry_release_node_reservation_once) {
     Fixture f;
     for (auto state : { UploadState::Cancelled, UploadState::Failed, UploadState::Expired }) {
@@ -151,6 +165,7 @@ BOOST_AUTO_TEST_CASE(upload_cancel_failure_and_expiry_release_node_reservation_o
     BOOST_CHECK_EQUAL(n.reserved.value(), 0);
 }
 
+// 复制超额时回滚，共享已有对象无需额外物理预算。
 BOOST_AUTO_TEST_CASE(copy_quota_failure_rolls_back_and_full_physical_budget_allows_sharing) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "source", 7));
@@ -180,6 +195,7 @@ BOOST_AUTO_TEST_CASE(copy_quota_failure_rolls_back_and_full_physical_budget_allo
     BOOST_CHECK_EQUAL(take(r->quotas().get(SpaceQuota{ f.personal->id })).state.used.bytes.value(), 14);
 }
 
+// 回拨时仍能恢复子树，最后引用消失的时间不能倒退。
 BOOST_AUTO_TEST_CASE(trash_restore_and_final_reference_time_survive_utc_rollback) {
     Fixture f;
     struct TestClock : Clock {
@@ -259,6 +275,8 @@ struct FaultStore : DriveMetadataStore {
     Result<std::unique_ptr<MetadataReadSnapshot>> beginRead() override { return inner.beginRead(); }
 };
 }  // namespace
+
+// 审计失败回滚，提交结果未知则不能自动重试。
 BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_but_uncertain_commit_is_not_retried) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "source", 7));
@@ -286,6 +304,7 @@ BOOST_AUTO_TEST_CASE(audit_failure_rolls_back_but_uncertain_commit_is_not_retrie
     BOOST_CHECK_EQUAL(take(r->storage().get()).retained.value(), 7);
 }
 
+// 授权前保留原条件种类，条件不匹配不得修改节点。
 BOOST_AUTO_TEST_CASE(condition_kind_is_preserved_until_authorized_and_never_mutates) {
     Fixture f;
     auto s = f.service();
@@ -336,6 +355,7 @@ BOOST_AUTO_TEST_CASE(condition_kind_is_preserved_until_authorized_and_never_muta
     BOOST_CHECK(!take(r->uploads().find(upload.id))->resultDeletedAt);
 }
 
+// 跨空间复制空文件仍向创建人计一个节点，不增加物理用量。
 BOOST_AUTO_TEST_CASE(zero_byte_cross_space_copy_charges_creator_node_without_physical_growth) {
     Fixture f;
     auto alice = f.member("alice");
@@ -363,6 +383,7 @@ BOOST_AUTO_TEST_CASE(zero_byte_cross_space_copy_charges_creator_node_without_phy
     BOOST_CHECK_EQUAL(take(read->nodeAccounting().get()).used.value(), 6);
 }
 
+// 上传按父节点标识绑定，移动目录后发布到它的新位置。
 BOOST_AUTO_TEST_CASE(upload_parent_move_keeps_id_binding_and_publishes_at_current_location) {
     Fixture f;
     auto parent = f.mkdir(*f.admin, *f.personal, f.personal->rootNodeId, "parent");
@@ -380,6 +401,7 @@ BOOST_AUTO_TEST_CASE(upload_parent_move_keeps_id_binding_and_publishes_at_curren
     BOOST_CHECK_EQUAL(take(read->storage().get()).retained.value(), 3);
 }
 
+// 不可用内容保留原有元数据和计费，拒绝依赖正文的操作。
 BOOST_AUTO_TEST_CASE(unavailable_nodes_keep_metadata_charge_and_reject_content_operations) {
     Fixture f;
     auto uploaded = f.publish(f.createUpload(f.personal->rootNodeId, "missing", 3));
@@ -406,14 +428,15 @@ BOOST_AUTO_TEST_CASE(unavailable_nodes_keep_metadata_charge_and_reject_content_o
     BOOST_CHECK_EQUAL(storage.gc.pendingObjects.value(), 0);
 }
 
+// 复制公共子树只需源端读取权限，新增逻辑用量归复制者。
 BOOST_AUTO_TEST_CASE(public_subtree_copy_uses_read_permission_and_charges_the_new_creator) {
     Fixture f;
     auto member = f.member("alice");
     auto root = f.mkdir(*f.admin, *f.common, f.common->rootNodeId, "published");
     auto nested = f.mkdir(member, *f.common, root.metadata.id, "nested");
     root = f.node(root.metadata.id);
-    auto copy = take(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.common->id,
-                                                                  f.common->rootNodeId, "duplicate"}));
+    auto copy = take(f.service().execute(member, CopyNodeCommand{ root.metadata.id, tag(root), f.common->id,
+                                                                  f.common->rootNodeId, "duplicate" }));
     auto read = take(f.store().beginDriveRead());
     auto tree = take(read->tree().activeSubtree(copy.metadata.id, {}));
     BOOST_REQUIRE_EQUAL(tree.members.size(), 2U);
@@ -422,40 +445,46 @@ BOOST_AUTO_TEST_CASE(public_subtree_copy_uses_read_permission_and_charges_the_ne
         BOOST_CHECK(entry.node.metadata.id != nested.metadata.id && entry.node.metadata.id != root.metadata.id);
     }
     read.reset();
-    error(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.common->id,
-                                                       nested.metadata.id, "cycle"}), ErrorCode::DirectoryCycle);
-    error(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.personal->id,
-                                                      f.personal->rootNodeId, "private"}), ErrorCode::NotFound);
+    error(f.service().execute(member, CopyNodeCommand{ root.metadata.id, tag(root), f.common->id,
+                                                       nested.metadata.id, "cycle" }),
+          ErrorCode::DirectoryCycle);
+    error(f.service().execute(member, CopyNodeCommand{ root.metadata.id, tag(root), f.personal->id,
+                                                       f.personal->rootNodeId, "private" }),
+          ErrorCode::NotFound);
     const auto destination = f.node(f.common->rootNodeId);
     {
         auto tx = take(f.store().beginDriveWrite());
-        auto scope = SpaceQuota{f.common->id};
+        auto scope = SpaceQuota{ f.common->id };
         auto quota = take(tx->quotas().get(scope));
         auto limit = quota.state.used;
         limit.nodes = NodeCount::from(limit.nodes.value() + 1).value();
         take(tx->quotas().setLimit(scope, quota.revision, limit));
         BOOST_REQUIRE(tx->commit());
     }
-    error(f.service().execute(member, CopyNodeCommand{root.metadata.id, tag(root), f.common->id,
-                                                      destination.metadata.id, "too-large"}), ErrorCode::QuotaExceeded);
+    error(f.service().execute(member, CopyNodeCommand{ root.metadata.id, tag(root), f.common->id,
+                                                       destination.metadata.id, "too-large" }),
+          ErrorCode::QuotaExceeded);
     BOOST_CHECK(f.node(destination.metadata.id).metadata.revision == destination.metadata.revision);
     auto personal = f.node(f.personal->rootNodeId);
-    error(f.service().execute(*f.admin, CopyNodeCommand{personal.metadata.id, tag(personal), f.common->id,
-                                                         f.common->rootNodeId, "space"}), ErrorCode::Forbidden);
+    error(f.service().execute(*f.admin, CopyNodeCommand{ personal.metadata.id, tag(personal), f.common->id,
+                                                         f.common->rootNodeId, "space" }),
+          ErrorCode::Forbidden);
 }
+
+// 查询本人策略和明确指定管理目标需要不同权限。
 BOOST_AUTO_TEST_CASE(self_policy_and_admin_target_have_distinct_authorization) {
     Fixture f;
     auto alice = f.member("alice");
     PolicyService service(f.store(), *f.resources.clock, {});
     auto self = take(service.execute(alice, GetUploadConcurrency{}));
-    error(service.execute(alice, GetUploadConcurrency{self.tag.user}), ErrorCode::Forbidden);
-    error(service.execute(alice, SetUploadConcurrency{self.tag.user, self.tag, {}}), ErrorCode::Forbidden);
+    error(service.execute(alice, GetUploadConcurrency{ self.tag.user }), ErrorCode::Forbidden);
+    error(service.execute(alice, SetUploadConcurrency{ self.tag.user, self.tag, {} }), ErrorCode::Forbidden);
     error(service.execute(alice, GetRateDefaults{}), ErrorCode::Forbidden);
     auto rates = take(service.execute(alice, GetUserRates{}));
-    error(service.execute(*f.admin, SetUploadConcurrency{self.tag.user, rates.tag, {}}), ErrorCode::PreconditionFailed);
-    auto changed = take(service.execute(*f.admin, SetUploadConcurrency{self.tag.user, self.tag, TransferCount::from(16).value()}));
+    error(service.execute(*f.admin, SetUploadConcurrency{ self.tag.user, rates.tag, {} }), ErrorCode::PreconditionFailed);
+    auto changed = take(service.execute(*f.admin, SetUploadConcurrency{ self.tag.user, self.tag, TransferCount::from(16).value() }));
     BOOST_CHECK_EQUAL(changed.effective.value(), 5);
-    auto cleared = take(service.execute(*f.admin, SetUploadConcurrency{self.tag.user, changed.tag, {}}));
+    auto cleared = take(service.execute(*f.admin, SetUploadConcurrency{ self.tag.user, changed.tag, {} }));
     BOOST_CHECK(!cleared.overrideValue);
     BOOST_CHECK_EQUAL(cleared.effective.value(), 2);
 }

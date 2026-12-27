@@ -1,8 +1,9 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentityAuditRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
-#include <type_traits>
+
 #include <optional>
 #include <string>
+#include <type_traits>
 
 namespace anof::infrastructure::sqlite {
 Result<void> SqliteIdentityAuditRepository::append(const IdentityEvent& event) {
@@ -10,6 +11,7 @@ Result<void> SqliteIdentityAuditRepository::append(const IdentityEvent& event) {
     if (!ready) return ready.error();
     const char* action = nullptr;
     std::optional<std::string> actor, subject, invite, instance, space, user, scope;
+    // 绑定参数时访问器已返回，先保存标识字符串。事件未涉及的列保持为空。
     std::visit([&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, InstanceInitialized>) {
@@ -46,21 +48,32 @@ Result<void> SqliteIdentityAuditRepository::append(const IdentityEvent& event) {
                 } else {
                     scope = "space";
                 }
-            }, value.scope);
+            },
+                       value.scope);
         } else {
-            if constexpr (std::is_same_v<T, SessionCreated>) action = "session_created";
-            else if constexpr (std::is_same_v<T, SessionRevoked>) action = "session_revoked";
-            else if constexpr (std::is_same_v<T, PasswordChanged>) action = "password_changed";
-            else if constexpr (std::is_same_v<T, DisplayNameChanged>) action = "display_name_changed";
+            if constexpr (std::is_same_v<T, SessionCreated>)
+                action = "session_created";
+            else if constexpr (std::is_same_v<T, SessionRevoked>)
+                action = "session_revoked";
+            else if constexpr (std::is_same_v<T, PasswordChanged>)
+                action = "password_changed";
+            else if constexpr (std::is_same_v<T, DisplayNameChanged>)
+                action = "display_name_changed";
             actor = value.subject.toString();
             subject = value.subject.toString();
         }
-    }, event.action);
+    },
+               event.action);
     auto parameter = [](const std::optional<std::string>& value) -> detail::Parameter {
         return value ? detail::Parameter(*value) : detail::Parameter(nullptr);
     };
-    return detail::one(context_, detail::write(context_, "INSERT INTO identity_audit_events(actor_id,subject_user_id,invite_id,instance_id,space_id,user_id,quota_scope,request_id,action,occurred_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-    {
-        parameter(actor), parameter(subject), parameter(invite), parameter(instance), parameter(space), parameter(user), parameter(scope), event.requestId.toString(), action, event.occurredAt.time_since_epoch().count() }));
+    return detail::one(
+        context_,
+        detail::write(
+            context_,
+            "INSERT INTO identity_audit_events(actor_id,subject_user_id,invite_id,instance_id,space_id,user_id,quota_scope,request_id,action,occurred_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            { parameter(actor), parameter(subject), parameter(invite), parameter(instance), parameter(space),
+              parameter(user), parameter(scope), event.requestId.toString(), action,
+              event.occurredAt.time_since_epoch().count() }));
 }
 }  // namespace anof::infrastructure::sqlite

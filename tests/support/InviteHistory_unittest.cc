@@ -1,8 +1,11 @@
+// 核对邀请可见性、隐藏时间和失效判断。
+
 #define BOOST_TEST_MODULE AnofInviteHistory
 #include <anof/application/batch/BatchProgress.h>
 #include <anof/application/ports/InviteProtection.h>
 #include <anof/domain/identity/LoginPolicy.h>
 #include <tests/support/InviteHistoryFixture.h>
+
 #include <boost/test/unit_test.hpp>
 #include <set>
 
@@ -13,6 +16,7 @@ static_assert(!std::is_copy_constructible_v<RevealedInvite>);
 static_assert(!std::is_abstract_v<InviteHistoryDispatcherFixture>);
 static_assert(SealedInvite::Bytes{}.size() == 96);
 
+// 排序键相同的样本须能按身份区分。
 BOOST_AUTO_TEST_CASE(page_samples_share_a_sort_key_but_have_distinct_identities) {
     InviteSample sample;
     std::set<std::string> ids;
@@ -24,11 +28,13 @@ BOOST_AUTO_TEST_CASE(page_samples_share_a_sort_key_but_have_distinct_identities)
     }
 }
 
+// 只有密码正确且身份未变才返回禁用原因。
 BOOST_AUTO_TEST_CASE(disabled_requires_correct_password_and_unchanged_identity) {
     InviteSample f;
     auto snapshot = [&] {
         auto hash = EncodedPasswordHash::parse("$argon2id$v=19$m=65536,t=2,p=1$" + std::string(22, 'A') + "$" +
-                                                   std::string(43, 'A'), { 65536, 3, 1 });
+                                                   std::string(43, 'A'),
+                                               { 65536, 3, 1 });
         BOOST_REQUIRE(hash);
         return PasswordSnapshot{ f.admin, std::move(hash).value(), {}, {}, {}, false };
     };
@@ -58,6 +64,7 @@ BOOST_AUTO_TEST_CASE(disabled_requires_correct_password_and_unchanged_identity) 
     rejected(checkLoginCredentials(true, &before, &current));
 }
 
+// 按当前时间隐藏并保留首次操作时间。
 BOOST_AUTO_TEST_CASE(hide_uses_current_time_and_preserves_first_timestamp) {
     InviteSample f;
     const auto invite = f.invitation();
@@ -91,6 +98,7 @@ BOOST_AUTO_TEST_CASE(hide_uses_current_time_and_preserves_first_timestamp) {
     BOOST_CHECK(revoked.value().hiddenAt == *row.info.revokedAt);
 }
 
+// 混合批次在提交不明时停止且保留先前结果。
 BOOST_AUTO_TEST_CASE(mixed_hide_stops_on_commit_unknown_without_losing_prior_results) {
     std::vector<InviteTarget> ids;
     for (char suffix : std::string("1234"))

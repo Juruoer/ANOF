@@ -1,3 +1,5 @@
+// 核对上传登记、进度与预算在同一事务中的变化。
+
 #include <anof/application/ports/ContentStore.h>
 #define BOOST_TEST_MODULE AnofTransferContract
 #include <tests/persistence_contract/TestTransferBackend.h>
@@ -16,12 +18,38 @@ struct Scenario {
     UploadTarget target{ id<NodeId>(), "file" };
     const UploadLifetimePolicy lifetime;
     const UploadDeadline deadline = makeUploadDeadline(now, lifetime).value();
-    Upload upload{ id<UploadId>(), id<UserId>(), id<OperationId>(), { id<SpaceId>(), target, FileLength::from(16).value(), std::nullopt }, target, {}, UploadState::Creating, {}, std::nullopt, std::nullopt, StagingLocation::Temporary, std::nullopt, now, now, uploadExpiry(now, now, deadline).value(), std::nullopt, std::nullopt, false, false, {}, deadline, {} };
-    TransferSeed seed{
-        { { { { id<UserId>(), UserRole::Administrator, AuthEpoch{} }, true } }, {}, { { id<SpaceId>(), SpaceKind::Public, std::nullopt, id<NodeId>() } }, {}, { { { id<NodeId>(), id<SpaceId>(), std::nullopt, "", id<UserId>(), Revision{}, now, now }, std::nullopt, false } }, { { scope, { amount(32, 10), amount(0, 1), amount(0, 0) } } } },
-        { bytes(32), bytes(0), bytes(0), Revision{} },
-        {}
-    };
+    Upload upload{ id<UploadId>(),
+                   id<UserId>(),
+                   id<OperationId>(),
+                   { id<SpaceId>(), target, FileLength::from(16).value(), std::nullopt },
+                   target,
+                   {},
+                   UploadState::Creating,
+                   {},
+                   std::nullopt,
+                   std::nullopt,
+                   StagingLocation::Temporary,
+                   std::nullopt,
+                   now,
+                   now,
+                   uploadExpiry(now, now, deadline).value(),
+                   std::nullopt,
+                   std::nullopt,
+                   false,
+                   false,
+                   {},
+                   deadline,
+                   {} };
+    TransferSeed seed{ { { { { id<UserId>(), UserRole::Administrator, AuthEpoch{} }, true } },
+                         {},
+                         { { id<SpaceId>(), SpaceKind::Public, std::nullopt, id<NodeId>() } },
+                         {},
+                         { { { id<NodeId>(), id<SpaceId>(), std::nullopt, "", id<UserId>(), Revision{}, now, now },
+                             std::nullopt,
+                             false } },
+                         { { scope, { amount(32, 10), amount(0, 1), amount(0, 0) } } } },
+                       { bytes(32), bytes(0), bytes(0), Revision{} },
+                       {} };
     TransferEvent event() const { return { TransferEventKind::Create, id<RequestId>(), id<UserId>(), upload.id, now, std::nullopt }; }
 };
 std::unique_ptr<TestTransferBackend> backendFor(const TransferSeed& seed) {
@@ -53,10 +81,12 @@ void create(TransferTransaction& tx, const Scenario& s) {
     BOOST_REQUIRE(tx.storage().reserve(bytes(16)));
     BOOST_REQUIRE(tx.uploads().insert(s.upload));
     BOOST_REQUIRE(dynamic_cast<ContentRepository&>(tx).registerContent(s.upload.id,
-        { ContentId::parse(s.upload.id.toString()).value(), ContentFormat::Plain, s.upload.original.length }));
+                                                                       { ContentId::parse(s.upload.id.toString()).value(), ContentFormat::Plain, s.upload.original.length }));
     BOOST_REQUIRE(tx.transferAudit().append(s.event()));
 }
 }  // namespace
+
+// 创建上传与相关预留一起回滚或提交。
 BOOST_AUTO_TEST_CASE(creation_rollback_and_shared_commit) {
     Scenario s;
     auto backend = backendFor(s.seed);
@@ -102,6 +132,8 @@ BOOST_AUTO_TEST_CASE(creation_rollback_and_shared_commit) {
     BOOST_REQUIRE(audit);
     BOOST_TEST(audit.value().size() == 1U);
 }
+
+// 旧代次写入不得覆盖禁用引发的取消。
 BOOST_AUTO_TEST_CASE(stale_generation_cannot_overwrite_disable_cancellation) {
     Scenario s;
     auto backend = backendFor(s.seed);
@@ -134,6 +166,8 @@ BOOST_AUTO_TEST_CASE(stale_generation_cannot_overwrite_disable_cancellation) {
     BOOST_CHECK(row.value()->cancelRequested);
     BOOST_TEST(row.value()->generation.value() == 2);
 }
+
+// 逻辑取消后保留物理承诺直到清理事务完成。
 BOOST_AUTO_TEST_CASE(logical_cancel_retains_physical_commitment_until_cleanup_transaction) {
     Scenario s;
     auto backend = backendFor(s.seed);

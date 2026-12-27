@@ -6,6 +6,7 @@
 
 namespace anof {
 namespace {
+/// 找到空间后核实当前身份的访问范围，不能凭客户端传来的空间标识直接列举。
 Result<Space> accessible(SpaceReader& spaces, const Principal& actor, SpaceId id) {
     auto found = spaces.find(id);
     if (!found) return found.error();
@@ -14,12 +15,16 @@ Result<Space> accessible(SpaceReader& spaces, const Principal& actor, SpaceId id
     if (!allowed) return allowed.error();
     return *found.value();
 }
+
+/// 先从当前快照确定实例和用户，再由具体查询补充范围、过滤条件与观察时刻。
 Result<ListingBinding> binding(BrowseReadSnapshot& tx, const Principal& actor, ListingScope scope) {
     auto settings = tx.settings().get();
     if (!settings) return settings.error();
     if (!settings.value()) return ErrorCode::IntegrityError;
     return ListingBinding{ settings.value()->instanceId, actor.userId, scope, {}, {}, {}, {}, {} };
 }
+
+/// 提交前核对账户、认证代次和角色，防止会话过期后继续写入。
 Result<void> finish(BrowseTransaction& tx, const RequestContext& ctx, const Principal& actor, Clock& clock) {
     auto checked = tx.authorization().requireActiveSession(ctx.credential, clock.now());
     if (!checked) return checked.error();
@@ -27,12 +32,16 @@ Result<void> finish(BrowseTransaction& tx, const RequestContext& ctx, const Prin
         return ErrorCode::Unauthenticated;
     return tx.commit();
 }
+
+/// 将仓储返回的定位键与本次查询绑定，末页不构造续读游标。
 template <class T, class Field, class Id>
 BrowsePage<T, Field, Id> bound(Page<T, ListingPosition<Id>> page, const BrowsePageCommand<Field, Id>& command, const ListingBinding& b) {
     BrowsePage<T, Field, Id> result{ std::move(page.items), {} };
     if (page.next) result.next = BoundListingCursor<Field, Id>{ b, command.order, command.size, *page.next };
     return result;
 }
+
+/// 读取回收项时核对所属空间。普通成员不能据此探测公共空间中他人删除的子树。
 Result<TrashEntry> visible(TrashReader& trash, SpaceReader& spaces, const Principal& actor, TrashId id) {
     auto found = trash.find(id);
     if (!found) return found.error();
@@ -43,6 +52,8 @@ Result<TrashEntry> visible(TrashReader& trash, SpaceReader& spaces, const Princi
         return ErrorCode::NotFound;
     return *found.value();
 }
+
+/// 仅为上传者组合历史视图。目标路径失效时保留任务自身的事实。
 Result<UploadHistoryView> history(BrowseReadSnapshot& tx, const Principal& actor, Upload upload) {
     if (upload.userId != actor.userId) return ErrorCode::NotFound;
     auto visibility = tx.uploadHistory().visibility(actor.userId, upload.id);
@@ -79,6 +90,8 @@ std::size_t pathBytes(const SpacePath& path) {
     for (const auto& segment : path.segments()) bytes += 6 * segment.size() + 4;
     return bytes;
 }
+
+/// 从回收记录中提取当前主排序值，供构造下一页的起点。
 ListingKey trashKey(const TrashEntry& e, TrashSort field) {
     switch (field) {
     case TrashSort::Name:
@@ -94,6 +107,8 @@ ListingKey trashKey(const TrashEntry& e, TrashSort field) {
     }
     return {};
 }
+
+/// 按上传列表的排序语义生成定位键，未完成项不能伪造完成时刻。
 ListingKey uploadKey(const Upload& e, UploadSort field) {
     switch (field) {
     case UploadSort::Name:
@@ -326,7 +341,8 @@ Result<NodeDetails> BrowseService::execute(const RequestContext& ctx, const Rest
     if (!tree) return tree.error();
     auto summary = summarizeTree(tree.value());
     if (!summary) return summary.error();
-    auto root = std::find_if(tree.value().members.begin(), tree.value().members.end(), [&](const auto& n) { return n.node.metadata.id == entry.value().rootNodeId; });
+    auto root = std::find_if(tree.value().members.begin(), tree.value().members.end(),
+                             [&](const auto& n) { return n.node.metadata.id == entry.value().rootNodeId; });
     if (root == tree.value().members.end()) return ErrorCode::IntegrityError;
     auto scopes = directoryQuotaScopes(actor.value(), space.value());
     if (!scopes) return scopes.error();

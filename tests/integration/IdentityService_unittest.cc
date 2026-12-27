@@ -1,3 +1,5 @@
+// 验证注册、会话和邀请在真实持久化事务中的可见结果。
+
 #include <anof/application/browse/BrowseService.h>
 #define BOOST_TEST_MODULE IdentityServiceIntegration
 #include <anof/application/drive/CreateDirectory.h>
@@ -18,7 +20,8 @@ AuthenticationSource source() { return AuthenticationSource::ipv4({ 127, 0, 0, 1
 LoginCommand loginCommand(std::string name = "administrator") {
     return { LoginName::parse(name).value(), PasswordInput::parse("fixture-password-only").value(), CredentialMode::Bearer, source() };
 }
-// 模拟真实提交成功后确认丢失；证明应用不会返回 token，也不自动重试。
+
+/// 把真实事务的提交结果替换为未知，检查用例是否误发凭据。
 struct UnknownTransaction final : MetadataTransaction {
     std::unique_ptr<MetadataTransaction> inner;
     explicit UnknownTransaction(std::unique_ptr<MetadataTransaction> value) : inner(std::move(value)) {}
@@ -49,7 +52,7 @@ struct UnknownStore final : MetadataStore {
     }
 };
 struct Fixture {
-    BrowseService browse() {return {dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds};}
+    BrowseService browse() { return { dynamic_cast<BrowseMetadataStore&>(*resources->metadata), *resources->clock, *resources->nodeIds }; }
     std::filesystem::path root;
     std::unique_ptr<InstanceLease> lease;
     std::optional<MetadataWorkerResources> resources;
@@ -112,6 +115,8 @@ struct Fixture {
     }
 };
 }  // namespace
+
+// 从注册到退出验证可见范围和分页。
 BOOST_AUTO_TEST_CASE(registration_visibility_paging_and_logout) {
     Fixture f;
     auto admin = f.login();
@@ -163,6 +168,8 @@ BOOST_AUTO_TEST_CASE(registration_visibility_paging_and_logout) {
     BOOST_CHECK(!f.service->execute(context, GetMeCommand{}));
     BOOST_CHECK(!f.service->execute(context, LogoutCommand{}));
 }
+
+// 注册重名须回滚邀请消耗，撤销后不能再注册。
 BOOST_AUTO_TEST_CASE(duplicate_registration_rolls_back_invite_consumption_and_revoke_is_effective) {
     Fixture f;
     auto login = f.login();
@@ -187,6 +194,8 @@ BOOST_AUTO_TEST_CASE(duplicate_registration_rolls_back_invite_consumption_and_re
     BOOST_REQUIRE(second);
     BOOST_CHECK_EQUAL(second.value().page.items.size(), 1);
 }
+
+// 签发会话前复核密码快照和会话上限。
 BOOST_AUTO_TEST_CASE(password_snapshot_rechecked_and_session_cap_enforced) {
     Fixture f;
     auto command = loginCommand();
@@ -220,6 +229,7 @@ BOOST_AUTO_TEST_CASE(password_snapshot_rechecked_and_session_cap_enforced) {
     BOOST_CHECK(unknown.error().code == ErrorCode::InvalidCredentials);
 }
 
+// 提交结果不明时不交付凭据也不重试。
 BOOST_AUTO_TEST_CASE(uncertain_commit_returns_no_secrets_and_does_not_retry) {
     Fixture f;
     auto login = f.login();
@@ -245,10 +255,12 @@ BOOST_AUTO_TEST_CASE(uncertain_commit_returns_no_secrets_and_does_not_retry) {
     BOOST_REQUIRE(sessions);
     BOOST_CHECK_EQUAL(sessions.value().value(), 3);
     read.value().reset();
-    auto invites = f.browse().execute(context, BrowseInvitesCommand{kInviteOrder, PageSize::from(200).value(), {}});
+    auto invites = f.browse().execute(context, BrowseInvitesCommand{ kInviteOrder, PageSize::from(200).value(), {} });
     BOOST_REQUIRE(invites);
     BOOST_CHECK_EQUAL(invites.value().page.items.size(), 1);
 }
+
+// 改密或禁用后先前取得的验密快照失效。
 BOOST_AUTO_TEST_CASE(password_change_and_disable_invalidate_verification_snapshot) {
     Fixture f;
     auto login = f.login();
@@ -286,9 +298,9 @@ BOOST_AUTO_TEST_CASE(password_change_and_disable_invalidate_verification_snapsho
     BOOST_CHECK(disabled.error().code == ErrorCode::InvalidCredentials);
     auto stable = f.service->prepareLogin(command.login);
     BOOST_REQUIRE(stable && stable.value() && !stable.value()->enabled);
-    for (auto mode : {CredentialMode::Bearer, CredentialMode::Cookie}) {
+    for (auto mode : { CredentialMode::Bearer, CredentialMode::Cookie }) {
         command.mode = mode;
-        for (bool correct : {false, true}) {
+        for (bool correct : { false, true }) {
             auto rejected = f.service->completeLogin(request(), command, stable.value(), correct);
             BOOST_REQUIRE(!rejected);
             BOOST_CHECK(rejected.error().code == (correct ? ErrorCode::AccountDisabled : ErrorCode::InvalidCredentials));
@@ -301,6 +313,7 @@ BOOST_AUTO_TEST_CASE(password_change_and_disable_invalidate_verification_snapsho
     BOOST_CHECK_EQUAL(count.value().value(), 0);
 }
 
+// 翻页能看到页间提交的变化且必须重新验证会话。
 BOOST_AUTO_TEST_CASE(child_cursor_observes_between_page_commits_and_rechecks_session) {
     Fixture f;
     auto login = f.login();
@@ -338,6 +351,7 @@ BOOST_AUTO_TEST_CASE(child_cursor_observes_between_page_commits_and_rechecks_ses
     BOOST_CHECK(revoked.error().code == ErrorCode::Unauthenticated);
 }
 
+// Cookie 会话不能跨认证方式使用，当前用户查询须返回实例身份。
 BOOST_AUTO_TEST_CASE(cookie_sessions_are_mode_bound_and_me_reads_instance_identity) {
     Fixture f;
     auto bearer = f.login();
@@ -370,6 +384,7 @@ BOOST_AUTO_TEST_CASE(cookie_sessions_are_mode_bound_and_me_reads_instance_identi
     BOOST_REQUIRE(f.service->execute(f.context(bearer), GetMeCommand{}));
 }
 
+// 解密后重查查看权限以及邀请是否仍为同一条可见记录。
 BOOST_AUTO_TEST_CASE(invite_reveal_checks_current_authority_and_same_visible_record_after_decryption) {
     Fixture f;
     auto login = f.login();
@@ -411,6 +426,7 @@ BOOST_AUTO_TEST_CASE(invite_reveal_checks_current_authority_and_same_visible_rec
     BOOST_CHECK(expired.error().code == ErrorCode::Unauthenticated);
 }
 
+// 回看或隐藏邀请的提交结果不明时不得报告成功。
 BOOST_AUTO_TEST_CASE(invite_disclosure_and_hide_do_not_claim_success_after_uncertain_commit) {
     Fixture f;
     auto login = f.login();
@@ -435,6 +451,7 @@ BOOST_AUTO_TEST_CASE(invite_disclosure_and_hide_do_not_claim_success_after_uncer
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
 }
 
+// 过期后不能回看，时钟回拨也不改写首次隐藏时间。
 BOOST_AUTO_TEST_CASE(expiry_and_clock_rollback_preserve_the_first_hide_and_forbid_late_reveal) {
     Fixture f;
     auto login = f.login();

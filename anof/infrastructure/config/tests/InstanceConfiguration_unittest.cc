@@ -1,3 +1,5 @@
+// 用受限目录和可控读操作验证配置边界、错误分类及资源释放。
+
 #define BOOST_TEST_MODULE InstanceConfiguration
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
@@ -20,6 +22,7 @@ using namespace anof::infrastructure;
 namespace fs = std::filesystem;
 
 namespace {
+/// 用真实实例锁隔离每个配置文件，允许在读前替换目录项。
 struct Fixture {
     fs::path root;
     std::unique_ptr<InstanceLockProvider> locks;
@@ -70,11 +73,13 @@ struct Fixture {
     }
 };
 const std::string enabled = "development_http = true\n";
+/// 在同一进程比较失败前后的打开文件数。
 std::size_t fdCount() {
     return static_cast<std::size_t>(std::distance(fs::directory_iterator("/proc/self/fd"), fs::directory_iterator{}));
 }
 }  // namespace
 
+// 省略项按默认值填充，显式开关和字符串在文件关闭后仍有效。
 BOOST_AUTO_TEST_CASE(defaults_explicit_opt_in_and_owned_values) {
     Fixture f;
     f.invalid("");
@@ -96,6 +101,7 @@ BOOST_AUTO_TEST_CASE(defaults_explicit_opt_in_and_owned_values) {
     BOOST_CHECK_EQUAL(result.value().listenAddress, "127.0.0.1");
 }
 
+// 合法边界与等价的 TOML 整数写法应得到相同配置。
 BOOST_AUTO_TEST_CASE(all_field_boundaries_and_toml_syntax) {
     Fixture f;
     for (const auto* text : {
@@ -115,6 +121,7 @@ BOOST_AUTO_TEST_CASE(all_field_boundaries_and_toml_syntax) {
     BOOST_CHECK_EQUAL(result.value().shutdownGraceSeconds, 0.125);
 }
 
+// 拒绝负数、超出目标类型的整数及非有限值。
 BOOST_AUTO_TEST_CASE(negative_oversized_and_nonfinite_values) {
     Fixture f;
     for (const auto* text : {
@@ -128,6 +135,7 @@ BOOST_AUTO_TEST_CASE(negative_oversized_and_nonfinite_values) {
              "listen_address='localhost'", "listen_address='127.0.0.1 '" }) f.invalid(enabled + text);
 }
 
+// 禁止隐式类型转换、未知字段和重复定义。
 BOOST_AUTO_TEST_CASE(strict_types_unknown_and_duplicate_keys) {
     Fixture f;
     for (const auto* text : {
@@ -143,6 +151,7 @@ BOOST_AUTO_TEST_CASE(strict_types_unknown_and_duplicate_keys) {
     f.invalid(enabled + enabled);
 }
 
+// 损坏文本和非法编码不能产生部分配置。
 BOOST_AUTO_TEST_CASE(malformed_text_and_invalid_encoding) {
     Fixture f;
     f.invalid(enabled + "port = ");
@@ -152,6 +161,7 @@ BOOST_AUTO_TEST_CASE(malformed_text_and_invalid_encoding) {
     f.invalid(enabled + "garbage trailing");
 }
 
+// 恰好达到字节上限仍可解析，多一个字节就拒绝。
 BOOST_AUTO_TEST_CASE(exact_file_limit_and_oversize) {
     Fixture f;
     std::string text = enabled + "#";
@@ -162,6 +172,7 @@ BOOST_AUTO_TEST_CASE(exact_file_limit_and_oversize) {
     f.invalid(text);
 }
 
+// 初始长度不能掩盖读取中增长，短读和中断应继续。
 BOOST_AUTO_TEST_CASE(read_growth_short_reads_and_interruptions) {
     Fixture f;
     f.write(enabled);
@@ -195,6 +206,7 @@ BOOST_AUTO_TEST_CASE(read_growth_short_reads_and_interruptions) {
     BOOST_CHECK_EQUAL(shortRead.value(), enabled);
 }
 
+// 文件读取失败须保留错误类别，失效描述符不能被当作空文件。
 BOOST_AUTO_TEST_CASE(read_error_classification_and_invalid_fd) {
     Fixture f;
     f.write(enabled);
@@ -208,6 +220,7 @@ BOOST_AUTO_TEST_CASE(read_error_classification_and_invalid_fd) {
     BOOST_CHECK(invalid.error().code == ErrorCode::InternalError);
 }
 
+// 文件缺失、链接替换和非本适配器租约均不能绕过访问限制。
 BOOST_AUTO_TEST_CASE(unsafe_files_missing_and_foreign_lease) {
     Fixture f;
     auto missing = f.loader->load(*f.lease);
@@ -239,6 +252,7 @@ BOOST_AUTO_TEST_CASE(unsafe_files_missing_and_foreign_lease) {
     BOOST_CHECK(foreign.error().code == ErrorCode::InvalidArgument);
 }
 
+// 解析失败只释放本次打开的资源，调用方仍持有实例锁。
 BOOST_AUTO_TEST_CASE(failed_load_preserves_lease_and_closes_resources) {
     Fixture f;
     const auto before = fdCount();
@@ -253,6 +267,7 @@ BOOST_AUTO_TEST_CASE(failed_load_preserves_lease_and_closes_resources) {
     BOOST_CHECK_EQUAL(fdCount(), before);
 }
 
+// 磁盘安全余量须保留默认值和单位，并拒绝错误类型。
 BOOST_AUTO_TEST_CASE(disk_safety_round_trip_defaults_and_strict_types) {
     Fixture f;
     f.write(enabled);
@@ -280,6 +295,7 @@ BOOST_AUTO_TEST_CASE(disk_safety_round_trip_defaults_and_strict_types) {
                              "disk_safety_percent=true", "content_budget_bytes=1", "disk_safety_percent=1\ndisk_safety_percent=2" }) f.invalid(enabled + bad);
 }
 
+// 完整配置序列化后能按严格模式读回。
 BOOST_AUTO_TEST_CASE(m5_formal_configuration_roundtrip_and_complete_shape) {
     Fixture f;
     for (bool web : { false, true }) {
@@ -307,6 +323,7 @@ BOOST_AUTO_TEST_CASE(m5_formal_configuration_roundtrip_and_complete_shape) {
     BOOST_CHECK(!config::detail::parseConfiguration(enabled + "#" + std::string(65536, 'x')));
 }
 
+// 验证配置模式组合与字段值必须同时合法。
 BOOST_AUTO_TEST_CASE(m5_strict_configuration_modes_and_values) {
     Fixture f;
     for (const char* invalid : { "web_enabled=true", "web_enabled=1", "public_origin=1",
@@ -327,6 +344,7 @@ BOOST_AUTO_TEST_CASE(m5_strict_configuration_modes_and_values) {
     BOOST_CHECK(f.loader->load(*f.lease));
 }
 
+// 传输速率与并发设置往返后仍受各自上限约束。
 BOOST_AUTO_TEST_CASE(transfer_policy_configuration_roundtrip_and_ranges) {
     auto initial = config::detail::parseConfiguration(enabled);
     BOOST_REQUIRE(initial);
@@ -336,24 +354,26 @@ BOOST_AUTO_TEST_CASE(transfer_policy_configuration_roundtrip_and_ranges) {
     BOOST_CHECK_EQUAL(defaults.downloadsPerUser.value(), 2);
     BOOST_CHECK_EQUAL(defaults.defaultRates.upload.value(), 0);
     BOOST_CHECK_EQUAL(defaults.defaultRates.download.value(), 0);
-    for (int n : {1, 10, 16}) {
+    for (int n : { 1, 10, 16 }) {
         auto value = initial.value();
         auto count = TransferCount::from(n).value();
-        value.transferPolicy = {count,count,count,{TransferRate::from(1048576).value(),TransferRate::from(1).value()}};
+        value.transferPolicy = { count, count, count, { TransferRate::from(1048576).value(), TransferRate::from(1).value() } };
         auto text = config::detail::serializeConfiguration(value);
         BOOST_REQUIRE(text);
-        auto restored = config::detail::parseConfiguration(text.value(),true);
+        auto restored = config::detail::parseConfiguration(text.value(), true);
         BOOST_REQUIRE(restored);
-        BOOST_CHECK(config::detail::sameConfiguration(value,restored.value()));
+        BOOST_CHECK(config::detail::sameConfiguration(value, restored.value()));
     }
-    for (auto key : {"max_concurrent_uploads_total","max_concurrent_downloads_total","default_concurrent_uploads","default_concurrent_downloads"})
-        for (auto invalid : {"0","17","1.0","true"})
+    for (auto key : { "max_concurrent_uploads_total", "max_concurrent_downloads_total", "default_concurrent_uploads",
+                      "default_concurrent_downloads" })
+        for (auto invalid : { "0", "17", "1.0", "true" })
             BOOST_CHECK(!config::detail::parseConfiguration(enabled + key + "=" + invalid));
-    for (auto key : {"default_upload_rate_kib_s","default_download_rate_kib_s","max_upload_rate_kib_s_total","max_download_rate_kib_s_total"})
-        for (auto invalid : {"-1","1048577","1.0","false"})
+    for (auto key : { "default_upload_rate_kib_s", "default_download_rate_kib_s", "max_upload_rate_kib_s_total", "max_download_rate_kib_s_total" })
+        for (auto invalid : { "-1", "1048577", "1.0", "false" })
             BOOST_CHECK(!config::detail::parseConfiguration(enabled + key + "=" + invalid));
 }
 
+// 上传名额、期限和巡检批量应随完整配置保留。
 BOOST_AUTO_TEST_CASE(format_ten_upload_settings_round_trip) {
     auto initial = config::detail::parseConfiguration(enabled);
     BOOST_REQUIRE(initial);
@@ -367,20 +387,21 @@ BOOST_AUTO_TEST_CASE(format_ten_upload_settings_round_trip) {
     BOOST_CHECK_EQUAL(v.uploads.time.retention.value(), 7);
     BOOST_CHECK_EQUAL(v.uploads.scanBatch.value(), 64);
     BOOST_CHECK_EQUAL(v.uploads.pruneBatch.value(), 100);
-    for (const auto* invalid : {"max_concurrent_transfers=5", "max_concurrent_downloads_per_user=2",
-                                "max_active_uploads_per_user=0", "max_active_uploads_total=100001",
-                                "max_upload_records_total=2147483648", "max_upload_records_per_user=-1",
-                                "upload_idle_timeout_days=31", "upload_max_lifetime_days=0",
-                                "upload_history_retention_days=3651", "upload_scan_batch_size=201",
-                                "upload_history_prune_batch_size=0"})
+    for (const auto* invalid : { "max_concurrent_transfers=5", "max_concurrent_downloads_per_user=2",
+                                 "max_active_uploads_per_user=0", "max_active_uploads_total=100001",
+                                 "max_upload_records_total=2147483648", "max_upload_records_per_user=-1",
+                                 "upload_idle_timeout_days=31", "upload_max_lifetime_days=0",
+                                 "upload_history_retention_days=3651", "upload_scan_batch_size=201",
+                                 "upload_history_prune_batch_size=0" })
         BOOST_CHECK(!config::detail::parseConfiguration(enabled + invalid));
-    auto input = enabled + "max_active_uploads_per_user=100000\nmax_active_uploads_total=0\n"
-        "max_upload_records_per_user=2147483647\nmax_upload_records_total=0\n"
-        "upload_idle_timeout_days=3\nupload_max_lifetime_days=3650\nupload_history_retention_days=1\n"
-        "upload_scan_batch_size=1\nupload_history_prune_batch_size=200\n"
-        "default_concurrent_uploads=2\ndefault_concurrent_downloads=3\n"
-        "max_concurrent_uploads_total=4\nmax_concurrent_downloads_total=5\n"
-        "max_upload_rate_kib_s_total=27\nmax_download_rate_kib_s_total=29\n";
+    auto input = enabled +
+                 "max_active_uploads_per_user=100000\nmax_active_uploads_total=0\n"
+                 "max_upload_records_per_user=2147483647\nmax_upload_records_total=0\n"
+                 "upload_idle_timeout_days=3\nupload_max_lifetime_days=3650\nupload_history_retention_days=1\n"
+                 "upload_scan_batch_size=1\nupload_history_prune_batch_size=200\n"
+                 "default_concurrent_uploads=2\ndefault_concurrent_downloads=3\n"
+                 "max_concurrent_uploads_total=4\nmax_concurrent_downloads_total=5\n"
+                 "max_upload_rate_kib_s_total=27\nmax_download_rate_kib_s_total=29\n";
     auto parsed = config::detail::parseConfiguration(input);
     BOOST_REQUIRE(parsed);
     auto encoded = config::detail::serializeConfiguration(parsed.value());

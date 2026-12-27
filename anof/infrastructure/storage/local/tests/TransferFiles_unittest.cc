@@ -1,3 +1,5 @@
+// 用真实目录和故障注入验证定位读写、原子发布及中断后补同步。
+
 #define BOOST_TEST_MODULE TransferFiles
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
@@ -17,6 +19,7 @@ T take(FileResult<T> value) {
     return std::move(std::get<T>(value));
 }
 void ok(FileStatus value) { BOOST_REQUIRE(std::holds_alternative<std::monostate>(value)); }
+/// 创建同卷私有目录，分别观察上传与对象路径。
 struct Fixture {
     std::filesystem::path root;
     std::unique_ptr<TransferFileStore> store;
@@ -25,7 +28,8 @@ struct Fixture {
         auto* p = mkdtemp(pattern);
         BOOST_REQUIRE(p);
         root = p;
-        for (auto name : { ".anof", ".anof/uploads", ".anof/objects", ".anof/quarantine" }) BOOST_REQUIRE_EQUAL(mkdir((root / name).c_str(), 0700), 0);
+        for (auto name : { ".anof", ".anof/uploads", ".anof/objects", ".anof/quarantine" })
+            BOOST_REQUIRE_EQUAL(mkdir((root / name).c_str(), 0700), 0);
         store = take(openLocalTransferFileStore(root));
     }
     ~Fixture() {
@@ -35,6 +39,7 @@ struct Fixture {
     }
 };
 }  // namespace
+// 定位写入的字节应与流式摘要一致，发布后可读取并清理。
 BOOST_AUTO_TEST_CASE(positioned_io_hash_publish_and_cleanup) {
     Fixture f;
     auto upload = id<UploadId>();
@@ -66,6 +71,7 @@ BOOST_AUTO_TEST_CASE(positioned_io_hash_publish_and_cleanup) {
     ok(f.store->removeAndSync(ObjectFile{ blob }));
     BOOST_CHECK(std::get<TransferFileError>(f.store->stat(*object)) == TransferFileError::Integrity);
 }
+// 空文件和跨块访问仍须检查范围及句柄来源。
 BOOST_AUTO_TEST_CASE(empty_multiblock_bounds_and_identity_validation) {
     Fixture f;
     auto file = take(f.store->create(id<UploadId>()));
@@ -94,6 +100,7 @@ BOOST_AUTO_TEST_CASE(empty_multiblock_bounds_and_identity_validation) {
     BOOST_REQUIRE_EQUAL(link(name.c_str(), (f.root / "hardlink").c_str()), 0);
     BOOST_CHECK(std::holds_alternative<TransferFileError>(f.store->stat(*file)));
 }
+// 生成的标识能安全定位，未知文件只作为枚举证据返回。
 BOOST_AUTO_TEST_CASE(secure_ids_and_unknown_inventory) {
     auto generator = crypto::makeSodiumTransferIdGenerator();
     BOOST_REQUIRE(generator);
@@ -123,6 +130,7 @@ BOOST_AUTO_TEST_CASE(secure_ids_and_unknown_inventory) {
     BOOST_CHECK(std::holds_alternative<TransferFileError>(f.store->inventory(InventoryArea::Uploads, PageSize{}, {})));
 }
 namespace {
+/// 在真实读写或目录同步的指定时点返回故障。
 class Faults final : public detail::FileOperations {
 public:
     enum Mode { None,
@@ -196,6 +204,7 @@ public:
     }
 };
 }  // namespace
+// 短读写应继续，失败保留可核对的文件及具体错误。
 BOOST_AUTO_TEST_CASE(short_io_and_failures_preserve_evidence_and_error_classes) {
     Fixture f;
     auto faults = std::make_shared<Faults>();
@@ -232,6 +241,7 @@ BOOST_AUTO_TEST_CASE(short_io_and_failures_preserve_evidence_and_error_classes) 
     ok(f.store->removeAndSync(ObjectFile{ id<BlobId>() }));
     BOOST_CHECK(faults->syncCalls > calls);
 }
+// 目标已存在或目录被替换时禁止覆盖。
 BOOST_AUTO_TEST_CASE(no_replace_and_directory_replacement_are_rejected) {
     Fixture f;
     auto file = take(f.store->create(id<UploadId>()));
@@ -244,6 +254,7 @@ BOOST_AUTO_TEST_CASE(no_replace_and_directory_replacement_are_rejected) {
     BOOST_CHECK(std::get<TransferFileError>(f.store->stat(*file)) == TransferFileError::Integrity);
 }
 
+// 发布已发生后同步失败须保留对象，释放句柄不能撤销效果。
 BOOST_AUTO_TEST_CASE(post_publish_sync_failure_and_handle_cleanup_preserve_evidence) {
     Fixture f;
     auto faults = std::make_shared<Faults>();
@@ -266,6 +277,7 @@ BOOST_AUTO_TEST_CASE(post_publish_sync_failure_and_handle_cleanup_preserve_evide
     BOOST_CHECK_EQUAL(count(), before);
 }
 
+// 逐个同步点注入失败，重试必须补齐对象及各级目录。
 BOOST_AUTO_TEST_CASE(publication_recovery_syncs_every_required_entry_and_retries) {
     Fixture f;
     auto faults = std::make_shared<Faults>();
@@ -296,7 +308,8 @@ BOOST_AUTO_TEST_CASE(publication_recovery_syncs_every_required_entry_and_retries
     }
     faults->failSyncAt = 0;
     const auto objectPath = f.root / ".anof/objects/12" / id<BlobId>().toString();
-    struct stat before{}, after{};
+    struct stat before {
+    }, after{};
     BOOST_REQUIRE_EQUAL(lstat(objectPath.c_str(), &before), 0);
     for (int i = 0; i < 2; ++i) {
         faults->synced.clear();
@@ -320,6 +333,7 @@ BOOST_AUTO_TEST_CASE(publication_recovery_syncs_every_required_entry_and_retries
     BOOST_CHECK(std::get<TransferFileError>(f.store->syncPublication(id<UploadId>(), id<BlobId>())) == TransferFileError::Integrity);
 }
 
+// 删除后即使文件已消失也要复核对象目录和分片身份。
 BOOST_AUTO_TEST_CASE(deletion_sync_revalidates_object_and_shard_directory_identity) {
     for (bool shard : { false, true }) {
         Fixture f;

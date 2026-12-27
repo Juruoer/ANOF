@@ -1,5 +1,6 @@
+// 定义服务启动前的 HTTP 装配入口及各类请求的期限。
+
 #pragma once
-#include <anof/application/ports/InviteHistoryDispatcher.h>
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/ports/AccountDeletionDispatcher.h>
 #include <anof/application/ports/AdminResourceDispatcher.h>
@@ -9,6 +10,7 @@
 #include <anof/application/ports/DriveDispatcher.h>
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <anof/application/ports/InstancePreparation.h>
+#include <anof/application/ports/InviteHistoryDispatcher.h>
 #include <anof/application/ports/SessionTokenCodec.h>
 #include <anof/application/ports/TransferDispatcher.h>
 #include <anof/application/ports/TransferPolicyDispatcher.h>
@@ -17,9 +19,12 @@
 
 namespace anof::http {
 
+/// 为已解析身份的目录请求创建回调。
+/// 只在调用期间借用请求，后续发送须使用原循环的 writer。
 using CreateDirectoryStream = std::function<muduox::net::HttpStreamCallbacks(
     RequestContext, const muduox::net::HttpRequest&, const std::shared_ptr<muduox::net::HttpResponseWriter>&)>;
 
+/// 限制同时处理的交换数和各阶段的绝对期限，时间单位为秒。
 struct HttpApiOptions {
     std::size_t maxInFlight = 128;
     // 允许收紧期限供部署和测试使用，不允许扩大或禁用契约期限。
@@ -30,16 +35,26 @@ struct HttpApiOptions {
     double contentResponseSeconds = 21600;
 };
 
+/// 为 HTTP 服务装配路由、请求预检和交换观测。
+/// 构造时建立选择器，启动监听前用 configure 将策略交给服务器。服务的启动与停止由调用方负责。
+/// 服务器持有回调副本，回调借用的端口和标识生成器须存活到 HTTP 清理和在途任务完成。
 class HttpApi {
 public:
-    // ready 和 stream 必填；stream 收到自有身份上下文，但请求仍为借用。
-    // 注入依赖及回调捕获资源须活过 server 的 HTTP 清理和全部外部任务完成。
-    HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity,
-            std::function<bool()> ready, CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher, InviteHistoryDispatcher& inviteHistory, AccountDeletionDispatcher& accountDeletionDispatcher, TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher, BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch, DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher, TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources, const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
+    /// 校验入口配置并为各路由绑定调度器。缺少 ready、目录回调或期限设置无效时抛出 invalid_argument。
+    /// stream 接收自有身份上下文，只在调用期间借用请求。回调引用的资源须覆盖所有交换及其异步工作。
+    HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity, std::function<bool()> ready,
+            CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher,
+            InviteHistoryDispatcher& inviteHistory, AccountDeletionDispatcher& accountDeletionDispatcher,
+            TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher,
+            BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch,
+            DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher,
+            TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources,
+            const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
             HttpObservation observation = {}, HttpApiOptions options = {});
     HttpApi(const HttpApi&) = delete;
     HttpApi& operator=(const HttpApi&) = delete;
-    // 所属 loop、server.start 之前仅调用一次。不启动或停止 server，也不退出 loop。
+    /// 为服务器设置单循环处理、输入输出限制、超时、观测和请求选择器。
+    /// 在服务器所属循环、启动监听前调用。一个 HttpApi 实例只能配置一次，重复调用抛出 logic_error。
     void configure(muduox::net::HttpServer& server);
 
 private:

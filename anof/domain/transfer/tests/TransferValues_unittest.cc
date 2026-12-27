@@ -1,3 +1,5 @@
+// 验证传输数值、容量与时间边界，以及上传跨状态时的预留和清理责任。
+
 #define BOOST_TEST_MODULE AnofTransferValues
 #include <anof/application/ports/TransferDispatcher.h>
 #include <anof/application/ports/TransferMetadataStore.h>
@@ -16,9 +18,31 @@ Upload sample() {
     const auto id = "11111111-1111-4111-8111-111111111111";
     UploadTarget target{ NodeId::parse(id).value(), "file" };
     const UtcTime now(std::chrono::microseconds(100));
-    return { UploadId::parse(id).value(), UserId::parse(id).value(), OperationId::parse(id).value(), { SpaceId::parse(id).value(), target, FileLength::from(5).value(), std::nullopt }, target, {}, UploadState::Creating, {}, std::nullopt, std::nullopt, StagingLocation::Temporary, std::nullopt, now, now, uploadExpiry(now, now).value(), {}, {}, false, false, {}, makeUploadDeadline(now, {}).value(), {} };
+    return { UploadId::parse(id).value(),
+             UserId::parse(id).value(),
+             OperationId::parse(id).value(),
+             { SpaceId::parse(id).value(), target, FileLength::from(5).value(), std::nullopt },
+             target,
+             {},
+             UploadState::Creating,
+             {},
+             std::nullopt,
+             std::nullopt,
+             StagingLocation::Temporary,
+             std::nullopt,
+             now,
+             now,
+             uploadExpiry(now, now).value(),
+             {},
+             {},
+             false,
+             false,
+             {},
+             makeUploadDeadline(now, {}).value(),
+             {} };
 }
 }  // namespace
+// 通过合成数值覆盖大文件边界，无需实际分配磁盘。
 BOOST_AUTO_TEST_CASE(checked_numeric_boundaries_without_large_files) {
     BOOST_CHECK(FileLength::from(kMaxFileBytes));
     BOOST_CHECK(!FileLength::from(kMaxFileBytes + 1));
@@ -35,6 +59,7 @@ BOOST_AUTO_TEST_CASE(checked_numeric_boundaries_without_large_files) {
     BOOST_CHECK(checkedTransferInteger<std::int64_t>(bytes(kMaxFileBytes)));
     BOOST_CHECK(!UploadGeneration::from(INT64_MAX).value().add(1));
 }
+// 检查摘要、传输标识及数据所有权的约束。
 BOOST_AUTO_TEST_CASE(digests_ids_and_ownership) {
     std::string hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     BOOST_TEST(Sha256::parse(hex).value().toString() == hex);
@@ -48,6 +73,7 @@ BOOST_AUTO_TEST_CASE(digests_ids_and_ownership) {
     Blob blob{ BlobId::parse("abcdef12-1111-4111-8111-111111111111").value(), {}, Sha256::parse(hex).value() };
     BOOST_TEST(blob.storageKey() == "objects/ab/abcdef12-1111-4111-8111-111111111111");
 }
+// 验证磁盘安全余量的舍入和溢出处理。
 BOOST_AUTO_TEST_CASE(disk_margin_and_overflow) {
     DiskSafetyPolicy policy{ bytes(0), SafetyPercent::from(5).value() };
     BOOST_TEST(diskSafetyMargin(bytes(101), policy).value().value() == 6);
@@ -57,6 +83,7 @@ BOOST_AUTO_TEST_CASE(disk_margin_and_overflow) {
     BOOST_CHECK(requireDiskCapacity(bytes(10), bytes(3), FileLength::from(4).value(), bytes(3)));
     BOOST_CHECK(!requireDiskCapacity(bytes(9), bytes(3), FileLength::from(4).value(), bytes(3)));
 }
+// 预留的增加、结转和释放必须守恒，不能扣成负数。
 BOOST_AUTO_TEST_CASE(reservations_are_conserved_and_underflow_is_rejected) {
     QuotaState q{ quota(100, 10), quota(10, 1), quota(0, 0) };
     auto reserved = reserveQuota(q, quota(90, 1));
@@ -75,6 +102,7 @@ BOOST_AUTO_TEST_CASE(reservations_are_conserved_and_underflow_is_rejected) {
     BOOST_TEST(empty.value().reserved.nodes.value() == 1);
     BOOST_CHECK(!reserveQuota({ quota(INT64_MAX, 10), quota(INT64_MAX, 0), quota(1, 0) }, quota(0, 0)));
 }
+// 逻辑取消后仍要为尚未删除的暂存内容保留预算。
 BOOST_AUTO_TEST_CASE(physical_reservation_survives_logical_cancellation) {
     StorageSnapshot initial{ bytes(100), bytes(10), bytes(0), Revision{} };
     auto held = reserveStorage(initial, bytes(90));
@@ -102,6 +130,7 @@ BOOST_AUTO_TEST_CASE(physical_reservation_survives_logical_cancellation) {
     BOOST_CHECK(releaseStorage(held.value(), bytes(90)));
     BOOST_CHECK(!reserveStorage(held.value(), bytes(0)));
 }
+// 检查上传各状态的字段组合、迁移和历史保留条件。
 BOOST_AUTO_TEST_CASE(upload_invariants_transitions_and_retention) {
     auto u = sample();
     BOOST_REQUIRE(validateUpload(u));
@@ -148,6 +177,7 @@ BOOST_AUTO_TEST_CASE(upload_invariants_transitions_and_retention) {
     BOOST_CHECK(!validateUploadReplacement(cancelled, cleaned));
     BOOST_CHECK(!mayTransition(UploadState::Cancelled, UploadState::Open));
 }
+// 到期时间不能越过绝对期限，计算溢出必须报错。
 BOOST_AUTO_TEST_CASE(expiry_is_capped_and_checked) {
     UtcTime zero{};
     BOOST_CHECK(uploadExpiry(zero, zero).value() == zero + std::chrono::hours(24 * 7));
@@ -156,29 +186,31 @@ BOOST_AUTO_TEST_CASE(expiry_is_capped_and_checked) {
     BOOST_CHECK(!uploadExpiry(zero, zero - std::chrono::microseconds(1)));
 }
 
+// 多个登记上限同时触发时按约定顺序返回首个有效限制。
 BOOST_AUTO_TEST_CASE(capacity_limits_report_first_enabled_threshold) {
     UploadCapacityLimits limits;
-    BOOST_CHECK(requireUploadCapacity({127, 5000, 9000, 100000}, limits));
+    BOOST_CHECK(requireUploadCapacity({ 127, 5000, 9000, 100000 }, limits));
     limits.activeUser = UserActiveLimit::from(2).value();
     limits.activeInstance = InstanceActiveLimit::from(5).value();
     limits.recordsUser = UploadRecordLimit::from(8).value();
     limits.recordsInstance = UploadRecordLimit::from(10).value();
-    BOOST_CHECK(requireUploadCapacity({2,5,8,10}, limits).error().code == ErrorCode::UserActiveUploadLimit);
-    BOOST_CHECK(requireUploadCapacity({1,5,8,10}, limits).error().code == ErrorCode::InstanceActiveUploadLimit);
-    BOOST_CHECK(requireUploadCapacity({1,4,8,10}, limits).error().code == ErrorCode::UserUploadRecordLimit);
-    BOOST_CHECK(requireUploadCapacity({1,4,7,10}, limits).error().code == ErrorCode::InstanceUploadRecordLimit);
-    BOOST_CHECK(requireUploadCapacity({1,4,7,9}, limits));
-    BOOST_CHECK(requireUploadCapacity({3,2,8,10}, limits).error().code == ErrorCode::IntegrityError);
+    BOOST_CHECK(requireUploadCapacity({ 2, 5, 8, 10 }, limits).error().code == ErrorCode::UserActiveUploadLimit);
+    BOOST_CHECK(requireUploadCapacity({ 1, 5, 8, 10 }, limits).error().code == ErrorCode::InstanceActiveUploadLimit);
+    BOOST_CHECK(requireUploadCapacity({ 1, 4, 8, 10 }, limits).error().code == ErrorCode::UserUploadRecordLimit);
+    BOOST_CHECK(requireUploadCapacity({ 1, 4, 7, 10 }, limits).error().code == ErrorCode::InstanceUploadRecordLimit);
+    BOOST_CHECK(requireUploadCapacity({ 1, 4, 7, 9 }, limits));
+    BOOST_CHECK(requireUploadCapacity({ 3, 2, 8, 10 }, limits).error().code == ErrorCode::IntegrityError);
 }
 
+// 进度续期和终态保留沿用记录中的期限。
 BOOST_AUTO_TEST_CASE(saved_deadlines_bound_progress_and_terminal_retention) {
     auto u = sample();
     const auto day = std::chrono::hours(24);
     UploadLifetimePolicy policy;
     u.deadline = makeUploadDeadline(u.createdAt, policy).value();
     BOOST_REQUIRE(validateUploadDeadlines(u));
-    BOOST_CHECK(uploadExpiry(u.createdAt, u.createdAt + 6*day, *u.deadline).value() == u.createdAt + 13*day);
-    BOOST_CHECK(uploadExpiry(u.createdAt, u.createdAt + 29*day, *u.deadline).value() == u.createdAt + 30*day);
+    BOOST_CHECK(uploadExpiry(u.createdAt, u.createdAt + 6 * day, *u.deadline).value() == u.createdAt + 13 * day);
+    BOOST_CHECK(uploadExpiry(u.createdAt, u.createdAt + 29 * day, *u.deadline).value() == u.createdAt + 30 * day);
     auto terminal = u;
     terminal.generation = u.generation.add(1).value();
     terminal.state = UploadState::Cancelled;

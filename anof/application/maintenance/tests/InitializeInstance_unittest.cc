@@ -1,3 +1,5 @@
+// 用可控适配器检查首次初始化与补完发布的顺序、持锁范围和失败边界。
+
 #define BOOST_TEST_MODULE InitializeInstance
 #include <anof/application/maintenance/InitializeInstance.h>
 
@@ -135,10 +137,13 @@ struct Fixture {
     Ids ids;
     Time time;
     InitResult<InitReceipt> run() {
-        return InitializeInstance(files, db, passwords, ids, time, keys).execute(TransferInitOptions{ options(), ByteCount::from(4096).value() }, PasswordInput::parse("test-password-here").value(), id<RequestId>());
+        return InitializeInstance(files, db, passwords, ids, time, keys)
+            .execute(TransferInitOptions{ options(), ByteCount::from(4096).value() },
+                     PasswordInput::parse("test-password-here").value(), id<RequestId>());
     }
 };
 }  // namespace
+// 初始化各阶段必须依次执行，所有写入都在实例锁内完成。
 BOOST_AUTO_TEST_CASE(sequence_and_lease_cover_all_writes) {
     Fixture f;
     BOOST_REQUIRE(f.run());
@@ -153,6 +158,7 @@ BOOST_AUTO_TEST_CASE(sequence_and_lease_cover_all_writes) {
                                            InitStage::Bootstrap, InitStage::PublishFormat, InitStage::ClearPending };
     BOOST_CHECK(f.state.calls == expected);
 }
+// 逐阶段注入失败，确认不会自动重试或继续发布。
 BOOST_AUTO_TEST_CASE(each_failure_stops_without_retry_or_publication) {
     for (auto stage : { InitStage::HashPassword, InitStage::CreateDirectory, InitStage::WriteConfiguration,
                         InitStage::Bootstrap, InitStage::PublishFormat, InitStage::ClearPending }) {
@@ -166,6 +172,7 @@ BOOST_AUTO_TEST_CASE(each_failure_stops_without_retry_or_publication) {
         if (stage == InitStage::Bootstrap) BOOST_CHECK(result.error().code == InitError::CommitOutcomeUnknown);
     }
 }
+// 写入阶段抛异常时仍须保留结果未知的分类。
 BOOST_AUTO_TEST_CASE(exceptions_preserve_uncertain_write_classification) {
     for (auto stage : { InitStage::Bootstrap, InitStage::PublishFormat, InitStage::ClearPending }) {
         Fixture f;
@@ -177,6 +184,7 @@ BOOST_AUTO_TEST_CASE(exceptions_preserve_uncertain_write_classification) {
         BOOST_CHECK(!f.state.held);
     }
 }
+// 补完初始化只核验已有引导，不能重建身份或再次计算密码。
 BOOST_AUTO_TEST_CASE(finish_verifies_before_publication_and_never_recreates_or_hashes) {
     Fixture f;
     BOOST_REQUIRE(FinishInitialization(f.files, f.db).execute("/test/instance"));
@@ -188,11 +196,14 @@ BOOST_AUTO_TEST_CASE(finish_verifies_before_publication_and_never_recreates_or_h
     BOOST_CHECK(!FinishInitialization(failed.files, failed.db).execute("/test/instance"));
     BOOST_CHECK(failed.state.calls.back() == InitStage::Verify);
 }
+// 在产生后续副作用前拒绝无效输入和不匹配的回执。
 BOOST_AUTO_TEST_CASE(invalid_input_and_receipt_prevent_side_effects) {
     Fixture f;
     auto input = options();
     input.configuration.developmentHttp = false;
-    auto result = InitializeInstance(f.files, f.db, f.passwords, f.ids, f.time, f.keys).execute(TransferInitOptions{ std::move(input), ByteCount::from(4096).value() }, PasswordInput::parse("test-password-here").value(), id<RequestId>());
+    auto result = InitializeInstance(f.files, f.db, f.passwords, f.ids, f.time, f.keys)
+                      .execute(TransferInitOptions{ std::move(input), ByteCount::from(4096).value() },
+                               PasswordInput::parse("test-password-here").value(), id<RequestId>());
     BOOST_CHECK(!result);
     BOOST_CHECK(f.state.calls.empty());
     f.state.badReceipt = true;

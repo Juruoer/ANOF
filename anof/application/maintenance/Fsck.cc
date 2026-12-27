@@ -1,6 +1,6 @@
 #include <anof/application/maintenance/Initialization.h>
-#include <anof/domain/transfer/TransferPolicy.h>
 #include <anof/application/maintenance/internal/FsckSupport.h>
+#include <anof/domain/transfer/TransferPolicy.h>
 
 #include <algorithm>
 namespace anof {
@@ -18,6 +18,7 @@ public:
     }
     Result<VersionWindow> versions(ContentId id, VersionRange range) override { return reader_.versions(id, range); }
     Result<ByteCount> unwrittenPhysicalBytes() override { return reader_.unwrittenPhysicalBytes(); }
+
 private:
     ContentReader& reader_;
     BlobId object_;
@@ -39,7 +40,8 @@ MaintenanceResult<FsckResult> FsckService::inspect(const MaintenanceContext& c, 
         return failure(c, MaintenanceError::InternalError);
     }
 }
-MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext& c, const InstanceLease& lease, const FsckRequest& request, const FindingSink& sink) {
+MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext& c, const InstanceLease& lease,
+                                                       const FsckRequest& request, const FindingSink& sink) {
     try {
         check(c);
         if (lease.root() != request.root || (request.mode != InspectionMode::Quick && request.mode != InspectionMode::Full))
@@ -65,8 +67,9 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
             }
         };
         auto finding = [&](FindingCode code, const MaintenanceFileKey& key, bool repairable = false) {
-            auto resource = std::holds_alternative<BlobId>(key) ? MaintenanceResource::Blob : std::holds_alternative<UploadId>(key) ? MaintenanceResource::Upload
-                                                                                                                                    : MaintenanceResource::Quarantine;
+            auto resource = std::holds_alternative<BlobId>(key)     ? MaintenanceResource::Blob
+                            : std::holds_alternative<UploadId>(key) ? MaintenanceResource::Upload
+                                                                    : MaintenanceResource::Quarantine;
             auto id = std::visit([](auto value) { return MaintenanceResourceId::parse(value.toString()).value(); }, key);
             emit({ code, FindingSeverity::Error, resource, id, key, repairable });
         };
@@ -129,7 +132,10 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                 if(b.state==BlobState::Deleting) {
                     if(row.nodeReference||row.uploadReference) {finding(FindingCode::UploadStateInconsistent,b.content.id);safePlan=false;return;}
                     finding(FindingCode::MaintenancePending,b.content.id,true);
-                    add(ResumeDeletingBlob{b.content.id,b.revision,checked(c,digest_.digest(b.content.id.toString()+":"+std::to_string(b.revision.value())+":"+std::to_string(b.chargedBytes.value())))});
+                    add(ResumeDeletingBlob{
+                        b.content.id, b.revision,
+                        checked(c, digest_.digest(b.content.id.toString() + ":" + std::to_string(b.revision.value()) +
+                                                  ":" + std::to_string(b.chargedBytes.value()))) });
                     return;
                 }
                 const bool encrypted = b.content.format != ContentFormat::Plain;
@@ -153,12 +159,19 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                 std::optional<UnavailableEvidence> damage;
                 if(!file)damage=UnavailableEvidence{UnavailableReason::Missing,{},{}};
                 else if(file->evidence.size != cost.file)damage=UnavailableEvidence{UnavailableReason::Length,file->evidence,{}};
-                else if(request.mode==InspectionMode::Full&&file->sha256!=b.content.sha256)damage=UnavailableEvidence{UnavailableReason::Hash,file->evidence,file->sha256};
+                else if (request.mode == InspectionMode::Full && file->sha256 != b.content.sha256)
+                    damage = UnavailableEvidence{ UnavailableReason::Hash, file->evidence, file->sha256 };
                 if(damage) {
-                    finding(damage->reason==UnavailableReason::Missing?FindingCode::ObjectMissing:damage->reason==UnavailableReason::Length?FindingCode::ObjectLengthMismatch:FindingCode::ObjectHashMismatch,b.content.id,true);
+                    finding(damage->reason == UnavailableReason::Missing  ? FindingCode::ObjectMissing
+                            : damage->reason == UnavailableReason::Length ? FindingCode::ObjectLengthMismatch
+                                                                          : FindingCode::ObjectHashMismatch,
+                            b.content.id, true);
                     auto payload=MarkBlobUnavailable{b.content.id,b.revision,*damage};
-                    if(b.state!=BlobState::Unavailable||!b.unavailable||maintenanceActionBytes(payload)!=maintenanceActionBytes(MarkBlobUnavailable{b.content.id,b.revision,*b.unavailable}))add(payload);
-                } else if(b.state==BlobState::Unavailable) {
+                    if (b.state != BlobState::Unavailable || !b.unavailable ||
+                        maintenanceActionBytes(payload) !=
+                            maintenanceActionBytes(MarkBlobUnavailable{ b.content.id, b.revision, *b.unavailable }))
+                        add(payload);
+                } else if (b.state == BlobState::Unavailable) {
                     finding(FindingCode::MaintenancePending,b.content.id,request.mode==InspectionMode::Full);
                     if(request.mode==InspectionMode::Full&&file)add(VerifyRestoredBlob{b.content.id,b.revision,file->evidence,*file->sha256});
                 } });
@@ -217,11 +230,20 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                     }
                 }
                 finding(FindingCode::MaintenancePending,u.id,true);
-                auto proof=checked(c,digest_.digest(u.id.toString()+":"+std::to_string(u.generation.value())+":"+std::to_string(static_cast<int>(u.state))+":"+std::to_string(u.durableOffset.value())));
+                auto proof = checked(c, digest_.digest(u.id.toString() + ":" + std::to_string(u.generation.value()) +
+                                                       ":" + std::to_string(static_cast<int>(u.state)) + ":" +
+                                                       std::to_string(u.durableOffset.value())));
                 add(ResumeUpload{u.id,u.generation,proof}); });
-            pages<QuarantineId>(c, [&](auto after) { return reader->quarantine(c, PageSize::from(200).value(), after); }, [&](const QuarantineEntry& q) {
-                auto f=observe(q.id,request.mode);
-                if(q.state!=QuarantineState::Held||!f||!same(f->evidence,q.evidence)||(request.mode==InspectionMode::Full&&f->sha256!=q.sha256)) {finding(FindingCode::UnsafeEntry,q.id);safePlan=false;} });
+            pages<QuarantineId>(
+                c, [&](auto after) { return reader->quarantine(c, PageSize::from(200).value(), after); },
+                [&](const QuarantineEntry& q) {
+                    auto f = observe(q.id, request.mode);
+                    if (q.state != QuarantineState::Held || !f || !same(f->evidence, q.evidence) ||
+                        (request.mode == InspectionMode::Full && f->sha256 != q.sha256)) {
+                        finding(FindingCode::UnsafeEntry, q.id);
+                        safePlan = false;
+                    }
+                });
             auto inventory = take(captured->inventory(c, lease, InspectionMode::Quick));
             std::size_t count = 0;
             for (;;) {
@@ -249,17 +271,29 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                     }
                     if (const auto* id = std::get_if<BlobId>(&f.key)) {
                         owned = bool(object(*id));
-                        if (!owned) pages<UploadId>(c, [&](auto after) { return reader->uploads(c, PageSize::from(200).value(), after); }, [&](const Upload& u) {if(u.pendingBlobId&&*u.pendingBlobId==*id)owned=true; });
+                        if (!owned)
+                            pages<UploadId>(
+                                c, [&](auto after) { return reader->uploads(c, PageSize::from(200).value(), after); },
+                                [&](const Upload& u) {
+                                    if (u.pendingBlobId && *u.pendingBlobId == *id) owned = true;
+                                });
                     } else
                         owned = bool(upload(std::get<UploadId>(f.key)));
                     // 即使隔离已移动，源键仍有持久责任，不能再次产生新的孤儿计划。
-                    pages<QuarantineId>(c, [&](auto after) { return reader->quarantine(c, PageSize::from(200).value(), after); }, [&](const QuarantineEntry& q) {if(std::visit([](auto id)->MaintenanceFileKey{return id;},q.source)==f.key)owned=true; });
+                    pages<QuarantineId>(
+                        c, [&](auto after) { return reader->quarantine(c, PageSize::from(200).value(), after); },
+                        [&](const QuarantineEntry& q) {
+                            if (std::visit([](auto id) -> MaintenanceFileKey { return id; }, q.source) == f.key)
+                                owned = true;
+                        });
                     if (!owned) {
                         finding(FindingCode::OrphanObject, f.key, true);
                         if (request.plan) {
                             auto full = observe(f.key, InspectionMode::Full);
                             if (!full || !same(full->evidence, f.evidence) || !full->sha256) throw failure(c, MaintenanceError::StalePlan);
-                            auto source = std::holds_alternative<BlobId>(f.key) ? std::variant<BlobId, UploadId>{ std::get<BlobId>(f.key) } : std::variant<BlobId, UploadId>{ std::get<UploadId>(f.key) };
+                            auto source = std::holds_alternative<BlobId>(f.key)
+                                              ? std::variant<BlobId, UploadId>{ std::get<BlobId>(f.key) }
+                                              : std::variant<BlobId, UploadId>{ std::get<UploadId>(f.key) };
                             add(QuarantineOrphan{ source, checked(c, ids_.nextQuarantine()), f.evidence, *full->sha256 });
                         }
                     }
@@ -270,10 +304,13 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
         report.complete &= finalSummary.complete;
         report.detailsTruncated |= finalSummary.detailsTruncated;
         reader.reset();
+        // 检查可能跨越多页和多次文件读取，生成计划前还要确认来源与开始时一致。
         auto after = take(access_.captureInspection(c, lease, request.workDirectory));
         if (!same(capture->fingerprint(), after->fingerprint())) throw failure(c, MaintenanceError::StalePlan);
         FsckResult result{ identity, capture->fingerprint(), report, {} };
-        if (request.plan && safePlan && !pending && report.status() != MaintenanceReportStatus::Incomplete && identity.instance && identity.schemaVersion == InitializationIdentity::schemaVersion && identity.formatVersion == InitializationIdentity::formatVersion) {
+        if (request.plan && safePlan && !pending && report.status() != MaintenanceReportStatus::Incomplete &&
+            identity.instance && identity.schemaVersion == InitializationIdentity::schemaVersion &&
+            identity.formatVersion == InitializationIdentity::formatVersion) {
             auto order = [](const MaintenanceAction& a) {
                 return std::to_string(a.payload.index()) + std::visit([](const auto& p) -> std::string {
                            using T = std::decay_t<decltype(p)>;
@@ -287,11 +324,22 @@ MaintenanceResult<FsckResult> FsckService::inspectHeld(const MaintenanceContext&
                                                                       a.payload);
             };
             std::sort(actions.begin(), actions.end(), [&](const auto& a, const auto& b) { return order(a) < order(b); });
-            result.plan = MaintenancePlan{ checked(c, ids_.nextPlan()), *identity.instance, InitializationIdentity::schemaVersion, InitializationIdentity::formatVersion, kMaintenancePlanFormat, result.source, request.mode, report, std::move(actions), {} };
+            result.plan = MaintenancePlan{ checked(c, ids_.nextPlan()),
+                                           *identity.instance,
+                                           InitializationIdentity::schemaVersion,
+                                           InitializationIdentity::formatVersion,
+                                           kMaintenancePlanFormat,
+                                           result.source,
+                                           request.mode,
+                                           report,
+                                           std::move(actions),
+                                           {} };
             auto proofReader = take(inspection_.open(c, *capture));
             auto proofFiles = checked(c, tools_.captureFiles(dynamic_cast<ContentReader&>(*proofReader)));
             result.plan->continuation = continuation(c, *proofReader, *proofFiles, lease, digest_, *result.plan, capture->configurationFingerprint());
-            if (!validateMaintenancePlan(*result.plan) || maintenancePlanBytes(*result.plan).size() > kMaintenancePlanBytes) throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Plan);
+            if (!validateMaintenancePlan(*result.plan) ||
+                maintenancePlanBytes(*result.plan).size() > kMaintenancePlanBytes)
+                throw failure(c, MaintenanceError::InvalidPlan, MaintenanceStage::Plan);
         }
         return result;
     } catch (const MaintenanceFailure& e) {

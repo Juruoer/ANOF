@@ -1,10 +1,15 @@
+// 验证多用户多流之间的额度分配、短写结算和重新配置。
+
 #define BOOST_TEST_MODULE TransferRateBucket
 #include <anof/runtime/TransferRateBucket.h>
 #include <tests/support/EventLoopWait.h>
+
 #include <boost/test/unit_test.hpp>
 
 using namespace anof;
 using namespace anof::runtime;
+
+// 多条流轮流消费共享额度，短写归还余额，取消移除等待。
 BOOST_AUTO_TEST_CASE(shared_credit_short_writes_round_robin_and_cancellation) {
     muduox::net::EventLoop loop;
     TransferByteAllowance::Clock::time_point now{};
@@ -21,14 +26,16 @@ BOOST_AUTO_TEST_CASE(shared_credit_short_writes_round_robin_and_cancellation) {
         BOOST_REQUIRE_EQUAL(bytes, 64U);
         a.settle(bytes);
         first = true;
-    }), 0U);
+    }),
+                        0U);
     BOOST_REQUIRE_EQUAL(b.acquire(64, [&] {
         BOOST_CHECK(first);
         auto bytes = b.acquire(64, {});
         BOOST_REQUIRE_EQUAL(bytes, 64U);
         b.settle(bytes);
         second = true;
-    }), 0U);
+    }),
+                        0U);
     now += std::chrono::milliseconds(125);
     BOOST_REQUIRE(test::waitFor(loop, [&] { return second; }));
     bool cancelledWake = false, resumed = false;
@@ -44,6 +51,7 @@ BOOST_AUTO_TEST_CASE(shared_credit_short_writes_round_robin_and_cancellation) {
     BOOST_CHECK_EQUAL(b.acquire(1, [] {}), 0U);
 }
 
+// 实例先轮转账户再轮转流，额度不足的账户不能阻塞其他用户。
 BOOST_AUTO_TEST_CASE(instance_rotates_users_before_streams_and_skips_blocked_accounts) {
     muduox::net::EventLoop loop;
     TransferByteAllowance::Clock::time_point now{};
@@ -79,11 +87,13 @@ BOOST_AUTO_TEST_CASE(instance_rotates_users_before_streams_and_skips_blocked_acc
         BOOST_REQUIRE_EQUAL(b1.acquire(100, {}), 100U);
         b1.settle(100);
         skipped = true;
-    }), 0U);
+    }),
+                      0U);
     BOOST_REQUIRE(test::waitFor(loop, [&] { return skipped; }));
     a1.cancel();
 }
 
+// 两级额度在退款、改限和取消后保持一致，重连不能重置预算。
 BOOST_AUTO_TEST_CASE(two_level_credit_refunds_reconfiguration_cancellation_and_reconnect) {
     muduox::net::EventLoop loop;
     TransferByteAllowance::Clock::time_point now{};

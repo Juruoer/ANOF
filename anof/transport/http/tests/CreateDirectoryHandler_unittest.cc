@@ -1,6 +1,8 @@
+// 控制目录任务与 HTTP 交换的先后次序，核对停止、取消和观测。
+
 #include <tests/support/BatchDispatcherFixture.h>
-#include <tests/support/InviteHistoryFixture.h>
 #include <tests/support/EventLoopWait.h>
+#include <tests/support/InviteHistoryFixture.h>
 #define BOOST_TEST_MODULE CreateDirectoryHttp
 #include <anof/transport/http/CreateDirectoryHandler.h>
 #include <muduox/net/EventLoop.h>
@@ -20,17 +22,21 @@ const std::string parent = "20000000-0000-4000-8000-000000000001";
 const std::string node = "30000000-0000-4000-8000-000000000001";
 std::string body() { return nlohmann::json{ { "space_id", space }, { "parent_id", parent }, { "name", "家庭照片" } }.dump(); }
 std::string head(std::size_t length, bool close = true) {
-    return "POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(length) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n";
+    return "POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(length) + (close ? "\r\nConnection: close" : "") + "\r\n\r\n";
 }
 nlohmann::json json(const std::string& wire) { return nlohmann::json::parse(wire.substr(wire.find("\r\n\r\n") + 4)); }
 void status(const std::string& wire, std::string_view text) { BOOST_CHECK(wire.find("HTTP/1.1 " + std::string(text) + "\r\n") == 0); }
 
+/// 让用例控制接纳和完成时间，分开模拟排队取消和运行后返回。
 class Dispatcher final : public CreateDirectoryDispatcher {
 public:
+    /// 取消只对排队阶段有效，运行后仍须按业务终态通知。
     enum class Phase { Queued,
                        Running,
                        Cancelled,
                        Terminal };
+    /// 将任务阶段和完成回调保留到事件循环执行交付。
     struct Job {
         std::uint64_t id;
         RequestContext context;
@@ -39,6 +45,7 @@ public:
         Phase phase = Phase::Queued;
         bool scheduled = false;
     };
+    /// 在模拟调度器中检查取消时任务是否已开始。
     class Handle final : public TaskHandle {
     public:
         Handle(std::shared_ptr<Job> job, int& cancels) : job_(std::move(job)), cancels_(cancels) {}
@@ -67,16 +74,19 @@ public:
     int cancels = 0;
     std::vector<std::shared_ptr<Job>> jobs;
     explicit Dispatcher(EventLoop& value) : loop(value) {}
+    /// 保存独立命令，按用例指定的时机安排完成。
     TaskSubmission trySubmit(RequestContext context, CreateDirectoryCommand command, CreateDirectoryCallback callback) override {
         loop.assertInLoopThread();
         ++submissions;
         if (throwOnSubmit) throw std::runtime_error("injected submit failure");
         if (rejection) return *rejection;
-        auto job = std::make_shared<Job>(Job{ static_cast<std::uint64_t>(jobs.size() + 1), context, std::move(command), std::move(callback) });
+        auto job = std::make_shared<Job>(
+            Job{ static_cast<std::uint64_t>(jobs.size() + 1), context, std::move(command), std::move(callback) });
         jobs.push_back(job);
         if (!deferred) release(job);
         return AcceptedTask{ std::make_unique<Handle>(job, cancels) };
     }
+    /// 只安排一次通知，允许连接先于任务结束。
     void release(const std::shared_ptr<Job>& job) {
         if (job->scheduled) return;
         job->scheduled = true;
@@ -103,6 +113,7 @@ public:
         });
     }
 };
+/// 同时观察 HTTP 和创建任务终态，支持分别注入观测异常。
 class Fixture {
 public:
     EventLoop loop;
@@ -134,11 +145,21 @@ public:
     bool stopping = false;
     bool httpStopped = false;
     explicit Fixture(HttpApiOptions options = {}, bool failHeaders = false)
-        : api(codec, identity, [this] { return ready; }, [this, stream = handler.stream()](auto context, const auto& request, const auto& writer) {
+        : api(
+              codec, identity, [this] { return ready; },
+              [this, stream = handler.stream()](auto context, const auto& request, const auto& writer) {
                   writers.push_back(writer);
-                  return stream(context, request, writer); }, identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher, unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(), { {}, [this](auto record) {
-                  exchanges.push_back(std::move(record));
-                  if (throwHttpObserver) throw std::runtime_error("injected HTTP observer failure"); } }, options) {
+                  return stream(context, request, writer);
+              },
+              identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher,
+              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors,
+              developmentConfiguration(),
+              { {},
+                [this](auto record) {
+                    exchanges.push_back(std::move(record));
+                    if (throwHttpObserver) throw std::runtime_error("injected HTTP observer failure");
+                } },
+              options) {
         api.configure(server);
         if (failHeaders) {
             server.setResponseHeaderPolicy([](const auto&, auto, auto, auto&) { throw std::runtime_error("injected header failure"); });
@@ -153,7 +174,10 @@ public:
     ~Fixture() {
         stop();
         for (const auto& job : dispatcher.jobs) dispatcher.release(job);
-        if (!anof::test::waitFor(loop, [&] { return httpStopped && dispatcher.deliveries == static_cast<int>(dispatcher.jobs.size()); }, 3)) std::terminate();
+        if (!anof::test::waitFor(
+                loop, [&] { return httpStopped && dispatcher.deliveries == static_cast<int>(dispatcher.jobs.size()); },
+                3))
+            std::terminate();
     }
     void until(const std::function<bool()>& done,
                const char* file = __builtin_FILE(), int line = __builtin_LINE()) {
@@ -168,6 +192,7 @@ public:
 };
 }  // namespace
 
+// 完成通知到达前不能提前返回新目录。
 BOOST_AUTO_TEST_CASE(createdResponseComesFromDeferredCompletion) {
     Fixture fixture;
     fixture.dispatcher.deferred = true;
@@ -193,6 +218,7 @@ BOOST_AUTO_TEST_CASE(createdResponseComesFromDeferredCompletion) {
     BOOST_CHECK(!fixture.tasks[0].error);
     BOOST_CHECK(fixture.tasks[0].attempt->requestId == job->context.requestId);
 }
+// 客户端分片发送且等待继续许可时，只有完整正文触发投递。
 BOOST_AUTO_TEST_CASE(fragmentedExpectRequestSubmitsOnlyAfterComplete) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -208,9 +234,11 @@ BOOST_AUTO_TEST_CASE(fragmentedExpectRequestSubmitsOnlyAfterComplete) {
     BOOST_CHECK(client.bytes.find("HTTP/1.1 201 Created") != std::string::npos);
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 1);
 }
+// 分块编码可正常收体，实际携带尾部字段则拒绝。
 BOOST_AUTO_TEST_CASE(chunkedAndActualTrailerHandling) {
     Fixture fixture;
-    const std::string headers = "POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    const std::string headers =
+        "POST /api/v1/nodes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     char length[32];
     std::snprintf(length, sizeof length, "%zx", body().size());
     const auto chunks = std::string(length) + "\r\n" + body() + "\r\n0\r\n";
@@ -220,24 +248,29 @@ BOOST_AUTO_TEST_CASE(chunkedAndActualTrailerHandling) {
     BOOST_CHECK_EQUAL(json(rejected)["error"]["code"].get<std::string>(), "INVALID_ARGUMENT");
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 1);
 }
+// 非法 JSON 不应占用创建任务队列。
 BOOST_AUTO_TEST_CASE(invalidJsonNeverSubmits) {
     Fixture fixture;
-    for (const auto& payload : { std::string{}, std::string("{}"), std::string("[]"), body().substr(0, body().size() - 1) + ",\"name\":\"again\"}" }) {
+    for (const auto& payload : { std::string{}, std::string("{}"), std::string("[]"),
+                                 body().substr(0, body().size() - 1) + ",\"name\":\"again\"}" }) {
         status(fixture.exchange(head(payload.size()) + payload), "400 Bad Request");
     }
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 0);
 }
+// 同步拒绝应直接响应且不等待完成回调。
 BOOST_AUTO_TEST_CASE(submissionRejectionsHaveNoCompletion) {
     Fixture fixture;
     for (auto error : { SubmitError::QueueFull, SubmitError::Stopping, SubmitError::InternalError, SubmitError::RateLimited }) {
         fixture.dispatcher.rejection = error;
         const auto wire = fixture.exchange(head(body().size()) + body());
-        status(wire, error == SubmitError::InternalError ? "500 Internal Server Error" : error == SubmitError::RateLimited ? "429 Too Many Requests"
-                                                                                                                           : "503 Service Unavailable");
+        status(wire, error == SubmitError::InternalError ? "500 Internal Server Error"
+                     : error == SubmitError::RateLimited ? "429 Too Many Requests"
+                                                         : "503 Service Unavailable");
     }
     BOOST_CHECK_EQUAL(fixture.dispatcher.deliveries, 0);
     BOOST_CHECK(fixture.tasks.empty());
 }
+// 保留权限、资源冲突和提交未知等业务失败的区别。
 BOOST_AUTO_TEST_CASE(applicationFailuresRemainDistinctOnWire) {
     Fixture fixture;
     const std::tuple<ErrorCode, const char*, const char*> cases[] = {
@@ -258,6 +291,7 @@ BOOST_AUTO_TEST_CASE(applicationFailuresRemainDistinctOnWire) {
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 6);
     BOOST_CHECK_EQUAL(fixture.dispatcher.deliveries, 6);
 }
+// 收头后关闭就绪门，完整到达的正文也不能再投递。
 BOOST_AUTO_TEST_CASE(stoppingAfterHeadersPreventsSubmission) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -272,6 +306,7 @@ BOOST_AUTO_TEST_CASE(stoppingAfterHeadersPreventsSubmission) {
     status(client.bytes, "503 Service Unavailable");
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 0);
 }
+// 取消交换后分别交付排队与运行中的任务，业务结果仍需消费。
 BOOST_AUTO_TEST_CASE(httpCancellationConsumesQueuedAndRunningLateResults) {
     for (bool running : { false, true }) {
         Fixture fixture;
@@ -293,6 +328,7 @@ BOOST_AUTO_TEST_CASE(httpCancellationConsumesQueuedAndRunningLateResults) {
         BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 1);
     }
 }
+// 交换仍有效时，启动前取消映射为暂时不可用。
 BOOST_AUTO_TEST_CASE(cancelledBeforeStartWhileHttpActiveReturns503) {
     Fixture fixture;
     fixture.dispatcher.deferred = true;
@@ -306,9 +342,11 @@ BOOST_AUTO_TEST_CASE(cancelledBeforeStartWhileHttpActiveReturns503) {
     status(client.bytes, "503 Service Unavailable");
     BOOST_CHECK(fixture.tasks[0].cancelledBeforeStart);
 }
+// 创建后复用连接必须分配新的交换标识。
 BOOST_AUTO_TEST_CASE(keepAliveAfterCreateUsesFreshExchange) {
     Fixture fixture;
-    const auto wire = fixture.exchange(head(body().size(), false) + body() + "GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto wire = fixture.exchange(head(body().size(), false) + body() +
+                                       "GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     status(wire, "201 Created");
     BOOST_CHECK(wire.find("HTTP/1.1 200 OK") != std::string::npos);
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 1);
@@ -316,6 +354,7 @@ BOOST_AUTO_TEST_CASE(keepAliveAfterCreateUsesFreshExchange) {
     BOOST_CHECK(fixture.exchanges[0].requestId != fixture.exchanges[1].requestId);
 }
 
+// 正文未收完即断连时不能创建目录。
 BOOST_AUTO_TEST_CASE(disconnectDuringBodyDoesNotSubmit) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -330,6 +369,7 @@ BOOST_AUTO_TEST_CASE(disconnectDuringBodyDoesNotSubmit) {
     BOOST_CHECK(fixture.tasks.empty());
 }
 
+// 正文超时要回收接收状态，不产生任务。
 BOOST_AUTO_TEST_CASE(bodyTimeoutReleasesReceivingStateWithoutSubmission) {
     Fixture fixture({ 128, 0.1, 30 });
     Client client(fixture.server.listenAddress());
@@ -342,6 +382,7 @@ BOOST_AUTO_TEST_CASE(bodyTimeoutReleasesReceivingStateWithoutSubmission) {
     BOOST_REQUIRE_EQUAL(fixture.exchanges.size(), 1);
     BOOST_CHECK(fixture.exchanges[0].reason == HttpCancelReason::RequestTimeout);
 }
+// 等待响应超时可释放交换，任务须等迟到结果交付才结束。
 BOOST_AUTO_TEST_CASE(responseTimeoutRetainsTaskUntilLateResultConsumption) {
     for (auto phase : { Dispatcher::Phase::Queued, Dispatcher::Phase::Running, Dispatcher::Phase::Terminal }) {
         Fixture fixture({ 1, 15, 0.1 });
@@ -369,6 +410,7 @@ BOOST_AUTO_TEST_CASE(responseTimeoutRetainsTaskUntilLateResultConsumption) {
         BOOST_CHECK_EQUAL(fixture.exchanges.size(), 2);
     }
 }
+// 正常结束和提前拒绝都不得遗留 writer 引用。
 BOOST_AUTO_TEST_CASE(normalAndRejectedExchangesReleaseWriterOwnership) {
     Fixture fixture;
     status(fixture.exchange(head(body().size()) + body()), "201 Created");
@@ -381,6 +423,7 @@ BOOST_AUTO_TEST_CASE(normalAndRejectedExchangesReleaseWriterOwnership) {
     status(fixture.exchange(head(2) + "{}"), "400 Bad Request");
     BOOST_CHECK(fixture.writers.back().expired());
 }
+// 观测回调抛出异常不能修改响应或阻止完成名额归还。
 BOOST_AUTO_TEST_CASE(observerExceptionsDoNotChangeResponseOrCompletion) {
     Fixture fixture;
     fixture.throwTaskObserver = fixture.throwHttpObserver = true;
@@ -392,6 +435,7 @@ BOOST_AUTO_TEST_CASE(observerExceptionsDoNotChangeResponseOrCompletion) {
     BOOST_CHECK_EQUAL(fixture.tasks.size(), 2);
     BOOST_CHECK_EQUAL(fixture.exchanges.size(), 2);
 }
+// 应用返回不一致快照时报告内部错误，不能重试创建。
 BOOST_AUTO_TEST_CASE(invalidApplicationResultIsNotSuccessOrRetry) {
     Fixture fixture;
     fixture.dispatcher.invalidResult = true;
@@ -403,6 +447,7 @@ BOOST_AUTO_TEST_CASE(invalidApplicationResultIsNotSuccessOrRetry) {
     BOOST_CHECK_EQUAL(fixture.dispatcher.deliveries, 1);
     BOOST_CHECK(fixture.writers.back().expired());
 }
+// 准备响应头失败时只能由框架结束一次。
 BOOST_AUTO_TEST_CASE(headerPreparationFailureHasOnlyOneFrameworkResponse) {
     Fixture fixture({}, true);
     const auto response = fixture.exchange(head(body().size()) + body());
@@ -414,6 +459,7 @@ BOOST_AUTO_TEST_CASE(headerPreparationFailureHasOnlyOneFrameworkResponse) {
     BOOST_CHECK_EQUAL(fixture.dispatcher.deliveries, 1);
     BOOST_CHECK(fixture.writers.back().expired());
 }
+// 同步依赖抛出异常后不得再次发起同一创建。
 BOOST_AUTO_TEST_CASE(synchronousDependencyExceptionsEndExchangeWithoutRetry) {
     for (bool submit : { false, true }) {
         Fixture fixture;
@@ -429,6 +475,7 @@ BOOST_AUTO_TEST_CASE(synchronousDependencyExceptionsEndExchangeWithoutRetry) {
         BOOST_CHECK_EQUAL(fixture.exchanges.size(), 1);
     }
 }
+// 重复停止调用不能代替尚未到达的完成通知。
 BOOST_AUTO_TEST_CASE(repeatedStopDoesNotRetirePendingCompletion) {
     Fixture fixture;
     fixture.dispatcher.deferred = true;
@@ -448,6 +495,7 @@ BOOST_AUTO_TEST_CASE(repeatedStopDoesNotRetirePendingCompletion) {
     BOOST_CHECK(!fixture.tasks[0].exchangeActive);
 }
 
+// 宽限期允许结束已接纳的工作，不能将未完成收体当成已接纳任务。
 BOOST_AUTO_TEST_CASE(gracefulStopRejectsCompletionOfPreviouslyAcceptedBody) {
     Fixture fixture;
     Client client(fixture.server.listenAddress());
@@ -465,6 +513,7 @@ BOOST_AUTO_TEST_CASE(gracefulStopRejectsCompletionOfPreviouslyAcceptedBody) {
     BOOST_CHECK_EQUAL(fixture.dispatcher.submissions, 0);
     BOOST_CHECK(fixture.writers.back().expired());
 }
+// 超时后收到提交未知，诊断仍应记录真实业务结果。
 BOOST_AUTO_TEST_CASE(lateUnknownCommitRemainsDiagnosticAfterTimeout) {
     Fixture fixture({ 128, 15, 0.1 });
     fixture.dispatcher.deferred = true;

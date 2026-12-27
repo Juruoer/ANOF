@@ -12,6 +12,7 @@ namespace anof::http {
 namespace {
 using Json = nlohmann::json;
 constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/// 将任意载荷字节编码为 URL 安全的游标片段。
 std::string base64(std::string_view input) {
     std::string out;
     unsigned bits = 0, count = 0;
@@ -26,6 +27,7 @@ std::string base64(std::string_view input) {
     if (count) out += alphabet[(bits << (6 - count)) & 63];
     return out;
 }
+/// 拒绝非法字符和非规范尾位，避免同一载荷出现不同拼写。
 Result<std::string> unbase64(std::string_view input) {
     if (input.empty() || input.size() > kListingCursorBytes || input.size() % 4 == 1) return ErrorCode::InvalidArgument;
     std::string out;
@@ -43,6 +45,7 @@ Result<std::string> unbase64(std::string_view input) {
     if (base64(out) != input) return ErrorCode::InvalidArgument;
     return out;
 }
+/// 将游标字符串还原为有界整数。
 Result<std::int64_t> decimal(const Json& j) {
     if (!j.is_string()) return ErrorCode::InvalidArgument;
     const auto& s = j.get_ref<const std::string&>();
@@ -51,6 +54,7 @@ Result<std::int64_t> decimal(const Json& j) {
     if (r.ec != std::errc{} || r.ptr != s.data() + s.size() || std::to_string(n) != s) return ErrorCode::InvalidArgument;
     return n;
 }
+/// 把 JSON 字符串转换为目标类型的标识，拒绝无法原样输出的写法。
 template <class Id>
 Result<Id> idValue(const Json& j) {
     if (!j.is_string()) return ErrorCode::InvalidArgument;
@@ -59,6 +63,7 @@ Result<Id> idValue(const Json& j) {
     if (!id || id.value().toString() != s) return ErrorCode::InvalidArgument;
     return id;
 }
+/// 返回稳定的列表范围名，不依赖枚举数值。
 const char* scopeName(ListingScope s) {
     switch (s) {
     case ListingScope::Children:
@@ -76,6 +81,7 @@ const char* scopeName(ListingScope s) {
     }
     return "";
 }
+/// 按排序枚举序号提供静态字段名表。
 template <class F>
 const std::vector<std::string_view>& fields();
 template <>
@@ -103,6 +109,7 @@ const std::vector<std::string_view>& fields<UploadSort>() {
     static const std::vector<std::string_view> value{ "name", "size", "status", "created_at", "completed_at" };
     return value;
 }
+/// 将指定列表允许的字段名还原为排序枚举。
 template <class F>
 Result<F> fieldValue(const Json& j) {
     if (!j.is_string()) return ErrorCode::InvalidArgument;
@@ -111,11 +118,17 @@ Result<F> fieldValue(const Json& j) {
         if (j.get_ref<const std::string&>() == values[i]) return static_cast<F>(i);
     return ErrorCode::InvalidArgument;
 }
+/// 节点名称按字符串恢复，其余键按数值恢复。
 bool stringKey(NodeSort f) { return f == NodeSort::Name; }
+/// 回收站使用原名称作为文本键。
 bool stringKey(TrashSort f) { return f == TrashSort::Name; }
+/// 登录名和显示名都是文本位置。
 bool stringKey(UserSort f) { return f == UserSort::Login || f == UserSort::DisplayName; }
+/// 邀请的排序位置不使用文本键。
 bool stringKey(InviteSort) { return false; }
+/// 上传仅对名称使用文本位置。
 bool stringKey(UploadSort f) { return f == UploadSort::Name; }
+/// 限定排序类型可用的范围，目录和搜索共享节点排序。
 template <class F>
 bool scopeMatches(ListingScope s) {
     if constexpr (std::is_same_v<F, NodeSort>) return s == ListingScope::Children || s == ListingScope::Search;
@@ -124,6 +137,7 @@ bool scopeMatches(ListingScope s) {
     if constexpr (std::is_same_v<F, InviteSort>) return s == ListingScope::Invites;
     return s == ListingScope::Uploads;
 }
+/// 核对各范围必需和禁止的绑定项，不对缺项套用当前请求值。
 bool validBinding(const ListingBinding& b) {
     switch (b.scope) {
     case ListingScope::Children:
@@ -140,7 +154,9 @@ bool validBinding(const ListingBinding& b) {
     }
     return false;
 }
+/// 保存解码后的独立参数，便于识别重复键。
 using Query = std::map<std::string, std::string>;
+/// 按百分号编码解析列表查询，只允许通用分页参数和本操作列出的额外键。
 Result<Query> queryValues(std::string_view input, std::initializer_list<std::string_view> extra) {
     auto parsed = muduox::net::parseHttpQuery(input, muduox::net::HttpQueryMode::Percent, { 8192, 8, 4096 });
     auto* params = std::get_if<muduox::net::HttpQueryParams>(&parsed);
@@ -153,6 +169,7 @@ Result<Query> queryValues(std::string_view input, std::initializer_list<std::str
     }
     return q;
 }
+/// 组合页大小与排序约束，续页还须符合原位置的范围。
 template <class F, class Id>
 Result<BrowsePageCommand<F, Id>> pageQuery(const Query& q, ListingOrder<F> order, ListingScope scope, const CursorAuthenticator& auth) {
     BrowsePageCommand<F, Id> out{ order, PageSize::from(100).value(), {} };
@@ -175,11 +192,14 @@ Result<BrowsePageCommand<F, Id>> pageQuery(const Query& q, ListingOrder<F> order
     if (auto it = q.find("cursor"); it != q.end()) {
         auto c = decodeListingCursor<F, Id>(it->second, auth);
         if (!c) return c.error();
-        if (c.value().binding.scope != scope || c.value().size != out.size || c.value().order.field != out.order.field || c.value().order.direction != out.order.direction) return ErrorCode::InvalidArgument;
+        if (c.value().binding.scope != scope || c.value().size != out.size ||
+            c.value().order.field != out.order.field || c.value().order.direction != out.order.direction)
+            return ErrorCode::InvalidArgument;
         out.after = std::move(c).value();
     }
     return out;
 }
+/// 对序列化载荷签名，载荷和最终游标分别受限。
 Result<std::string> signCursor(const Json& j, const CursorAuthenticator& auth) {
     auto payload = j.dump();
     if (payload.size() > kListingCursorPayloadBytes) return ErrorCode::InternalError;
@@ -189,14 +209,17 @@ Result<std::string> signCursor(const Json& j, const CursorAuthenticator& auth) {
     if (out.size() > kListingCursorBytes) return ErrorCode::InternalError;
     return out;
 }
+/// 先认证原始字节再解析对象，签名器失败与无效游标分开报告。
 Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth, const std::set<std::string>& names) {
     if (input.size() > kListingCursorBytes) return ErrorCode::InvalidArgument;
     const auto dot = input.find('.');
     if (dot == std::string_view::npos) return ErrorCode::InvalidArgument;
     auto payload = unbase64(input.substr(0, dot)), tag = unbase64(input.substr(dot + 1));
-    if (!payload || !tag || payload.value().size() > kListingCursorPayloadBytes || tag.value().size() != 32) return ErrorCode::InvalidArgument;
+    if (!payload || !tag || payload.value().size() > kListingCursorPayloadBytes || tag.value().size() != 32)
+        return ErrorCode::InvalidArgument;
     CursorTag bytes{};
     std::copy(tag.value().begin(), tag.value().end(), bytes.begin());
+    // 验证的是收到的字节，不能先解析再按新的字段顺序验签。
     auto verified = auth.verify(payload.value(), bytes);
     if (!verified) return ErrorCode::InternalError;
     if (!verified.value()) return ErrorCode::InvalidArgument;
@@ -215,14 +238,18 @@ Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth,
     } catch (const Json::exception&) {
         return ErrorCode::InvalidArgument;
     }
-    if (!valid || !j.is_object() || seen != names || !j["v"].is_number_integer() || j["v"] != 2 || !j["limit"].is_number_integer()) return ErrorCode::InvalidArgument;
+    if (!valid || !j.is_object() || seen != names || !j["v"].is_number_integer() || j["v"] != 2 ||
+        !j["limit"].is_number_integer())
+        return ErrorCode::InvalidArgument;
     return j;
 }
 }  // namespace
 
 template <class F, class Id>
 Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, const CursorAuthenticator& auth) {
-    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id", "space_id", "parent_id", "root_node_id", "q", "sort_by", "sort_order", "limit", "as_of", "key", "id" };
+    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id", "space_id",
+                                              "parent_id", "root_node_id", "q", "sort_by", "sort_order",
+                                              "limit", "as_of", "key", "id" };
     auto parsed = readCursor(input, auth, names);
     if (!parsed) return parsed.error();
     auto& j = parsed.value();
@@ -230,9 +257,12 @@ Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, co
     auto user = idValue<UserId>(j["user_id"]);
     auto id = idValue<Id>(j["id"]);
     auto field = fieldValue<F>(j["sort_by"]);
-    if (!instance || !user || !id || !field || (j["sort_order"] != "asc" && j["sort_order"] != "desc") || j["limit"] < 1 || j["limit"] > 200) return ErrorCode::InvalidArgument;
+    if (!instance || !user || !id || !field || (j["sort_order"] != "asc" && j["sort_order"] != "desc") ||
+        j["limit"] < 1 || j["limit"] > 200)
+        return ErrorCode::InvalidArgument;
     std::optional<ListingScope> scope;
-    for (auto s : { ListingScope::Children, ListingScope::Search, ListingScope::Trash, ListingScope::Users, ListingScope::Invites, ListingScope::Uploads })
+    for (auto s : { ListingScope::Children, ListingScope::Search, ListingScope::Trash, ListingScope::Users,
+                    ListingScope::Invites, ListingScope::Uploads })
         if (j["scope"] == scopeName(s)) scope = s;
     if (!scope || !scopeMatches<F>(*scope)) return ErrorCode::InvalidArgument;
     ListingBinding binding{ instance.value(), user.value(), *scope, {}, {}, {}, {}, {} };
@@ -262,6 +292,7 @@ Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, co
         if (!v) return v.error();
         binding.inviteAsOf = UtcTime(std::chrono::microseconds(v.value()));
     }
+    // 后续读取搜索文本等可选字段前，先保证其存在性符合范围。
     if (!validBinding(binding)) return ErrorCode::InvalidArgument;
     ListingKey key;
     if (!j["key"].is_null()) {
@@ -274,20 +305,41 @@ Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, co
             key = v.value();
         }
     }
+    // 键的可空性和取值范围取决于排序字段，仅检查 JSON 类型还不够。
     if (!validateListingKey(field.value(), key)) return ErrorCode::InvalidArgument;
-    return BoundListingCursor<F, Id>{ std::move(binding), { field.value(), j["sort_order"] == "asc" ? SortDirection::Ascending : SortDirection::Descending }, PageSize::from(j["limit"].get<int>()).value(), { std::move(key), id.value() } };
+    return BoundListingCursor<F, Id>{ std::move(binding),
+                                      { field.value(), j["sort_order"] == "asc" ? SortDirection::Ascending
+                                                                                : SortDirection::Descending },
+                                      PageSize::from(j["limit"].get<int>()).value(),
+                                      { std::move(key), id.value() } };
 }
 template <class F, class Id>
 Result<std::string> encodeListingCursor(const BoundListingCursor<F, Id>& c, const CursorAuthenticator& auth) {
-    if (!validBinding(c.binding) || !scopeMatches<F>(c.binding.scope) || !validateListingWindow(ListingWindow<F, Id>{ c.order, c.size, c.position })) return ErrorCode::InternalError;
+    if (!validBinding(c.binding) || !scopeMatches<F>(c.binding.scope) ||
+        !validateListingWindow(ListingWindow<F, Id>{ c.order, c.size, c.position }))
+        return ErrorCode::InternalError;
     const auto& b = c.binding;
     Json key = nullptr;
     if (auto s = std::get_if<std::string>(&c.position.key)) key = *s;
     if (auto n = std::get_if<std::int64_t>(&c.position.key)) key = std::to_string(*n);
-    Json j{ { "v", 2 }, { "scope", scopeName(b.scope) }, { "instance_id", b.instance.toString() }, { "user_id", b.user.toString() }, { "space_id", b.space ? Json(b.space->toString()) : Json(nullptr) }, { "parent_id", b.parent ? Json(b.parent->toString()) : Json(nullptr) }, { "root_node_id", b.root ? Json(b.root->toString()) : Json(nullptr) }, { "q", b.search ? Json(b.search->value()) : Json(nullptr) }, { "sort_by", fields<F>()[static_cast<std::size_t>(c.order.field)] }, { "sort_order", c.order.direction == SortDirection::Ascending ? "asc" : "desc" }, { "limit", c.size.value() }, { "as_of", b.inviteAsOf ? Json(std::to_string(b.inviteAsOf->time_since_epoch().count())) : Json(nullptr) }, { "key", key }, { "id", c.position.id.toString() } };
+    Json j{ { "v", 2 },
+            { "scope", scopeName(b.scope) },
+            { "instance_id", b.instance.toString() },
+            { "user_id", b.user.toString() },
+            { "space_id", b.space ? Json(b.space->toString()) : Json(nullptr) },
+            { "parent_id", b.parent ? Json(b.parent->toString()) : Json(nullptr) },
+            { "root_node_id", b.root ? Json(b.root->toString()) : Json(nullptr) },
+            { "q", b.search ? Json(b.search->value()) : Json(nullptr) },
+            { "sort_by", fields<F>()[static_cast<std::size_t>(c.order.field)] },
+            { "sort_order", c.order.direction == SortDirection::Ascending ? "asc" : "desc" },
+            { "limit", c.size.value() },
+            { "as_of", b.inviteAsOf ? Json(std::to_string(b.inviteAsOf->time_since_epoch().count())) : Json(nullptr) },
+            { "key", key },
+            { "id", c.position.id.toString() } };
     return signCursor(j, auth);
 }
 namespace {
+/// 将注销任务状态映射为游标可携带的稳定名称。
 const char* stateName(DeletionState state) {
     switch (state) {
     case DeletionState::Processing:
@@ -299,6 +351,7 @@ const char* stateName(DeletionState state) {
     }
     throw std::logic_error("Invalid deletion state");
 }
+/// 按允许的状态名解码注销任务筛选。
 Result<DeletionState> readState(const Json& value) {
     for (auto state : { DeletionState::Processing, DeletionState::Blocked, DeletionState::Completed })
         if (value == stateName(state)) return state;
@@ -306,7 +359,15 @@ Result<DeletionState> readState(const Json& value) {
 }
 }  // namespace
 Result<std::string> internal::encodeDeletionCursor(const DeletionListCursor& c, const CursorAuthenticator& auth) {
-    return signCursor({ { "v", 2 }, { "scope", "user_deletions" }, { "instance_id", c.instance.toString() }, { "user_id", c.actor.toString() }, { "state", c.state ? Json(stateName(*c.state)) : Json(nullptr) }, { "limit", c.size.value() }, { "accepted_at", std::to_string(c.position.acceptedAt.time_since_epoch().count()) }, { "id", c.position.userId.toString() } }, auth);
+    return signCursor({ { "v", 2 },
+                        { "scope", "user_deletions" },
+                        { "instance_id", c.instance.toString() },
+                        { "user_id", c.actor.toString() },
+                        { "state", c.state ? Json(stateName(*c.state)) : Json(nullptr) },
+                        { "limit", c.size.value() },
+                        { "accepted_at", std::to_string(c.position.acceptedAt.time_since_epoch().count()) },
+                        { "id", c.position.userId.toString() } },
+                      auth);
 }
 Result<ListDeletions> internal::parseDeletionList(std::string_view input, const CursorAuthenticator& auth) {
     auto query = queryValues(input, { "state" });
@@ -343,7 +404,11 @@ Result<ListDeletions> internal::parseDeletionList(std::string_view input, const 
         if (!value) return value.error();
         state = value.value();
     }
-    command.after = DeletionListCursor{ instance.value(), actor.value(), state, PageSize::from(j.at("limit").get<int>()).value(), { UtcTime(std::chrono::microseconds(time.value())), id.value() } };
+    command.after = DeletionListCursor{ instance.value(),
+                                        actor.value(),
+                                        state,
+                                        PageSize::from(j.at("limit").get<int>()).value(),
+                                        { UtcTime(std::chrono::microseconds(time.value())), id.value() } };
     return command;
 }
 Result<BrowseChildrenCommand> parseBrowseChildren(std::string_view parent, std::string_view input, const CursorAuthenticator& a) {
@@ -363,7 +428,9 @@ Result<BrowseSearchCommand> parseBrowseSearch(std::string_view input, const Curs
     if (!space || !text) return ErrorCode::InvalidArgument;
     auto page = pageQuery<NodeSort, NodeId>(q.value(), kNodeOrder, ListingScope::Search, a);
     if (!page) return page.error();
-    if (page.value().after && (page.value().after->binding.space != space.value() || page.value().after->binding.search->value() != text.value().value())) return ErrorCode::InvalidArgument;
+    if (page.value().after && (page.value().after->binding.space != space.value() ||
+                               page.value().after->binding.search->value() != text.value().value()))
+        return ErrorCode::InvalidArgument;
     return BrowseSearchCommand{ page.value(), space.value(), text.value() };
 }
 Result<BrowseTrashCommand> parseBrowseTrash(std::string_view input, const CursorAuthenticator& a) {
@@ -379,7 +446,9 @@ Result<BrowseTrashCommand> parseBrowseTrash(std::string_view input, const Cursor
     }
     auto page = pageQuery<TrashSort, TrashId>(q.value(), kTrashOrder, ListingScope::Trash, a);
     if (!page) return page.error();
-    if (page.value().after && (page.value().after->binding.space != space.value() || page.value().after->binding.root != root)) return ErrorCode::InvalidArgument;
+    if (page.value().after &&
+        (page.value().after->binding.space != space.value() || page.value().after->binding.root != root))
+        return ErrorCode::InvalidArgument;
     return BrowseTrashCommand{ page.value(), space.value(), root };
 }
 Result<BrowseUsersCommand> parseBrowseUsers(std::string_view input, const CursorAuthenticator& a) {
@@ -398,6 +467,7 @@ Result<UploadHistoryQuery> parseBrowseUploads(std::string_view input, const Curs
     auto page = pageQuery<UploadSort, UploadId>(q.value(), kUploadOrder, ListingScope::Uploads, a);
     if (!page) return page.error();
     if (q.value().count("client_upload_id")) {
+        // 创建键定位已有任务，不沿用普通历史列表的排序位置。
         if (q.value().count("cursor") || q.value().count("sort_by") || q.value().count("sort_order")) return ErrorCode::InvalidArgument;
         auto id = idValue<OperationId>(q.value()["client_upload_id"]);
         if (!id) return id.error();

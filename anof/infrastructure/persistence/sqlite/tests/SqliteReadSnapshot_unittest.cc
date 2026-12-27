@@ -1,7 +1,10 @@
-#include "PlainContentFixture.h"
+// 比对独立读视图、写事务和新连接中相关资源的可见性。
+
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/InviteHistoryRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
+
+#include "PlainContentFixture.h"
 #define BOOST_TEST_MODULE AnofSqliteReadSnapshot
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataReadSnapshot.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
@@ -33,12 +36,14 @@ QuotaDelta amount(std::int64_t bytes, std::int64_t nodes) {
 const UtcTime now{ std::chrono::microseconds{ 123 } };
 constexpr PasswordHashLimits budget{ 8192, 1, 1 };
 NewUser user(unsigned n, UserRole role = UserRole::Member) {
-    auto hash = EncodedPasswordHash::parse("$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", budget);
+    auto hash = EncodedPasswordHash::parse(
+        "$argon2id$v=19$m=8192,t=1,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", budget);
     return { { id<UserId>(n), LoginName::parse("user" + std::to_string(n)).value(), DisplayName::parse("User").value(), role, true,
                AuthEpoch{}, Revision{}, now, now },
              std::move(hash).value(),
              PasswordVersion{} };
 }
+/// 在同一临时库上对比持有的读快照和其他连接的新提交。
 struct Fixture {
     SqliteTestMetadataBackend backend;
     std::unique_ptr<MetadataStore> store;
@@ -56,11 +61,15 @@ struct Fixture {
             BOOST_REQUIRE(tx->quotas().insert(SpaceQuota{ id<SpaceId>(n) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
         }
         BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(2).value()));
-        BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(1) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
-        BOOST_REQUIRE(tx->settings().insertBootstrap({ id<InstanceId>(1), id<OperationId>(1), now, UserLimit::from(10).value(), amount(100, 10), amount(100, 10), Revision{} }));
+        BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(1) },
+                                          { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
+        BOOST_REQUIRE(
+            tx->settings().insertBootstrap({ id<InstanceId>(1), id<OperationId>(1), now, UserLimit::from(10).value(),
+                                             amount(100, 10), amount(100, 10), Revision{} }));
         BOOST_REQUIRE(dynamic_cast<SqliteMetadataTransaction&>(*tx).insertContentBinding({}));
         BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(1), now, InstanceInitialized{ id<UserId>(1), id<InstanceId>(1) } }));
-        BOOST_REQUIRE(tx->sessions().insert({ SessionDigest{ SessionDigest::Bytes{ 1 } }, id<UserId>(1), AuthEpoch{}, CredentialMode::Bearer, now, now + std::chrono::hours(1) }));
+        BOOST_REQUIRE(tx->sessions().insert({ SessionDigest{ SessionDigest::Bytes{ 1 } }, id<UserId>(1), AuthEpoch{},
+                                              CredentialMode::Bearer, now, now + std::chrono::hours(1) }));
         BOOST_REQUIRE(tx->commit());
     }
     std::unique_ptr<MetadataTransaction> write() {
@@ -84,14 +93,16 @@ struct Fixture {
 };
 }  // namespace
 
+// 隐藏邀请后旧视图仍可见原记录，新事务才看到变更。
 BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_hide_and_fresh_transaction_observes_it) {
     Fixture f;
     auto invite = id<InviteId>(1);
     auto expires = now + std::chrono::hours(1);
     {
         auto tx = f.write();
-        BOOST_REQUIRE(tx->invites().insert({{invite, id<UserId>(1), now, expires, InviteUseLimit::from(1).value(), {}, {}},
-                                             InviteDigest{InviteDigest::Bytes{1}}, SealedInvite::from({1}).value()}));
+        BOOST_REQUIRE(tx->invites().insert({ { invite, id<UserId>(1), now, expires, InviteUseLimit::from(1).value(), {}, {} },
+                                             InviteDigest{ InviteDigest::Bytes{ 1 } },
+                                             SealedInvite::from({ 1 }).value() }));
         BOOST_REQUIRE(tx->commit());
     }
     auto snapshot = f.read();
@@ -106,7 +117,7 @@ BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_hide_and_fresh_transaction
         BOOST_REQUIRE(tx);
         auto& history = dynamic_cast<InviteHistoryRepository&>(tx.value()->invites());
         BOOST_REQUIRE(history.hide(invite, expires));
-        BOOST_REQUIRE(history.appendAccess({id<RequestId>(2), expires, id<UserId>(1), invite, InviteAccessAction::Hidden}));
+        BOOST_REQUIRE(history.appendAccess({ id<RequestId>(2), expires, id<UserId>(1), invite, InviteAccessAction::Hidden }));
         BOOST_REQUIRE(tx.value()->commit());
     }
     auto before = reader.history(invite);
@@ -122,6 +133,7 @@ BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_hide_and_fresh_transaction
     BOOST_CHECK(history.inviteKeyId().value().bytes == binding.value().bytes);
 }
 
+// 只读对象不得向下转换为写仓储，返回值可独立保存。
 BOOST_AUTO_TEST_CASE(snapshot_readers_are_not_writable_repositories_and_values_are_owned) {
     Fixture f;
     auto snapshot = f.read();
@@ -152,6 +164,7 @@ BOOST_AUTO_TEST_CASE(snapshot_readers_are_not_writable_repositories_and_values_a
     BOOST_REQUIRE(tx->commit());
 }
 
+// 管理员与停用用户在两种读取入口中都不能漏页。
 BOOST_AUTO_TEST_CASE(user_seek_pages_include_disabled_and_admin_through_both_readers) {
     Fixture f;
     {
@@ -215,6 +228,7 @@ BOOST_AUTO_TEST_CASE(user_seek_pages_include_disabled_and_admin_through_both_rea
     errorIs(tx->spaces().findPrivate(id<UserId>(1)), ErrorCode::InvalidArgument);
 }
 
+// 空列表和缺失私有空间不得退回其他用户的数据。
 BOOST_AUTO_TEST_CASE(empty_user_pages_and_private_lookup_have_no_fallback) {
     Fixture f;
     f.store.reset();
@@ -239,6 +253,7 @@ BOOST_AUTO_TEST_CASE(empty_user_pages_and_private_lookup_have_no_fallback) {
     BOOST_REQUIRE(tx->commit());
 }
 
+// 私有空间按所有者隔离，停用不能抹去原归属。
 BOOST_AUTO_TEST_CASE(private_lookup_isolates_owners_and_includes_disabled_users) {
     Fixture f;
     auto tx = f.write();
@@ -273,6 +288,7 @@ BOOST_AUTO_TEST_CASE(private_lookup_isolates_owners_and_includes_disabled_users)
     BOOST_CHECK(owned.value()->id == id<SpaceId>(3));
 }
 
+// 账户和空间读取共享同一日志视图，资料不借用语句。
 BOOST_AUTO_TEST_CASE(new_readers_share_wal_snapshot_and_return_owned_profiles) {
     Fixture f;
     auto second = f.backend.connect();
@@ -305,6 +321,7 @@ BOOST_AUTO_TEST_CASE(new_readers_share_wal_snapshot_and_return_owned_profiles) {
     BOOST_CHECK(currentSpace.value()->id == id<SpaceId>(3));
 }
 
+// 用户列表续页与随后私有空间查询均不能混入新提交。
 BOOST_AUTO_TEST_CASE(user_page_continuation_and_private_lookup_keep_the_same_snapshot) {
     Fixture f;
     {
@@ -349,6 +366,7 @@ BOOST_AUTO_TEST_CASE(user_page_continuation_and_private_lookup_keep_the_same_sna
     BOOST_CHECK(personal.value()->id == id<SpaceId>(3));
 }
 
+// 写事务可见自己的修改，外部读取只看到已提交结果。
 BOOST_AUTO_TEST_CASE(transaction_readers_see_own_writes_and_observers_see_only_commits) {
     for (bool commit : { false, true }) {
         Fixture f;
@@ -393,6 +411,7 @@ BOOST_AUTO_TEST_CASE(transaction_readers_see_own_writes_and_observers_see_only_c
     }
 }
 
+// 列举账户不应读取或解码口令字段。
 BOOST_AUTO_TEST_CASE(user_listing_does_not_read_password_columns) {
     Fixture f;
     auto raw = f.raw();
@@ -412,6 +431,7 @@ BOOST_AUTO_TEST_CASE(user_listing_does_not_read_password_columns) {
     BOOST_CHECK(!page.value().next);
 }
 
+// 另一连接提交后旧快照的多项关联读取仍须一致。
 BOOST_AUTO_TEST_CASE(wal_snapshot_preserves_related_reads_while_second_connection_commits) {
     Fixture f;
     auto second = f.backend.connect();
@@ -434,6 +454,7 @@ BOOST_AUTO_TEST_CASE(wal_snapshot_preserves_related_reads_while_second_connectio
     BOOST_REQUIRE(snapshot->nodes().find(id<NodeId>(3)).value());
 }
 
+// 读取失败后该作用域失效，只读连接不能升级写入。
 BOOST_AUTO_TEST_CASE(read_failure_ends_scope_and_sqlite_query_only_cannot_upgrade) {
     Fixture f;
     {
@@ -456,6 +477,7 @@ BOOST_AUTO_TEST_CASE(read_failure_ends_scope_and_sqlite_query_only_cannot_upgrad
     BOOST_REQUIRE(tx->commit());
 }
 
+// 读事务开始或结束失败时不能遗留仍可访问的快照。
 BOOST_AUTO_TEST_CASE(read_begin_and_cleanup_failures_leave_no_usable_leaked_scope) {
     Fixture f;
     auto raw = f.raw();
@@ -486,6 +508,7 @@ BOOST_AUTO_TEST_CASE(read_begin_and_cleanup_failures_leave_no_usable_leaked_scop
     BOOST_REQUIRE_EQUAL(sqlite3_set_authorizer(raw->handle(), nullptr, nullptr), SQLITE_OK);
 }
 
+// 根目录与额度初始化整体提交，根节点只计一次。
 BOOST_AUTO_TEST_CASE(root_creation_and_quota_seed_are_atomic_and_bill_once) {
     Fixture f;
     auto tx = f.write();
@@ -494,7 +517,8 @@ BOOST_AUTO_TEST_CASE(root_creation_and_quota_seed_are_atomic_and_bill_once) {
     BOOST_REQUIRE(tx->nodes().insertRoot({ id<NodeId>(3), id<SpaceId>(3), id<UserId>(2), now }));
     BOOST_REQUIRE(dynamic_cast<BrowseTransaction*>(tx.get())->nodeAccounting().chargeUsed(NodeCount::from(1).value()));
     BOOST_REQUIRE(tx->quotas().insert(SpaceQuota{ id<SpaceId>(3) }, { { amount(100, 10), amount(0, 1), amount(0, 0) }, Revision{} }));
-    BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(2) }, { { amount(100, 10), amount(0, 0), amount(0, 0) }, Revision{} }));
+    BOOST_REQUIRE(tx->quotas().insert(PublicContributionQuota{ id<SpaceId>(2), id<UserId>(2) },
+                                      { { amount(100, 10), amount(0, 0), amount(0, 0) }, Revision{} }));
     BOOST_REQUIRE(tx->commit());
     auto opened = openSqliteMetadataStore(f.backend.databasePath(), { budget, { 0 } });
     BOOST_REQUIRE(opened);
@@ -517,6 +541,7 @@ BOOST_AUTO_TEST_CASE(root_creation_and_quota_seed_are_atomic_and_bill_once) {
     BOOST_CHECK(!f.read()->users().find(id<UserId>(3)).value());
 }
 
+// 子项续页遵循二进制名称顺序并保留文件属性。
 BOOST_AUTO_TEST_CASE(node_seek_pagination_has_binary_order_and_file_metadata) {
     Fixture f;
     {
@@ -527,8 +552,8 @@ BOOST_AUTO_TEST_CASE(node_seek_pagination_has_binary_order_and_file_metadata) {
         BOOST_REQUIRE(tx->commit());
     }
     auto raw = f.raw();
-    BOOST_REQUIRE(raw->execute(
-        plainBlobs("INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('00000000-0000-4000-8000-000000000009',0,'00000000-0000-4000-8000-000000000009',1099511627776,zeroblob(32),0,0,0,1,1099511627776); "
+    BOOST_REQUIRE(raw->execute(plainBlobs(
+        "INSERT INTO blobs(content_id,content_format,id,size,sha256,state,created_at,updated_at,revision,charged_bytes) VALUES('00000000-0000-4000-8000-000000000009',0,'00000000-0000-4000-8000-000000000009',1099511627776,zeroblob(32),0,0,0,1,1099511627776); "
         "INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('00000000-0000-4000-8000-000000000009','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000001','file',1,'00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000009',1,0,123,123)")));
     auto snapshot = f.read();
     std::vector<std::string> names;
@@ -553,6 +578,7 @@ BOOST_AUTO_TEST_CASE(node_seek_pagination_has_binary_order_and_file_metadata) {
     BOOST_CHECK(empty.value().items.empty() && !empty.value().next);
 }
 
+// 祖先不可见或父项不合法时不得列出子项。
 BOOST_AUTO_TEST_CASE(hidden_ancestors_and_bad_parent_never_return_children) {
     Fixture f;
     {
@@ -567,7 +593,19 @@ BOOST_AUTO_TEST_CASE(hidden_ancestors_and_bad_parent_never_return_children) {
         BOOST_REQUIRE(drive);
         auto tree = drive->tree().activeSubtree(id<NodeId>(3), {}).value();
         auto summary = summarizeTree(tree).value();
-        TrashEntry e{ id<TrashId>(1), id<SpaceId>(1), id<NodeId>(3), id<NodeId>(1), "hidden", NodeKind::Directory, id<UserId>(1), now, trashExpiry(now).value(), {}, summary.total.nodes, summary.total.bytes, id<UserId>(1) };
+        TrashEntry e{ id<TrashId>(1),
+                      id<SpaceId>(1),
+                      id<NodeId>(3),
+                      id<NodeId>(1),
+                      "hidden",
+                      NodeKind::Directory,
+                      id<UserId>(1),
+                      now,
+                      trashExpiry(now).value(),
+                      {},
+                      summary.total.nodes,
+                      summary.total.bytes,
+                      id<UserId>(1) };
         BOOST_REQUIRE(drive->trash().insert(e));
         BOOST_REQUIRE(drive->trashPaths().insert(e.id, SpacePath::parse({ "hidden" }).value()));
         BOOST_REQUIRE(drive->tree().detach(tree, { id<NodeId>(3), {} }, e));
@@ -584,10 +622,13 @@ BOOST_AUTO_TEST_CASE(hidden_ancestors_and_bad_parent_never_return_children) {
     }
     {
         auto snapshot = f.read();
-        errorIs(snapshot->nodes().listChildren(id<SpaceId>(1), id<NodeId>(1), PageSize::from(1).value(), ChildPosition{ "..", id<NodeId>(5) }), ErrorCode::InvalidArgument);
+        errorIs(snapshot->nodes().listChildren(id<SpaceId>(1), id<NodeId>(1), PageSize::from(1).value(),
+                                               ChildPosition{ "..", id<NodeId>(5) }),
+                ErrorCode::InvalidArgument);
     }
 }
 
+// 额度同值更新不改变版本，降低上限仍须覆盖预留。
 BOOST_AUTO_TEST_CASE(quota_revision_limit_noop_and_reservation_floor) {
     Fixture f;
     BOOST_REQUIRE(f.raw()->execute("UPDATE space_quotas SET reserved_nodes=2 WHERE space_id='00000000-0000-4000-8000-000000000001'"));
@@ -611,6 +652,7 @@ BOOST_AUTO_TEST_CASE(quota_revision_limit_noop_and_reservation_floor) {
     BOOST_CHECK_EQUAL(f.read()->quotas().get(scope).value().revision.value(), 2);
 }
 
+// 仅实际改变额度时调用方才应写审计。
 BOOST_AUTO_TEST_CASE(caller_appends_quota_audit_only_for_actual_limit_changes) {
     Fixture f;
     const QuotaScope scopes[] = { SpaceQuota{ id<SpaceId>(1) }, SpaceQuota{ id<SpaceId>(2) },
@@ -641,6 +683,7 @@ BOOST_AUTO_TEST_CASE(caller_appends_quota_audit_only_for_actual_limit_changes) {
     }
 }
 
+// 版本溢出或审计失败时撤销其他账户变更。
 BOOST_AUTO_TEST_CASE(quota_revision_overflow_and_audit_failure_roll_back_all_writes) {
     Fixture f;
     const QuotaScope space = SpaceQuota{ id<SpaceId>(1) };
@@ -651,7 +694,8 @@ BOOST_AUTO_TEST_CASE(quota_revision_overflow_and_audit_failure_roll_back_all_wri
     errorIs(tx->quotas().chargeUsed(contribution, amount(0, 1)), ErrorCode::IntegrityError);
     BOOST_CHECK(!tx->commit());
     BOOST_CHECK_EQUAL(f.read()->quotas().get(space).value().state.used.nodes.value(), 1);
-    BOOST_REQUIRE(f.raw()->execute("CREATE TRIGGER fail_identity_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"));
+    BOOST_REQUIRE(f.raw()->execute(
+        "CREATE TRIGGER fail_identity_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"));
     tx = f.write();
     BOOST_REQUIRE(tx->quotas().setLimit(space, Revision{}, amount(100, 20)));
     errorIs(tx->identityAudit().append({ id<RequestId>(3), now, QuotaChanged{ id<UserId>(1), space } }), ErrorCode::IntegrityError);
@@ -659,6 +703,7 @@ BOOST_AUTO_TEST_CASE(quota_revision_overflow_and_audit_failure_roll_back_all_wri
     BOOST_CHECK_EQUAL(f.read()->quotas().get(space).value().revision.value(), 1);
 }
 
+// 生产入口要求完整引导记录和显式口令预算。
 BOOST_AUTO_TEST_CASE(production_open_requires_complete_bootstrap_and_explicit_hash_budget) {
     Fixture f;
     SqliteMetadataOptions unconfigured;
@@ -672,6 +717,7 @@ BOOST_AUTO_TEST_CASE(production_open_requires_complete_bootstrap_and_explicit_ha
     BOOST_REQUIRE(f.backend.reset({}));
     errorIs(openSqliteMetadataStore(f.backend.databasePath(), { budget, { 0 } }), ErrorCode::IntegrityError);
 }
+// 新增仓储引用随事务失效，创建根时必须核对空间归属。
 BOOST_AUTO_TEST_CASE(new_repository_accessors_close_with_transaction_and_root_owner_is_checked) {
     Fixture f;
     auto old = f.write();
@@ -692,6 +738,7 @@ BOOST_AUTO_TEST_CASE(new_repository_accessors_close_with_transaction_and_root_ow
     BOOST_CHECK(!f.read()->users().find(id<UserId>(2)).value());
 }
 
+// 其他连接完成扣费后旧版本失效，设置溢出也不得留下改动。
 BOOST_AUTO_TEST_CASE(quota_compare_after_independent_writer_and_set_limit_overflow) {
     Fixture f;
     auto second = f.backend.connect();
@@ -714,6 +761,7 @@ BOOST_AUTO_TEST_CASE(quota_compare_after_independent_writer_and_set_limit_overfl
     BOOST_CHECK_EQUAL(f.read()->quotas().get(scope).value().state.limit.nodes.value(), 20);
 }
 
+// 缺少必要引导行或根节点未计费时拒绝生产打开。
 BOOST_AUTO_TEST_CASE(production_open_rejects_missing_required_rows_and_unbilled_roots) {
     for (const char* damage : {
              "DELETE FROM content_binding",
@@ -732,6 +780,7 @@ BOOST_AUTO_TEST_CASE(production_open_rejects_missing_required_rows_and_unbilled_
     errorIs(openSqliteMetadataStore(f.backend.databasePath(), { budget, { 0 } }), ErrorCode::IntegrityError);
 }
 
+// 文件关联对象损坏时单项与分页读取都必须失败。
 BOOST_AUTO_TEST_CASE(file_blob_corruption_fails_closed_in_find_and_page) {
     Fixture f;
     auto raw = f.raw();

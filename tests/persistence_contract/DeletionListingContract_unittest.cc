@@ -1,3 +1,5 @@
+// 验证注销列表分页、过滤和续读条件。
+
 #define BOOST_TEST_MODULE AnofDeletionListingContract
 #include <tests/persistence_contract/TestDeletionListingBackend.h>
 
@@ -6,6 +8,7 @@
 using namespace anof;
 using namespace anof::testing;
 
+// 受理时间相同或登录名已复用时仍能区分任务。
 BOOST_AUTO_TEST_CASE(tied_acceptance_and_completed_login_reuse) {
     auto f = makeDeletionListingFixture();
     auto read = f.store->beginDeletionListingRead();
@@ -33,6 +36,7 @@ BOOST_AUTO_TEST_CASE(tied_acceptance_and_completed_login_reuse) {
     }
 }
 
+// 检查状态过滤和管理员权限。
 BOOST_AUTO_TEST_CASE(state_filter_and_admin_authorization) {
     auto f = makeDeletionListingFixture();
     auto read = f.store->beginDeletionListingRead();

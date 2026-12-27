@@ -1,3 +1,5 @@
+// 覆盖节点名称、空间权限、目录深度和损坏的父路径。
+
 #define BOOST_TEST_MODULE AnofDirectoryPolicy
 #include <anof/domain/drive/DirectoryPolicy.h>
 
@@ -27,6 +29,7 @@ DirectoryPath path(std::size_t depth) {
 }
 }  // namespace
 
+// 名称上限按 UTF-8 字节计算，不自动归一化不同写法。
 BOOST_AUTO_TEST_CASE(utf8_byte_limits_and_no_normalization) {
     for (const std::string& name : { std::string("文件"), std::string(" A "), std::string("a"),
                                      std::string("A"), std::string("é"), std::string("e\xcc\x81"),
@@ -39,6 +42,7 @@ BOOST_AUTO_TEST_CASE(utf8_byte_limits_and_no_normalization) {
     BOOST_CHECK(!validateDirectoryName(multibyte + "a"));
 }
 
+// 拒绝错误编码、控制字符及会改变路径层级的分隔符。
 BOOST_AUTO_TEST_CASE(rejects_invalid_encoding_controls_and_path_separators) {
     const std::vector<std::string> invalid{
         "", ".", "..", "a/b", "a\\b", std::string("a\0b", 3), "\x1f", "\x7f", "\xc2\x80", "\xc2\x9f",
@@ -52,6 +56,7 @@ BOOST_AUTO_TEST_CASE(rejects_invalid_encoding_controls_and_path_separators) {
     }
 }
 
+// 访问私有空间与向公共空间贡献内容适用不同授权和额度规则。
 BOOST_AUTO_TEST_CASE(private_visibility_and_public_contribution) {
     const Principal member{ owner, UserRole::Member, AuthEpoch{} };
     const Principal admin{ id<UserId>(2), UserRole::Administrator, AuthEpoch{} };
@@ -72,6 +77,7 @@ BOOST_AUTO_TEST_CASE(private_visibility_and_public_contribution) {
     BOOST_CHECK(!requireCreatePermission(member, malformed));
 }
 
+// 区分合法深度边界和父路径自身损坏。
 BOOST_AUTO_TEST_CASE(depth_and_corrupt_paths) {
     auto valid = path(127);
     BOOST_CHECK(validateDirectoryParent(space, valid.back().id, valid));

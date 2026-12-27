@@ -1,9 +1,12 @@
+// 验证不同维护用途都能生成可解析的随机身份。
+
 #define BOOST_TEST_MODULE MaintenanceId
 #include <anof/infrastructure/crypto/SodiumTransferIdGenerator.h>
 
 #include <boost/test/unit_test.hpp>
 #include <set>
 using namespace anof;
+// 运行、计划、动作、隔离和备份身份应各自有效且互异。
 BOOST_AUTO_TEST_CASE(maintenance_ids_are_valid_distinct_random_uuids) {
     auto factory = infrastructure::crypto::makeSodiumMaintenanceIdGenerator();
     BOOST_REQUIRE(factory);

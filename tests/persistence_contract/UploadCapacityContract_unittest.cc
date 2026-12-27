@@ -1,3 +1,5 @@
+// 核对上传容量判定与过期历史裁剪的数据库行为。
+
 #include <anof/application/ports/ContentStore.h>
 #define BOOST_TEST_MODULE AnofUploadCapacityContract
 #include <anof/application/ports/OfflineUserLimit.h>
@@ -23,22 +25,20 @@ struct CapacityFixture {
     UserId user = testId<UserId>('1');
     SpaceId space = testId<SpaceId>('2');
     NodeId root = testId<NodeId>('3');
-    UtcTime created{std::chrono::seconds(1)};
+    UtcTime created{ std::chrono::seconds(1) };
     std::unique_ptr<TestTransferBackend> backend = makeTestTransferBackend();
 
     CapacityFixture() {
         TransferSeed seed{};
-        seed.metadata.users.push_back({{user, UserRole::Administrator, AuthEpoch{}}, true});
-        seed.metadata.spaces.push_back({space, SpaceKind::Public, {}, root});
-        seed.metadata.nodes.push_back({{root, space, {}, "", user, Revision{}, created, created}, {}, false});
+        seed.metadata.users.push_back({ { user, UserRole::Administrator, AuthEpoch{} }, true });
+        seed.metadata.spaces.push_back({ space, SpaceKind::Public, {}, root });
+        seed.metadata.nodes.push_back({ { root, space, {}, "", user, Revision{}, created, created }, {}, false });
         BOOST_REQUIRE(backend->reset(seed));
     }
 
     Upload row(char key) const {
-        UploadTarget target{root, "sample"};
-        Upload u{testId<UploadId>(key), user, testId<OperationId>(key), {space, target, {}, {}},
-                 target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {},
-                 created, created, {}, {}, {}};
+        UploadTarget target{ root, "sample" };
+        Upload u{ testId<UploadId>(key), user, testId<OperationId>(key), { space, target, {}, {} }, target, {}, UploadState::Creating, {}, {}, {}, StagingLocation::Temporary, {}, created, created, {}, {}, {} };
         u.deadline = makeUploadDeadline(created, {}).value();
         u.expiresAt = uploadExpiry(created, created, *u.deadline).value();
         return u;
@@ -46,6 +46,7 @@ struct CapacityFixture {
 };
 }  // namespace
 
+// 容量快照、分页与保留策略使用同一上传事务。
 BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_transaction, CapacityFixture) {
     auto store = backend->connect().value();
     auto tx = store->beginTransferWrite().value();
@@ -60,9 +61,9 @@ BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_t
     BOOST_CHECK_EQUAL(writer().userCounts(user).value().records, 0U);
     BOOST_REQUIRE(writer().insertWithLimits(first, limits));
     BOOST_REQUIRE(writer().insertWithLimits(second, limits));
-    for (const auto& u : {first, second})
+    for (const auto& u : { first, second })
         BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).registerContent(u.id,
-            { ContentId::parse(u.id.toString()).value(), ContentFormat::Plain, u.original.length }));
+                                                                            { ContentId::parse(u.id.toString()).value(), ContentFormat::Plain, u.original.length }));
     BOOST_REQUIRE(tx->commit());
     tx.reset();
 
@@ -87,7 +88,7 @@ BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_t
     BOOST_CHECK(tail.items.front().id == second.id);
 
     auto terminate = [&](Upload u) {
-        const UploadMatch expected{u.state, u.generation, u.durableOffset};
+        const UploadMatch expected{ u.state, u.generation, u.durableOffset };
         u.state = UploadState::Cancelled;
         u.terminalAt = created;
         u.forgetAfter = earliestForgetTime(created, UploadDays{}).value();
@@ -101,7 +102,7 @@ BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_t
     const auto now = *cancelled.forgetAfter;
     BOOST_CHECK_EQUAL(writer().userCounts(user).value().active, 0U);
     BOOST_CHECK_EQUAL(writer().pruneExpiredHistory(now, PageSize{}, user).value(), 0U);
-    const UploadMatch expected{cancelled.state, cancelled.generation, cancelled.durableOffset};
+    const UploadMatch expected{ cancelled.state, cancelled.generation, cancelled.durableOffset };
     BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(cancelled.id, cancelled.generation));
     cancelled.generation = cancelled.generation.add(1).value();
     cancelled.cleanupPending = false;
@@ -115,6 +116,7 @@ BOOST_FIXTURE_TEST_CASE(capacity_snapshot_pages_and_retention_share_the_upload_t
     BOOST_CHECK(!snapshot->uploads().findByClientId(user, first.clientUploadId).value());
 }
 
+// 下载覆盖支持回滚和冲突检测且独立推进修订号。
 BOOST_AUTO_TEST_CASE(download_override_rollback_conflict_and_independent_revision) {
     auto backend = makeTestTransferPolicyBackend();
     auto store = backend->connect();
