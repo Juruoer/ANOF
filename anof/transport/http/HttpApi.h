@@ -8,10 +8,13 @@
 #include <anof/application/ports/BrowseDispatcher.h>
 #include <anof/application/ports/CursorAuthenticator.h>
 #include <anof/application/ports/DriveDispatcher.h>
+#include <anof/application/ports/HistoryDeletionDispatcher.h>
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <anof/application/ports/InstancePreparation.h>
 #include <anof/application/ports/InviteHistoryDispatcher.h>
+#include <anof/application/ports/OverviewDispatcher.h>
 #include <anof/application/ports/SessionTokenCodec.h>
+#include <anof/application/ports/ShareDispatcher.h>
 #include <anof/application/ports/TransferDispatcher.h>
 #include <anof/application/ports/TransferPolicyDispatcher.h>
 #include <anof/transport/http/RequestTrace.h>
@@ -48,7 +51,8 @@ public:
             TransferDispatcher& transferDispatcher, DriveDispatcher& driveDispatcher,
             BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch,
             DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher,
-            TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources,
+            TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources, ShareDispatcher& shares,
+            HistoryDeletionDispatcher& deletion, OverviewDispatcher& overview,
             const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
             HttpObservation observation = {}, HttpApiOptions options = {});
     HttpApi(const HttpApi&) = delete;

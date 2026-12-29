@@ -26,8 +26,6 @@ Result<BrowseInvitesCommand> parseBrowseInvites(std::string_view query, const Cu
 using UploadHistoryQuery = std::variant<BrowseUploadsCommand, FindUploadHistoryCommand>;
 /// 将上传查询转换为历史分页或按创建键查找的命令。按键查找时禁止游标和排序参数。
 Result<UploadHistoryQuery> parseBrowseUploads(std::string_view query, const CursorAuthenticator&);
-/// 构造上传历史隐藏命令，只接受显式隐藏，不删除上传任务。
-Parsed<HideUploadHistoryCommand> parseHideUploadHistory(std::string_view body, UploadId);
 /// 构造回收站原路径恢复命令。正文须为空对象，条件种类交由应用授权后比较。
 Parsed<RestoreOriginalPathCommand> parseRestoreOriginalPath(std::string_view body, TrashId, DriveCondition);
 }  // namespace anof::http

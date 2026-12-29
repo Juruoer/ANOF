@@ -12,6 +12,7 @@ if (ANOF_BUILD_TESTS)
             storage/local/LocalContentFileStore.h
             storage/local/LocalMaintenanceFileStore.h
             system/LinuxOfflineInstanceAccess.h
+            system/LinuxShareKeyStore.h
             persistence/sqlite/SqliteContent.h
             persistence/sqlite/SqliteMetadataInspection.h
             persistence/sqlite/SqliteMetadataRepair.h

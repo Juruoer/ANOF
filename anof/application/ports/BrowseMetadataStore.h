@@ -82,29 +82,6 @@ public:
     virtual Result<Page<Upload, ListingPosition<UploadId>>> uploads(const UploadListing&) = 0;
 };
 
-/// 表示上传记录是否仍应出现在历史列表中。
-struct UploadHistoryVisibility {
-    UploadId id;
-    std::optional<UtcTime> hiddenAt;
-};
-
-/// 读取历史可见性，区别于上传任务本身的状态。
-class UploadHistoryReader {
-public:
-    virtual ~UploadHistoryReader() = default;
-
-    /// 只查询本用户拥有且仍保留的上传；其他用户/已清理统一NotFound。
-    virtual Result<UploadHistoryVisibility> visibility(UserId, UploadId) = 0;
-};
-
-/// 变更上传历史可见性，保留用于幂等和回收的底层记录。
-class UploadHistoryRepository : public UploadHistoryReader {
-public:
-    /// 复核所有权、终态；重复隐藏保留首次时间。未知提交由外层commit传播。
-    /// 不更新Upload generation/terminalAt/cleanupPending，不改变counts或按键查询。
-    virtual Result<UploadHistoryVisibility> hide(UserId, UploadId, UtcTime) = 0;
-};
-
 /// 读取删除时保存的路径，原节点已移动时仍能展示。
 class TrashPathReader {
 public:
@@ -125,48 +102,27 @@ public:
     virtual Result<void> insert(TrashId, const SpacePath&) = 0;
 };
 
-/// 记录隐藏上传历史的事实，不表示删除了已上传文件。
-struct UploadHistoryHiddenEvent {
-    RequestId requestId;
-    UserId actor;
-    UploadId upload;
-    UtcTime occurredAt;
-};
-
-/// 将历史可见性变更与审计一起提交。
-class BrowseAuditRepository {
-public:
-    virtual ~BrowseAuditRepository() = default;
-
-    /// 记录用户隐藏上传历史的审计事件。
-    /// 仅首次隐藏追加；与隐藏同事务。无路径、凭据或秘密内容。
-    virtual Result<void> append(const UploadHistoryHiddenEvent&) = 0;
-};
-
 /// 让分页查询、授权与历史详情共享一致视图。
 class BrowseReadSnapshot : public DriveReadSnapshot {
 public:
     virtual ListingReader& listings() = 0;
-    virtual UploadHistoryReader& uploadHistory() = 0;
     virtual TrashPathReader& trashPaths() = 0;
 };
 
-/// 供历史隐藏及路径维护共享写事务。
+/// 供回收站路径维护共享写事务。
 class BrowseTransaction : public DriveTransaction {
 public:
-    virtual UploadHistoryRepository& uploadHistory() = 0;
     virtual TrashPathRepository& trashPaths() = 0;
-    virtual BrowseAuditRepository& browseAudit() = 0;
 };
 
-/// 为浏览查询、按原路径恢复和隐藏历史提供一致的元数据视图。
-/// 各视图共用底层连接，同一时刻只能有一个活动事务。恢复和隐藏的相关写入不能拆到不同存储实例。
+/// 为浏览查询和按原路径恢复提供一致的元数据视图。
+/// 各视图共用底层连接，同一时刻只能有一个活动事务。恢复的相关写入不能拆到不同存储实例。
 class BrowseMetadataStore : public DriveMetadataStore {
 public:
     /// 在同一读快照内核对身份和查询范围。
     virtual Result<std::unique_ptr<BrowseReadSnapshot>> beginBrowseRead() = 0;
 
-    /// 为历史可见性或原路径变更打开写事务。
+    /// 为删除上传记录或恢复原路径打开写事务。
     virtual Result<std::unique_ptr<BrowseTransaction>> beginBrowseWrite() = 0;
 };
 }  // namespace anof

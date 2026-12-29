@@ -53,3 +53,12 @@ add_library(anof_admin_resource_contract_cases OBJECT AdminResourceContract_unit
 target_link_libraries(anof_admin_resource_contract_cases PUBLIC anof_application Boost::unit_test_framework)
 target_compile_definitions(anof_admin_resource_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_admin_resource_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+# 适配器分别提供元数据与上传工厂、分享工厂，再链接为独立测试。
+add_library(anof_history_deletion_contract_cases OBJECT HistoryDeletionContract_unittest.cc)
+add_library(anof_share_contract_cases OBJECT ShareContract_unittest.cc)
+foreach(target IN ITEMS anof_history_deletion_contract_cases anof_share_contract_cases)
+    target_link_libraries(${target} PUBLIC anof_application Boost::unit_test_framework)
+    target_compile_definitions(${target} PUBLIC BOOST_TEST_DYN_LINK)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+endforeach()

@@ -1,5 +1,6 @@
 add_library(anof_domain STATIC
         instance/QuotaDefaults.cc
+        sharing/Share.cc
         browse/Listing.cc
         drive/SpacePath.cc
         maintenance/MaintenanceValues.cc

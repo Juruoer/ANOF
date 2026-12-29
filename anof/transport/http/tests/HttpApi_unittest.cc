@@ -57,8 +57,8 @@ public:
                   return callbacks;
               },
               identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher,
-              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors,
-              developmentConfiguration(),
+              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, policy.shares,
+              policy.deletion, policy.overview, cursors, developmentConfiguration(),
               { [this](auto record) { committed.push_back(std::move(record)); },
                 [this](auto record) { finished.push_back(std::move(record)); } },
               { limit, 15, 30 }),
@@ -203,14 +203,16 @@ BOOST_AUTO_TEST_CASE(configurationIsValidatedAndInstalledOnce) {
             fixture.codec, fixture.identity, {}, [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; },
             fixture.identityDispatcher, fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher,
             fixture.driveDispatcher, fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy,
-            fixture.policy.capacity, fixture.policy.resources, fixture.cursors, developmentConfiguration()),
+            fixture.policy.capacity, fixture.policy.resources, fixture.policy.shares, fixture.policy.deletion,
+            fixture.policy.overview, fixture.cursors, developmentConfiguration()),
         std::invalid_argument);
     BOOST_CHECK_THROW(
         HttpApi(
             fixture.codec, fixture.identity, [] { return true; }, {}, fixture.identityDispatcher,
             fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher,
             fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity,
-            fixture.policy.resources, fixture.cursors, developmentConfiguration()),
+            fixture.policy.resources, fixture.policy.shares, fixture.policy.deletion, fixture.policy.overview,
+            fixture.cursors, developmentConfiguration()),
         std::invalid_argument);
     BOOST_CHECK_THROW(
         HttpApi(
@@ -218,7 +220,8 @@ BOOST_AUTO_TEST_CASE(configurationIsValidatedAndInstalledOnce) {
             [](auto, const auto&, const auto&) { return HttpStreamCallbacks{}; }, fixture.identityDispatcher,
             fixture.invitesDispatcher, fixture.identityDispatcher, fixture.uploadDispatcher, fixture.driveDispatcher,
             fixture.unexpectedBrowse, fixture.batches, fixture.batches, fixture.policy, fixture.policy.capacity,
-            fixture.policy.resources, fixture.cursors, developmentConfiguration(), {}, { 129, 15, 30 }),
+            fixture.policy.resources, fixture.policy.shares, fixture.policy.deletion, fixture.policy.overview,
+            fixture.cursors, developmentConfiguration(), {}, { 129, 15, 30 }),
         std::invalid_argument);
 }
 

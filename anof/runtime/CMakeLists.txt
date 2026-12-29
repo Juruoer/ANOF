@@ -1,5 +1,6 @@
 add_library(anof_runtime STATIC
         AdminResourceExecutor.cc
+        ShareExecutor.cc
         AuditRetentionExecutor.cc
         LogSink.cc
         AuthenticationLimiter.cc

@@ -42,7 +42,7 @@ BOOST_AUTO_TEST_CASE(two_users_real_http_invites_spaces_paging_mkdir_logout_and_
     auto listed = f.call("GET", "/api/v1/admin/invites", 200, nullptr, admin);
     BOOST_CHECK_EQUAL(listed["items"][0]["used_count"].get<int>(), 2);
     BOOST_CHECK(!listed["items"][0].contains("token"));
-    f.call("DELETE", "/api/v1/admin/invites/" + invite["invite"]["id"].get<std::string>(), 204, nullptr, admin);
+    f.call("POST", "/api/v1/admin/invites/" + invite["invite"]["id"].get<std::string>() + "/revoke", 204, nullptr, admin);
     f.call("DELETE", "/api/v1/auth/session", 204, nullptr, two);
     f.call("GET", "/api/v1/users/me", 401, nullptr, two);
     f.stop();
@@ -70,7 +70,7 @@ BOOST_AUTO_TEST_CASE(invite_consumption_rolls_back_and_revocation_reaches_http) 
     const auto next = f.call("GET", pageUrl + "&cursor=" + first.at("next_cursor").get<std::string>(), 200, nullptr, admin);
     BOOST_REQUIRE(first.at("as_of").is_string());
     BOOST_CHECK(next.at("as_of") == first.at("as_of"));
-    f.call("DELETE", "/api/v1/admin/invites/" + other["invite"]["id"].get<std::string>(), 204, nullptr, admin);
+    f.call("POST", "/api/v1/admin/invites/" + other["invite"]["id"].get<std::string>() + "/revoke", 204, nullptr, admin);
     auto revoked = f.call("POST", "/api/v1/auth/register", 409, registration("member_three", other["token"]));
     BOOST_CHECK_EQUAL(revoked["error"]["code"].get<std::string>(), "INVITE_UNAVAILABLE");
 }
@@ -317,11 +317,10 @@ BOOST_AUTO_TEST_CASE(account_rollback_http_response_is_client_valid_and_survives
     }
 }
 
-// 重启保留邀请，隐藏记录从各页消失。
-BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
+// 重启保留邀请，删除的记录从各页消失。
+BOOST_AUTO_TEST_CASE(invites_survive_restart_and_deleted_rows_leave_all_pages) {
     Fixture f;
     const std::string base = "/api/v1/admin/invites";
-    const Json hide{ { "hidden", true } };
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
@@ -347,18 +346,16 @@ BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
     reveal(0);
     f.call("POST", "/api/v1/auth/register", 201, registration("first_user", token));
     reveal(1);
-    auto partial = f.call("PUT", path + "/history", 409, hide, admin);
-    BOOST_CHECK(partial.at("error").at("code") == "INVITE_STILL_VALID");
     auto member = f.login("first_user");
     f.call("POST", path + "/reveal", 403, Json::object(), member);
-    f.call("PUT", path + "/history", 403, hide, member);
+    f.call("DELETE", path + "/history", 403, nullptr, member);
     f.call("POST", "/api/v1/auth/register", 201, registration("second_user", token));
     reveal(2);
     f.call("POST", "/api/v1/auth/register", 409, registration("too_late", token));
-    auto hidden = f.call("PUT", path + "/history", 200, hide, admin);
-    BOOST_CHECK(hidden == f.call("PUT", path + "/history", 200, hide, admin));
+    f.call("DELETE", path + "/history", 204, nullptr, admin);
+    f.call("DELETE", path + "/history", 404, nullptr, admin);
     f.call("POST", path + "/reveal", 404, Json::object(), admin);
-    f.call("DELETE", path, 404, nullptr, admin);
+    f.call("POST", path + "/revoke", 404, nullptr, admin);
     auto create = [&](int seconds) {
         return f.call("POST", base, 201, { { "valid_for_seconds", seconds } }, admin);
     };
@@ -366,7 +363,7 @@ BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
     auto revoked = create(60);
     auto valid = create(60);
     auto key = [](const Json& invite) { return invite.at("invite").at("id").get<std::string>(); };
-    f.call("DELETE", base + "/" + key(revoked), 204, nullptr, admin);
+    f.call("POST", base + "/" + key(revoked) + "/revoke", 204, nullptr, admin);
     // 以持久化后的状态验证失效邀请，并将下一组注册与前面的认证限流窗口隔开。
     f.stop();
     f.start();
@@ -379,25 +376,25 @@ BOOST_AUTO_TEST_CASE(invites_survive_restart_and_hidden_rows_leave_all_pages) {
     auto batch = [&](const std::vector<std::string>& ids, int expected) {
         Json items = Json::array();
         for (const auto& target : ids) items.push_back({ { "invite_id", target } });
-        return f.call("POST", base + "/batch/hide", expected, { { "items", items } }, admin);
+        return f.call("POST", base + "/batch/delete", expected, { { "items", items } }, admin);
     };
     batch({ key(revoked), key(revoked) }, 400);
     auto results = batch({ key(revoked), key(valid), id, "00000000-0000-4000-8000-000000000009", key(expired) }, 200).at("items");
     BOOST_REQUIRE_EQUAL(results.size(), 5U);
     BOOST_CHECK(results[0]["outcome"] == "SUCCEEDED");
-    BOOST_CHECK(results[1]["code"] == "INVITE_STILL_VALID");
-    BOOST_CHECK(results[2]["outcome"] == "SUCCEEDED");
+    BOOST_CHECK(results[1]["outcome"] == "SUCCEEDED");
+    BOOST_CHECK(results[2]["code"] == "NOT_FOUND");
     BOOST_CHECK(results[3]["code"] == "NOT_FOUND");
     BOOST_CHECK(results[4]["outcome"] == "SUCCEEDED");
     f.controlledUtc->store(now);
     f.stop();
     f.start();
     f.call("POST", "/api/v1/auth/register", 409, registration("rollback_user", expired.at("token")));
+    f.call("POST", "/api/v1/auth/register", 409, registration("deleted_user", valid.at("token")));
     auto list = f.call("GET", base + "?limit=1&sort_by=used_count&sort_order=asc", 200, nullptr, admin);
-    BOOST_REQUIRE_EQUAL(list.at("items").size(), 1U);
-    BOOST_CHECK(list.at("items").at(0).at("id") == key(valid));
+    BOOST_CHECK(list.at("items").empty());
     BOOST_CHECK(list.at("next_cursor").is_null());
-    BOOST_CHECK(hidden == f.call("PUT", path + "/history", 200, hide, admin));
+    f.call("DELETE", path + "/history", 404, nullptr, admin);
 }
 
 // 邀请审计提交未知时不得返回秘密或重放批次。
@@ -409,7 +406,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_repl
     auto revoked = [&] {
         auto reply = f.call("POST", base, 201, Json::object(), admin);
         auto id = reply.at("invite").at("id").get<std::string>();
-        f.call("DELETE", base + "/" + id, 204, nullptr, admin);
+        f.call("POST", base + "/" + id + "/revoke", 204, nullptr, admin);
         return id;
     };
     auto first = revoked();
@@ -422,7 +419,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_repl
     f.stop();
     f.start({}, true);
     Json items = Json::array({ { { "invite_id", first } }, { { "invite_id", second } } });
-    auto reply = f.call("POST", base + "/batch/hide", 200, { { "items", items } }, admin);
+    auto reply = f.call("POST", base + "/batch/delete", 200, { { "items", items } }, admin);
     BOOST_CHECK(reply.at("items").at(0).at("outcome") == "UNKNOWN");
     BOOST_CHECK(reply.at("items").at(1).at("outcome") == "NOT_EXECUTED");
     f.call("POST", base + "/" + first + "/reveal", 404, Json::object(), admin);
@@ -432,7 +429,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_audit_commit_never_releases_a_secret_or_repl
 // 资源查询要求管理员权限，重启前沿用已加载配置。
 BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_until_restart) {
     const std::string defaults = "/api/v1/admin/quota-defaults";
-    const std::string limits = "/api/v1/admin/transfer-limits";
+    const std::string limits = "/api/v1/admin/overview", runtime = "/api/v1/admin/runtime";
     TransferPolicySettings policy;
     policy.instanceMax = TransferCount::from(3).value();
     policy.defaultUploads = TransferCount::from(9).value();
@@ -443,7 +440,7 @@ BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_
     auto invite = f.call("POST", "/api/v1/admin/invites", 201, Json::object(), admin);
     f.call("POST", "/api/v1/auth/register", 201, registration("reader", invite["token"]));
     auto member = f.login("reader");
-    for (const auto& route : { defaults, limits }) {
+    for (const auto& route : { defaults, limits, runtime }) {
         BOOST_CHECK(f.call("GET", route, 401)["error"]["code"] == "UNAUTHENTICATED");
         BOOST_CHECK(f.call("GET", route, 403, nullptr, member)["error"]["code"] == "FORBIDDEN");
     }
@@ -461,8 +458,16 @@ BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_
     BOOST_CHECK(f.call("PUT", defaults, 200, changed, admin, "If-Match: " + tag + "\r\n") == changed);
     f.call("PUT", defaults, 412, body, admin, "If-Match: " + tag + "\r\n");
     BOOST_CHECK(f.call("GET", defaults, 200, nullptr, admin) == changed);
-    auto before = f.call("GET", limits, 200, nullptr, admin);
-    BOOST_REQUIRE_EQUAL(before.size(), 13U);
+    auto overview = f.call("GET", limits, 200, nullptr, admin);
+    BOOST_CHECK(overview.at("quota_defaults") == changed);
+    BOOST_CHECK(overview.at("transfer_rate_defaults") == f.call("GET", "/api/v1/admin/transfer-rate-defaults", 200, nullptr, admin));
+    BOOST_CHECK(overview.at("users").at("registered") == 2);
+    BOOST_CHECK(overview.at("shares").at("active") == 0);
+    auto usage = f.call("GET", runtime, 200, nullptr, admin);
+    for (auto key : { "concurrent_uploads", "concurrent_downloads", "anonymous_downloads" })
+        BOOST_CHECK(overview.at("runtime").at(key) == 0 && usage.at(key) == 0);
+    auto before = overview.at("transfer_limits");
+    BOOST_REQUIRE_EQUAL(before.size(), 15U);
     BOOST_CHECK(before.at("max_concurrent_uploads_total") == 3);
     BOOST_CHECK(before.at("default_concurrent_uploads") == 9);
     BOOST_CHECK(before.at("max_download_rate_kib_s_total") == 345);
@@ -479,10 +484,10 @@ BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_
         output.close();
         BOOST_REQUIRE(output);
     }
-    BOOST_CHECK(f.call("GET", limits, 200, nullptr, admin) == before);
+    BOOST_CHECK(f.call("GET", limits, 200, nullptr, admin).at("transfer_limits") == before);
     f.stop();
     f.start();
     before["max_concurrent_uploads_total"] = 7;
-    BOOST_CHECK(f.call("GET", limits, 200, nullptr, admin) == before);
+    BOOST_CHECK(f.call("GET", limits, 200, nullptr, admin).at("transfer_limits") == before);
     BOOST_CHECK(f.call("GET", defaults, 200, nullptr, admin) == changed);
 }

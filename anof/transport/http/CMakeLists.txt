@@ -2,6 +2,7 @@ add_library(anof_http STATIC
         internal/AdminResourceHandler.cc
         internal/TransferPolicyHandler.cc
         internal/BatchHandler.cc
+        internal/Sharing.cc
         BrowseProtocol.cc
         BrowseResponse.cc
         BrowseHandlers.cc

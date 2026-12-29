@@ -7,6 +7,7 @@
 
 namespace anof::infrastructure::system::detail {
 namespace {
+constexpr auto schemaVersion = kContentSchemaVersion, instanceVersion = kContentInstanceFormat;
 /// 逐项检查标记字段，避免重复键在构造对象时被覆盖。
 class MarkerSax final : public nlohmann::json_sax<nlohmann::json> {
 public:
@@ -90,8 +91,8 @@ private:
             return true;
         }
         if (field_ < 3 || field_ > 5) return false;
-        const auto schema = kContentSchemaVersion;
-        const auto format = kContentInstanceFormat;
+        const auto schema = schemaVersion;
+        const auto format = instanceVersion;
         if (value != static_cast<std::uint64_t>(field_ == 3 ? 1 : field_ == 4 ? schema
                                                                               : format)) unsupported = true;
         field_ = 0;
@@ -136,12 +137,12 @@ static std::string bindingText(const ContentBinding& binding) {
 }
 std::string pendingText(const InitializationIdentity& identity) {
     return "{\"version\":1,\"operation_id\":\"" + identity.operationId.toString() + "\",\"instance_id\":\"" +
-           identity.instanceId.toString() + "\",\"target_schema\":" + std::to_string(kContentSchemaVersion) +
-           ",\"target_format\":" + std::to_string(kContentInstanceFormat) + bindingText(identity.content) + "}\n";
+           identity.instanceId.toString() + "\",\"target_schema\":" + std::to_string(schemaVersion) +
+           ",\"target_format\":" + std::to_string(instanceVersion) + bindingText(identity.content) + "}\n";
 }
 std::string formatText(const InitializationIdentity& identity) {
     return "{\"instance_id\":\"" + identity.instanceId.toString() +
-           "\",\"format_version\":" + std::to_string(kContentInstanceFormat) + bindingText(identity.content) + "}\n";
+           "\",\"format_version\":" + std::to_string(instanceVersion) + bindingText(identity.content) + "}\n";
 }
 InitFailure initializationError(ErrorCode code, InitStage stage) {
     switch (code) {

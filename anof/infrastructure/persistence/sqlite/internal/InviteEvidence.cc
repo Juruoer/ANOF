@@ -49,8 +49,7 @@ Result<void> verifyInvites(SqliteConnection& db, const InviteProtection& key, co
         }
         for (const auto& record : page) {
             if (cancelled && cancelled->load()) return ErrorCode::InvalidArgument;
-            auto sealed = std::get_if<SealedInvite>(&record.history);
-            if (sealed && !key.open(record.info.id, *sealed, record.digest)) return ErrorCode::IntegrityError;
+            if (!key.open(record.info.id, record.sealed, record.digest)) return ErrorCode::IntegrityError;
         }
         if (page.size() < batch) return {};
         after = page.back().info.id.toString();

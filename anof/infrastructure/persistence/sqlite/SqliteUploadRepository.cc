@@ -5,6 +5,8 @@
 #include <set>
 namespace anof::infrastructure::sqlite {
 namespace {
+// 确认清理和恢复仍按 id 读取原行。业务列表、按键查询和计数在分页或探测上限之前排除删除证据。
+constexpr const char* visible = " AND NOT EXISTS(SELECT 1 FROM upload_deletions d WHERE d.upload_id=uploads.id)";
 constexpr const char* fields =
     "id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,expected_sha256,parent_id,name,durable_offset,state,generation,actual_sha256,pending_blob_id,staging_location,result_node_id,created_at,last_progress_at,expires_at,terminal_at,last_error,cancel_requested,cleanup_pending,result_deleted_at,idle_days,absolute_deadline,forget_after";
 /// 列为空时不调用解码器，非空值必须通过对应的领域校验。
@@ -227,13 +229,13 @@ Result<std::optional<Upload>> SqliteUploadRepository::find(UploadId id) {
 Result<std::optional<Upload>> SqliteUploadRepository::findByClientId(UserId user, OperationId id) {
     return one(
         context_,
-        detail::query(context_, "SELECT " + std::string(fields) + " FROM uploads WHERE user_id=?1 AND client_upload_id=?2",
+        detail::query(context_, "SELECT " + std::string(fields) + " FROM uploads WHERE user_id=?1 AND client_upload_id=?2" + visible,
                       { user.toString(), id.toString() }));
 }
 Result<UploadCounts> SqliteUploadRepository::counts(UserId user) {
     auto q = detail::query(
         context_,
-        "SELECT coalesce(sum(state<5 AND user_id=?1),0),coalesce(sum(state<5),0),coalesce(sum(user_id=?1),0),count(*) FROM uploads",
+        std::string("SELECT coalesce(sum(state<5 AND user_id=?1),0),coalesce(sum(state<5),0),coalesce(sum(user_id=?1),0),count(*) FROM uploads WHERE 1") + visible,
         { user.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
@@ -249,7 +251,7 @@ Result<UploadCounts> SqliteUploadRepository::counts(UserId user) {
 }
 Result<Page<Upload, UploadPosition>> SqliteUploadRepository::list(UserId user, PageSize size,
                                                                   std::optional<UploadPosition> after) {
-    return page(context_, "user_id=?1 AND ?2 IS NOT NULL", user, {}, size, after);
+    return page(context_, std::string("user_id=?1 AND ?2 IS NOT NULL") + visible, user, {}, size, after);
 }
 Result<Page<Upload, UploadPosition>> SqliteUploadRepository::scan(UploadScan scan, UtcTime now, PageSize size,
                                                                   std::optional<UploadPosition> after) {
@@ -283,7 +285,7 @@ Result<ByteCount> SqliteUploadRepository::unwrittenCommitment() {
     return result.value();
 }
 Result<UserUploadCounts> SqliteUploadRepository::userCounts(UserId user) {
-    auto q = detail::query(context_, "SELECT count(*) FILTER (WHERE state<5),count(*) FROM uploads WHERE user_id=?1", { user.toString() });
+    auto q = detail::query(context_, std::string("SELECT count(*) FILTER (WHERE state<5),count(*) FROM uploads WHERE user_id=?1") + visible, { user.toString() });
     if (!q) return q.error();
     auto row = q.value()->step();
     if (!row || !row.value()) return context_.fail(row ? Error{ ErrorCode::IntegrityError } : row.error());
@@ -296,6 +298,11 @@ Result<UserUploadCounts> SqliteUploadRepository::userCounts(UserId user) {
 Result<void> SqliteUploadRepository::insertWithLimits(const Upload& u, const UploadCapacityLimits& limits) {
     if (!validateUploadDeadlines(u) || !validateUpload(u) || u.state != UploadState::Creating ||
         u.generation.value() != 1 || u.cancelRequested || u.cleanupPending) return context_.fail(ErrorCode::IntegrityError);
+    {
+        auto deleted = deletionByKey(u.userId, u.clientUploadId);
+        if (!deleted) return deleted.error();
+        if (deleted.value()) return context_.fail(ErrorCode::UploadKeyConflict);
+    }
     auto duplicate = findByClientId(u.userId, u.clientUploadId);
     if (!duplicate) return duplicate.error();
     if (duplicate.value()) return context_.fail(ErrorCode::Conflict);
@@ -312,7 +319,7 @@ Result<void> SqliteUploadRepository::insertWithLimits(const Upload& u, const Upl
              Threshold{ limits.recordsUser.value(), "user_id=?1", ErrorCode::UserUploadRecordLimit },
              Threshold{ limits.recordsInstance.value(), "1", ErrorCode::InstanceUploadRecordLimit } }) {
         if (!t.limit) continue;
-        auto q = detail::query(context_, std::string("SELECT 1 FROM uploads WHERE ") + t.predicate + " LIMIT 1 OFFSET ?2",
+        auto q = detail::query(context_, std::string("SELECT 1 FROM uploads WHERE ") + t.predicate + visible + " LIMIT 1 OFFSET ?2",
                                { u.userId.toString(), t.limit - 1 });
         if (!q) return q.error();
         auto full = q.value()->step();

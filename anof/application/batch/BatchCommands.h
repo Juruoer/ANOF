@@ -43,7 +43,7 @@ struct ConditionalTarget {
     Condition expected;
 };
 
-/// 通过邀请标识定位批量隐藏或撤销的记录。
+/// 通过邀请标识定位批量删除或撤销的记录。
 struct InviteTarget {
     InviteId id;
 };
@@ -79,12 +79,6 @@ struct DeleteUsersBatch {
 /// 逐账户禁用，保留先前已成功项。
 struct DisableUsersBatch {
     UserTargets targets;
-    BatchStopSignal stop;
-};
-
-/// 按邀请逐项隐藏历史，仍有效的邀请会被拒绝。
-struct HideInvitesBatch {
-    BatchItems<InviteTarget> targets;
     BatchStopSignal stop;
 };
 

@@ -188,3 +188,24 @@ anof_add_unit_test(anof_browse_executor_integration_unittest BrowseExecutor_unit
 set_tests_properties(anof_browse_executor_integration_unittest PROPERTIES TIMEOUT 45 LABELS "browse;integration;runtime;sqlite")
 target_link_libraries(anof_browse_executor_integration_unittest PRIVATE anof_instance_setup anof_identity_resources anof_infrastructure)
 target_compile_options(anof_browse_executor_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_history_service_integration_unittest HistoryService_unittest.cc)
+set_tests_properties(anof_history_service_integration_unittest PROPERTIES TIMEOUT 60 LABELS "integration;runtime;sqlite;transfer;identity;sharing")
+target_compile_options(anof_history_service_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+target_link_libraries(anof_history_service_integration_unittest PRIVATE
+        anof_identity_resources anof_infrastructure SQLite::SQLite3 PkgConfig::Sodium)
+
+# 真实服务和离线维护必须读取相同的分享格式才能验证恢复。
+anof_add_unit_test(anof_share_maintenance_integration_unittest ShareMaintenance_unittest.cc)
+set_tests_properties(anof_share_maintenance_integration_unittest PROPERTIES TIMEOUT 90 LABELS "integration;maintenance;sharing;runtime;sqlite;http")
+target_link_libraries(anof_share_maintenance_integration_unittest PRIVATE
+        anof_instance_runtime anof_instance_setup anof_identity_resources anof_offline_maintenance
+        anof_infrastructure nlohmann_json::nlohmann_json)
+target_compile_options(anof_share_maintenance_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_visitor_integration_unittest Visitor_unittest.cc)
+set_tests_properties(anof_visitor_integration_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sharing;runtime;sqlite;security;transfer")
+target_link_libraries(anof_visitor_integration_unittest PRIVATE
+        anof_instance_runtime anof_instance_setup anof_identity_resources anof_infrastructure
+        nlohmann_json::nlohmann_json)
+target_compile_options(anof_visitor_integration_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

@@ -34,7 +34,7 @@ inline UploadView uploadView() {
              UtcTime{},
              {},
              {},
-             UploadPresentation{ { uploadParent, "file.txt" }, {}, SpacePath::parse({ "file.txt" }).value() } };
+             UploadPresentation{ { uploadParent, "file.txt" }, SpacePath::parse({ "file.txt" }).value() } };
 }
 inline StorageView storageView() {
     return { instanceId,
@@ -113,10 +113,6 @@ public:
     TaskSubmission submit(RequestContext ctx, GetHistoricalTrashCommand cmd,
                           Completion<HistoricalTrashView> cb) override {
         return accept<GetHistoricalTrashCommand, HistoricalTrashView>(ctx, std::move(cmd), std::move(cb));
-    }
-    TaskSubmission submit(RequestContext ctx, HideUploadHistoryCommand cmd,
-                          Completion<UploadHistoryVisibility> cb) override {
-        return accept<HideUploadHistoryCommand, UploadHistoryVisibility>(ctx, std::move(cmd), std::move(cb));
     }
     TaskSubmission submit(RequestContext ctx, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) override {
         return accept<RestoreOriginalPathCommand, NodeDetails>(ctx, std::move(cmd), std::move(cb));
@@ -275,7 +271,7 @@ inline UploadHistoryView historyView() {
               v.expiresAt,
               v.terminalAt,
               v.lastError };
-    return { v.instanceId, u, { v.id, {} }, SpacePath::parse({ v.target.name }).value() };
+    return { v.instanceId, u, SpacePath::parse({ v.target.name }).value() };
 }
 /// 在同一测试循环中运行回环 HTTP 服务和可控上传端口。
 /// 测试可以分别交付准备结果、文件块和确认偏移。析构时停止服务，交付剩余回调后才销毁循环。
@@ -305,8 +301,11 @@ public:
                   return {};
               },
               identities, invitesDispatcher, identities, dispatcher, drives, dispatcher, batches, batches, policy,
-              policy.capacity, policy.resources, cursors, developmentConfiguration(),
-              { {}, [this](auto) { ++finished; } }, options) {
+              policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview, cursors,
+              developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+        policy.deletion.upload = [this](auto ctx, auto cmd, auto cb) {
+            return dispatcher.accept<DeleteUploadHistoryCommand, void>(ctx, cmd, std::move(cb));
+        };
         api.configure(server);
         server.start();
     }

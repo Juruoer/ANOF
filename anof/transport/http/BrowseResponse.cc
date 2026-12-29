@@ -18,14 +18,27 @@ Result<JsonResponse> response(const Json& j, RequestId id) {
 Result<Json> trashJson(const HistoricalTrashView& v) {
     return internal::trashJson(TrashView{ v.instance, v.entry, v.originalPath });
 }
-/// 从同一历史快照恢复原始目标、隐藏时间和路径。
+/// 从同一历史快照恢复原始目标和当前路径。
 Result<Json> uploadJson(const UploadHistoryView& v) {
     const auto& u = v.upload;
-    if (v.visibility.id != u.id) return ErrorCode::InternalError;
-    UploadView view{ v.instance, u.id, u.clientUploadId, u.original.spaceId, u.target, u.original.length,
-                     u.durableOffset, u.original.expectedSha256, u.actualSha256, u.state, u.resultNodeId, u.createdAt,
-                     u.lastProgressAt, u.expiresAt, u.terminalAt, u.lastError,
-                     UploadPresentation{ u.original.target, v.visibility.hiddenAt, v.targetPath }, u.resultDeletedAt };
+    UploadView view{ v.instance,
+                     u.id,
+                     u.clientUploadId,
+                     u.original.spaceId,
+                     u.target,
+                     u.original.length,
+                     u.durableOffset,
+                     u.original.expectedSha256,
+                     u.actualSha256,
+                     u.state,
+                     u.resultNodeId,
+                     u.createdAt,
+                     u.lastProgressAt,
+                     u.expiresAt,
+                     u.terminalAt,
+                     u.lastError,
+                     UploadPresentation{ u.original.target, v.targetPath },
+                     u.resultDeletedAt };
     return internal::uploadJson(view);
 }
 /// 核对应用提供的末项节点与游标的位置及目录或搜索范围，不重排页面或推导替代游标。
@@ -219,11 +232,5 @@ Result<JsonResponse> uploadHistoryLookupResponse(const UploadHistoryView& v, Req
     auto j = uploadJson(v);
     if (!j) return j.error();
     return response({ { "items", Json::array({ j.value() }) }, { "next_cursor", nullptr } }, id);
-}
-Result<JsonResponse> hiddenHistoryResponse(const UploadHistoryVisibility& v, RequestId id) {
-    if (!v.hiddenAt) return ErrorCode::InternalError;
-    auto time = formatUtcTimestamp(*v.hiddenAt);
-    if (!time) return time.error();
-    return response({ { "id", v.id.toString() }, { "hidden_at", time.value() } }, id);
 }
 }  // namespace anof::http

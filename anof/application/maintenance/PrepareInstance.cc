@@ -25,7 +25,8 @@ Result<void> validateContentConfiguration(const ContentConfiguration& c, const s
 }
 
 Result<void> validateInstanceConfiguration(const InstanceConfiguration& configuration) {
-    if (!validateContentConfiguration(configuration.content) || !configuration.uploads.time.valid())
+    if (!validateContentConfiguration(configuration.content) || !configuration.uploads.time.valid() ||
+        !configuration.sharing.valid())
         return ErrorCode::InvalidArgument;
     if (!isTrustedLoopbackProxy(configuration.listenAddress) ||
         configuration.metadataQueue == 0 || configuration.metadataQueue > 256 ||

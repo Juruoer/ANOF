@@ -47,22 +47,10 @@ Parsed<RevealInviteCommand> parseRevealInvite(std::string_view body, InviteId id
     if (auto error = json.parse(body)) return *error;
     return RevealInviteCommand{ id };
 }
-Parsed<HideInviteCommand> parseHideInvite(std::string_view body, InviteId id) {
-    FlatJson json{ { "hidden", FieldType::Boolean } };
-    if (auto error = json.parse(body)) return *error;
-    if (!json[0].boolean) return ProtocolError::InvalidArgument;
-    return HideInviteCommand{ id };
-}
 Parsed<RevokeInviteCommand> parseRevokeInvite(std::string_view id) {
     auto value = InviteId::parse(id);
     if (!value) return ProtocolError::InvalidArgument;
     return RevokeInviteCommand{ value.value() };
-}
-std::optional<ProtocolError> validateAnonymousCredentials(const muduox::net::HttpHeaders& headers) {
-    if (headers.contains("authorization")) return ProtocolError::InvalidArgument;
-    auto cookie = readCookieSession(headers);
-    if (auto* error = std::get_if<ProtocolError>(&cookie)) return *error;
-    return std::nullopt;
 }
 std::optional<ProtocolError> validateBodylessHeaders(const muduox::net::HttpHeaders& headers) {
     using Single = muduox::net::HttpHeaders::SingleStatus;
@@ -76,10 +64,6 @@ std::optional<ProtocolError> validateBodylessHeaders(const muduox::net::HttpHead
         while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
         if (value.empty() || value.find_first_not_of('0') != std::string_view::npos) return ProtocolError::InvalidArgument;
     }
-    return std::nullopt;
-}
-std::optional<ProtocolError> validateBodylessContent(std::string_view body, const muduox::net::HttpHeaders& trailers) {
-    if (!body.empty() || !trailers.empty()) return ProtocolError::InvalidArgument;
     return std::nullopt;
 }
 std::optional<ProtocolError> validateNoQuery(std::string_view query) {

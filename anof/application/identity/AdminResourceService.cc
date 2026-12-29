@@ -1,4 +1,7 @@
 #include <anof/application/identity/AdminResourceService.h>
+#include <anof/application/ports/ShareRepository.h>
+#include <anof/application/transfer/PolicyService.h>
+#include <anof/application/transfer/UploadService.h>
 
 namespace anof {
 namespace {
@@ -43,11 +46,39 @@ Result<QuotaDefaultsView> AdminResourceService::execute(const RequestContext& co
     return current;
 }
 
-Result<InstanceTransferLimits> AdminResourceService::execute(const RequestContext& context, GetInstanceTransferLimits) {
+Result<void> AdminResourceService::authorizeRuntime(const RequestContext& context) {
     auto read = store_.beginRead();
     if (!read) return read.error();
     auto actor = administrator(read.value()->authorization(), context, clock_);
     if (!actor) return actor.error();
-    return limits_;
+    return {};
+}
+Result<AdminOverview> AdminResourceService::overview(const RequestContext& ctx, const TransferPolicySettings& policy, const SharingSettings& sharing) {
+    auto* store = dynamic_cast<TransferMetadataStore*>(&store_);
+    if (!store) return ErrorCode::InternalError;
+    auto read = store->beginTransferRead();
+    if (!read) return read.error();
+    auto& view = *read.value();
+    auto actor = administrator(view.authorization(), ctx, clock_);
+    if (!actor) return actor.error();
+    auto* shares = dynamic_cast<ShareReader*>(&view);
+    auto* policies = dynamic_cast<TransferPolicyReader*>(&view);
+    if (!shares || !policies) return ErrorCode::InternalError;
+    auto now = clock_.now();
+    auto row = view.settings().get();
+    if (!row) return row.error();
+    if (!row.value()) return ErrorCode::IntegrityError;
+    auto& settings = *row.value();
+    auto quotas = quotaDefaultsView(settings);
+    if (!quotas) return quotas.error();
+    auto users = view.users().countUsers();
+    if (!users) return users.error();
+    auto counts = shares->shareCounts(actor.value(), now);
+    if (!counts) return counts.error();
+    auto rates = readRateDefaults(*policies, settings.instanceId, policy);
+    if (!rates) return rates.error();
+    auto storage = readStorage(view, settings.instanceId);
+    if (!storage) return storage.error();
+    return AdminOverview{ users.value(), settings.maxUsers, static_cast<std::size_t>(counts.value().total.value()), now, {}, storage.value(), quotas.value(), rates.value(), limits_, sharing };
 }
 }  // namespace anof

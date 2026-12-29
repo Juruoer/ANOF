@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """安装到私有前缀，演练实际部署示例及停机备份/新目录恢复；不启用主机服务。"""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Barrier
 import argparse
 import ctypes
@@ -14,11 +15,32 @@ import shutil
 import signal
 import socket
 import ssl
+import sys
 import subprocess
 import tempfile
 import time
 import uuid
 from tls_proxy import localhost_certificate, initialize, ready, stop, require, PASSWORD
+
+
+def wait_for_share_time(created):
+    """回拨时先等 UTC 恢复，再验证会话、撤销及恢复。不得用尚未生效的链接证明撤销成功。"""
+    now = time.time()
+    if now >= created:
+        return
+    print(f'UTC behind share creation by {created - now:.3f}s', file=sys.stderr)
+    deadline = time.monotonic() + 12
+    # 短暂向前跳变也可能马上回拨。只在已观察到回拨时检查连续有效的时间窗口。
+    valid_since = None
+    while time.monotonic() < deadline:
+        if time.time() < created:
+            valid_since = None
+        elif valid_since is None:
+            valid_since = time.monotonic()
+        elif time.monotonic() - valid_since >= 0.5:
+            return
+        time.sleep(0.05)
+    raise RuntimeError('UTC did not recover after share creation')
 
 
 def command(args, expected=0):
@@ -98,10 +120,10 @@ def run(args, content_key=None):
             config.write_text(current)
             marker = root / '.anof/instance.json'
             original = json.loads(marker.read_bytes())
-            require(original['format_version'] == 12, 'instance format')
-            marker.write_text(json.dumps({**original, 'format_version': 11}) + '\n')
+            require(original['format_version'] == 13, 'instance format')
+            marker.write_text(json.dumps({**original, 'format_version': 12}) + '\n')
             command([*limit, 'show', '--root', root], 3)
-            require(json.loads(marker.read_bytes())['format_version'] == 11, 'old marker changed')
+            require(json.loads(marker.read_bytes())['format_version'] == 12, 'old marker changed')
             return
         config = root / '.anof/config.toml'
         tls_port = unused_port()
@@ -200,8 +222,8 @@ def run(args, content_key=None):
             _, data = call('GET', invites, 200, headers=read)
             require(original_token.encode() not in data, 'invitation in list')
             discarded, _ = issue(write)
-            call('DELETE', discarded, 204, headers=write)
-            batch_path = invites + '/batch/hide'
+            call('POST', discarded + '/revoke', 204, headers=write)
+            batch_path = invites + '/batch/delete'
             targets = [{'invite_id': discarded.rsplit('/', 1)[1]}]
             targets.extend({'invite_id': str(uuid.uuid4())} for _ in range(99))
             for invalid in ([], targets + [{'invite_id': str(uuid.uuid4())}], targets[:1] * 2):
@@ -213,8 +235,8 @@ def run(args, content_key=None):
             require(results[0]['outcome'] == 'SUCCEEDED' and
                     all(r.get('code') == 'NOT_FOUND' for r in results[1:]), 'unexpected batch outcomes')
             _, data = call('POST', batch_path, 200, {'items': targets[:1]}, write)
-            require(json.loads(data)['items'][0]['outcome'] == 'SUCCEEDED', 'repeat hide failed')
-            call('PUT', discarded + '/history', 200, {'hidden': True}, write)
+            require(json.loads(data)['items'][0]['code'] == 'NOT_FOUND', 'repeat delete failed')
+            call('DELETE', discarded + '/history', 404, headers=write)
             call('POST', discarded + '/reveal', 404, {}, write)
             _,b=call('GET','/api/v1/users/me',200,headers=read); instance=json.loads(b)['instance_id']
             call('GET','/api/v1/users/me',200,headers={**read,'Forwarded':'for=bad','X-Real-IP':'bad','X-Forwarded-For':'bad','X-Forwarded-Proto':'http'})
@@ -295,9 +317,9 @@ def run(args, content_key=None):
             h, b = call('PUT', policy_path, 200, {'override': 4}, {**write, 'If-Match': h['etag']})
             expected_policy = json.loads(b)
             expected_tag = h['etag']
-            _, response = call('GET', '/api/v1/admin/transfer-limits', 200, headers=read)
-            limits = json.loads(response)
-            require(len(limits) == 13 and limits['max_active_uploads_per_user'] == 128, 'transfer limits')
+            _, response = call('GET', '/api/v1/admin/overview', 200, headers=read)
+            limits = json.loads(response)['transfer_limits']
+            require(len(limits) == 15 and limits['max_active_uploads_per_user'] == 128, 'transfer limits')
             quota_path = '/api/v1/admin/quota-defaults'
             h, response = call('GET', quota_path, 200, headers=read)
             defaults = json.loads(response)
@@ -315,6 +337,23 @@ def run(args, content_key=None):
                 h, _ = call('GET', path, 200, headers=read)
                 h, b = call('PUT', path, 200, setting, {**write, 'If-Match': h['etag']})
                 saved_policies[path] = (h['etag'], json.loads(b))
+            def share(headers):
+                _, data = call('POST', '/api/v1/shares', 201,
+                               {'node_id': content.split('/')[-2], 'client_share_id': str(uuid.uuid4())}, headers)
+                result = json.loads(data)
+                created = datetime.fromisoformat(result['share']['created_at'].replace('Z', '+00:00')).timestamp()
+                secrets.append(result['token'])
+                return result['share']['id'], {'mode': 'token', 'token': result['token']}, created
+
+            sid, exchange, created = share(write)
+            wait_for_share_time(created)
+            owner = '/api/v1/shares/' + sid
+            guest = '/api/v1/shared/' + sid
+            _, grant = call('POST', guest + '/access', 200, exchange, same)
+            visit = json.loads(grant)['access_token']
+            secrets.append(visit)
+            token_header = {'X-ANOF-Share': visit}
+            call('GET', guest, 200, headers=token_header)
             call('GET','/api/unknown?secret_query_marker',404)
             logs+=stop(proxy,signal.SIGQUIT);proxy=None
             logs+=stop(server);server=None
@@ -322,21 +361,39 @@ def run(args, content_key=None):
             command([executable,'--json','fsck','--root',root,'--full','--work-dir',scratch])
             backup=base/'backup'; restored=base/'restored'
             command([executable,'--json','backup','--root',root,'--output',backup,'--work-dir',scratch])
+            # 先保存有效链接，再撤销源实例的链接，验证恢复不会复活旧凭据。
+            server=subprocess.Popen([str(executable),'serve','--root',str(root)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            backend,startup=ready(server);logs+=startup;proxy=proxy_start(backend)
+            wait_for_share_time(created)
+            call('GET', guest, 404, headers=token_header)
+            call('POST', guest + '/access', 200, exchange, same)
+            call('POST', owner + '/revoke', 204, headers=write)
+            call('POST', guest + '/access', 404, exchange, same)
+            logs+=stop(proxy,signal.SIGQUIT);proxy=None
+            logs+=stop(server);server=None
             old = base / 'old-backup'
             shutil.copytree(backup, old)
             manifest = old / 'manifest.json'
             info = json.loads(manifest.read_bytes())
-            require(info['schema'] == info['format'] == 12 and info['backup_format'] == 2
+            require(info['schema'] == info['format'] == 13 and info['backup_format'] == 3
                     and info['application_version'] == args.anof_version
                     and bool(info['key_id']) == bool(content_key), 'backup format')
-            manifest.write_text(json.dumps({**info, 'schema': 11, 'format': 11, 'backup_format': 1}) + '\n')
+            manifest.write_text(json.dumps({**info, 'schema': 12, 'format': 12, 'backup_format': 2}) + '\n')
             (old / 'COMPLETE').write_text(hashlib.sha256(manifest.read_bytes()).hexdigest() + '\n')
-            config.write_text(config_text.replace('max_active_uploads_per_user = 128', 'max_active_uploads_per_user = 12'))
+            # 明文恢复省略分享表，加密恢复仅覆盖期限。封存副本仍须包含全部设置。
+            restore_text = config_text.split('[sharing]')[0]
+            if content_key:
+                restore_text += '[sharing]\ndefault_expiration_days = 3\n'
+            config.write_text(restore_text.replace('max_active_uploads_per_user = 128', 'max_active_uploads_per_user = 12'))
             restore = [executable, '--json', 'restore', '--root', restored, '--config', config, '--work-dir', scratch]
             command([*restore, '--backup', old], 4)
             require(not restored.exists(), 'published incompatible backup')
             command([*restore, '--backup', backup])
             command([*restore, '--backup', backup], 3)
+            effective = (restored / '.anof/config.toml').read_text()
+            days = 3 if content_key else 7
+            require(f'default_expiration_days = {days}\n' in effective and
+                    'max_anonymous_download_rate_kib_s = 1024\n' in effective, 'restored sharing configuration')
             users = json.loads(command([*limit, 'show', '--root', restored]).stdout)
             require(users == {'max_users': 23, 'occupied_users': 1}, 'restored user limit')
             command([executable,'--json','fsck','--root',restored,'--full','--work-dir',scratch])
@@ -345,6 +402,16 @@ def run(args, content_key=None):
             call('GET','/api/v1/users/me',401,headers=read)
             read={'Cookie':login()};_,b=call('GET','/api/v1/users/me',200,headers=read);require(json.loads(b)['instance_id']==instance,'restore changed instance identity')
             restored_write = {**read, **same}
+            _, data = call('GET', owner, 200, headers=read)
+            history = json.loads(data)
+            require(history['state'] == 'restored' and not history['link_available'], 'restored live link')
+            call('POST', owner + '/reveal', 404, {}, restored_write)
+            wait_for_share_time(created)
+            call('GET', guest, 404, headers=token_header)
+            call('POST', guest + '/access', 404, exchange, same)
+            new_id, new_body, new_created = share(restored_write)
+            wait_for_share_time(new_created)
+            call('POST', '/api/v1/shared/' + new_id + '/access', 200, new_body, same)
             call('POST', original_invite + '/reveal', 404, {}, restored_write)
             registration = {'login': 'old_invite', 'display_name': 'Old invite', 'password': PASSWORD,
                             'invite_token': original_token, 'credential_mode': 'cookie'}

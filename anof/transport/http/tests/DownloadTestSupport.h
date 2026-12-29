@@ -135,8 +135,8 @@ public:
                   return {};
               },
               identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy,
-              policy.capacity, policy.resources, cursors, developmentConfiguration(),
-              { {}, [this](auto) { ++finished; } }, options) {
+              policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview, cursors,
+              developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {

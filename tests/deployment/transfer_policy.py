@@ -123,7 +123,7 @@ def exercise(call, connect, root, space, read, write, auth, other, other_space, 
                 responses.append((conn, response))
             if downloads:
                 set_policy(download, {"override": 1})
-                assert call("GET", content, 429, headers=auth)[1]["error"]["code"] == "DOWNLOAD_CONCURRENCY_LIMIT_REACHED"
+                assert call("GET", content, 503, headers=auth)[1]["error"]["code"] == "TEMPORARILY_UNAVAILABLE"
                 assert call("GET", member_file, 503, headers=other)[1]["error"]["code"] == "TEMPORARILY_UNAVAILABLE"
                 call("HEAD", content, 200, headers=read)
                 conn, response = responses.pop()

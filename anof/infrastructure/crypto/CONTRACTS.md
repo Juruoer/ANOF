@@ -39,7 +39,15 @@ SessionDigest 与 InviteDigest 是不同类型。相同原始字节的数学摘�
 
 `seal` 和 `open` 在数据库事务外运行。两者都复核 55 字节规范邀请码和注册摘要，摘要按恒定时间比较。XChaCha20-Poly1305-IETF 的附加认证数据按顺序拼接 `ANOF:invite:v1:`、实例 UUID、邀请 UUID 和 32 字节原始摘要。UUID 使用小写带连字符形式，文本不含末尾 NUL。每次加密独立生成 nonce。96 字节载荷依次为版本 1、24 字节 nonce、55 字节密文和 16 字节认证标签。
 
-解密认证或摘要复核失败返回 `IntegrityError`。成功时由调用方接管可移动的 `SecretToken`，适配器清零临时明文。持有密钥和数据库的人仍有能力恢复可见邀请码。
+解密认证或摘要复核失败返回 `IntegrityError`。成功时由调用方接管可移动的 `SecretToken`，适配器清零临时明文。持有密钥和数据库的人仍有能力恢复尚未删除的邀请码。
+
+## 分享凭据
+
+[ShareProtection](SodiumShareProtection.cc) 使用[实例分享密钥](../system/LinuxShareKeyStore.cc)。密钥标识由 `crypto_generichash` 以该密钥对 `ANOF:share-key:v1:` 和实例 UUID 的拼接计算。分享长凭据和短期访问凭据各取 32 个独立随机字节，编码为无填充 base64url。摘要使用 SHA-256，输入为单字节用途标记和规范编码文本，长凭据用 1，访问凭据用 2。
+
+`issue` 生成分享 ID 和长凭据，用 XChaCha20-Poly1305-IETF 加密长凭据。载荷由版本 1、随机 nonce、密文和认证标签组成。附加认证数据依次拼接 `ANOF:share:v1:`、实例 UUID、分享 UUID、密钥标识和长凭据摘要。`reveal` 校验载荷、认证标签、凭据格式和摘要。更换密钥或把密文移至另一条分享都会使验证失败。
+
+分享密码在事务外哈希和验证。[分享仓储](../persistence/sqlite/CONTRACTS.md#分享范围与生命周期)保存可选密码哈希，回看只能取回长凭据。凭据明文和密码不得进入日志或审计。
 
 ## 内容密钥与身份
 
@@ -68,7 +76,7 @@ SessionDigest 与 InviteDigest 是不同类型。相同原始字节的数学摘�
 
 该接口没有 Result 通道：哈希失败抛 `std::runtime_error`，格式化不变量失败抛 `std::logic_error`，消息不含种子或输入。调用者必须处理异常，不能降级为正常外观的 ID。派生缓冲中的种子副本由 RAII 清零。请求 ID 仅用于关联，不保证跨启动绝对无碰撞。
 
-实体 ID 使用不同的生成方式。Node、User、Space、Invite、Instance、Operation、Upload、Blob、Trash，以及维护 Run/Plan/Action/Quarantine/Backup 每次都从新鲜的 16 字节安全随机值生成 UUID v4：第 6 字节高四位设为 `0100`，第 8 字节高两位设为 `10`，其余 122 位保持随机输入。布局保证非 nil，输出为小写 `8-4-4-4-12` 分组。实现见[共享 UUID 格式化](internal/RandomUuid.h)。
+实体 ID 使用不同的生成方式。Node、User、Space、Invite、Share、Instance、Operation、Upload、Blob、Trash，以及维护 Run/Plan/Action/Quarantine/Backup 每次都从新鲜的 16 字节安全随机值生成 UUID v4：第 6 字节高四位设为 `0100`，第 8 字节高两位设为 `10`，其余 122 位保持随机输入。布局保证非 nil，输出为小写 `8-4-4-4-12` 分组。实现见[共享 UUID 格式化](internal/RandomUuid.h)。
 
 生成器不查询数据库、不处理唯一冲突，也不复用 RequestIdentity 的种子或计数器。唯一性冲突由持久化约束发现后，交给上层决定处理方式。[SodiumMaintenanceDigest](SodiumMaintenanceDigest.h) 则仅对传入的受限计划编码计算 SHA-256，不生成 ID、不读写文件或保留输入。
 

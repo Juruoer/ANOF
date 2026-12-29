@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。除健康、注册和登录外均要求业务凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。[分享访客](#分享管理和访客访问)可匿名访问，除健康、注册、登录和访客操作外均要求账户凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -18,10 +18,10 @@ OPTIONS。
 | `POST /api/v1/auth/sessions`                                        | 匿名登录，201 按模式返回 Bearer token 或 Set-Cookie、到期时间及用户资料 |
 | `DELETE /api/v1/auth/session`                                       | 登出当前 Session，成功 204                                              |
 | `POST /api/v1/admin/invites`                                        | 创建邀请，201 元信息及明文 token                                  |
-| `GET /api/v1/admin/invites`                                         | 未隐藏邀请的元信息分页，包含已撤销和失效项                                       |
-| `POST /api/v1/admin/invites/{invite_id}/reveal` | 回看未隐藏的邀请码，200 元信息及明文 token |
-| `PUT /api/v1/admin/invites/{invite_id}/history` | 隐藏失效邀请，200 返回 id、hidden_at |
-| `DELETE /api/v1/admin/invites/{invite_id}`                          | 撤销邀请，成功或已撤销为 204                                            |
+| `GET /api/v1/admin/invites`                                         | 未删除邀请的元信息分页，包含已撤销和失效项                                       |
+| `POST /api/v1/admin/invites/{invite_id}/reveal` | 回看未删除的邀请码，200 元信息及明文 token |
+| `DELETE /api/v1/admin/invites/{invite_id}/history` | 删除任意状态的邀请，204 |
+| `POST /api/v1/admin/invites/{invite_id}/revoke` | 撤销并保留记录，204 |
 | `GET /api/v1/users/me`                                              | 当前用户资料、instance_id 及原用户 ETag                                 |
 | `PATCH /api/v1/users/me`                                            | 修改本人显示名，200 用户资料及 ETag                                     |
 | `POST /api/v1/users/me/deletion` | 本人永久注销，确认受理返回 202，Cookie 模式清除本人 Cookie |
@@ -54,7 +54,7 @@ OPTIONS。
 | `HEAD /api/v1/uploads/{upload_id}`                                  | 200 仅上传头，无正文/Content-Type/Content-Length                        |
 | `PATCH /api/v1/uploads/{upload_id}`                                 | 1 字节～8 MiB 原始字节，finish 确认后 204＋Upload-Offset                |
 | `DELETE /api/v1/uploads/{upload_id}`                                | 逻辑取消确认 204，不代表磁盘清理完成                                    |
-| `PUT /api/v1/uploads/{upload_id}/history`                           | 隐藏终态历史，200 id 与首次 hidden_at                                   |
+| `DELETE /api/v1/uploads/{upload_id}/history` | 删除终态上传历史，204 |
 | `POST /api/v1/uploads/{upload_id}/complete`                         | 接纳后台校验/发布 202，已完成 200                                       |
 | `GET /api/v1/nodes/{node_id}/content`                               | 授权 open 后发送完整内容/单范围，支持条件请求                           |
 | `HEAD /api/v1/nodes/{node_id}/content`                              | metadataOnly open，返回完整表示头，无正文、无流式槽                     |
@@ -145,22 +145,40 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 | 401 `UNAUTHENTICATED` | 旧会话 Cookie 编码不合法或受保护接口的凭据无效 |
 | 409 `SESSION_LIMIT_REACHED`、429 `RATE_LIMITED` | 活跃会话已满或触发请求限流 |
 
-管理员从 `GET /api/v1/admin/invites` 取得目标 ID，再向 `POST /api/v1/admin/invites/{invite_id}/reveal` 提交空对象 `{}`。回看和隐藏均要求 JSON，拒绝查询参数与请求级 If-Match。回看成功返回 200，正文包含与创建时相同的原码 `token` 和当前的 `invite` 元信息。列表只提供元信息。创建回执丢失时，先核对目标记录，避免重复创建。
+管理员从 `GET /api/v1/admin/invites` 取得目标 ID，再向 `POST /api/v1/admin/invites/{invite_id}/reveal` 提交空对象 `{}`。回看要求 JSON，拒绝查询参数与请求级 If-Match。回看成功返回 200，正文包含与创建时相同的原码 `token` 和当前的 `invite` 元信息。列表只提供元信息。创建回执丢失时，先核对目标记录，避免重复创建。
 
 回看不会消耗次数、延长有效期或恢复注册资格。若回看收到 500 `COMMIT_OUTCOME_UNKNOWN`，可由管理员再次主动查看，每次成功查看都会单独记入审计。处理流程见[回看邀请码与审计提交](STREAMS.md#回看邀请码与审计提交)。
 
-向 `PUT /api/v1/admin/invites/{invite_id}/history` 提交 `{"hidden":true}`。应用在写事务中按当前时间判断，首次和重复成功均返回 200，正文包含 `id` 和首次隐藏时间 `hidden_at`。只有首次隐藏写入隐藏审计。单项与[批量隐藏](#批量操作与注销任务分页)遵循相同规则。
+单项撤销和删除均不发送正文、查询参数或 If-Match。撤销后仍能回看，重复撤销仍在册的邀请返回 204。删除同时终止注册资格，已注册成员不受影响。已删除或未知 ID 返回 404。列表游标的 `as_of` 固定过期判断时间，续页排除已删除的邀请。
 
-| 目标状态 | 回看 | 单项隐藏 |
-| --- | --- | --- |
-| 未过期、未撤销且仍有可用次数，包括部分使用 | 200 | 409 `INVITE_STILL_VALID`，需要立即停用时先撤销 |
-| 已撤销、已过期或次数用尽，仍可见 | 200 | 200 |
-| 已隐藏 | 404 | 200，返回首次结果 |
-| 未知 ID | 404 | 404 |
+## 分享管理和访客访问
 
-隐藏后撤销返回 404，批量撤销的对应项为 `REJECTED / NOT_FOUND`。即使时钟回拨，已隐藏的邀请码也无法再次注册。已注册成员不受影响。
+以下路径省略 `/api/v1`。所有者只能分享本人私人空间内的活动文件或非根目录。管理员也不能代他人回看。路径参数使用规范小写 UUID。
 
-列表在排序和分页前排除隐藏项。游标的 `as_of` 固定过期判断时间，翻页时仍会排除新隐藏的记录。回执丢失后可以按原 ID 重试隐藏，单页列表缺项不足以确认提交结果。
+| 所有者操作 | 请求与成功响应 |
+| --- | --- |
+| `POST /shares` | 提交 client_share_id、node_id，可选 expiration_days、password。201 返回 share 和 token |
+| `GET /shares` | 按创建时间降序、ID 升序分页。按 client_share_id 精确查询时不能带 cursor 或 limit |
+| `GET /shares/{share_id}` | 200 返回元信息和参考统计，不包含链接令牌 |
+| `POST /shares/{share_id}/reveal` | 提交空对象 `{}`，200 返回 share 与原 token，不延长期限 |
+| `POST /shares/{share_id}/revoke` | 无正文，204。终止访问，保留历史。重复撤销不改写失效原因和时间 |
+| `DELETE /shares/{share_id}/history` | 无正文，204。删除仍有效的记录也会终止访问，之后查询返回 404 |
+
+同一节点可以创建多条分享。每次独立创建使用新的 client_share_id。省略密码表示无密码，空字符串不合法。省略期限时使用实例默认值。创建回执丢失时先按键查询，再按 ID 回看。复用在册的键返回 409 `SHARE_KEY_CONFLICT`，活动名额已满返回 409 `SHARE_LIMIT_REACHED`。批量操作见[批量回执](#批量操作与注销任务分页)。
+
+历史中的 name、kind 是创建快照，访客读取当前节点。state 可为 active、revoked、expired 或 restored。自然到期的 invalidated_at 为 expires_at。备份恢复后，原先有效的分享变为 restored，旧链接和旧会话不能使用。link_available 为 false 时回看返回 404。回看失效链接不会恢复访问。access_count 和 download_count 是十进制字符串，计数时机见[分享下载](STREAMS.md#分享下载)。
+
+| 访客操作 | 请求与成功响应 |
+| --- | --- |
+| `POST /shared/{share_id}/access` | 提交 token、mode 和可选 password。200 返回 viewer、root、expires_at、access_token，交付方式见[访客凭据](SECURITY.md#分享访客凭据) |
+| `GET /shared/{share_id}` | 200 返回本次请求的 viewer、root 和访问截止时间 |
+| `GET /shared/{share_id}/nodes/{node_id}/children` | 按名称 UTF-8 字节、ID 升序分页，只列直接子项 |
+| `GET /shared/{share_id}/nodes/{node_id}/content` | 读取文件，支持[条件和范围请求](#内容下载与条件请求) |
+| `HEAD /shared/{share_id}/nodes/{node_id}/content` | 查询文件表示头，无正文 |
+
+根节点与子项只提供 id、name、kind、size。文件 size 是原文字节数的十进制字符串，目录为 null。分享列表和访客子项均返回 items 与 next_cursor，默认 100 项，limit 范围 1～200。游标不可跨集合、所有者、分享、父节点或页大小使用。
+
+仅在链接有效时，缺少所需密码返回 403 `SHARE_PASSWORD_REQUIRED`，密码错误返回 403 `SHARE_PASSWORD_INVALID`。给无密码链接提供密码返回 400。失效链接、访问资格不匹配和越界目标统一返回 404。
 
 ## 永久注销账户
 
@@ -240,7 +258,7 @@ null；as_of 和数值 key 是规范十进制字符串，v 和 limit 是 JSON
 时返回服务错误，不截断字符串、不跳过行、不自行前移游标。签名器运行错误保持服务错误；失效、篡改和查询绑定不匹配为 400
 INVALID_ARGUMENT。实例重启会更换签名密钥，旧游标需要重新从首页加载。
 
-上传普通列表排除隐藏记录；按 ID 或 client_upload_id 核对仍可返回保留中的隐藏记录。client_upload_id 模式拒绝 cursor、sort_by
+上传列表排除已删除记录。删除后按原 ID 查询返回 404，按 client_upload_id 查询返回 200 空页。client_upload_id 模式拒绝 cursor、sort_by
 和 sort_order，允许有效 limit，响应仍为 items 数组和 null next_cursor。查询由只读 Browse 端口完成，不负责上传过期、取消、发布或清理。
 
 ## 管理员资源
@@ -251,7 +269,8 @@ INVALID_ARGUMENT。实例重启会更换签名密钥，旧游标需要重新从�
 | --- | --- |
 | `GET /api/v1/admin/quota-defaults` | 新成员的两组注册额度和强 ETag |
 | `PUT /api/v1/admin/quota-defaults` | 本次操作确认的完整额度和强 ETag |
-| `GET /api/v1/admin/transfer-limits` | 启动时加载的 13 个 JSON 整数，无 ETag |
+| `GET /api/v1/admin/overview` | 管理员概况，含传输和分享限制、实时占用与存储信息 |
+| `GET /api/v1/admin/runtime` | 仅刷新实时占用，不采样磁盘 |
 
 ### 注册默认配额
 
@@ -269,9 +288,23 @@ INVALID_ARGUMENT。实例重启会更换签名密钥，旧游标需要重新从�
 - 返回 500 `COMMIT_OUTCOME_UNKNOWN` 时，写入可能已生效。先重新读取核对，HTTP 不自动重放。
 - 配额写入存储不足返回 507 `STORAGE_FULL`，上传路径的同名错误返回 503。
 
+### 管理员概况与实时刷新
+
+首次加载用 `GET /api/v1/admin/overview`。users 包含 registered 与 limit，shares.active 是活动分享数，metadata_sampled_at 标记元数据采样时间。storage 和 runtime 各有自己的采样时间。quota_defaults、transfer_rate_defaults 给出当前默认值。需要修改配额、存储或默认速率时，从对应独立资源读取强 ETag，概况和实时响应都不提供条件标签。
+
+只刷新占用时使用 `GET /api/v1/admin/runtime`，响应直接对应概况内的 runtime 对象。concurrent_uploads、concurrent_downloads 和 anonymous_downloads 是同一次采样的整数，sampled_at 是采样时间。下载总数已经包含匿名下载，客户端无需再相加。
+
+[实例配置](../../../deploy/config.toml)的 sharing 表对应两组响应字段。已发布实例可以省略该表或其中部分设置，加载时为缺项应用默认值，保留显式设置，不回写配置文件。
+
+| 响应位置 | 配置字段与默认值 |
+| --- | --- |
+| sharing_limits | default_expiration_days 为 7，max_expiration_days 为 365，share_history_retention_days 为 30，access_session_lifetime_minutes 为 120 |
+| sharing_limits | max_active_shares_per_user 为 1000，max_active_shares_total 为 10000 |
+| transfer_limits | max_concurrent_anonymous_downloads 为 2，max_anonymous_download_rate_kib_s 为 1024 |
+
 ### 实例传输限制
 
-传输限制包括上传和下载的实例总速率、实例并发、账户默认并发，以及[四项登记上限和三项期限](#上传登记容量)。总速率以 KiB/s 为单位，0 表示不限。账户默认并发保留配置值，即使高于实例上限也不裁剪。字段见 [OpenAPI](../../../api/openapi.yaml) 的 `InstanceTransferLimits`。修改配置文件后需重启服务才会更新此快照。查询本人当前登记用量请使用 `upload-capacity`，查询或调整账户默认速率见[传输策略](#传输策略)。
+概况中的传输限制包括匿名下载限额、上传和下载的实例总速率、实例并发、账户默认并发，以及[四项登记上限和三项期限](#上传登记容量)。实例总速率以 KiB/s 为单位，0 表示不限。匿名下载速率上限必须为正数，所有匿名访客共享此额度，同时受实例下载总速率约束。账户默认并发保留配置值，即使高于实例上限也不裁剪。字段见 [OpenAPI](../../../api/openapi.yaml) 的概况响应。修改配置文件后需重启服务才会更新此快照。查询本人当前登记用量请使用 `upload-capacity`，查询或调整账户默认速率见[传输策略](#传输策略)。
 
 ## 上传与存储
 
@@ -289,7 +322,7 @@ dispatcher 的 disposition 决定；只有新建 201 设置上传 Location。完
 | 登记返回 409 `UPLOAD_KEY_CONFLICT` | 同一个 `client_upload_id` 已绑定不同的原始参数。先按键核对原任务。 |
 | 完成返回 409 `NAME_CONFLICT`，或受理后任务的 `last_error` 为 `NAME_CONFLICT` | 登记未锁定名称。查询原任务，确认处于 `READY` 后向 `POST /api/v1/uploads/{upload_id}/complete` 同时提交同一空间内的 `parent_id` 和 `name`，无需重传。 |
 
-登记超时或提交结果未知时，先用 `GET /api/v1/uploads?client_upload_id=…` 查证。仍保留的隐藏记录也能按键查找。重试规则见[上传登记容量](#上传登记容量)。
+登记超时或提交结果未知时，先用 `GET /api/v1/uploads?client_upload_id=…` 查证。重试规则见[上传登记容量](#上传登记容量)。
 
 ### 上传表示与续传
 
@@ -298,15 +331,15 @@ result_node_id，READY／COMMITTING／COMPLETED 有 actual_sha256。result_delet
 terminal_at；即使结果已删除，历史 result_node_id 仍保留。HTTP
 不自行产生删除证据或推进上传状态。状态和错误枚举由 [TransferResponse](TransferResponse.cc) 映射。
 
-所有上传 JSON DTO 均包含 original_parent_id、original_name、history_hidden_at 和 target_path。original
+所有上传 JSON DTO 均包含 original_parent_id、original_name 和 target_path。original
 字段来自不可变创建参数，parent_id/name 保持最后确认的目标。target_path 为 `{status:"available",segments:[...]}` 或
 `{status:"unavailable",segments:null}`，仅按应用结果映射；数据库和完整性错误不能伪装为路径不可用。创建、重放和完成结果的
 `UploadView::presentation` 是必填展示数据。它与 Browse 查询共用序列化，不在 HTTP 再发起查询。写入或重放已确认后，runtime
 展示读取失败返回 500 COMMIT_OUTCOME_UNKNOWN；HTTP 保留该结果，不补造成功响应，也不降为可安全重试的错误。原始操作失败或提交未知保持原错误。
 
-`PUT /api/v1/uploads/{upload_id}/history` 只接受 `{"hidden":true}`，不接受 If-Match，返回 `{id,hidden_at}`
-。隐藏不等于取消或删除；所有权不可见为 404，非终态为 409 UPLOAD_STATE_CONFLICT，提交未知仍为 500
-COMMIT_OUTCOME_UNKNOWN。重复隐藏时间、清理责任和所有权由应用裁决。
+`DELETE /api/v1/uploads/{upload_id}/history` 不带正文、查询参数或 If-Match。非终态返回 409 UPLOAD_STATE_CONFLICT，目标不可见返回 404，提交未知返回 500 COMMIT_OUTCOME_UNKNOWN。成功返回 204，释放个人与实例记录名额，不会删除已发布文件。取消任务只会结束活动状态，仍占记录名额。
+
+删除后，按原 ID 的 GET 和 HEAD 返回 404，按 client_upload_id 精确查找返回 `{"items":[],"next_cursor":null}`。即使后台仍需原上传行清理文件，也不能通过 HTTP 读回它。只要防重证据尚存，同键登记无论参数是否相同都返回 409 `UPLOAD_KEY_CONFLICT`。新任务使用新键。重复删除得到 404 只能说明当前不可见。
 
 PATCH 正文是原始字节，大小 **1 字节～8 MiB**，要求唯一 Content-Length、Upload-Offset 和无参数
 `application/offset+octet-stream`，编码只能缺省或 identity。缺长度为 411、零长度为 400、超限为 413、不支持的媒体为 415；拒绝
@@ -329,8 +362,7 @@ free_bytes、safety_margin_bytes、sampled_at 全为 null。storage ETag 取预�
 
 ## 内容下载与条件请求
 
-GET／HEAD 内容入口拒绝 query 和正文，只复制 If-Match、If-None-Match、Range、If-Range，合计最多 100 个字段、65536 字节值。请求先提交
-`OpenDownloadCommand`，由应用／runtime 完成授权和文件类型／长度检查，成功后才计算条件；未授权者不能借条件响应探测摘要或长度。HEAD
+GET／HEAD 内容入口拒绝 query 和正文，只复制 If-Match、If-None-Match、Range、If-Range，合计最多 100 个字段、65536 字节值。普通下载提交 `OpenDownloadCommand`，分享下载提交 `OpenSharedDownload`。应用／runtime 完成授权和文件类型／长度检查，成功后才计算条件；未授权者不能借条件响应探测摘要或长度。HEAD
 的 metadataOnly=true，返回描述且不带读取流。加密实例的 ETag 同样基于原文 SHA-256，Range 和 Content-Range 使用原文偏移。HEAD 成功不保证全部文件内容可读，见[内容加密与传输](STREAMS.md#内容加密与传输)。
 
 [DownloadResponse](DownloadResponse.cc) 使用 muduox 的条件和 Range 接口。ETag 为强标签 `"sha256-<小写摘要>"`；没有
@@ -355,13 +387,15 @@ filename 固定为 download；filename* 按原名 UTF-8 字节百分号编码。
 
 | 情况                                                       | 状态与 code                                                              |
 |------------------------------------------------------------|--------------------------------------------------------------------------|
-| Session 上限                                               | 409 SESSION_LIMIT_REACHED                                                |
+| 账户登录会话达到上限 | 409 SESSION_LIMIT_REACHED |
+| 分享访问会话达到上限 | 429 SESSION_LIMIT_REACHED |
+| 分享兑换限流 | 429 RATE_LIMITED |
 | 来源／登录名速率限制                                       | 429 RATE_LIMITED，包括同步拒绝和已接纳任务的业务错误                     |
 | 队列满、停止接纳、可重试冲突                               | 503 TEMPORARILY_UNAVAILABLE                                              |
 | 查询工作量限制                                             | 503 QUERY_LIMIT_EXCEEDED                                                 |
 | 逻辑额度不足／已有空间或贡献额度下调至占用量以下                | 403 QUOTA_EXCEEDED／409 QUOTA_EXCEEDED                                   |
 | 上传、storage 及下载路径的磁盘不足／默认元数据写入磁盘不足 | 503 STORAGE_FULL／507 STORAGE_FULL                                       |
-| 下载 open 或复制的内容完整性错误                           | 500 INTEGRITY_ERROR；其他操作的通用 IntegrityError 为 500 INTERNAL_ERROR |
+| 打开下载、复制或分享材料的完整性错误                           | 500 INTEGRITY_ERROR；其他操作的通用 IntegrityError 为 500 INTERNAL_ERROR |
 | 提交结果未知                                               | 500 COMMIT_OUTCOME_UNKNOWN；写入可能已提交，不自动重试                   |
 | 上传已终止／上传记录限额                                   | 410 UPLOAD_TERMINATED／429 UPLOAD_LIMIT_REACHED                          |
 
@@ -385,19 +419,23 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 | POST `/admin/user-deletions/batch` | `DeleteUsersBatch` | 每项 `user_id`、`if_match`，根字段 `current_password`，成功项含受理快照 `task` |
 | POST `/admin/users/batch/disable` | `DisableUsersBatch` | 每项 `user_id`、`if_match` |
 | POST `/admin/invites/batch/revoke` | `RevokeInvitesBatch` | 每项仅含 `invite_id` |
-| POST `/admin/invites/batch/hide` | `HideInvitesBatch` | 每项仅含 `invite_id`，成功项只含 `id`、`outcome` |
+| POST `/admin/invites/batch/delete` | `DeleteInvitesBatch` | 每项仅含 `invite_id`，成功项只含 `id`、`outcome` |
+| POST `/shares/batch/revoke` | `ShareBatch` | 每项仅含 `share_id`，撤销并保留记录 |
+| POST `/shares/batch/delete` | `ShareBatch` | 每项仅含 `share_id`，删除记录 |
 | POST `/nodes/batch/move` | `MoveNodesBatch` | 每项 `node_id`、`if_match`，根字段 `parent_id` 指定共同目的地 |
 | POST `/nodes/batch/trash` | `TrashNodesBatch` | 每项 `node_id`、`if_match`，成功项含 `trash_id` |
 | POST `/trash/batch/restore` | `RestoreTrashBatch` | 每项 `trash_id`、`if_match`，成功项含 `node_id` |
 | POST `/trash/batch/purge` | `PurgeTrashBatch` | 每项 `trash_id`、`if_match` |
 
-前四条路由提交给 `ManagementBatchDispatcher`，批量隐藏邀请交给 `InviteHistoryDispatcher`，后四条提交给 `DriveBatchDispatcher`。列表仅接受 `state`、`limit`（默认 100，范围 1～200）和签名 `cursor`。`state` 可取 `PROCESSING`、`BLOCKED` 或 `COMPLETED`。每次翻页重新授权、读取当时的快照，按受理时间降序、同时间原用户 ID 升序排列。完成任务的 `login_name` 为 null。末页的 `next_cursor` 为 null，空页的 `items` 为 []。游标限 2048 字节，HTTP 验签并校验集合，应用复核实例、操作者、筛选和页大小。切换状态或页大小时，从无游标的首页重新查询。正文上限为 128 KiB。
+注销任务、禁用用户和撤销邀请交给 `ManagementBatchDispatcher`，删除邀请交给 `HistoryDeletionDispatcher`，分享操作交给 `ShareDispatcher`，节点与回收站操作交给 `DriveBatchDispatcher`。
 
-批量写入禁止查询参数和请求级 If-Match。除撤销和隐藏邀请外，每项必填 `if_match`，值为包含双引号的强 ETag 字符串。缺字段或标签语法错误会整批返回 400；语法合法但绑定或版本不匹配，可在该目标的回执中返回 `REJECTED / PRECONDITION_FAILED`。HTTP 校验整份输入后提交，目标可见性及条件是否匹配由应用逐项判断。Cookie 写入需要通过同源和 CSRF 检查。管理员代办注销保留自己的 Cookie。
+注销任务列表仅接受 `state`、`limit`（默认 100，范围 1～200）和签名 `cursor`。`state` 可取 `PROCESSING`、`BLOCKED` 或 `COMPLETED`。每次翻页重新授权、读取当时的快照，按受理时间降序、同时间原用户 ID 升序排列。完成任务的 `login_name` 为 null。末页的 `next_cursor` 为 null，空页的 `items` 为 []。游标限 2048 字节，HTTP 验签并校验集合，应用复核实例、操作者、筛选和页大小。切换状态或页大小时，从无游标的首页重新查询。正文上限为 128 KiB。
+
+批量写入禁止查询参数和请求级 If-Match。除撤销和删除邀请及分享外，每项必填 `if_match`，值为包含双引号的强 ETag 字符串。缺字段或标签语法错误会整批返回 400；语法合法但绑定或版本不匹配，可在该目标的回执中返回 `REJECTED / PRECONDITION_FAILED`。HTTP 校验整份输入后提交，目标可见性及条件是否匹配由应用逐项判断。Cookie 写入需要通过同源和 CSRF 检查。管理员代办注销保留自己的 Cookie。
 
 批量请求和回执各限 64 KiB。有逐项结果时返回 200，每项含原目标 `id` 和 `outcome`。成功项为 `SUCCEEDED`，另三种状态用 `code` 说明原因：`REJECTED` 表示已确认该项没有写入，`UNKNOWN` 表示提交结果未知，`NOT_EXECUTED` 表示该项未开始。单项目标冲突可以与后续成功同时出现。提交未知项的 `code` 固定为 `COMMIT_OUTCOME_UNKNOWN`，剩余项以相同的码标记为 `NOT_EXECUTED`。其他未执行项用 `AUTHORIZATION_CHANGED`、`BUDGET_EXCEEDED` 或 `SERVICE_UNAVAILABLE` 表明停止原因。
 
-批量隐藏遇到有效邀请或未知 ID 时，当前项分别返回 `REJECTED / INVITE_STILL_VALID` 或 `REJECTED / NOT_FOUND`，可继续下一项。重复隐藏返回 `SUCCEEDED`。
+有效邀请也可以删除。已删除或未知 ID 的对应项返回 `REJECTED / NOT_FOUND`，可继续下一项。
 
 回执丢失后，管理员可用原用户 ID 单查永久注销任务；禁用查目标用户的当前状态，移动查节点当前父目录。回收站条目可能因恢复、清除或到期而消失，单凭缺席无法判定是哪次写入生效。请求 ID 用于关联诊断和审计，不提供幂等保证，应先核对目标再决定下一次操作。各路由的核对方式见 [OpenAPI](../../../api/openapi.yaml)。
 
@@ -425,7 +463,7 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 
 上传（`uc`）和下载（`dc`）并发条件分别绑定实例、账户、策略版本、方向默认值及该方向的实例上限。账户默认速率条件（`rd`）包含默认策略版本和配置速率，账户速率条件（`ur`）还包含账户与账户策略版本。因此即使账户覆盖没有变化，账户默认速率的更新也可能使手中的账户 ETag 过时。收到 412 后重新 GET，按最新覆盖值重新决定要写入的两个方向。收到 500 `COMMIT_OUTCOME_UNKNOWN` 时先重读并核对写入结果。
 
-同一个上传 ID 已有 PATCH 时返回 409 `UPLOAD_BUSY`。账户上传或下载名额用尽分别返回 429 `UPLOAD_CONCURRENCY_LIMIT_REACHED` 或 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。实例对应方向已满或队列拒绝接纳返回 503 `TEMPORARILY_UNAVAILABLE`。HEAD 不占正文名额。PATCH 断连或提交未知后先 HEAD 核对持久 Upload-Offset，再决定续传位置。
+同一个上传 ID 已有 PATCH 时返回 409 `UPLOAD_BUSY`。匿名下载池满返回 429 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。账户上传或下载名额用尽分别返回 429 `UPLOAD_CONCURRENCY_LIMIT_REACHED` 或 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。实例对应方向已满或队列拒绝接纳返回 503 `TEMPORARILY_UNAVAILABLE`。HEAD 不占正文名额。PATCH 断连或提交未知后先 HEAD 核对持久 Upload-Offset，再决定续传位置。
 
 ## 上传登记容量
 
@@ -441,10 +479,10 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 每账户活动上限必须为正数，其余三项设为 0 表示该层不限。新登记触及多个上限时，429 `UPLOAD_LIMIT_REACHED` 按表中顺序报告首个命中原因。客户端按 `error.details.reason` 决定何时继续登记。
 
 - 活动数满时，先推进已登记的任务。暂停或断线仍占活动名额，任务进入终态才释放名额。
-- 记录总数满时，服务会尝试清除一批符合条件的到期历史，再检查容量。取消任务或隐藏历史仍保留记录，只有实际清除才能腾出记录名额。
+- 记录总数满时，服务会尝试清除一批符合条件的到期历史，再检查容量。取消任务仍保留记录。成功删除历史会同时释放个人和实例记录名额。
 
-例如，账户有一条正在上传的任务和一条已取消并隐藏的历史，快照返回 `"active_count":"1"` 和 `"record_count":"2"`。即使管理员重启时将账户记录上限降为 1，已有任务仍可续传、完成或取消。
+例如，账户有一条正在上传的任务和一条已取消但未删除的历史，快照返回 `"active_count":"1"` 和 `"record_count":"2"`。即使管理员重启时将账户记录上限降为 1，已有任务仍可续传、完成或取消。
 
-重试创建时使用相同的 `client_upload_id` 和原始参数。记录仍在时，满额也可返回原任务。历史清除后该键可能创建新任务。两类 409 的处理见[上传重名时如何继续](#上传重名时如何继续)。
+重试创建时使用相同的 `client_upload_id` 和原始参数。记录仍在时，满额也可返回原任务。已删除记录的防重证据仍在时，同键返回 409 UPLOAD_KEY_CONFLICT。新任务使用新键。两类 409 的处理见[上传重名时如何继续](#上传重名时如何继续)。
 
 `upload_idle_timeout_days` 和 `upload_max_lifetime_days` 默认分别为 7、30 天，登记时固定，按最近有效进度与最长寿命中较早的期限到期。`upload_history_retention_days` 默认 7 天，进入终态时确定最早清除时间。快照展示当前配置，已有任务以自身的 `expires_at` 为准。达到最早清除时间后，服务还需确认临时文件已清理、物理预留已释放，才可删除历史。

@@ -9,8 +9,10 @@
 #include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 #include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ShareEvidence.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -283,7 +285,8 @@ ContentResult<InstanceMarker> readMarker(const InstanceLease& lease) {
     ContentBinding binding;
     auto id = system::detail::parseFormat(marker.value(), InitStage::Verify, &binding);
     if (!id) return ContentError::UnsupportedFormat;
-    auto cfg = config::detail::parseConfiguration(text.value(), true, true);
+    // 已发布实例允许省略可选配置。仍要求显式声明内容保护模式并核对实例绑定。
+    auto cfg = config::detail::parseConfiguration(text.value(), false, true);
     if (!cfg || cfg.value().content.format != binding.format) return ContentError::BindingMismatch;
     return InstanceMarker{ id.value(), binding };
 }
@@ -354,7 +357,7 @@ Result<std::unique_ptr<SqliteConnection>> detail::openVerifiedContentConnection(
     }
     // 账目快照在打开密钥文件前已经结束。即使没有邀请行也必须核对实例自己的密钥标识。
     auto invite = system::detail::loadInviteKey(system::detail::instanceDirectory(lease).value(), valid.value().identity.instanceId);
-    if (!invite || !detail::verifyInvites(*db.value(), *invite.value())) return ErrorCode::IntegrityError;
+    if (!invite || !detail::verifyShareFile(*db.value(), lease, invite.value()->instance(), options.passwordHashLimits) || !detail::verifyInvites(*db.value(), *invite.value())) return ErrorCode::IntegrityError;
     return std::move(db).value();
 }
 Result<std::unique_ptr<DeletionListingStore>> openSqliteContentStore(const InstanceLease& lease,

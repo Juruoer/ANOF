@@ -40,11 +40,21 @@ max_concurrent_downloads_total = 5
 max_upload_rate_kib_s_total = 0
 max_download_rate_kib_s_total = 0
 
+[sharing]
+default_expiration_days = 7
+max_expiration_days = 365
+max_active_shares_per_user = 1000
+max_active_shares_total = 10000
+share_history_retention_days = 30
+access_session_lifetime_minutes = 120
+max_concurrent_anonymous_downloads = 2
+max_anonymous_download_rate_kib_s = 1024
+
 [content]
 mode = "plain"
 ```
 
-完整配置有 31 个顶层键，包括 `content` 表。该表放在末尾，避免把其他顶层字段误写进表内。默认值来自 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终校验见 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc)。
+完整配置有 30 个顶层标量或数组和两个表。先写顶层字段，再写 `[sharing]` 和 `[content]`，避免把顶层字段误写进表内。默认值来自 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终校验见 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc)。
 
 | 字段 | 接纳条件 |
 |---|---|
@@ -74,7 +84,30 @@ mode = "plain"
 
 HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
-启动用的 loader 要求 `[content]`，其余带默认值的字段可以省略。持锁核对数据库绑定、初始化续作和恢复都要求完整配置，部署时应保留初始化写出的全部字段。内容预算存于 SQLite，`content_budget_bytes` 不是 TOML 键。
+### 分享设置
+
+`[sharing]` 的八项均为正整数，示例使用[领域默认值](../../domain/sharing/SharingSettings.h)。管理员概况的 `sharing_limits` 展示前六项，`transfer_limits` 展示最后两项。
+
+| 字段 | 范围及作用 |
+|---|---|
+| `default_expiration_days`、`max_expiration_days` | 各 1～3650 天，默认期限不得超过最长期限 |
+| `max_active_shares_per_user`、`max_active_shares_total` | 每人 1～100000 条，全实例 1～1000000 条，两项都须有余量 |
+| `share_history_retention_days` | 失效后保留 1～3650 天 |
+| `access_session_lifetime_minutes` | 访问资格最长 1～10080 分钟，同时受分享到期时间限制 |
+| `max_concurrent_anonymous_downloads` | 所有匿名下载共用 1～16 条正文流 |
+| `max_anonymous_download_rate_kib_s` | 匿名下载合计 1～1048576 KiB/s，不能用 0 关闭限速 |
+
+匿名下载还受实例总并发和总速率约束。收紧分享名额只影响新建，修改有效期不会改写已经签发的链接。实际计数见[分享仓储](../persistence/sqlite/CONTRACTS.md#分享范围与生命周期)。
+
+[解析器](internal/ConfigurationText.cc)按配置来源决定能否补默认值。所有来源都要验证键名、类型、范围和字段组合。
+
+| 来源 | 完整性要求 |
+|---|---|
+| 已发布实例的 `config.toml` | 启动和持锁核对内容绑定均要求显式 `[content]`。可以省略整个 `[sharing]` 或其中部分字段，缺项按默认值读取，不回写原文件 |
+| `restore --config` 指定的替代配置 | 仅分享设置可省略或部分提供，恢复目标写出完整配置 |
+| 初始化续作、封存的备份配置、待发布的恢复副本 | 要求完整配置，分享表及八个字段缺一即拒绝 |
+
+内容预算存于 SQLite，`content_budget_bytes` 不是 TOML 键。
 
 ### 内容模式
 
@@ -112,4 +145,4 @@ toml++ 负责语法、UTF-8、重复定义与整数溢出检查。适配器按�
 
 ## 修改时检查什么
 
-[配置测试](tests/InstanceConfiguration_unittest.cc) 覆盖字段、精确类型、模式组合、大小边界、短读/增长/EINTR/EIO、危险文件、描述符清理和锁寿命。配置完整序列化与初始化重开还由[初始化文件测试](../system/tests/InstanceInitializer_unittest.cc)覆盖；启动短路顺序见[准备流程测试](../persistence/sqlite/tests/InstancePreparation_unittest.cc)。测试注册入口是 [CMakeLists.txt](tests/CMakeLists.txt)，统一运行方法见 [BUILDING](../../../BUILDING.md#测试)。
+[配置测试](tests/InstanceConfiguration_unittest.cc) 对比不同来源的分享缺项规则，覆盖字段、精确类型、模式组合、大小边界、短读/增长/EINTR/EIO、危险文件、描述符清理和锁寿命。配置完整序列化与初始化重开还由[初始化文件测试](../system/tests/InstanceInitializer_unittest.cc)覆盖；启动短路顺序见[准备流程测试](../persistence/sqlite/tests/InstancePreparation_unittest.cc)。测试注册入口是 [CMakeLists.txt](tests/CMakeLists.txt)，统一运行方法见 [BUILDING](../../../BUILDING.md#测试)。

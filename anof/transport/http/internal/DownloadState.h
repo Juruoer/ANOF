@@ -13,6 +13,10 @@ public:
     /// 保存下载命令和条件头，供输入结束后异步打开内容。须在 writer 所属循环构造，调度器须活过读取任务。
     DownloadState(TransferDispatcher&, RequestContext, OpenDownloadCommand, muduox::net::HttpHeaders,
                   std::function<bool()>, std::shared_ptr<muduox::net::HttpResponseWriter>);
+    /// 为分享下载保留单次打开操作和首次正文通知，调用方不得在闭包中借用请求缓冲。
+    DownloadState(std::function<TaskSubmission(Completion<OpenedDownload>)>, RequestId, OpenDownloadCommand,
+                  muduox::net::HttpHeaders, std::function<bool()>, std::shared_ptr<muduox::net::HttpResponseWriter>,
+                  std::function<void()>);
     /// 在共享状态建立后绑定输入结束及取消回调。
     muduox::net::HttpStreamCallbacks callbacks();
 
@@ -47,8 +51,9 @@ private:
     bool accept(TaskSubmission);
     /// 处理 writer 的一次操作结果，返回是否可继续发送。阻塞时记住恢复阶段，失败时中止交换。
     bool handle(muduox::net::HttpResponseWriter::Result, Wait);
-    TransferDispatcher& dispatcher_;
-    RequestContext context_;
+    std::function<TaskSubmission(Completion<OpenedDownload>)> submit_;
+    RequestId request_;
+    std::function<void()> startedBody_;
     OpenDownloadCommand command_;
     muduox::net::HttpHeaders conditions_;
     std::function<bool()> ready_;

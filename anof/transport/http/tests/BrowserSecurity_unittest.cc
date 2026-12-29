@@ -99,7 +99,7 @@ public:
     Identity identity;
     Fake dispatcher{ loop };
     bool ready = true;
-    std::vector<HttpTraceRecord> finished;
+    std::vector<HttpTraceRecord> committed, finished;
     UploadFake uploadDispatcher{ loop };
     UnexpectedDriveDispatcher driveDispatcher;
     anof::testing::BatchDispatcherFixture batches;
@@ -118,14 +118,16 @@ public:
                   return {};
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
-              batches, policy, policy.capacity, policy.resources, cursors, formalConfiguration(),
-              { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
+              batches, policy, policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview,
+              cursors, formalConfiguration(),
+              { [this](auto record) { committed.push_back(std::move(record)); },
+                [this](auto record) { finished.push_back(std::move(record)); } },
+              options) {
         auto accept = [this](auto ctx, auto cmd, auto completion) {
             return dispatcher.accept(ctx, std::move(cmd), std::move(completion));
         };
         policy.resources.getQuotaDefaults = accept;
         policy.resources.setQuotaDefaults = accept;
-        policy.resources.getInstanceTransferLimits = accept;
         policy.getUploadConcurrency = accept;
         policy.setUploadConcurrency = accept;
         policy.getRateDefaults = accept;
@@ -137,8 +139,20 @@ public:
         batches.disableUsers = accept;
         batches.revokeInvites = accept;
         invitesDispatcher.reveal = accept;
-        invitesDispatcher.hide = accept;
-        invitesDispatcher.batch = accept;
+        policy.deletion.invite = accept;
+        policy.deletion.invites = accept;
+        policy.deletion.upload = accept;
+        policy.shares.create = accept;
+        policy.shares.list = accept;
+        policy.shares.get = accept;
+        policy.shares.reveal = accept;
+        policy.shares.revoke = accept;
+        policy.shares.erase = accept;
+        policy.shares.batch = accept;
+        policy.shares.open = accept;
+        policy.shares.visit = accept;
+        policy.shares.children = accept;
+        policy.shares.download = accept;
         batches.move = accept;
         batches.trash = accept;
         batches.restore = accept;
@@ -519,65 +533,141 @@ BOOST_AUTO_TEST_CASE(disabledCookiesAndCanonicalIpv6Sources) {
     }
 }
 
-// 对列出的多类路由统一注入错误来源，确认没有业务投递。
-BOOST_AUTO_TEST_CASE(all45OperationsShareOriginProtectionBeforeDispatch) {
+// 逐项确认来源拒绝不触发业务工作，两次观测只携带静态模板。
+BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
     Fixture f;
-    const std::pair<const char*, const char*> routes[] = {
-        { "POST", "/api/v1/nodes" },
-        { "GET", "/health/live" },
-        { "GET", "/health/ready" },
-        { "POST", "/api/v1/auth/register" },
-        { "POST", "/api/v1/auth/sessions" },
-        { "DELETE", "/api/v1/auth/session" },
-        { "PATCH", "/api/v1/users/me" },
-        { "GET", "/api/v1/users/me" },
-        { "POST", "/api/v1/admin/invites" },
-        { "GET", "/api/v1/admin/invites" },
-        { "DELETE", "/api/v1/admin/invites/40000000-0000-4000-8000-000000000001" },
-        { "GET", "/api/v1/spaces" },
-        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001" },
-        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/children" },
-        { "POST", "/api/v1/users/me/password" },
-        { "POST", "/api/v1/users/me/deletion" },
-        { "POST", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/deletion" },
-        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/deletion" },
-        { "GET", "/api/v1/admin/users" },
-        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001" },
-        { "PATCH", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001" },
-        { "GET", "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/quota" },
-        { "PUT", "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/quota" },
-        { "GET", "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/contributions/40000000-0000-4000-8000-000000000001/quota" },
-        { "PUT", "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/contributions/40000000-0000-4000-8000-000000000001/quota" },
-        { "POST", "/api/v1/uploads" },
-        { "GET", "/api/v1/uploads" },
-        { "GET", "/api/v1/uploads/40000000-0000-4000-8000-000000000001" },
-        { "HEAD", "/api/v1/uploads/40000000-0000-4000-8000-000000000001" },
-        { "PATCH", "/api/v1/uploads/40000000-0000-4000-8000-000000000001" },
-        { "DELETE", "/api/v1/uploads/40000000-0000-4000-8000-000000000001" },
-        { "POST", "/api/v1/uploads/40000000-0000-4000-8000-000000000001/complete" },
-        { "PUT", "/api/v1/uploads/40000000-0000-4000-8000-000000000001/history" },
-        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/content" },
-        { "HEAD", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/content" },
-        { "GET", "/api/v1/admin/storage" },
-        { "PUT", "/api/v1/admin/storage" },
-        { "PATCH", "/api/v1/nodes/40000000-0000-4000-8000-000000000001" },
-        { "DELETE", "/api/v1/nodes/40000000-0000-4000-8000-000000000001" },
-        { "POST", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/copy" },
-        { "GET", "/api/v1/search" },
-        { "GET", "/api/v1/trash" },
-        { "GET", "/api/v1/trash/40000000-0000-4000-8000-000000000001" },
-        { "DELETE", "/api/v1/trash/40000000-0000-4000-8000-000000000001" },
-        { "POST", "/api/v1/trash/40000000-0000-4000-8000-000000000001/restore" },
+    struct Route {
+        const char* method;
+        const char* path;
+        const char* pattern;
     };
+    const Route routes[] = {
+        { "DELETE", "/api/v1/admin/invites/40000000-0000-4000-8000-000000000001/history",
+          "/api/v1/admin/invites/:invite_id/history" },
+        { "DELETE", "/api/v1/auth/session", "/api/v1/auth/session" },
+        { "DELETE", "/api/v1/nodes/40000000-0000-4000-8000-000000000001", "/api/v1/nodes/:node_id" },
+        { "DELETE", "/api/v1/shares/40000000-0000-4000-8000-000000000001/history", "/api/v1/shares/:share_id/history" },
+        { "DELETE", "/api/v1/trash/40000000-0000-4000-8000-000000000001", "/api/v1/trash/:node_id" },
+        { "DELETE", "/api/v1/uploads/40000000-0000-4000-8000-000000000001", "/api/v1/uploads/:upload_id" },
+        { "DELETE", "/api/v1/uploads/40000000-0000-4000-8000-000000000001/history",
+          "/api/v1/uploads/:upload_id/history" },
+        { "GET", "/api/v1/admin/invites", "/api/v1/admin/invites" },
+        { "GET", "/api/v1/admin/overview", "/api/v1/admin/overview" },
+        { "GET", "/api/v1/admin/quota-defaults", "/api/v1/admin/quota-defaults" },
+        { "GET", "/api/v1/admin/runtime", "/api/v1/admin/runtime" },
+        { "GET",
+          "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/contributions/40000000-0000-4000-8000-000000000001/quota",
+          "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" },
+        { "GET", "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/quota",
+          "/api/v1/admin/spaces/:space_id/quota" },
+        { "GET", "/api/v1/admin/storage", "/api/v1/admin/storage" },
+        { "GET", "/api/v1/admin/transfer-rate-defaults", "/api/v1/admin/transfer-rate-defaults" },
+        { "GET", "/api/v1/admin/user-deletions", "/api/v1/admin/user-deletions" },
+        { "GET", "/api/v1/admin/users", "/api/v1/admin/users" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001", "/api/v1/admin/users/:user_id" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/deletion",
+          "/api/v1/admin/users/:user_id/deletion" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/download-concurrency",
+          "/api/v1/admin/users/:user_id/download-concurrency" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/transfer-rates",
+          "/api/v1/admin/users/:user_id/transfer-rates" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/upload-concurrency",
+          "/api/v1/admin/users/:user_id/upload-concurrency" },
+        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001", "/api/v1/nodes/:node_id" },
+        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/children", "/api/v1/nodes/:node_id/children" },
+        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/content", "/api/v1/nodes/:node_id/content" },
+        { "GET", "/api/v1/search", "/api/v1/search" },
+        { "GET", "/api/v1/shared/40000000-0000-4000-8000-000000000001", "/api/v1/shared/:share_id" },
+        { "GET",
+          "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000001/children",
+          "/api/v1/shared/:share_id/nodes/:node_id/children" },
+        { "GET",
+          "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000001/content",
+          "/api/v1/shared/:share_id/nodes/:node_id/content" },
+        { "GET", "/api/v1/shares", "/api/v1/shares" },
+        { "GET", "/api/v1/shares/40000000-0000-4000-8000-000000000001", "/api/v1/shares/:share_id" },
+        { "GET", "/api/v1/spaces", "/api/v1/spaces" },
+        { "GET", "/api/v1/trash", "/api/v1/trash" },
+        { "GET", "/api/v1/trash/40000000-0000-4000-8000-000000000001", "/api/v1/trash/:node_id" },
+        { "GET", "/api/v1/uploads", "/api/v1/uploads" },
+        { "GET", "/api/v1/uploads/40000000-0000-4000-8000-000000000001", "/api/v1/uploads/:upload_id" },
+        { "GET", "/api/v1/users/me", "/api/v1/users/me" },
+        { "GET", "/api/v1/users/me/download-concurrency", "/api/v1/users/me/download-concurrency" },
+        { "GET", "/api/v1/users/me/transfer-rates", "/api/v1/users/me/transfer-rates" },
+        { "GET", "/api/v1/users/me/upload-capacity", "/api/v1/users/me/upload-capacity" },
+        { "GET", "/api/v1/users/me/upload-concurrency", "/api/v1/users/me/upload-concurrency" },
+        { "GET", "/health/live", "/health/live" },
+        { "GET", "/health/ready", "/health/ready" },
+        { "HEAD", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/content", "/api/v1/nodes/:node_id/content" },
+        { "HEAD",
+          "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000001/content",
+          "/api/v1/shared/:share_id/nodes/:node_id/content" },
+        { "HEAD", "/api/v1/uploads/40000000-0000-4000-8000-000000000001", "/api/v1/uploads/:upload_id" },
+        { "PATCH", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001", "/api/v1/admin/users/:user_id" },
+        { "PATCH", "/api/v1/nodes/40000000-0000-4000-8000-000000000001", "/api/v1/nodes/:node_id" },
+        { "PATCH", "/api/v1/uploads/40000000-0000-4000-8000-000000000001", "/api/v1/uploads/:upload_id" },
+        { "PATCH", "/api/v1/users/me", "/api/v1/users/me" },
+        { "POST", "/api/v1/admin/invites", "/api/v1/admin/invites" },
+        { "POST", "/api/v1/admin/invites/batch/delete", "/api/v1/admin/invites/batch/delete" },
+        { "POST", "/api/v1/admin/invites/batch/revoke", "/api/v1/admin/invites/batch/revoke" },
+        { "POST", "/api/v1/admin/invites/40000000-0000-4000-8000-000000000001/reveal",
+          "/api/v1/admin/invites/:invite_id/reveal" },
+        { "POST", "/api/v1/admin/invites/40000000-0000-4000-8000-000000000001/revoke",
+          "/api/v1/admin/invites/:invite_id/revoke" },
+        { "POST", "/api/v1/admin/user-deletions/batch", "/api/v1/admin/user-deletions/batch" },
+        { "POST", "/api/v1/admin/users/batch/disable", "/api/v1/admin/users/batch/disable" },
+        { "POST", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/deletion",
+          "/api/v1/admin/users/:user_id/deletion" },
+        { "POST", "/api/v1/auth/register", "/api/v1/auth/register" },
+        { "POST", "/api/v1/auth/sessions", "/api/v1/auth/sessions" },
+        { "POST", "/api/v1/nodes", "/api/v1/nodes" },
+        { "POST", "/api/v1/nodes/batch/move", "/api/v1/nodes/batch/move" },
+        { "POST", "/api/v1/nodes/batch/trash", "/api/v1/nodes/batch/trash" },
+        { "POST", "/api/v1/nodes/40000000-0000-4000-8000-000000000001/copy", "/api/v1/nodes/:node_id/copy" },
+        { "POST", "/api/v1/shared/40000000-0000-4000-8000-000000000001/access", "/api/v1/shared/:share_id/access" },
+        { "POST", "/api/v1/shares", "/api/v1/shares" },
+        { "POST", "/api/v1/shares/batch/delete", "/api/v1/shares/batch/delete" },
+        { "POST", "/api/v1/shares/batch/revoke", "/api/v1/shares/batch/revoke" },
+        { "POST", "/api/v1/shares/40000000-0000-4000-8000-000000000001/reveal", "/api/v1/shares/:share_id/reveal" },
+        { "POST", "/api/v1/shares/40000000-0000-4000-8000-000000000001/revoke", "/api/v1/shares/:share_id/revoke" },
+        { "POST", "/api/v1/trash/batch/purge", "/api/v1/trash/batch/purge" },
+        { "POST", "/api/v1/trash/batch/restore", "/api/v1/trash/batch/restore" },
+        { "POST", "/api/v1/trash/40000000-0000-4000-8000-000000000001/restore", "/api/v1/trash/:node_id/restore" },
+        { "POST", "/api/v1/uploads", "/api/v1/uploads" },
+        { "POST", "/api/v1/uploads/40000000-0000-4000-8000-000000000001/complete",
+          "/api/v1/uploads/:upload_id/complete" },
+        { "POST", "/api/v1/users/me/deletion", "/api/v1/users/me/deletion" },
+        { "POST", "/api/v1/users/me/password", "/api/v1/users/me/password" },
+        { "PUT", "/api/v1/admin/quota-defaults", "/api/v1/admin/quota-defaults" },
+        { "PUT",
+          "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/contributions/40000000-0000-4000-8000-000000000001/quota",
+          "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" },
+        { "PUT", "/api/v1/admin/spaces/40000000-0000-4000-8000-000000000001/quota",
+          "/api/v1/admin/spaces/:space_id/quota" },
+        { "PUT", "/api/v1/admin/storage", "/api/v1/admin/storage" },
+        { "PUT", "/api/v1/admin/transfer-rate-defaults", "/api/v1/admin/transfer-rate-defaults" },
+        { "PUT", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/download-concurrency",
+          "/api/v1/admin/users/:user_id/download-concurrency" },
+        { "PUT", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/transfer-rates",
+          "/api/v1/admin/users/:user_id/transfer-rates" },
+        { "PUT", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/upload-concurrency",
+          "/api/v1/admin/users/:user_id/upload-concurrency" },
+    };
+    BOOST_REQUIRE_EQUAL(std::size(routes), 85u);
     for (const auto& route : routes) {
-        const auto wire = f.exchange(request(route.first, route.second, "Origin: https://evil.example\r\n"));
+        auto wire = f.exchange(request(route.method, route.path, "Origin: https://evil.example\r\n"));
         status(wire, "403 Forbidden");
         cleared(wire, false);
         BOOST_CHECK(wire.find("access-control-") == std::string::npos);
+        BOOST_REQUIRE(!f.committed.empty() && !f.finished.empty());
+        BOOST_CHECK_EQUAL(f.committed.back().route, route.pattern);
+        BOOST_CHECK_EQUAL(f.finished.back().route, route.pattern);
+        BOOST_CHECK(f.finished.back().requestId == f.committed.back().requestId);
     }
     BOOST_CHECK(f.dispatcher.jobs.empty());
     BOOST_CHECK(f.uploadDispatcher.jobs.empty());
     BOOST_CHECK_EQUAL(f.codec.calls, 0);
+    BOOST_CHECK(!f.policy.overview.full.start() && !f.policy.overview.usage.start());
 }
 
 namespace {
@@ -1323,12 +1413,11 @@ BOOST_AUTO_TEST_CASE(capacitySnapshotAndDirectionalConcurrency) {
 
 namespace {
 using RevealJob = Fake::TypedJob<RevealInviteCommand, RevealedInvite>;
-using HideJob = Fake::TypedJob<HideInviteCommand, InviteVisibility>;
-using HideBatchJob = Fake::TypedJob<HideInvitesBatch, BatchReply<InviteId>>;
+using InviteDeleteJob = Fake::TypedJob<DeleteInviteCommand, void>;
+using DeleteBatchJob = Fake::TypedJob<DeleteInvitesBatch, BatchReply<InviteId>>;
 const auto revealPath = revokePath + "/reveal";
 const auto historyPath = revokePath + "/history";
-const auto batchHidePath = invitesPath + "/batch/hide";
-const std::string hideBody = R"({"hidden":true})";
+const auto batchDeletePath = invitesPath + "/batch/delete";
 
 RevealedInvite revealed() {
     return { { iid, uid, UtcTime{}, UtcTime{} + std::chrono::hours(24), InviteUseLimit::from(2).value(),
@@ -1380,7 +1469,7 @@ BOOST_AUTO_TEST_CASE(inviteHistoryOnlyRevealsConfirmedSecret) {
         BOOST_CHECK(cmd.id == iid);
         return f.dispatcher.accept(ctx, cmd, std::move(done));
     };
-    f.invitesDispatcher.hide = [&](auto ctx, auto cmd, auto done) {
+    f.policy.deletion.invite = [&](auto ctx, auto cmd, auto done) {
         BOOST_CHECK(cmd.id == iid);
         return f.dispatcher.accept(ctx, cmd, std::move(done));
     };
@@ -1412,33 +1501,31 @@ BOOST_AUTO_TEST_CASE(inviteHistoryOnlyRevealsConfirmedSecret) {
         wire = f.success<RevealJob>(input, std::move(invalid));
         status(wire, "500 Internal Server Error");
         BOOST_CHECK(wire.find(token) == std::string::npos);
-        input = request("PUT", historyPath, headers, hideBody);
-        wire = f.success<HideJob>(input, InviteVisibility{ iid, UtcTime{} });
+        input = request("DELETE", historyPath, headers);
+        wire = f.success<InviteDeleteJob>(input, Result<void>{});
         checkInviteHeaders(f, wire, "/api/v1/admin/invites/:invite_id/history");
-        status(wire, "200 OK");
-        BOOST_CHECK(body(wire) == (Json{ { "id", iid.toString() }, { "hidden_at", "1970-01-01T00:00:00.000000Z" } }));
-        BOOST_CHECK(body(f.success<HideJob>(input, InviteVisibility{ iid, UtcTime{} })) == body(wire));
-        wire = f.success<HideJob>(input, ErrorCode::InviteStillValid);
-        status(wire, "409 Conflict");
-        BOOST_CHECK(body(wire)["error"]["code"] == "INVITE_STILL_VALID");
-        status(f.success<HideJob>(input, ErrorCode::NotFound), "404 Not Found");
-        status(f.success<RevokeJob>(request("DELETE", revokePath, headers), ErrorCode::NotFound), "404 Not Found");
+        status(wire, "204 No Content");
+        status(f.success<InviteDeleteJob>(input, ErrorCode::CommitOutcomeUnknown), "500 Internal Server Error");
+        status(f.success<InviteDeleteJob>(input, ErrorCode::NotFound), "404 Not Found");
+        status(f.success<RevokeJob>(request("POST", revokePath + "/revoke", headers), ErrorCode::NotFound),
+               "404 Not Found");
     }
 }
 
-// 非法回看和隐藏请求必须在投递前整项失败。
+// 非法回看和删除请求必须在投递前整项失败。
 BOOST_AUTO_TEST_CASE(inviteHistoryRejectsEntireInvalidRequestBeforeDispatch) {
     Fixture f;
-    for (const auto& path : { revealPath, historyPath, batchHidePath }) {
-        const auto method = path == historyPath ? "PUT" : "POST";
-        const auto data = path == historyPath ? hideBody : path == batchHidePath ? inviteBatch(1).dump()
-                                                                                 : "{}";
+    for (const auto& path : { revealPath, historyPath, batchDeletePath }) {
+        const auto method = path == historyPath ? "DELETE" : "POST";
+        const auto data = path == historyPath ? "" : path == batchDeletePath ? inviteBatch(1).dump()
+                                                                             : "{}";
         status(f.exchange(request(method, path, "", data)), "401 Unauthorized");
         status(f.exchange(request(method, path, cookie, data)), "403 Forbidden");
         status(f.exchange(request(method, path, cookie + "Origin: https://drive.example\r\n", data)), "403 Forbidden");
         status(f.exchange(request(method, path, cookie + same + auth, data)), "400 Bad Request");
         status(f.exchange(request(method, path + "?q=1", auth, data)), "400 Bad Request");
         status(f.exchange(request(method, path, auth + userCondition, data)), "400 Bad Request");
+        if (path == historyPath) continue;
         status(f.exchange(request(method, path, auth + "Content-Type: text/plain\r\nContent-Length: 2\r\n") + "{}"),
                "415 Unsupported Media Type");
         status(f.exchange(request(method, path, auth, std::string(kMaxJsonBytes + 1, ' '))), "413 Content Too Large");
@@ -1446,47 +1533,47 @@ BOOST_AUTO_TEST_CASE(inviteHistoryRejectsEntireInvalidRequestBeforeDispatch) {
     for (auto invalid : { "", "null", "[]", R"({"token":"x"})", "{}{}" })
         status(f.exchange(request("POST", revealPath, auth, invalid)), "400 Bad Request");
     for (auto invalid : { "{}", R"({"hidden":false})", R"({"hidden":1})", R"({"hidden":true,"hidden":true})", R"({"hidden":true,"x":1})" })
-        status(f.exchange(request("PUT", historyPath, auth, invalid)), "400 Bad Request");
+        status(f.exchange(request("DELETE", historyPath, auth, invalid)), "413 Content Too Large");
     status(f.exchange(request("POST", invitesPath + "/bad/reveal", auth, "{}")), "400 Bad Request");
-    status(f.exchange(request("PUT", invitesPath + "/bad/history", auth, hideBody)), "400 Bad Request");
+    status(f.exchange(request("DELETE", invitesPath + "/bad/history", auth)), "400 Bad Request");
     auto late = inviteBatch(100);
     late["items"][99]["extra"] = 1;
     for (const auto& invalid : std::vector<std::string>{
              inviteBatch(0).dump(), inviteBatch(101).dump(), late.dump(),
              R"({"items":[{"invite_id":"abcdef00-0000-4000-8000-000000000001"},{"invite_id":"ABCDEF00-0000-4000-8000-000000000001"}]})",
              R"({"items":[{"invite_id":"abcdef00-0000-4000-8000-000000000001","invite_id":"abcdef00-0000-4000-8000-000000000002"}]})" })
-        status(f.exchange(request("POST", batchHidePath, auth, invalid)), "400 Bad Request");
+        status(f.exchange(request("POST", batchDeletePath, auth, invalid)), "400 Bad Request");
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
 }
 
-// 批量隐藏保持逐项顺序，整批拒绝时不能伪造部分成功。
-BOOST_AUTO_TEST_CASE(batchHideOrderedOutcomesAndWholeBatchDenial) {
+// 批量删除保持逐项顺序，整批拒绝时不能伪造部分成功。
+BOOST_AUTO_TEST_CASE(batchDeleteOrderedOutcomesAndWholeBatchDenial) {
     Fixture f;
     auto data = inviteBatch(100).dump();
     data.resize(kMaxJsonBytes, ' ');
     BatchReply<InviteId> reply;
     for (unsigned i = 1; i <= 100; ++i) reply.push_back({ InviteId::parse(targetId(i)).value(), {} });
-    reply[0].outcome = BatchRejected{ ErrorCode::InviteStillValid };
+    reply[0].outcome = BatchRejected{ ErrorCode::Forbidden };
     reply[1].outcome = BatchRejected{ ErrorCode::NotFound };
     reply[98].outcome = BatchCommitUnknown{};
     reply[99].outcome = BatchUnexecuted{ BatchStop::CommitUnknown };
-    auto input = request("POST", batchHidePath, cookie + same, data);
-    auto wire = f.success<HideBatchJob>(input, reply);
+    auto input = request("POST", batchDeletePath, cookie + same, data);
+    auto wire = f.success<DeleteBatchJob>(input, reply);
     status(wire, "200 OK");
-    checkInviteHeaders(f, wire, batchHidePath);
+    checkInviteHeaders(f, wire, batchDeletePath);
     BOOST_CHECK(wire.find(inviteToken) == std::string::npos && body(wire).dump().size() <= kMaxJsonBytes);
     auto items = body(wire)["items"];
     BOOST_REQUIRE_EQUAL(items.size(), 100u);
     for (unsigned i = 0; i < 100; ++i) BOOST_CHECK(items[i]["id"] == targetId(i + 1));
-    BOOST_CHECK(items[0]["outcome"] == "REJECTED" && items[0]["code"] == "INVITE_STILL_VALID");
+    BOOST_CHECK(items[0]["outcome"] == "REJECTED" && items[0]["code"] == "FORBIDDEN");
     BOOST_CHECK(items[1]["outcome"] == "REJECTED" && items[1]["code"] == "NOT_FOUND");
     BOOST_CHECK(items[2].size() == 2 && items[2]["outcome"] == "SUCCEEDED");
     BOOST_CHECK(items[98]["outcome"] == "UNKNOWN" && items[98]["code"] == "COMMIT_OUTCOME_UNKNOWN");
     BOOST_CHECK(items[99]["outcome"] == "NOT_EXECUTED" && items[99]["code"] == "COMMIT_OUTCOME_UNKNOWN");
-    auto one = request("POST", batchHidePath, auth, inviteBatch(1).dump());
-    status(f.success<HideBatchJob>(one, ErrorCode::Forbidden), "403 Forbidden");
+    auto one = request("POST", batchDeletePath, auth, inviteBatch(1).dump());
+    status(f.success<DeleteBatchJob>(one, ErrorCode::Forbidden), "403 Forbidden");
     std::swap(reply[0], reply[1]);
-    status(f.success<HideBatchJob>(input, reply), "500 Internal Server Error");
+    status(f.success<DeleteBatchJob>(input, reply), "500 Internal Server Error");
 }
 
 // 超时、断连或停机后交回邀请码，只清理结果不再发送。
@@ -1522,13 +1609,13 @@ BOOST_AUTO_TEST_CASE(lateInviteSecretRetiresAfterTimeoutDisconnectOrShutdown) {
     }
 }
 
-// 运行中的批量隐藏必须收到停止信号，不能只取消队列句柄。
-BOOST_AUTO_TEST_CASE(hideBatchCancellationNotifiesRunningCommand) {
+// 运行中的批量删除必须收到停止信号，不能只取消队列句柄。
+BOOST_AUTO_TEST_CASE(deleteBatchCancellationNotifiesRunningCommand) {
     Fixture f({ 1, 1, 0.1 });
     Client client(f.server.listenAddress());
-    client.send(request("POST", batchHidePath, auth, inviteBatch(2).dump()));
+    client.send(request("POST", batchDeletePath, auth, inviteBatch(2).dump()));
     f.until([&] { return !f.dispatcher.jobs.empty(); });
-    auto job = f.job<HideBatchJob>();
+    auto job = f.job<DeleteBatchJob>();
     BOOST_REQUIRE(f.dispatcher.startFinal(job));
     auto stop = job->command->stop;
     BOOST_CHECK(!stop.requested());
@@ -1546,9 +1633,8 @@ BOOST_AUTO_TEST_CASE(hideBatchCancellationNotifiesRunningCommand) {
 namespace {
 using DefaultsRead = Fake::TypedJob<GetQuotaDefaults, QuotaDefaultsView>;
 using DefaultsWrite = Fake::TypedJob<SetQuotaDefaults, QuotaDefaultsView>;
-using LimitsRead = Fake::TypedJob<GetInstanceTransferLimits, InstanceTransferLimits>;
 const std::string quotaPath = "/api/v1/admin/quota-defaults";
-const std::string limitsPath = "/api/v1/admin/transfer-limits";
+const std::string limitsPath = "/api/v1/admin/overview";
 const std::string defaultsBody =
     R"({"private":{"bytes":"0","nodes":"1"},"contribution":{"bytes":"9223372036854775807","nodes":"9223372036854775807"}})";
 const std::string qd = "\"qd." + instanceId.toString() + ".7\"";
@@ -1606,9 +1692,20 @@ BOOST_AUTO_TEST_CASE(adminQuotaDefaultsUseTheReturnedSnapshot) {
     }
 }
 
-// 严格核对十三个整数字段，不裁剪高于实例上限的默认并发。
-BOOST_AUTO_TEST_CASE(adminTransferLimitsOnlyExposeThirteenIntegers) {
-    Fixture f;
+// 使用具名端口交付一次概况快照，保持完成通知晚于提交。
+std::string overviewRequest(Fixture& f, const std::string& headers, Result<AdminOverview> result) {
+    Client c(f.server.listenAddress());
+    c.send(request("GET", limitsPath, headers));
+    f.until([&] { return f.policy.overview.full.start(); });
+    BOOST_REQUIRE(f.policy.overview.full.finish(std::move(result)));
+    f.until([&] {
+        c.read();
+        return c.eof;
+    });
+    return c.bytes;
+}
+// 概况保留十三项原有整数和两项匿名限制。
+BOOST_AUTO_TEST_CASE(adminOverviewPreservesTransferLimits) {
     TransferPolicySettings config;
     config.totalRates = { TransferRate{}, TransferRate::from(1048576).value() };
     config.instanceMax = TransferCount::from(1).value();
@@ -1620,30 +1717,37 @@ BOOST_AUTO_TEST_CASE(adminTransferLimitsOnlyExposeThirteenIntegers) {
                          UploadRecordLimit::from(123).value(), UploadRecordLimit::from(2147483647).value() };
     uploads.time = { UploadDays::from(3).value(), UploadDays::from(3650).value(), UploadDays::from(9).value() };
     const auto limits = InstanceTransferLimits::from(config, uploads).value();
-    const Json expected = {
-        { "max_upload_rate_kib_s_total", 0 },
-        { "max_download_rate_kib_s_total", 1048576 },
-        { "max_concurrent_uploads_total", 1 },
-        { "max_concurrent_downloads_total", 2 },
-        { "default_concurrent_uploads", 16 },
-        { "default_concurrent_downloads", 15 },
-        { "max_active_uploads_per_user", 100000 },
-        { "max_active_uploads_total", 0 },
-        { "max_upload_records_per_user", 123 },
-        { "max_upload_records_total", 2147483647 },
-        { "upload_idle_timeout_days", 3 },
-        { "upload_max_lifetime_days", 3650 },
-        { "upload_history_retention_days", 9 }
-    };
+    const Json expected = { { "max_upload_rate_kib_s_total", 0 },
+                            { "max_download_rate_kib_s_total", 1048576 },
+                            { "max_concurrent_uploads_total", 1 },
+                            { "max_concurrent_downloads_total", 2 },
+                            { "default_concurrent_uploads", 16 },
+                            { "default_concurrent_downloads", 15 },
+                            { "max_active_uploads_per_user", 100000 },
+                            { "max_active_uploads_total", 0 },
+                            { "max_upload_records_per_user", 123 },
+                            { "max_upload_records_total", 2147483647 },
+                            { "upload_idle_timeout_days", 3 },
+                            { "upload_max_lifetime_days", 3650 },
+                            { "upload_history_retention_days", 9 },
+                            { "max_concurrent_anonymous_downloads", 2 },
+                            { "max_anonymous_download_rate_kib_s", 1024 } };
     for (const auto& headers : { auth, cookie }) {
-        auto wire = f.success<LimitsRead>(request("GET", limitsPath, headers), limits);
+        Fixture sample;
+        auto overview = anof::testing::OverviewDispatcherFixture::sample();
+        overview.transferLimits = limits;
+        auto wire = overviewRequest(sample, headers, overview);
         status(wire, "200 OK");
-        const auto json = body(wire);
+        auto payload = body(wire);
+        BOOST_CHECK_EQUAL(payload.size(), 9u);
+        BOOST_CHECK_EQUAL(payload["sharing_limits"].size(), 6u);
+        BOOST_CHECK(payload["storage"]["disk_status"] == "UNAVAILABLE");
+        const auto json = payload["transfer_limits"];
         BOOST_CHECK(json == expected);
         for (const auto& field : json) BOOST_CHECK(field.is_number_integer());
         BOOST_CHECK(wire.find("etag:") == std::string::npos);
         BOOST_CHECK(wire.find("cache-control: no-store\r\n") != std::string::npos);
-        BOOST_CHECK(f.finished.back().route == limitsPath);
+        BOOST_CHECK(sample.finished.back().route == limitsPath);
         cleared(wire, false);
     }
 }
@@ -1711,7 +1815,7 @@ BOOST_AUTO_TEST_CASE(adminResourceFailuresNeverExposeTheCurrentTagOrRetry) {
     const auto foreign = "If-Match: \"qd." + uid.toString() + ".9223372036854775807\"\r\n";
     const auto input = request("PUT", quotaPath, cookie + same + foreign, defaultsBody);
     resourceError(f.success<DefaultsRead>(request("GET", quotaPath), ErrorCode::Forbidden), "403 Forbidden", "FORBIDDEN");
-    resourceError(f.success<LimitsRead>(request("GET", limitsPath), ErrorCode::Forbidden), "403 Forbidden", "FORBIDDEN");
+    resourceError(overviewRequest(f, auth, ErrorCode::Forbidden), "403 Forbidden", "FORBIDDEN");
     for (auto [error, expected, code] : std::vector<std::tuple<ErrorCode, const char*, const char*>>{
              { ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" },
              { ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
@@ -1781,4 +1885,246 @@ BOOST_AUTO_TEST_CASE(adminQuotaLateCommitRetiresOnce) {
         BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
         BOOST_CHECK(client.bytes.find("etag:") == std::string::npos);
     }
+}
+
+namespace {
+using ShareCreateJob = Fake::TypedJob<CreateShare, ShareLink>;
+using ShareListJob = Fake::TypedJob<ListShares, Page<ShareInfo, SharePosition>>;
+using GrantJob = Fake::TypedJob<OpenShare, ShareGrant, VisitorContext>;
+using VisitJob = Fake::TypedJob<ShareAccess, ShareVisit, VisitorContext>;
+using ChildJob = Fake::TypedJob<ListSharedChildren, Page<SharedNode, ChildPosition>, VisitorContext>;
+using ChangeShares = Fake::TypedJob<ShareBatch, BatchReply<ShareId>>;
+const auto sampleShare = anof::testing::SharingClock{}.sample();
+const std::string sharesPath = "/api/v1/shares", ownerPath = sharesPath + "/" + sampleShare.id.toString();
+const std::string rootPath = "/api/v1/shared/" + sampleShare.id.toString(), accessPath = rootPath + "/access";
+const std::string childrenPath = rootPath + "/nodes/" + sampleShare.node.toString() + "/children";
+const std::string temporary = std::string(42, 'B') + "A";
+const auto visitHeader = "X-ANOF-Share: " + temporary + "\r\n";
+const auto visitCookie = "Cookie: __Secure-anof_share=" + temporary + "\r\n";
+const auto grantBody = Json{ { "mode", "cookie" }, { "token", token } };
+ShareVisit visit(bool member = false) {
+    return { member,
+             { sampleShare.node, "目录", NodeKind::Directory, {} },
+             std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now()) +
+                 std::chrono::minutes(5) };
+}
+ShareGrant granted() { return { visit(), VisitToken::parse(temporary).value() }; }
+ShareLink linked() { return { sampleShare, ShareToken::parse(token).value() }; }
+}  // namespace
+// 所有者凭据仅在成功创建和回看交付，精确查找和分页不能混用。
+BOOST_AUTO_TEST_CASE(shareOwnerCommandsAndBoundPages) {
+    Fixture f;
+    Json j{ { "client_share_id", sampleShare.clientShareId.toString() },
+            { "node_id", sampleShare.node.toString() },
+            { "password", "secret.pass" },
+            { "expiration_days", 3 } };
+    auto input = request("POST", sharesPath, cookie + same, j.dump());
+    auto wire = f.success<ShareCreateJob>(input, linked());
+    status(wire, "201 Created");
+    BOOST_CHECK(body(wire)["token"] == token);
+    BOOST_CHECK(wire.find("secret.pass") == std::string::npos);
+    auto detail = body(wire)["share"];
+    BOOST_CHECK(!detail.contains("owner") && detail["access_count"] == "0");
+    for (auto [error, code] : { std::pair{ ErrorCode::ShareKeyConflict, "SHARE_KEY_CONFLICT" },
+                                std::pair{ ErrorCode::ShareLimitReached, "SHARE_LIMIT_REACHED" } }) {
+        wire = f.success<ShareCreateJob>(input, error);
+        status(wire, "409 Conflict");
+        BOOST_CHECK(body(wire)["error"]["code"] == code);
+    }
+    wire = f.success<ShareCreateJob>(input, ErrorCode::CommitOutcomeUnknown);
+    BOOST_CHECK(body(wire)["error"]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+    using Detail = Fake::TypedJob<GetShare, ShareInfo>;
+    BOOST_CHECK(body(f.success<Detail>(request("GET", ownerPath), sampleShare)) == detail);
+    using Reveal = Fake::TypedJob<RevealShare, ShareLink>;
+    auto reveal = request("POST", ownerPath + "/reveal", auth, "{}");
+    BOOST_CHECK(body(f.success<Reveal>(reveal, linked()))["token"] == token);
+    status(f.success<Reveal>(reveal, ErrorCode::NotFound), "404 Not Found");
+    Page<ShareInfo, SharePosition> page{ { sampleShare }, SharePosition{ sampleShare.createdAt, sampleShare.id } };
+    wire = f.success<ShareListJob>(request("GET", sharesPath + "?limit=1"), page);
+    auto cursor = body(wire)["next_cursor"].get<std::string>();
+    BOOST_CHECK(wire.find(token) == std::string::npos);
+    page.next.reset();
+    status(f.success<ShareListJob>(request("GET", sharesPath + "?cursor=" + cursor), page), "200 OK");
+    auto key = sampleShare.clientShareId.toString();
+    status(f.success<ShareListJob>(request("GET", sharesPath + "?client_share_id=" + key), page), "200 OK");
+    auto count = f.dispatcher.submissions;
+    for (auto query :
+         { "?limit=2&cursor=" + cursor, "?client_share_id=" + key + "&limit=1", "?cursor=" + cursor + "x" })
+        status(f.exchange(request("GET", sharesPath + query)), "400 Bad Request");
+    status(f.exchange(request("GET", childrenPath + "?cursor=" + cursor, visitHeader)), "400 Bad Request");
+    for (auto invalid : { "", "short" }) {
+        j["password"] = invalid;
+        status(f.exchange(request("POST", sharesPath, auth, j.dump())), "400 Bad Request");
+    }
+    j.erase("password");
+    j["expiration_days"] = 3651;
+    status(f.exchange(request("POST", sharesPath, auth, j.dump())), "400 Bad Request");
+    status(f.exchange(request("POST", ownerPath + "/reveal", auth, j.dump())), "400 Bad Request");
+    BOOST_CHECK_EQUAL(count, f.dispatcher.submissions);
+    using Revoke = Fake::TypedJob<RevokeShare, void>;
+    using Erase = Fake::TypedJob<DeleteShareHistory, void>;
+    status(f.success<Revoke>(request("POST", ownerPath + "/revoke"), Result<void>{}), "204 No Content");
+    status(f.success<Erase>(request("DELETE", ownerPath + "/history"), Result<void>{}), "204 No Content");
+}
+// 分享批次必须按目标顺序区分已提交、未知和未执行。
+BOOST_AUTO_TEST_CASE(shareBatchesRejectDuplicatesAndPreserveUnknown) {
+    Fixture f;
+    Json items = Json::array();
+    BatchReply<ShareId> reply;
+    for (unsigned n = 1; n <= 3; ++n) {
+        items.push_back({ { "share_id", targetId(n) } });
+        reply.push_back({ ShareId::parse(targetId(n)).value(), {} });
+    }
+    reply[1].outcome = BatchCommitUnknown{};
+    reply[2].outcome = BatchUnexecuted{ BatchStop::CommitUnknown };
+    for (auto op : { "delete", "revoke" }) {
+        auto path = sharesPath + "/batch/" + op;
+        auto wire = f.success<ChangeShares>(request("POST", path, auth, Json{ { "items", items } }.dump()), reply);
+        status(wire, "200 OK");
+        auto rows = body(wire)["items"];
+        BOOST_CHECK(rows[0]["outcome"] == "SUCCEEDED" && rows[1]["outcome"] == "UNKNOWN" &&
+                    rows[2]["outcome"] == "NOT_EXECUTED");
+        items.push_back(items.front());
+        status(f.exchange(request("POST", path, auth, Json{ { "items", items } }.dump())), "400 Bad Request");
+        items.erase(3);
+    }
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 2u);
+}
+// 同源兑换隔离账户和分享 Cookie，后续每次访问重新提取账户身份。
+BOOST_AUTO_TEST_CASE(shareAccessSeparatesCredentialsAndProtectsCookies) {
+    Fixture f;
+    auto input = request("POST", accessPath, same, grantBody.dump());
+    auto wire = f.success<GrantJob>(input, granted());
+    status(wire, "200 OK");
+    BOOST_CHECK(body(wire)["access_token"].is_null());
+    BOOST_CHECK(wire.find("cache-control: no-store\r\n") != std::string::npos);
+    BOOST_CHECK(wire.find("set-cookie: __Secure-anof_share=" + temporary +
+                          "; Secure; HttpOnly; SameSite=Strict; Path=" + rootPath + "; Max-Age=") != std::string::npos);
+    BOOST_CHECK(wire.find("__Host-anof_session") == std::string::npos && wire.find(token) == std::string::npos);
+    auto data = grantBody;
+    data["mode"] = "token";
+    data["password"] = "secret.pass";
+    wire = f.success<GrantJob>(request("POST", accessPath, visitCookie, data.dump()), granted());
+    BOOST_CHECK(body(wire)["access_token"] == temporary);
+    cleared(wire, false);
+    for (auto [headers, member] :
+         { std::pair{ visitCookie, false }, std::pair{ visitHeader + auth, true },
+           std::pair{ cookie + visitHeader, true },
+           std::pair{ "Cookie: __Host-anof_session=" + token + "; __Secure-anof_share=" + temporary + "\r\n",
+                      true } }) {
+        auto index = f.dispatcher.jobs.size();
+        wire = f.success<VisitJob>(request("GET", rootPath, headers), visit(member));
+        BOOST_CHECK(bool(f.job<VisitJob>(index)->context.account) == member);
+        BOOST_CHECK(body(wire)["viewer"] == (member ? "member" : "anonymous"));
+        BOOST_CHECK(body(wire)["root"]["size"].is_null());
+        BOOST_CHECK(wire.find(temporary) == std::string::npos);
+    }
+    auto count = f.dispatcher.submissions;
+    status(f.exchange(request("POST", accessPath, "", grantBody.dump())), "403 Forbidden");
+    status(f.exchange(request("POST", accessPath, "Origin: https://drive.example\r\n", grantBody.dump())),
+           "403 Forbidden");
+    status(f.exchange(request("POST", accessPath, same + visitHeader, grantBody.dump())), "400 Bad Request");
+    status(f.exchange(request("POST", accessPath, same,
+                              grantBody.dump().substr(0, grantBody.dump().size() - 1) + ",\"mode\":\"token\"}")),
+           "400 Bad Request");
+    status(f.exchange(request("POST", accessPath, same, std::string(kMaxJsonBytes + 1, ' '))), "413 Content Too Large");
+    for (auto headers : { visitHeader + visitCookie, visitHeader + visitHeader, visitCookie + visitCookie,
+                          visitHeader + auth + cookie })
+        status(f.exchange(request("GET", rootPath, headers)), "400 Bad Request");
+    status(f.exchange(request("GET", rootPath, "")), "404 Not Found");
+    status(f.exchange(request("GET", rootPath, visitHeader + "Authorization: Bearer bad\r\n")), "401 Unauthorized");
+    status(f.exchange(request("GET", rootPath + "?token=" + token, visitHeader)), "400 Bad Request");
+    BOOST_CHECK_EQUAL(count, f.dispatcher.submissions);
+}
+// 浏览器原生下载只携带 Cookie。每次 HEAD 和续传都要重新核对访问资格与账户。
+BOOST_AUTO_TEST_CASE(nativeDownloadForwardsBothCookiesOnEveryOpen) {
+    Fixture f;
+    using Open = Fake::TypedJob<OpenSharedDownload, OpenedDownload, VisitorContext>;
+    auto path = rootPath + "/nodes/" + uploadParent.toString() + "/content";
+    auto headers = "Cookie: __Host-anof_session=" + token + "; __Secure-anof_share=" + temporary + "\r\n";
+    for (bool head : { true, false }) {
+        Client client(f.server.listenAddress());
+        auto index = f.dispatcher.jobs.size();
+        client.send(request(head ? "HEAD" : "GET", path, headers + (head ? "" : "Range: bytes=1-\r\n")));
+        f.until([&] { return f.dispatcher.jobs.size() == index + 1; });
+        auto task = f.job<Open>(index);
+        BOOST_REQUIRE(task->context.account && task->command);
+        BOOST_CHECK(task->command->metadataOnly == head && task->command->node == uploadParent);
+        BOOST_CHECK(task->command->access.id == sampleShare.id && task->command->access.token.view() == temporary);
+        task->result.emplace(ErrorCode::NotFound);
+        f.dispatcher.release(task);
+        f.until([&] { client.read(); return client.eof; });
+        status(client.bytes, "404 Not Found");
+        cleared(client.bytes, false);
+        BOOST_CHECK(client.bytes.find(temporary) == std::string::npos);
+    }
+    BOOST_CHECK(f.policy.shares.downloads.empty());
+}
+// 访问资格限额与账户会话冲突使用不同状态码，所有失败均不交付令牌。
+BOOST_AUTO_TEST_CASE(shareAccessFailureDoesNotIssueCookieOrRetry) {
+    Fixture f;
+    auto input = request("POST", accessPath, cookie + same, grantBody.dump());
+    for (auto [e, s, c] : { std::tuple{ ErrorCode::SharePasswordRequired, "403 Forbidden", "SHARE_PASSWORD_REQUIRED" },
+                            { ErrorCode::SharePasswordInvalid, "403 Forbidden", "SHARE_PASSWORD_INVALID" },
+                            { ErrorCode::SessionLimitReached, "429 Too Many Requests", "SESSION_LIMIT_REACHED" },
+                            { ErrorCode::NotFound, "404 Not Found", "NOT_FOUND" },
+                            { ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" } }) {
+        auto wire = f.success<GrantJob>(input, e);
+        status(wire, s);
+        cleared(wire, false);
+        BOOST_CHECK(body(wire)["error"]["code"] == c);
+        BOOST_CHECK(wire.find(token) == std::string::npos);
+    }
+    f.dispatcher.rejection = SubmitError::RateLimited;
+    auto wire = f.exchange(input);
+    status(wire, "429 Too Many Requests");
+    BOOST_CHECK(body(wire)["error"]["code"] == "RATE_LIMITED");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 6u);
+}
+// 子项游标绑定分享、父目录和页大小，签名通过也不能跨范围复用。
+BOOST_AUTO_TEST_CASE(sharedChildPageRejectsCrossScope) {
+    Fixture f;
+    Page<SharedNode, ChildPosition> page{ { { uploadParent, "a", NodeKind::File, FileLength::from(7).value() } },
+                                          ChildPosition{ "a", uploadParent } };
+    auto wire = f.success<ChildJob>(request("GET", childrenPath + "?limit=1", visitHeader), page);
+    auto j = body(wire);
+    BOOST_CHECK(j["items"][0]["size"] == "7");
+    auto suffix = "?cursor=" + j["next_cursor"].get<std::string>();
+    page.next.reset();
+    status(f.success<ChildJob>(request("GET", childrenPath + suffix, visitHeader), page), "200 OK");
+    for (auto path : { rootPath + "/nodes/" + uploadParent.toString() + "/children",
+                       "/api/v1/shared/" + uid.toString() + "/nodes/" + sampleShare.node.toString() + "/children",
+                       childrenPath + "?limit=2&cursor=" + j["next_cursor"].get<std::string>() })
+        status(f.exchange(request("GET", path + (path.find('?') == std::string::npos ? suffix : ""), visitHeader)),
+               "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 2u);
+}
+// 轻量请求只进入占用端口，不读取完整概况或生成条件标签。
+BOOST_AUTO_TEST_CASE(runtimeRefreshIsIndependent) {
+    Fixture f;
+    Client c(f.server.listenAddress());
+    c.send(request("GET", "/api/v1/admin/runtime"));
+    f.until([&] { return f.policy.overview.usage.start(); });
+    BOOST_REQUIRE(f.policy.overview.usage.finish(RuntimeUsage{ 1, 3, 2, UtcTime{} }));
+    f.until([&] {
+        c.read();
+        return c.eof;
+    });
+    auto j = body(c.bytes);
+    BOOST_CHECK(j.size() == 4 && j["anonymous_downloads"] == 2 && j["concurrent_downloads"] == 3);
+    BOOST_CHECK(c.bytes.find("etag:") == std::string::npos && !f.policy.overview.full.start());
+}
+// 退场入口不会投递，匿名混合凭据和无正文操作的尾部字段必须提前拒绝。
+BOOST_AUTO_TEST_CASE(retiredRoutesAndBodylessBoundaries) {
+    Fixture f;
+    for (const auto& input : { request("GET", "/api/v1/admin/transfer-limits"), request("DELETE", revokePath),
+                               request("POST", invitesPath + "/batch/hide", auth, "{}") })
+        status(f.exchange(input), "404 Not Found");
+    status(f.exchange(request("PUT", historyPath, auth, "{}")), "405 Method Not Allowed");
+    status(f.exchange(request("POST", loginPath, auth + cookie, login)), "400 Bad Request");
+    status(f.exchange(request("POST", registerPath, auth + cookie, registration)), "400 Bad Request");
+    status(f.exchange(request("DELETE", historyPath, auth + "Content-Length: 1\r\n")), "413 Content Too Large");
+    for (auto headers : { "Trailer: X-Test\r\n", "Transfer-Encoding: chunked\r\nTrailer: X-Test\r\n" })
+        status(f.exchange(request("DELETE", historyPath, auth + headers)), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
 }

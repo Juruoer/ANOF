@@ -8,15 +8,25 @@ using namespace muduox::net;
 DownloadState::DownloadState(TransferDispatcher& dispatcher, RequestContext context, OpenDownloadCommand command,
                              HttpHeaders conditions, std::function<bool()> ready,
                              std::shared_ptr<HttpResponseWriter> writer)
-    : dispatcher_(dispatcher),
-      context_(context),
+    : DownloadState(
+          [&dispatcher, context, command](auto cb) { return dispatcher.submit(context, command, std::move(cb)); },
+          context.requestId, command, std::move(conditions), std::move(ready), std::move(writer), {}) {}
+DownloadState::DownloadState(std::function<TaskSubmission(Completion<OpenedDownload>)> submit, RequestId request,
+                             OpenDownloadCommand command, HttpHeaders conditions, std::function<bool()> ready,
+                             std::shared_ptr<HttpResponseWriter> writer, std::function<void()> startedBody)
+    : submit_(std::move(submit)),
+      request_(request),
+      startedBody_(std::move(startedBody)),
       command_(command),
       conditions_(std::move(conditions)),
       ready_(std::move(ready)),
       writer_(std::move(writer)) {}
 HttpStreamCallbacks DownloadState::callbacks() {
     auto self = shared_from_this();
-    return { [self](std::string_view bytes) { if (!bytes.empty()) self->abort(); return bytes.size(); },
+    return { [self](std::string_view bytes) {
+                if (!bytes.empty()) self->abort();
+                return bytes.size();
+            },
              [self](const HttpRequest& request) { self->complete(request); }, [self] { self->abort(); } };
 }
 void DownloadState::releaseStream() {
@@ -92,7 +102,7 @@ void DownloadState::complete(const HttpRequest& request) {
             fail(ProtocolError::TemporarilyUnavailable);
             return;
         }
-        accept(dispatcher_.submit(context_, command_, [weak = weak_from_this()](TaskCompletion<OpenedDownload> result) {
+        accept(submit_([weak = weak_from_this()](TaskCompletion<OpenedDownload> result) {
             if (auto state = weak.lock()) state->open(std::move(result));
             // 交换已销毁也可能收到成功打开的流，此时没有后续状态负责清理。
             else if (auto* value = std::get_if<Result<OpenedDownload>>(&result.outcome); value && *value) {
@@ -134,10 +144,12 @@ void DownloadState::open(TaskCompletion<OpenedDownload> completed) {
         }
         // 注册取消通知本身就可能同步触发中止，局部引用保护调用期间的流。
         if (auto stream = stream_) {
-            stream->setCancellationCallback([weak = weak_from_this()] { if (auto state = weak.lock()) state->abort(); });
+            stream->setCancellationCallback([weak = weak_from_this()] {
+                if (auto state = weak.lock()) state->abort();
+            });
             if (terminal_) return;
         }
-        auto plan = downloadResponse(opened.descriptor, conditions_, command_.metadataOnly, context_.requestId);
+        auto plan = downloadResponse(opened.descriptor, conditions_, command_.metadataOnly, request_);
         conditions_.clear();
         if (!plan) {
             fail(transferError(plan.error().code));
@@ -166,7 +178,7 @@ void DownloadState::fail(ProtocolError error) {
         return;
     }
     releaseStream();
-    auto value = errorResponse(error, context_.requestId);
+    auto value = errorResponse(error, request_);
     response_.headers = std::move(value.headers);
     response_.length = value.body.size();
     response_.content = false;
@@ -225,7 +237,11 @@ void DownloadState::pump() {
                 allowance_->settle(result.acceptedBytes);
                 blockOffset_ += result.acceptedBytes;
                 sent_ += result.acceptedBytes;
-                if (result.acceptedBytes) stream->consumed(result.acceptedBytes);
+                if (result.acceptedBytes) {
+                    // 即使短写后同步取消，已接收的首段正文也只能通知一次。
+                    if (startedBody_) std::exchange(startedBody_, {})();
+                    stream->consumed(result.acceptedBytes);
+                }
                 if (abortAfterWrite_) {
                     abort();
                     return;
@@ -244,7 +260,8 @@ void DownloadState::pump() {
                 return;
             }
         } else if (!command_.metadataOnly && sent_ < errorBody_.size()) {
-            const auto result = writer_->write(std::string_view(errorBody_).substr(sent_, HttpResponseWriter::kMaxWriteBytes));
+            const auto result =
+                writer_->write(std::string_view(errorBody_).substr(sent_, HttpResponseWriter::kMaxWriteBytes));
             sent_ += result.acceptedBytes;
             if (!handle(result, Wait::Write)) return;
             if (sent_ < errorBody_.size()) {
@@ -287,7 +304,8 @@ void DownloadState::read(TaskCompletion<OwnedTransferBlock> completed) {
             return;
         }
         auto block = std::move(*result).value();
-        if (!block || block.get() != expectedBuffer_ || block->size != requested_ || block->size > kTransferBlockBytes) {
+        if (!block || block.get() != expectedBuffer_ || block->size != requested_ ||
+            block->size > kTransferBlockBytes) {
             abort();
             return;
         }
@@ -300,10 +318,13 @@ void DownloadState::read(TaskCompletion<OwnedTransferBlock> completed) {
 }
 }  // namespace anof::http::internal
 namespace anof::http {
-muduox::net::HttpStreamCallback makeDownloadStream(TransferDispatcher& dispatcher, RequestContext context, OpenDownloadCommand command,
-                                                   muduox::net::HttpHeaders conditions, std::function<bool()> ready) {
-    return [&dispatcher, context, command, conditions = std::move(conditions), ready = std::move(ready)](const auto&, const auto& writer) {
-        return std::make_shared<internal::DownloadState>(dispatcher, context, command, conditions, ready, writer)->callbacks();
+muduox::net::HttpStreamCallback makeDownloadStream(TransferDispatcher& dispatcher, RequestContext context,
+                                                   OpenDownloadCommand command, muduox::net::HttpHeaders conditions,
+                                                   std::function<bool()> ready) {
+    return [&dispatcher, context, command, conditions = std::move(conditions), ready = std::move(ready)](
+               const auto&, const auto& writer) {
+        return std::make_shared<internal::DownloadState>(dispatcher, context, command, conditions, ready, writer)
+            ->callbacks();
     };
 }
 }  // namespace anof::http

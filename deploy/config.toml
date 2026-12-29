@@ -31,3 +31,13 @@ max_download_rate_kib_s_total = 0
 
 [content]
 mode = "plain"
+
+[sharing]
+default_expiration_days = 7
+max_expiration_days = 365
+max_active_shares_per_user = 1000
+max_active_shares_total = 10000
+share_history_retention_days = 30
+access_session_lifetime_minutes = 120
+max_concurrent_anonymous_downloads = 2
+max_anonymous_download_rate_kib_s = 1024

@@ -10,6 +10,9 @@ namespace anof::runtime {
 /// 在磁盘线程装配文件与内容索引，实例锁及密钥必须覆盖适配器寿命。
 Result<std::unique_ptr<TransferFileStore>> makeInstanceTransferFiles(const InstanceLease& lease, const ContentProtection& keys);
 
+/// 在元数据线程启动时加载独立的分享密钥，并核对同一读快照内的实例和密钥标识。
+Result<void> bindInstanceShares(MetadataWorkerResources&, const InstanceLease&, SharingSettings);
+
 /// 为不依赖邀请码的元数据任务创建线程资源。
 /// 仅按数据库路径打开，不加载邀请密钥，不能用于签发或回看邀请。
 Result<MetadataWorkerResources> makeInstanceMetadataResources(const std::filesystem::path& database);

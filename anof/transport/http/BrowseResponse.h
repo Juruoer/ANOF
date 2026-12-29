@@ -19,6 +19,4 @@ Result<JsonResponse> historicalTrashResponse(const HistoricalTrashView&, Request
 Result<JsonResponse> uploadHistoryResponse(const UploadHistoryView&, RequestId);
 /// 将创建键命中的任务包装为无后页的单项列表。
 Result<JsonResponse> uploadHistoryLookupResponse(const UploadHistoryView&, RequestId);
-/// 仅在结果带有隐藏时间时生成隐藏回执。
-Result<JsonResponse> hiddenHistoryResponse(const UploadHistoryVisibility&, RequestId);
 }  // namespace anof::http

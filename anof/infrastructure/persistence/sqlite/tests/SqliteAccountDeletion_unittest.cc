@@ -1,5 +1,6 @@
 // 用真实任务验证分批注销、账目受阻、备份恢复和共享内容存续。
 
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/infrastructure/persistence/sqlite/internal/UserLimit.h>
 
 #include "PlainContentFixture.h"
@@ -454,16 +455,18 @@ BOOST_AUTO_TEST_CASE(transfer_seek_busy_boundary_and_terminal_history_survive_sp
     tx.reset();
     sql(*db, "BEGIN;DELETE FROM contents WHERE upload_id IS NOT NULL;UPDATE uploads SET cleanup_pending=0,generation=generation+1;COMMIT");
     tx = take(store->beginDeletionWrite());
-    take(tx->uploadHistory().hide(t.status.userId, UploadId::parse(id(1)).value(), f.accounts.now));
+    auto& deleted = dynamic_cast<UploadDeletionRepository&>(tx->uploads());
+    take(deleted.deleteHistory(t.status.userId, UploadId::parse(id(1)).value(), RequestId::parse(id(1)).value(), f.accounts.now));
+    BOOST_REQUIRE_EQUAL(take(deleted.forgetDeletedByUser(t.status.userId, PageSize{})), 1U);
     finish(*tx, t, f.accounts.now);
     BOOST_REQUIRE(tx->commit());
     read = take(store->beginDeletionRead());
     BOOST_CHECK(take(read->deletions().transferResponsibilities(t.status.userId, PageSize{}, {})).items.empty());
-    BOOST_REQUIRE(take(read->uploads().find(UploadId::parse(id(1)).value())));
-    BOOST_REQUIRE(take(read->uploads().findByClientId(t.status.userId, OperationId::parse(id(1)).value())));
+    BOOST_REQUIRE(!take(read->uploads().find(UploadId::parse(id(1)).value())));
+    BOOST_REQUIRE(!take(read->uploads().findByClientId(t.status.userId, OperationId::parse(id(1)).value())));
     read.reset();
-    BOOST_CHECK_EQUAL(scalar(*db, "SELECT count(*) FROM upload_history_visibility"), 1);
-    BOOST_CHECK_EQUAL(scalar(*db, "SELECT count(*) FROM uploads"), 2);
+    BOOST_CHECK_EQUAL(scalar(*db, "SELECT count(*) FROM upload_deletions"), 0);
+    BOOST_CHECK_EQUAL(scalar(*db, "SELECT count(*) FROM uploads"), 1);
     evidence(*db);
 }
 

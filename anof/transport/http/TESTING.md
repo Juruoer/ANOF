@@ -8,13 +8,13 @@
 
 | 目标与源码 | 主要覆盖 |
 | --- | --- |
-| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销与任务分页、八项批量写入、断连和超时、Cookie 清除与保留、Host/Origin/CSRF、登录/注册、me 实例 ID、上传与下载 |
+| `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销与任务分页、十项批量写入、分享管理和访客访问、管理员概况与实时占用、断连和超时、Cookie 清除与保留、Host/Origin/CSRF、登录/注册、me 实例 ID、上传与下载 |
 | `anof_http_drive_protocol_unittest`：[DriveProtocol_unittest.cc](tests/DriveProtocol_unittest.cc) | Node/Trash 条件种类、严格 JSON/查询/游标、Trash DTO、上传删除证据、GC/节点统计和错误映射 |
 | `anof_http_drive_handlers_unittest`：[DriveHandlers_unittest.cc](tests/DriveHandlers_unittest.cc) | 八个类型化入口、异类条件交应用、成功头/204、过载/停止/迟到/超时、共享容量和 keep-alive |
 | `anof_http_download_protocol_unittest`：[DownloadProtocol_unittest.cc](tests/DownloadProtocol_unittest.cc) | 条件优先级、重复头、Range/If-Range、Unicode 附件名、HEAD/304/416、合成 1 TiB 长度 |
-| `anof_http_download_handlers_unittest`：[DownloadHandlers_unittest.cc](tests/DownloadHandlers_unittest.cc) | GET/HEAD、授权前隐藏元信息、单块所有权与 consumed、迟到/取消/停止、真实 writer 背压恢复与取消 |
+| `anof_http_download_handlers_unittest`：[DownloadHandlers_unittest.cc](tests/DownloadHandlers_unittest.cc) | 普通与分享 GET/HEAD、首段正文计数、授权前隐藏元信息、单块所有权与 consumed、迟到/取消/停止、真实 writer 背压恢复与取消 |
 | `anof_http_transfer_protocol_unittest`：[TransferProtocol_unittest.cc](tests/TransferProtocol_unittest.cc) | 上传/storage JSON、条件、游标、DTO/头与错误分类 |
-| `anof_http_upload_handlers_unittest`：[UploadHandlers_unittest.cc](tests/UploadHandlers_unittest.cc) | 上传与历史入口、创建/完成各 disposition 的展示数据、隐藏后重放/改投目标、未知结果、HEAD、PATCH pause/resume、单块所有权、迟到/取消/停止、错误关闭及 keep-alive |
+| `anof_http_upload_handlers_unittest`：[UploadHandlers_unittest.cc](tests/UploadHandlers_unittest.cc) | 上传与历史入口、创建/完成各 disposition 的展示数据、删除后查询/改投目标、未知结果、HEAD、PATCH pause/resume、单块所有权、迟到/取消/停止、错误关闭及 keep-alive |
 | `anof_http_account_writes_unittest`：[AccountWrites_unittest.cc](tests/AccountWrites_unittest.cc) | 五个写入口的条件/命令/可信来源、DTO/204、错误映射、收体/任务容量、强制与优雅停止、提交异常恢复及 keep-alive 隔离 |
 | `anof_http_account_reads_unittest`：[AccountReads_unittest.cc](tests/AccountReads_unittest.cc) | 四个账户管理读取入口、上下文/scope、用户游标、ETag、凭据/输入/方法、应用错误、容量及超时隔离 |
 | `anof_http_account_protocol_unittest`：[AccountProtocol_unittest.cc](tests/AccountProtocol_unittest.cc) | 三类 If-Match、绑定保留、账户字段/嵌套额度边界、用户分页、账户 DTO/ETag 及操作错误映射 |
@@ -25,7 +25,7 @@
 | `anof_http_protocol_unittest`：[Protocol_unittest.cc](tests/Protocol_unittest.cc) | 凭据/内容头、JSON 结构、Unicode、字节和时间边界、完整成功对象、错误映射及 muduox 序列化 |
 | `anof_http_api_unittest`：[HttpApi_unittest.cc](tests/HttpApi_unittest.cc) | 真 HTTP 健康检查、404/405、请求 ID、头部拒绝、路由限额、容量归还、keep-alive 和框架错误 |
 | `anof_http_create_directory_unittest`：[CreateDirectoryHandler_unittest.cc](tests/CreateDirectoryHandler_unittest.cc) | 真 HTTP 加可控 dispatcher，验证分片/chunked/Expect/trailer、一次提交、延后结果、201/401/503/507、取消、超时、迟到结果、停止和故障注入 |
-| `anof_http_browse_protocol_unittest`：[BrowseProtocol_unittest.cc](tests/BrowseProtocol_unittest.cc) | 六类排序参数、签名游标严格解析/篡改/轮换、邀请 as_of、历史路径/隐藏、响应字节上限与缩短页 |
+| `anof_http_browse_protocol_unittest`：[BrowseProtocol_unittest.cc](tests/BrowseProtocol_unittest.cc) | 六类排序参数、签名游标严格解析/篡改/轮换、邀请 as_of、历史路径/字段过滤、响应字节上限与缩短页 |
 | `anof_http_public_headers_check` | 二十三个头文件在独立翻译单元中编译，检查 include 自足性 |
 
 ## 执行一个组件回归
@@ -62,15 +62,15 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 
 ## 登录失败与邀请历史
 
-[浏览器回环测试](tests/BrowserSecurity_unittest.cc) 通过受控的 [InviteHistoryDispatcherFixture](../../../tests/support/InviteHistoryFixture.h) 交付结果。登录用例核对两种凭据模式的错误码、401 挑战头及旧 Cookie 保留。邀请用例核对单项回看和隐藏、匿名与越权拒绝、静态路由模板、64 KiB 与 100 项边界、重复 ID、混合回执和提交未知。超时、断连和停机用例在 HTTP 结束后交付带秘密的结果，检查回调只处理一次。
+[浏览器回环测试](tests/BrowserSecurity_unittest.cc) 通过受控的[邀请回看](../../../tests/support/InviteHistoryFixture.h)和[分享、历史删除与概况夹具](../../../tests/support/ShareDispatcherFixture.h)交付结果。登录用例核对两种凭据模式的错误码、401 挑战头及旧 Cookie 保留。邀请用例核对单项回看和删除、匿名与越权拒绝、静态路由模板、64 KiB 与 100 项边界、重复 ID、混合回执和提交未知。超时、断连和停机用例在 HTTP 结束后交付带秘密的结果，检查回调只处理一次。
 
 跨模块复验可按故障发生的位置选择入口。
 
 | 场景 | 测试入口 |
 | --- | --- |
 | 错误密码与禁用账户的区别、保留旧 Cookie、重新启用后旧会话仍失效、登录提交未知 | [浏览器身份集成测试](../../../tests/integration/HttpBrowserSecurity_unittest.cc) |
-| 部分使用、用尽、重启后回看、混合隐藏、时钟回拨、列表过滤以及审计提交未知时禁止返回原码和继续批次 | [身份 HTTP 集成测试](../../../tests/integration/HttpIdentity_unittest.cc) |
-| 解密期间撤销、隐藏或退出登录，最终授权及可见性复核 | [身份服务测试](../../../tests/integration/IdentityService_unittest.cc) |
+| 部分使用、用尽、重启后回看、混合删除、时钟回拨、列表过滤以及审计提交未知时禁止返回原码和继续批次 | [身份 HTTP 集成测试](../../../tests/integration/HttpIdentity_unittest.cc) |
+| 解密期间撤销、删除或退出登录，最终授权及可见性复核 | [身份服务测试](../../../tests/integration/IdentityService_unittest.cc) |
 | 同源保护、原码与创建结果一致、列表和错误体脱敏、100 项有序回执、恢复实例隔离及新邀请重启后回看 | [安装冒烟测试](../../../tests/deployment/install_smoke.py) |
 
 ## Browse 路由与上传 HEAD
@@ -81,7 +81,7 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 
 ## 批量写入与注销任务分页
 
-[BrowserSecurity 回环测试](tests/BrowserSecurity_unittest.cc) 通过实际 HTTP 路由向三个可控调度端口提交命令。用例核对八种写入的成功字段、目标 ID 顺序、条件标签、逐项拒绝、提交未知和停止后的回执。拒绝用例检查派发计数，涵盖 Cookie 保护、重复目标、末项非法、数量与正文大小边界。断连和超时用例让首项保持运行，观察共享停止信号，再交付迟到结果并核对任务退休和交换次数。
+[BrowserSecurity 回环测试](tests/BrowserSecurity_unittest.cc) 通过实际 HTTP 路由向管理、历史删除、分享及文件批次端口提交命令。用例核对各类写入的成功字段、目标 ID 顺序、条件标签、逐项拒绝、提交未知和停止后的回执。拒绝用例检查派发计数，涵盖 Cookie 保护、重复目标、末项非法、数量与正文大小边界。断连和超时用例让首项保持运行，观察共享停止信号，再交付迟到结果并核对任务退休和交换次数。
 
 列表用例以签名夹具翻页，检查状态筛选、授权错误、游标篡改与绑定、最大页及空末页。要检查生产端口和持久化效果，可按场景使用以下测试。
 
@@ -94,7 +94,7 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 
 ## 管理员资源与上传冲突
 
-[浏览器安全测试](tests/BrowserSecurity_unittest.cc) 中的 `adminQuota*`、`adminResource*` 和 `adminTransferLimits*` 通过回环 HTTP 请求检查凭据、条件、两组配额边界、传输限制字段、拒绝投递和迟到完成。调度器由夹具控制，可独立模拟队列拒绝、提交未知和重复回调。
+[浏览器安全测试](tests/BrowserSecurity_unittest.cc) 中的 `adminQuota*`、`adminResource*`、`adminOverview*`、`runtimeRefresh*` 通过回环 HTTP 请求检查凭据、条件、两组配额边界、传输限制字段、拒绝投递和迟到完成。调度器由夹具控制，可独立模拟队列拒绝、提交未知和重复回调。
 
 [上传处理器测试](tests/UploadHandlers_unittest.cc) 的 `registrationConflictsNeverAdvertiseAnUpload` 区分登记同名和创建键冲突，并检查响应不带 Location 或上传 ID。`uploadMutationPresentationFailurePreservesUnknownOutcome` 同时覆盖登记和完成阶段的错误回执。
 
@@ -122,7 +122,32 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 | 本人计数的字符串表示、三项期限、四项阈值，下载并发的本人和管理员授权、跨方向标签及重置 | [浏览器安全测试](tests/BrowserSecurity_unittest.cc) 中的 `capacitySnapshotAndDirectionalConcurrency` |
 | 零额度时的绝对期限、停机撤销唤醒，登记拒绝原因及 Range 的账户与实例拒绝 | [上传处理器](tests/UploadHandlers_unittest.cc)、[下载处理器](tests/DownloadHandlers_unittest.cc) |
 | 双层预算的轮转、短写退款和在线调整，上传与下载同时持有各自方向的名额 | [速率桶](../../runtime/tests/TransferRateBucket_unittest.cc)、[上传执行器](../../../tests/integration/UploadExecutor_unittest.cc)、[下载执行器](../../../tests/integration/DownloadExecutor_unittest.cc) |
-| 真实进程中的四类登记上限、隐藏历史、同键重试、重启降额与既有期限、两账户共享实例带宽 | `anof_upload_window_process_test` 调用[上传窗口测试](../../../tests/deployment/upload_window.py)。大批量小文件和重启续传需单独运行，见[部署测试说明](../../../tests/deployment/README.md#上传容量和带宽) |
+| 真实进程中的四类登记上限、删除历史、同键重试、重启降额与既有期限、两账户共享实例带宽 | `anof_upload_window_process_test` 调用[上传窗口测试](../../../tests/deployment/upload_window.py)。大批量小文件和重启续传需单独运行，见[部署测试说明](../../../tests/deployment/README.md#上传容量和带宽) |
 | 同账户两个凭据竞争 PATCH 名额、共享 Range 速率，5 条上传与 5 条下载并行，下载满额时区分 429、503 并允许 HEAD | [TLS 代理入口](../../../tests/deployment/tls_proxy.py) 调用[传输策略用例](../../../tests/deployment/transfer_policy.py)，还验证同一 ETag 的并发写入及跨会话续传 |
 
 目录复制中途失败后，目标目录和审计记录的状态由[持久化契约测试](../../../tests/persistence_contract/TransferPolicyContract_unittest.cc)核对。
+
+## 分享与来源矩阵
+
+[浏览器回环测试](tests/BrowserSecurity_unittest.cc) 对全部 85 个操作发送错误来源请求，核对拒绝、静态模板、业务投递和 Cookie。另测分享创建和回看、分页绑定、逐项回执、访问兑换、账户凭据叠加、概况与实时占用。[下载测试](tests/DownloadHandlers_unittest.cc) 检查分享 Range、正文计数、无正文结果以及停机后的迟到完成。其中 `nativeDownloadForwardsBothCookiesOnEveryOpen` 以 HEAD 和 Range GET 检查两种 Cookie 同时到达调度器，注入拒绝结果并确认没有下载计数。
+
+### 跨模块回归入口
+
+| 待检查行为 | 测试 |
+| --- | --- |
+| 上传历史删除后原 ID 不可读、按键空页、迟到登记冲突和重启 | [上传 HTTP](../../../tests/integration/HttpUpload_unittest.cc)与[历史事务](../../../tests/integration/HistoryService_unittest.cc) |
+| 分享配置缺项和部分覆盖、概况中的八项设置、邀请删除与注册竞争、访问者范围和并发占用 | `anof_share_access_process_test` 运行[真实服务进程](../../../tests/deployment/share_access.py) |
+| 验密期间撤销、短会话到期与上限、计数通知、删除后的迟到通知 | [访客调度测试](../../../tests/integration/Visitor_unittest.cc) |
+| 不启动磁盘线程时仍可刷新实时占用 | [身份执行器测试](../../../tests/integration/IdentityExecutor_unittest.cc) |
+| nginx 转发分享 Cookie 和访问头、双 Cookie、Range、撤销后拒绝、日志脱敏 | [TLS 代理测试](../../../tests/deployment/tls_proxy.py)，须配置 ANOF_TEST_NGINX 并确认注册了 `anof_tls_proxy_integration_test` |
+| 明文和加密备份恢复后的旧链接失效、历史不可回看和新分享可用 | [分享维护集成测试](../../../tests/integration/ShareMaintenance_unittest.cc)与[安装演练](../../../tests/deployment/install_smoke.py) |
+
+### 浏览器原生下载复核
+
+回环夹具显式构造 Cookie 头。检查浏览器是否按路径自动发送 Cookie 时，使用同源 HTTPS 页面和普通下载链接，在 Chromium 与 Firefox 分别执行以下操作。
+
+1. 以匿名身份兑换 cookie 模式的分享，核对[凭据属性](SECURITY.md#兑换链接)。查询根和子项，用普通链接下载并比较文件字节，确认其他分享路径收不到该 Cookie。
+2. 登录后再下载，确认账户与分享 Cookie 可以同时发送。发送一个 Range 请求，核对 206、Content-Range 和返回字节。
+3. 撤销分享，再请求同一内容地址和范围，确认新请求得到 404。检查代理与服务日志，确保没有令牌、密码或 Cookie 值。
+
+真实浏览器操作独立于模块 CTest。排查重启后意外的 404 时，先检查是否重新兑换、链接有效期和宿主时钟。当前时间早于分享创建时刻也会拒绝访问。

@@ -50,10 +50,6 @@ public:
                           Completion<HistoricalTrashView> cb) override {
         return accept<GetHistoricalTrashCommand, HistoricalTrashView>(ctx, std::move(cmd), std::move(cb));
     }
-    TaskSubmission submit(RequestContext ctx, HideUploadHistoryCommand cmd,
-                          Completion<UploadHistoryVisibility> cb) override {
-        return accept<HideUploadHistoryCommand, UploadHistoryVisibility>(ctx, std::move(cmd), std::move(cb));
-    }
     TaskSubmission submit(RequestContext ctx, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) override {
         return accept<RestoreOriginalPathCommand, NodeDetails>(ctx, std::move(cmd), std::move(cb));
     }

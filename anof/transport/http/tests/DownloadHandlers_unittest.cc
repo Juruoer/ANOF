@@ -420,3 +420,107 @@ BOOST_AUTO_TEST_CASE(downloadDeadlineAndStopCancelPendingAllowance) {
         BOOST_CHECK(body(client.bytes).empty());
     }
 }
+
+namespace {
+const auto shareKey = anof::testing::sharingId<ShareId>('1');
+/// 通过原生 GET 或 HEAD 请求共享文件，默认只送访问令牌，不提交账户。
+std::string sharedRequest(std::string headers = {}, bool head = false) {
+    return std::string(head ? "HEAD " : "GET ") + "/api/v1/shared/" + shareKey.toString() + "/nodes/" +
+           uploadParent.toString() +
+           "/content HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-ANOF-Share: " + std::string(43, 'A') +
+           "\r\n" + headers + "\r\n";
+}
+/// 设置单次打开任务，测试显式选择任务完成与客户端断开的顺序。
+void prepareShared(DownloadFixture& f, anof::testing::PendingCompletion<OpenedDownload>& pending, bool head = false,
+                   bool member = false) {
+    f.policy.shares.download = [&pending, head, member](VisitorContext ctx, OpenSharedDownload cmd,
+                                                        Completion<OpenedDownload> cb) {
+        BOOST_CHECK(bool(ctx.account) == member);
+        BOOST_CHECK(cmd.access.id == shareKey && cmd.node == uploadParent && cmd.metadataOnly == head);
+        return pending.accept(std::move(cb));
+    };
+}
+}  // namespace
+// 首次实际写入前停在速率等待，恢复后多块 Range 正文只计一次，新的请求必须重新授权。
+BOOST_AUTO_TEST_CASE(sharedRangeNotifiesOnceAfterFirstAcceptedBytes) {
+    DownloadFixture f;
+    anof::testing::PendingCompletion<OpenedDownload> pending;
+    prepareShared(f, pending);
+    Client c(f.server.listenAddress());
+    c.send(sharedRequest("Range: bytes=1-80000\r\n"));
+    f.until([&] { return pending.start(); });
+    auto gate = std::make_shared<ReadGate>(f.loop);
+    gate->autoRead = true;
+    f.gates.push_back(gate);
+    auto credit = std::make_shared<CreditGate>();
+    credit->available = 0;
+    BOOST_REQUIRE(pending.finish(
+        OpenedDownload{ descriptor(), std::make_unique<GateDownload>(gate), std::make_unique<GateAllowance>(credit) }));
+    f.until([&] { return bool(credit->wake); });
+    BOOST_CHECK(f.policy.shares.downloads.empty());
+    credit->resume(16384);
+    f.until([&] {
+        c.read();
+        return c.eof;
+    });
+    status(c.bytes, 206);
+    BOOST_CHECK_EQUAL(body(c.bytes).size(), 80000u);
+    BOOST_CHECK_EQUAL(credit->charged, 80000u);
+    BOOST_REQUIRE_EQUAL(f.policy.shares.downloads.size(), 1u);
+    BOOST_CHECK(f.policy.shares.downloads.front() == shareKey);
+    anof::testing::PendingCompletion<OpenedDownload> revoked;
+    prepareShared(f, revoked, false, true);
+    Client retry(f.server.listenAddress());
+    retry.send(sharedRequest("Authorization: Bearer test-token\r\nRange: bytes=10-\r\n"));
+    f.until([&] { return revoked.start(); });
+    BOOST_REQUIRE(revoked.finish(ErrorCode::NotFound));
+    f.until([&] {
+        retry.read();
+        return retry.eof;
+    });
+    status(retry.bytes, 404);
+    BOOST_CHECK_EQUAL(f.policy.shares.downloads.size(), 1u);
+}
+// HEAD、条件命中、越界和空文件均不报告正文开始，打开后未用的额度须释放。
+BOOST_AUTO_TEST_CASE(sharedBodylessPlansNeverNotify) {
+    DownloadFixture f;
+    for (int code : { 200, 304, 416, 0 }) {
+        bool head = code == 200;
+        anof::testing::PendingCompletion<OpenedDownload> pending;
+        prepareShared(f, pending, head);
+        Client c(f.server.listenAddress());
+        c.send(sharedRequest(code == 304   ? "If-None-Match: " + etag + "\r\n"
+                             : code == 416 ? "Range: bytes=20-\r\n"
+                                           : "",
+                             head));
+        f.until([&] { return pending.start(); });
+        auto gate = std::make_shared<ReadGate>(f.loop);
+        auto credit = std::make_shared<CreditGate>();
+        BOOST_REQUIRE(pending.finish(OpenedDownload{ descriptor(code == 0 ? 0 : 10),
+                                                     head ? nullptr : std::make_unique<GateDownload>(gate),
+                                                     head ? nullptr : std::make_unique<GateAllowance>(credit) }));
+        f.until([&] {
+            c.read();
+            return c.eof;
+        });
+        status(c.bytes, code == 0 ? 200 : code);
+        BOOST_CHECK(f.policy.shares.downloads.empty() && gate->pulls == 0);
+        if (!head) BOOST_CHECK(credit->cancelled && gate->cancelled);
+    }
+}
+// 停机先结束交换，迟到的成功打开仍要释放流和额度。
+BOOST_AUTO_TEST_CASE(sharedOpenAfterShutdownReleasesWithoutCounting) {
+    DownloadFixture f;
+    anof::testing::PendingCompletion<OpenedDownload> pending;
+    prepareShared(f, pending);
+    Client c(f.server.listenAddress());
+    c.send(sharedRequest());
+    f.until([&] { return pending.start(); });
+    f.server.stop(0, [&] { f.stopped = true; });
+    f.until([&] { return f.stopped; });
+    auto gate = std::make_shared<ReadGate>(f.loop);
+    auto credit = std::make_shared<CreditGate>();
+    BOOST_REQUIRE(pending.finish(
+        OpenedDownload{ descriptor(), std::make_unique<GateDownload>(gate), std::make_unique<GateAllowance>(credit) }));
+    BOOST_CHECK(f.policy.shares.downloads.empty() && gate->cancelled && credit->cancelled);
+}

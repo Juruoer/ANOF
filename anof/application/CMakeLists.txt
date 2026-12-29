@@ -1,5 +1,7 @@
 add_library(anof_application STATIC
         identity/AdminResourceService.cc
+        sharing/ShareService.cc
+        sharing/VisitorService.cc
         browse/BrowseCommands.cc
         browse/BrowseService.cc
         maintenance/Backup.cc

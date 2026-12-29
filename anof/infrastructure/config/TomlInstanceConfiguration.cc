@@ -39,7 +39,7 @@ public:
 };
 }  // namespace
 
-/// 按规范绝对路径读入完整配置，拒绝从缺失字段推导恢复参数。
+/// 按规范绝对路径读取恢复配置，只有分享设置允许采用默认值。
 static Result<InstanceConfiguration> loadExplicit(const std::filesystem::path& path, bool content) {
     if (!path.is_absolute() || path.lexically_normal() != path || path.filename().empty()) return ErrorCode::InvalidArgument;
     auto parent = system::detail::openControlledDirectory(path.parent_path());
@@ -48,7 +48,7 @@ static Result<InstanceConfiguration> loadExplicit(const std::filesystem::path& p
     if (!file) return file.error();
     auto text = system::detail::readBoundedFile(file.value().get(), 65536, ErrorCode::InvalidArgument);
     if (!text) return text.error();
-    return detail::parseConfiguration(text.value(), true, content);
+    return detail::parseRestoreConfiguration(text.value(), content);
 }
 Result<InstanceConfiguration> loadExplicitInstanceConfiguration(const std::filesystem::path& path) {
     return loadExplicit(path, false);

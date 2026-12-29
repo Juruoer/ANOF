@@ -1,6 +1,7 @@
 // 核对离线检查、修复、隔离、备份恢复的持久证据与取消边界。
 
 #include <anof/application/ports/ContentMaintenance.h>
+#include <anof/application/ports/HistoryDeletion.h>
 
 #include "PlainContentFixture.h"
 #include "PlainProtection.h"
@@ -331,13 +332,12 @@ BOOST_AUTO_TEST_CASE(invite_evidence_authenticates_reopened_rows_and_scrubs_the_
         bool active = false;
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         BOOST_REQUIRE(tx.begin());
-        auto& history = dynamic_cast<InviteHistoryRepository&>(tx.invites());
-        BOOST_REQUIRE(history.hide(invite, expires));
-        BOOST_REQUIRE(history.appendAccess({ seed.requestId, expires, seed.adminUserId, invite, InviteAccessAction::Hidden }));
+        auto& deletion = dynamic_cast<InviteDeletionRepository&>(tx.invites());
+        BOOST_REQUIRE(deletion.deleteInvite(seed.adminUserId, invite, seed.requestId, expires));
         BOOST_REQUIRE(tx.commit());
     }
     BOOST_REQUIRE(sqlite::detail::verifyInvites(*f.db(), *fresh.value()));
-    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM invites WHERE sealed_token IS NULL AND hidden_at IS NOT NULL"), 1);
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM invites WHERE id='" + invite.toString() + "'"), 0);
     f.write(f.root / ".anof/invite.key", std::string(32, 'x'));
     auto wrong = system::detail::instanceProtection(*f.lease);
     BOOST_REQUIRE(wrong);
@@ -1824,9 +1824,9 @@ BOOST_AUTO_TEST_CASE(browse_audit_participates_in_bounded_retention) {
     Fixture f;
     {
         auto db = f.db();
-        BOOST_REQUIRE(db->execute("INSERT INTO browse_audit_events(request_id,actor_id,upload_id,occurred_at) VALUES('" +
+        BOOST_REQUIRE(db->execute("INSERT INTO browse_audit_events(request_id,actor_id,upload_id,action,occurred_at) VALUES('" +
                                   id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" +
-                                  id<UploadId>(1).toString() + "',124)"));
+                                  id<UploadId>(1).toString() + "','upload_history_deleted',124)"));
     }
     auto retention = openSqliteAuditRetention(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(retention);

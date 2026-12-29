@@ -32,6 +32,7 @@ public:
     virtual Result<NodeDetails> move(const TreeMutationPlan&) = 0;
 
     /// 将子树从活动目录树摘下，保留恢复所需的内部关联。
+    /// 同一事务内终止子树中每个节点的分享，恢复原树也不得重新授权。
     virtual Result<void> detach(const TreeSnapshot&, NodeCondition, const TrashEntry&) = 0;
 
     /// 将回收子树重新挂接到目标位置。

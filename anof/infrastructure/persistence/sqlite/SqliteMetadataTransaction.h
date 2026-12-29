@@ -16,6 +16,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteQuotaRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSessionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSettingsRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteShares.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSpaceRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTransferAuditRepository.h>
@@ -31,11 +32,7 @@ namespace anof::infrastructure::sqlite {
 /// 将同一次业务写入涉及的仓储、计量和审计组织为一个 SQLite 事务。
 /// 仓储创建对象并调用 begin 后才取得写事务。各端口返回的仓储引用只在本次事务内有效。
 /// 提交前统一验证关联状态，未提交的活动事务在析构时回滚。提交结果未知时须另行查证。
-class SqliteMetadataTransaction final : public AccountDeletionTransaction,
-                                        public TransferPolicyRepository,
-                                        public DownloadConcurrencyRepository,
-                                        public DirectoryCopyRepository,
-                                        public ContentRepository {
+class SqliteMetadataTransaction final : public SqliteShares, public AccountDeletionTransaction, public TransferPolicyRepository, public DownloadConcurrencyRepository, public DirectoryCopyRepository, public ContentRepository {
 public:
     /// 读取当前数据库记录的内容格式与密钥标识。
     Result<ContentBinding> contentBinding() override { return detail::ContentRows(context_).contentBinding(); }
@@ -121,9 +118,7 @@ public:
     TrashRepository& trash() override { return trash_; }
     NodeAccountingRepository& nodeAccounting() override { return nodeAccounting_; }
     DriveAuditRepository& driveAudit() override { return driveAudit_; }
-    UploadHistoryRepository& uploadHistory() override { return uploadHistory_; }
     TrashPathRepository& trashPaths() override { return trashPaths_; }
-    BrowseAuditRepository& browseAudit() override { return browseAudit_; }
     AccountDeletionRepository& deletions() override { return deletions_; }
     /// 检查目录成员关系后提交全部仓储变更。结果未知时须重开连接确认。
     Result<void> commit() override { return context_.commit(); }
@@ -150,9 +145,7 @@ private:
     SqliteBlobRepository blobs_;
     SqliteStorageRepository storage_;
     SqliteTransferAuditRepository transferAudit_;
-    SqliteUploadHistoryRepository uploadHistory_;
     SqliteTrashPathRepository trashPaths_;
-    SqliteBrowseAuditRepository browseAudit_;
 };
 
 }  // namespace anof::infrastructure::sqlite

@@ -40,6 +40,7 @@ public:
     /// 受理账户注销并创建后续清理任务。
     /// 调用者在本写事务复核操作者会话、角色、密码快照和条件种类。
     /// 只接受资料版本匹配的在册普通用户。退出、撤销、唯一任务和受理审计一起写入。
+    /// 所有活动分享须随受理失效，不等待后台清除私有空间。
     virtual Result<AccountDeletionTask> accept(const AcceptAccountDeletion&) = 0;
 
     /// 以下写入检查任务版本、PROCESSING 状态与对应阶段；陈旧条件为 PreconditionFailed。

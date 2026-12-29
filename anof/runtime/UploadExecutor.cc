@@ -1,4 +1,5 @@
 #include <anof/application/identity/AccountDeletionCleanup.h>
+#include <anof/application/identity/AdminResourceService.h>
 #include <anof/application/transfer/ContentTransfer.h>
 #include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/PolicyService.h>
@@ -133,11 +134,18 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     std::uint64_t nextRead = 1;
     std::size_t readSlots = 0;
 
+    using Authorize = std::function<Result<DownloadGrant>(MetadataWorkerResources&)>;
+    /// 持有 Blob 读资格后再次调用同一授权函数，之后才向磁盘投递打开操作。
+    TaskSubmission open(bool metadataOnly, Authorize, Completion<OpenedDownload>);
+    RuntimeUsage usage() const {
+        loop.assertInLoopThread();
+        return { patches.size(), readSlots, userReads({}), std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now()) };
+    }
     /// 统计该账户仍持有的下载名额。
-    std::size_t userReads(UserId) const;
+    std::size_t userReads(std::optional<UserId>) const;
 
     /// 同账户同方向复用预算，单条连接不能通过重连重新获得一份额度。
-    std::shared_ptr<RateStream> streamBudget(UserId, TransferRate, bool upload);
+    std::shared_ptr<RateStream> streamBudget(std::optional<UserId>, TransferRate, bool upload);
     /// 把已确认的速率变更应用到活动桶，未指定用户时更新所有账户的默认速率。
     void updateRates(std::optional<UserId>, TransferRates, TransferRateOverrides);
     /// 策略提交结果不明时取消受影响的读写流，避免按过期速率继续传输。
@@ -160,6 +168,7 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
     std::optional<UploadPosition> activeAfter, cleanupAfter;
     /// 按可用清理容量推进当前页，不能一次把整页塞进磁盘队列。
     void drainSweep(std::shared_ptr<SweepPage>);
+    PruneOrder pruneOrder = PruneOrder::EvidenceFirst;
     Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, DiskSafetyPolicy s, TransferPolicySettings cfg, UploadSettings options)
         : loop(l), metadata(m), disk(d), safety(s), settings(cfg), uploads(options), access(l) {
         if (cfg.totalRates.upload.value()) uploadBudget = std::make_shared<TransferRateBucket>(l, cfg.totalRates.upload);
@@ -1478,20 +1487,19 @@ void UploadExecutor::Impl::runDeletionBatch() {
 
         auto advance = [self, row, next](Result<void> file) {
             if (self->stopping) { next(0); return; }
-            self->meta([row, file](auto& r) -> Result<void> {
+            self->meta([row, file, options = self->uploads](auto& r) -> Result<void> {
                 auto* store = dynamic_cast<AccountDeletionStore*>(r.metadata.get());
                 if (!store) return ErrorCode::InternalError;
                 r.needsFreshConnection = true;
-                auto result = advanceAccountDeletionBatch(*store, row, r.clock->now(), file);
+                auto result = advanceAccountDeletionBatch(*store, row, r.clock->now(), file,
+                                                          options.pruneBatch);
                 r.needsFreshConnection = !result && result.error().code == ErrorCode::CommitOutcomeUnknown;
-                return result;
-            }, [self, next, file](auto result) {
+                return result; }, [self, next, file](auto result) {
                 if (!result && result.error().code != ErrorCode::UploadBusy &&
                     result.error().code != ErrorCode::PreconditionFailed) self->warnDeletionFailure();
                 const bool progressed = file && (result || result.error().code == ErrorCode::UploadBusy);
                 if (progressed) self->deletionRoundProgress = true;
-                next(progressed ? .05 : 2);
-            });
+                next(progressed ? .05 : 2); });
         };
         if (!selected) { advance(selected.error()); return; }
         if (!*upload) { advance({}); return; }
@@ -1539,7 +1547,7 @@ void UploadExecutor::Impl::sweep() {
     batch->activeAfter = activeAfter;
     batch->cleanupAfter = cleanupAfter;
     meta(
-        [batch, options = uploads](auto& r) -> Result<void> {
+        [batch, options = uploads, order = pruneOrder](auto& r) -> Result<void> {
             batch->now = r.clock->now();
             auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
             if (!store) return ErrorCode::InternalError;
@@ -1557,12 +1565,16 @@ void UploadExecutor::Impl::sweep() {
                 }
             }
             r.needsFreshConnection = true;
-            auto result = forgetTerminalUploads(*store, batch->now, options.pruneBatch);
+            auto result = forgetTerminalUploads(*store, batch->now, options.pruneBatch, {},
+                                                order);
             r.needsFreshConnection = !result && result.error().code == ErrorCode::CommitOutcomeUnknown;
             return result;
         },
         [self, batch](auto read) {
             if (read) {
+                self->pruneOrder = self->pruneOrder == PruneOrder::EvidenceFirst
+                                       ? PruneOrder::RecordsFirst
+                                       : PruneOrder::EvidenceFirst;
                 self->activeAfter = batch->activeAfter;
                 self->cleanupAfter = batch->cleanupAfter;
                 self->drainSweep(batch);
@@ -1699,7 +1711,7 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
         }
     }
 };
-std::shared_ptr<RateStream> UploadExecutor::Impl::streamBudget(UserId user, TransferRate rate, bool upload) {
+std::shared_ptr<RateStream> UploadExecutor::Impl::streamBudget(std::optional<UserId> user, TransferRate rate, bool upload) {
     std::shared_ptr<TransferRateBucket> bucket;
     if (upload) {
         for (const auto& [id, p] : patches)
@@ -1721,17 +1733,18 @@ void UploadExecutor::Impl::updateRates(std::optional<UserId> target, TransferRat
         rate->bucket()->configure(upload ? policy.rates.upload : policy.rates.download);
     };
     for (auto& [id, p] : patches) update(p->patch.upload.userId, p->patch.policy, p->rate, true);
-    for (auto& [id, r] : reads) update(r->grant.user, r->grant.policy, r->rate, false);
+    for (auto& [id, r] : reads)
+        if (r->grant.user) update(*r->grant.user, r->grant.policy, r->rate, false);
 }
 void UploadExecutor::Impl::invalidateRates(std::optional<UserId> target) {
     for (auto& [id, p] : patches)
         if (!target || p->patch.upload.userId == *target) p->cancel();
     std::vector<std::shared_ptr<Read>> affected;
     for (auto& [id, r] : reads)
-        if (!target || r->grant.user == *target) affected.push_back(r);
+        if (r->grant.user && (!target || r->grant.user == *target)) affected.push_back(r);
     for (auto& r : affected) r->cancel();
 }
-std::size_t UploadExecutor::Impl::userReads(UserId user) const {
+std::size_t UploadExecutor::Impl::userReads(std::optional<UserId> user) const {
     std::size_t count = 0;
     for (const auto& entry : reads)
         if (entry.second->slot && entry.second->grant.user == user) ++count;
@@ -1858,17 +1871,43 @@ BlobAccessRegistry& UploadExecutor::blobAccess() {
 }
 TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadCommand command,
                                       Completion<OpenedDownload> cb) {
-    auto s = impl_;
-    return s->command<OpenedDownload>(std::move(cb), [s, context, command](auto done) {
+    impl_->loop.assertInLoopThread();
+    try {
+        auto authorize = [context, command, cfg = impl_->settings](MetadataWorkerResources& r) -> Result<DownloadGrant> {
+            auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
+            if (!store) return ErrorCode::InternalError;
+            return prepareDownload(*store, *r.clock, context, command.id, cfg);
+        };
+        return impl_->open(command.metadataOnly, std::move(authorize), std::move(cb));
+    } catch (const std::bad_alloc&) {
+        return SubmitError::InternalError;
+    }
+}
+TaskSubmission UploadExecutor::submit(VisitorContext ctx, OpenSharedDownload cmd, Completion<OpenedDownload> cb) {
+    impl_->loop.assertInLoopThread();
+    try {
+        auto request = std::make_shared<OpenSharedDownload>(std::move(cmd));
+        auto authorize = [ctx, request, cfg = impl_->settings](MetadataWorkerResources& r) -> Result<DownloadGrant> {
+            auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
+            if (!store || !r.identity || !r.identity->shares) return ErrorCode::InternalError;
+            VisitorService visitors(*store, *r.clock, *r.identity->shares, r.identity->visits, r.identity->sharing);
+            return prepareSharedDownload(*store, *r.clock, visitors, ctx, *request, cfg, r.identity->sharing);
+        };
+        return impl_->open(request->metadataOnly, std::move(authorize), std::move(cb));
+    } catch (const std::bad_alloc&) {
+        return SubmitError::InternalError;
+    }
+}
+TaskSubmission UploadExecutor::Impl::open(bool metadataOnly, Authorize authorize, Completion<OpenedDownload> cb) {
+    auto s = shared_from_this();
+    return s->command<OpenedDownload>(std::move(cb), [s, authorize, metadataOnly](auto done) {
         auto grant = std::make_shared<Result<DownloadGrant>>(ErrorCode::InternalError);
         s->meta(
-            [grant, context, command, cfg = s->settings](auto& r) -> Result<void> {
-                auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
-                if (!store) return ErrorCode::InternalError;
-                *grant = prepareDownload(*store, *r.clock, context, command.id, cfg);
+            [grant, authorize](auto& r) -> Result<void> {
+                *grant = authorize(r);
                 return {};
             },
-            [s, grant, context, command, done](auto result) {
+            [s, grant, authorize, metadataOnly, done](auto result) {
                 if (!result) {
                     done(result.error());
                     return;
@@ -1881,13 +1920,13 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     done(ErrorCode::Retryable);
                     return;
                 }
-                std::size_t user = s->userReads(grant->value().user);
-                if (!command.metadataOnly && user >= static_cast<std::size_t>(grant->value().policy.downloads.value())) {
-                    done(ErrorCode::DownloadConcurrencyLimitReached);
+                if (!metadataOnly && s->readSlots >= static_cast<std::size_t>(s->settings.instanceDownloads.value())) {
+                    done(ErrorCode::Retryable);
                     return;
                 }
-                if (!command.metadataOnly && s->readSlots >= static_cast<std::size_t>(s->settings.instanceDownloads.value())) {
-                    done(ErrorCode::Retryable);
+                std::size_t user = s->userReads(grant->value().user);
+                if (!metadataOnly && user >= static_cast<std::size_t>(grant->value().policy.downloads.value())) {
+                    done(ErrorCode::DownloadConcurrencyLimitReached);
                     return;
                 }
                 auto lease = s->access.tryAcquireRead(grant->value().descriptor.blob.id);
@@ -1895,54 +1934,60 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
                     done(ErrorCode::Retryable);
                     return;
                 }
-                auto read = std::make_shared<Impl::Read>(s, grant->value(), s->nextRead++, !command.metadataOnly);
+                auto read = std::make_shared<Impl::Read>(s, grant->value(), s->nextRead++, !metadataOnly);
                 if (read->slot) read->rate = s->streamBudget(read->grant.user, read->grant.policy.rates.download, false);
                 read->lease = std::move(lease);
                 s->reads.emplace(read->id, read);  // pin在磁盘open前取得，close退休后释放。
                 if (read->slot) ++s->readSlots;
-                s->meta([read, context, command, cfg = s->settings](auto& r) -> Result<void> {
-                    auto* store = dynamic_cast<TransferMetadataStore*>(r.metadata.get());
-                    if (!store) return ErrorCode::InternalError;
-                    auto current = prepareDownload(*store, *r.clock, context, command.id, cfg);
+                // 取得读资格后再复核同一访问者和对象。此后撤销只阻止新的请求。
+                auto revalidate = [read, authorize](auto& r) -> Result<void> {
+                    auto current = authorize(r);
                     if (!current) return current.error();
+                    if (current.value().user != read->grant.user) return ErrorCode::Unauthenticated;
                     if (current.value().descriptor.blob.id != read->grant.descriptor.blob.id) return ErrorCode::Conflict;
-                    return {}; }, [s, read, command, done](auto checked) {
-                    if (!checked || read->cancelled || s->stopping) {
-                        read->inFlight = false;
-                        read->close([done, checked] { done(checked ? Error{ErrorCode::Retryable} : checked.error()); });
-                        return;
-                    }
-                    s->io(
-                    [read](auto& fs) -> Result<void> {
-                        auto opened = unwrap(fs.open(ObjectFile{ read->grant.descriptor.blob.id }, false));
-                        if (!opened)
-                            return opened.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError }
-                                                                              : opened.error();
-                        read->file = std::move(opened).value();
-                        auto stat = unwrap(fs.stat(*read->file));
-                        if (!stat) return stat.error();
-                        if (stat.value().size.value() != read->grant.descriptor.blob.size.value())
-                            return ErrorCode::IntegrityError;
-                        return {};
-                    },
-                    [read, command, done](auto opened) {
-                        read->inFlight = false;
-                        if (!opened || read->cancelled || read->owner->stopping) {
-                            read->cancelled = true;
-                            read->close(
-                                [done, opened] { done(opened ? Error{ ErrorCode::Retryable } : opened.error()); });
-                            return;
-                        }
-                        if (command.metadataOnly) {
-                            read->close([read, done] { done(OpenedDownload{ read->grant.descriptor, {} }); });
-                            return;
-                        }
-                        auto weak = std::weak_ptr<Impl::Read>(read);
-                        watchProgress<Impl::Read>(read->owner->loop, weak, [weak] {
-                            if (auto r = weak.lock()) r->cancel();
-                        }, [](const auto& r) { return r.rate->waiting(); });
-                        done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read), std::make_unique<RateAllowance>(read->rate) });
-                    }); });
+                    read->grant.descriptor = std::move(current.value().descriptor);
+                    return {};
+                };
+                s->meta(std::move(revalidate),
+                        [s, read, metadataOnly, done](auto checked) {
+                            if (!checked || read->cancelled || s->stopping) {
+                                read->inFlight = false;
+                                read->close([done, checked] { done(checked ? Error{ ErrorCode::Retryable } : checked.error()); });
+                                return;
+                            }
+                            s->io(
+                                [read](auto& fs) -> Result<void> {
+                                    auto opened = unwrap(fs.open(ObjectFile{ read->grant.descriptor.blob.id }, false));
+                                    if (!opened)
+                                        return opened.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError }
+                                                                                          : opened.error();
+                                    read->file = std::move(opened).value();
+                                    auto stat = unwrap(fs.stat(*read->file));
+                                    if (!stat) return stat.error();
+                                    if (stat.value().size.value() != read->grant.descriptor.blob.size.value())
+                                        return ErrorCode::IntegrityError;
+                                    return {};
+                                },
+                                [read, metadataOnly, done](auto opened) {
+                                    read->inFlight = false;
+                                    if (!opened || read->cancelled || read->owner->stopping) {
+                                        read->cancelled = true;
+                                        read->close(
+                                            [done, opened] { done(opened ? Error{ ErrorCode::Retryable } : opened.error()); });
+                                        return;
+                                    }
+                                    if (metadataOnly) {
+                                        read->close([read, done] {
+                                            done(OpenedDownload{ read->grant.descriptor, {} });
+                                        });
+                                        return;
+                                    }
+                                    auto weak = std::weak_ptr<Impl::Read>(read);
+                                    watchProgress<Impl::Read>(read->owner->loop, weak, [weak] {
+                            if (auto r = weak.lock()) r->cancel(); }, [](const auto& r) { return r.rate->waiting(); });
+                                    done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read), std::make_unique<RateAllowance>(read->rate) });
+                                });
+                        });
             });
     });
 }
@@ -2273,6 +2318,32 @@ TaskSubmission UploadExecutor::submit(RequestContext ctx, PreparePatchCommand cm
                                                               std::make_unique<Stream<Impl::Patch>>(patch), std::make_unique<RateAllowance>(patch->rate) } });
                     });
             });
+    });
+}
+RuntimeUsage UploadExecutor::usage() const { return impl_->usage(); }
+
+TaskSubmission UploadExecutor::overview(RequestContext ctx, InstanceTransferLimits limits, Completion<AdminOverview> cb) {
+    auto s = impl_;
+    return s->command<AdminOverview>(std::move(cb), [s, ctx, limits](auto done) {
+        auto value = std::make_shared<Result<AdminOverview>>(ErrorCode::InternalError);
+        auto query = [ctx, limits, value, cfg = s->settings](auto& r) -> Result<void> {
+            if (!r.identity) return ErrorCode::InternalError;
+            AdminResourceService service(*r.metadata, *r.clock, limits);
+            *value = service.overview(ctx, cfg, r.identity->sharing);
+            return {};
+        };
+        s->meta(std::move(query),
+                [s, value, done](auto status) {
+                    if (!status) return done(status.error());
+                    if (!*value) return done(value->error());
+                    // 快照已释放，每次采样只接收值，不把数据库资源交给磁盘线程。
+                    value->value().runtime = s->usage();
+                    s->sampleStorage(value->value().storage, [value, done](Result<StorageView> storage) {
+                        if (!storage) return done(storage.error());
+                        value->value().storage = storage.value();
+                        done(std::move(*value));
+                    });
+                });
     });
 }
 TaskSubmission UploadExecutor::submit(RequestContext ctx, GetStorageCommand, Completion<StorageView> cb) {

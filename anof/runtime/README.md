@@ -10,8 +10,10 @@ runtime 把应用用例、具体适配器和 HTTP 入口装配为可启动、可
 | --- | --- |
 | [InstanceServer](InstanceServer.h) | 实例准备后的服务装配、监听与停止协调 |
 | [MetadataExecutor](MetadataExecutor.h)、[IdentityExecutor](IdentityExecutor.h)、[DriveExecutor](DriveExecutor.h) | 元数据、身份和文件管理调度 |
-| [AdminResourceExecutor](AdminResourceExecutor.h) | 复用元数据队列执行管理员资源请求，按启动配置提供传输限制快照 |
-| [BrowseExecutor](BrowseExecutor.h) | 复用元数据队列执行浏览、历史隐藏和原路径恢复 |
+| [AdminResourceExecutor](AdminResourceExecutor.h) | 管理注册默认配额，读取管理员概况和实时传输占用 |
+| [ShareExecutor](ShareExecutor.h) | 将分享管理和访问请求交给身份、传输执行器，接收参考计数通知 |
+| [HistoryDeletionExecutor](HistoryDeletionExecutor.h) | 将上传和邀请的记录删除分别交给浏览和身份执行器 |
+| [BrowseExecutor](BrowseExecutor.h) | 复用元数据队列执行浏览、上传记录删除和原路径恢复 |
 | [DiskExecutor](DiskExecutor.h)、[UploadExecutor](UploadExecutor.h) | 上传、下载、文件工作及取消后的清理 |
 | [TransferRateBucket](TransferRateBucket.h) | 按方向分配实例与账户带宽，在等待的账户和流之间轮转 |
 | [MaintenanceExecutor](MaintenanceExecutor.h)、[BlobAccessRegistry](BlobAccessRegistry.h) | 有界过期清理与内容读删互斥 |
@@ -28,7 +30,7 @@ runtime 把应用用例、具体适配器和 HTTP 入口装配为可启动、可
 
 启动先持有实例锁、验证配置与数据、完成必要恢复，再开放监听。账户注销可以在服务就绪后继续；上传执行器按持久任务清理剩余文件和私有树，具体顺序见[账户注销与传输恢复](DESIGN.md#账户注销与传输恢复)。停止先关闭准入，等待 HTTP 清理、任务完成回调与 worker 退出，最后释放实例锁。取消请求不等于磁盘或事务已经结束，相关资源必须保留到实际工作结束。
 
-离线命令按次装配。[InstanceMaintenance](InstanceMaintenance.cc) 先取得已有实例锁，按配置和格式标记加载内容密钥，再创建检查、修复和快照适配器。检查只从捕获副本读取 SQLite 数据。按路径顺序重新取得源锁时，再次验证密钥。命令结束后，适配器和密钥先于实例锁释放。恢复命令改用目标配置提供的密钥，只有备份验证通过后才创建目标暂存目录。
+离线命令按次装配。[InstanceMaintenance](InstanceMaintenance.cc) 先取得已有实例锁，按配置和格式标记核对内容绑定，加载邀请与分享保护对象，再创建检查、修复和快照适配器。检查只从捕获副本读取 SQLite 数据。按路径顺序重新取得源锁时，再次验证密钥。命令结束后，适配器和密钥先于实例锁释放。恢复命令改用目标配置提供的密钥，只有备份验证通过后才创建目标暂存目录。
 
 扩展时需要遵守的队列容量、回调所有权、恢复顺序和停止屏障见 [运行时设计](DESIGN.md)。运行服务与运维命令见 [本地运维命令](../../apps/anof/README.md)。
 

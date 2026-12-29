@@ -15,6 +15,7 @@
 #include <anof/transport/http/internal/AccountDeletionHandler.h>
 #include <anof/transport/http/internal/AdminResourceHandler.h>
 #include <anof/transport/http/internal/BatchHandler.h>
+#include <anof/transport/http/internal/Sharing.h>
 #include <anof/transport/http/internal/TransferPolicyHandler.h>
 #include <muduox/net/EventLoop.h>
 #include <muduox/net/middleware/AdmissionLimits.h>
@@ -33,12 +34,13 @@ void registered(const Router::RegisterResult& result) {
 }
 /// 在未收完整个请求前拒绝处理，关闭连接以隔离未消费的字节。
 HttpRequestDecision reject(ProtocolError error, RequestId id) {
-    return HttpRequestDecision::respond(errorResponse(error, id).buffered(true), HttpRequestDecision::BodyDisposition::Close);
+    return HttpRequestDecision::respond(errorResponse(error, id).buffered(true),
+                                        HttpRequestDecision::BodyDisposition::Close);
 }
 /// 将已验证的无正文命令移入流回调，等输入结束后再投递。
-template <typename Command, typename Value, typename Formatter>
-HttpRequestDecision bodylessDecision(Parsed<Command> parsed, IdentityDispatcher& dispatcher,
-                                     RequestContext context, Formatter formatter, const std::function<bool()>& ready) {
+template <typename Command, typename Value, typename Formatter, typename Dispatcher>
+HttpRequestDecision bodylessDecision(Parsed<Command> parsed, Dispatcher& dispatcher, RequestContext context,
+                                     Formatter formatter, const std::function<bool()>& ready) {
     if (const auto* error = std::get_if<ProtocolError>(&parsed)) return reject(*error, context.requestId);
     // 选择阶段结束后只保留自有类型化命令，不借用 route params 或 query。
     return HttpRequestDecision::streaming(makeIdentityStream<Command, Value>(
@@ -55,6 +57,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                  BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch,
                  DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher,
                  TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources,
+                 ShareDispatcher& shares, HistoryDeletionDispatcher& deletion, OverviewDispatcher& overview,
                  const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
                  HttpObservation observation, HttpApiOptions options)
     : identityDispatcher_(identityDispatcher),
@@ -65,8 +68,9 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
         !std::isfinite(options.bodySeconds) || options.bodySeconds <= 0 || options.bodySeconds > 15 ||
         !std::isfinite(options.responseSeconds) || options.responseSeconds <= 0 || options.responseSeconds > 30 ||
         !std::isfinite(options.patchBodySeconds) || options.patchBodySeconds <= 0 || options.patchBodySeconds > 300 ||
-        !std::isfinite(options.patchResponseSeconds) || options.patchResponseSeconds <= 0 || options.patchResponseSeconds > 60 ||
-        !std::isfinite(options.contentResponseSeconds) || options.contentResponseSeconds <= 0 || options.contentResponseSeconds > 21600) {
+        !std::isfinite(options.patchResponseSeconds) || options.patchResponseSeconds <= 0 ||
+        options.patchResponseSeconds > 60 || !std::isfinite(options.contentResponseSeconds) ||
+        options.contentResponseSeconds <= 0 || options.contentResponseSeconds > 21600) {
         throw std::invalid_argument("Invalid HTTP API configuration");
     }
     const BrowserSecurity security(configuration);
@@ -84,7 +88,12 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
         },
         kMaxJsonBytes));
     for (const auto* path : { "/api/v1/admin/quota-defaults",
-                              "/api/v1/admin/transfer-limits",
+                              "/api/v1/admin/overview",
+                              "/api/v1/admin/runtime",
+                              "/api/v1/shares",
+                              "/api/v1/shares/:share_id",
+                              "/api/v1/shared/:share_id",
+                              "/api/v1/shared/:share_id/nodes/:node_id/children",
                               "/api/v1/users/me/upload-capacity",
                               "/api/v1/users/me/download-concurrency",
                               "/api/v1/admin/users/:user_id/download-concurrency",
@@ -110,11 +119,13 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             },
             0));
     }
-    for (const auto* path : { "/api/v1/auth/register", "/api/v1/auth/sessions", "/api/v1/admin/user-deletions/batch",
-                              "/api/v1/admin/users/batch/disable", "/api/v1/admin/invites/batch/revoke",
-                              "/api/v1/admin/invites/batch/hide", "/api/v1/admin/invites/:invite_id/reveal",
-                              "/api/v1/nodes/batch/move", "/api/v1/nodes/batch/trash", "/api/v1/trash/batch/restore",
-                              "/api/v1/trash/batch/purge", "/api/v1/admin/invites" }) {
+    for (const auto* path :
+         { "/api/v1/auth/register", "/api/v1/auth/sessions", "/api/v1/admin/user-deletions/batch",
+           "/api/v1/admin/users/batch/disable", "/api/v1/admin/invites/batch/revoke",
+           "/api/v1/admin/invites/batch/delete", "/api/v1/shares", "/api/v1/shares/:share_id/reveal",
+           "/api/v1/shared/:share_id/access", "/api/v1/shares/batch/revoke", "/api/v1/shares/batch/delete",
+           "/api/v1/admin/invites/:invite_id/reveal", "/api/v1/nodes/batch/move", "/api/v1/nodes/batch/trash",
+           "/api/v1/trash/batch/restore", "/api/v1/trash/batch/purge", "/api/v1/admin/invites" }) {
         registered(router->addStreamRoute(
             HttpRequest::kPost, path,
             [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
@@ -128,7 +139,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             throw std::logic_error("Unbound HTTP invites stream");
         },
         0));
-    for (const auto* path : { "/api/v1/auth/session", "/api/v1/admin/invites/:invite_id" }) {
+    for (const auto* path : { "/api/v1/auth/session", "/api/v1/admin/invites/:invite_id/history",
+                              "/api/v1/shares/:share_id/history", "/api/v1/uploads/:upload_id/history" }) {
         registered(router->addStreamRoute(
             HttpRequest::kDelete, path,
             [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
@@ -136,19 +148,27 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             },
             0));
     }
-    for (const auto& route : { std::pair{ HttpRequest::kPatch, "/api/v1/users/me" },
-                               std::pair{ HttpRequest::kPost, "/api/v1/users/me/password" },
-                               { HttpRequest::kPut, "/api/v1/admin/invites/:invite_id/history" },
-                               { HttpRequest::kPut, "/api/v1/admin/users/:user_id/download-concurrency" },
-                               { HttpRequest::kPut, "/api/v1/admin/users/:user_id/upload-concurrency" },
-                               { HttpRequest::kPut, "/api/v1/admin/quota-defaults" },
-                               { HttpRequest::kPut, "/api/v1/admin/transfer-rate-defaults" },
-                               { HttpRequest::kPut, "/api/v1/admin/users/:user_id/transfer-rates" },
-                               { HttpRequest::kPost, "/api/v1/users/me/deletion" },
-                               { HttpRequest::kPost, "/api/v1/admin/users/:user_id/deletion" },
-                               std::pair{ HttpRequest::kPatch, "/api/v1/admin/users/:user_id" },
-                               std::pair{ HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/quota" },
-                               std::pair{ HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" } }) {
+    for (auto path : { "/api/v1/shares/:share_id/revoke", "/api/v1/admin/invites/:invite_id/revoke" })
+        registered(router->addStreamRoute(
+            HttpRequest::kPost, path,
+            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
+                throw std::logic_error("Unbound revoke stream");
+            },
+            0));
+    for (const auto& route :
+         { std::pair{ HttpRequest::kPatch, "/api/v1/users/me" },
+           std::pair{ HttpRequest::kPost, "/api/v1/users/me/password" },
+
+           { HttpRequest::kPut, "/api/v1/admin/users/:user_id/download-concurrency" },
+           { HttpRequest::kPut, "/api/v1/admin/users/:user_id/upload-concurrency" },
+           { HttpRequest::kPut, "/api/v1/admin/quota-defaults" },
+           { HttpRequest::kPut, "/api/v1/admin/transfer-rate-defaults" },
+           { HttpRequest::kPut, "/api/v1/admin/users/:user_id/transfer-rates" },
+           { HttpRequest::kPost, "/api/v1/users/me/deletion" },
+           { HttpRequest::kPost, "/api/v1/admin/users/:user_id/deletion" },
+           std::pair{ HttpRequest::kPatch, "/api/v1/admin/users/:user_id" },
+           std::pair{ HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/quota" },
+           std::pair{ HttpRequest::kPut, "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota" } }) {
         registered(router->addStreamRoute(
             route.first, route.second,
             [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
@@ -162,7 +182,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                                { HttpRequest::kHead, "/api/v1/uploads/:upload_id" },
                                { HttpRequest::kPatch, "/api/v1/uploads/:upload_id" },
                                { HttpRequest::kDelete, "/api/v1/uploads/:upload_id" },
-                               { HttpRequest::kPut, "/api/v1/uploads/:upload_id/history" },
+
                                { HttpRequest::kPost, "/api/v1/uploads/:upload_id/complete" },
                                { HttpRequest::kGet, "/api/v1/admin/storage" },
                                { HttpRequest::kPut, "/api/v1/admin/storage" } }) {
@@ -177,14 +197,15 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             },
             limit));
     }
-    for (const auto method : { HttpRequest::kGet, HttpRequest::kHead }) {
-        registered(router->addStreamRoute(
-            method, "/api/v1/nodes/:node_id/content",
-            [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
-                throw std::logic_error("Unbound download stream");
-            },
-            0));
-    }
+    for (auto path : { "/api/v1/nodes/:node_id/content", "/api/v1/shared/:share_id/nodes/:node_id/content" })
+        for (const auto method : { HttpRequest::kGet, HttpRequest::kHead }) {
+            registered(router->addStreamRoute(
+                method, path,
+                [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
+                    throw std::logic_error("Unbound download stream");
+                },
+                0));
+        }
     for (const auto& route : { std::pair{ HttpRequest::kPatch, "/api/v1/nodes/:node_id" },
                                { HttpRequest::kPost, "/api/v1/nodes/:node_id/copy" },
                                { HttpRequest::kDelete, "/api/v1/nodes/:node_id" },
@@ -202,13 +223,15 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     }
     RouterHttpOptions routing;
     routing.methodNotAllowed = true;
-    RouterHttpAdapter adapter(router, [](const auto&, auto* response) { response->setStatusCode(HttpResponse::k404NotFound); }, routing);
+    RouterHttpAdapter adapter(
+        router, [](const auto&, auto* response) { response->setStatusCode(HttpResponse::k404NotFound); }, routing);
     // 选择器由 server 持有。
     // 复制策略和回调，只借用由运行时维持寿命的端口。
     auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, &inviteHistory,
                      &accountDeletionDispatcher, uploads = &transferDispatcher_, drive = &driveDispatcher_,
                      &browseDispatcher, &managementBatch, &driveBatch, &policyDispatcher, &capacityDispatcher,
-                     &resources, &cursorAuthenticator, security, ready = std::move(ready), stream = std::move(stream),
+                     &resources, &shares, &deletion, &overview, &cursorAuthenticator, security,
+                     ready = std::move(ready), stream = std::move(stream),
                      options](const HttpRequest& request, const HttpRequestMetadata& metadata,
                               const BrowserRequest& browser) {
         const auto id = trace.requestId(metadata.exchange);
@@ -265,6 +288,11 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             },
                             ready));
                     }
+                    if (pattern.find("/api/v1/shared/") == 0)
+                        return internal::visitorDecision(head, pattern,
+                                                         Router::findParam(selection->match.params, "share_id"),
+                                                         Router::findParam(selection->match.params, "node_id"), id,
+                                                         browser, security, codec, shares, cursorAuthenticator, ready);
                     const auto credential = readRequestCredentials(head.headers(), codec);
                     if (const auto* error = std::get_if<ProtocolError>(&credential)) return reject(*error, id);
                     const auto credentials = std::get<RequestCredentials>(credential);
@@ -278,17 +306,35 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             if (!user) return reject(ProtocolError::InvalidArgument, id);
                             target = user.value();
                         }
-                        return internal::accountDeletionDecision(head, context, target, browser.source, accountDeletionDispatcher, ready);
+                        return internal::accountDeletionDecision(head, context, target, browser.source,
+                                                                 accountDeletionDispatcher, ready);
                     }
-                    if (pattern == "/api/v1/admin/quota-defaults" || pattern == "/api/v1/admin/transfer-limits")
-                        return internal::adminResourceDecision(head, pattern, context, resources, ready);
+                    if (pattern == "/api/v1/admin/quota-defaults" || pattern == "/api/v1/admin/overview" ||
+                        pattern == "/api/v1/admin/runtime")
+                        return internal::adminResourceDecision(head, pattern, context, resources, overview, ready);
                     if (auto policy = internal::policyDecision(head, pattern,
                                                                Router::findParam(selection->match.params, "user_id"),
                                                                context, policyDispatcher, capacityDispatcher, ready))
                         return std::move(*policy);
                     if (auto batch = internal::batchDecision(head, pattern, context, browser.source, managementBatch,
-                                                             driveBatch, inviteHistory, cursorAuthenticator, ready))
+                                                             driveBatch, deletion, shares, cursorAuthenticator, ready))
                         return std::move(*batch);
+                    if (pattern.find("/api/v1/shares") == 0)
+                        return internal::ownerDecision(head, pattern,
+                                                       Router::findParam(selection->match.params, "share_id"), context,
+                                                       shares, cursorAuthenticator, ready);
+                    if (pattern == "/api/v1/uploads/:upload_id/history") {
+                        if (auto e = validateNoQuery(head.query())) return reject(*e, id);
+                        if (auto e = validateBodylessHeaders(head.headers())) return reject(*e, id);
+                        if (head.headers().contains("If-Match")) return reject(ProtocolError::InvalidArgument, id);
+                        auto raw = Router::findParam(selection->match.params, "upload_id");
+                        if (!raw) return reject(ProtocolError::InternalError, id);
+                        auto key = parseUploadId(*raw);
+                        if (auto e = std::get_if<ProtocolError>(&key)) return reject(*e, id);
+                        return bodylessDecision<DeleteUploadHistoryCommand, void>(
+                            DeleteUploadHistoryCommand{ std::get<UploadId>(key) }, deletion, context, noContentResponse,
+                            ready);
+                    }
                     // 浏览操作先按方法和路径认领，上传 HEAD 仍须落到单项控制命令。
                     auto browseId = Router::findParam(selection->match.params, "node_id");
                     if (!browseId) browseId = Router::findParam(selection->match.params, "upload_id");
@@ -383,7 +429,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             return stream(context, req, writer);
                         });
                     }
-                    if (pattern == "/api/v1/admin/invites/:invite_id/reveal" || pattern == "/api/v1/admin/invites/:invite_id/history") {
+                    if (pattern == "/api/v1/admin/invites/:invite_id/reveal") {
                         if (auto error = validateNoQuery(head.query())) return reject(*error, id);
                         if (head.headers().contains("If-Match")) return reject(ProtocolError::InvalidArgument, id);
                         if (auto error = validateJsonContentHeaders(head.headers())) return reject(*error, id);
@@ -392,21 +438,12 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                         // 请求参数只在选择时有效。保留独立 ID，交付原码前再次核对结果归属。
                         auto invite = InviteId::parse(*raw);
                         if (!invite) return reject(ProtocolError::InvalidArgument, id);
-                        if (head.method() == HttpRequest::kPost)
-                            return HttpRequestDecision::streaming(makeIdentityStream<RevealInviteCommand, RevealedInvite>(
-                                inviteHistory, context, RequestBody::Json,
-                                [key = invite.value()](auto body) { return parseRevealInvite(body, key); },
-                                [key = invite.value()](RevealedInvite result, RequestId requestId) -> Result<JsonResponse> {
-                                    if (result.invite.id != key) return ErrorCode::InternalError;
-                                    return revealedInviteResponse(std::move(result), requestId);
-                                },
-                                ready));
-                        return HttpRequestDecision::streaming(makeIdentityStream<HideInviteCommand, InviteVisibility>(
+                        return HttpRequestDecision::streaming(makeIdentityStream<RevealInviteCommand, RevealedInvite>(
                             inviteHistory, context, RequestBody::Json,
-                            [key = invite.value()](auto body) { return parseHideInvite(body, key); },
-                            [key = invite.value()](const InviteVisibility& result, RequestId requestId) -> Result<JsonResponse> {
-                                if (result.id != key) return ErrorCode::InternalError;
-                                return hiddenInviteResponse(result, requestId);
+                            [key = invite.value()](auto body) { return parseRevealInvite(body, key); },
+                            [key = invite.value()](RevealedInvite result, RequestId requestId) -> Result<JsonResponse> {
+                                if (result.invite.id != key) return ErrorCode::InternalError;
+                                return revealedInviteResponse(std::move(result), requestId);
                             },
                             ready));
                     }
@@ -482,16 +519,23 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             ListSpacesCommand{}, *dispatcher, context, spacesResponse, ready);
                     }
                     if (pattern == "/api/v1/auth/session") {
-                        return bodylessDecision<LogoutCommand, void>(LogoutCommand{}, *dispatcher, context, noContentResponse, ready);
+                        return bodylessDecision<LogoutCommand, void>(LogoutCommand{}, *dispatcher, context,
+                                                                     noContentResponse, ready);
                     }
 
-                    if (pattern == "/api/v1/admin/invites/:invite_id") {
-                        const auto inviteId = Router::findParam(selection->match.params, "invite_id");
-                        if (!inviteId) return reject(ProtocolError::InternalError, id);
-                        return bodylessDecision<RevokeInviteCommand, void>(parseRevokeInvite(*inviteId), *dispatcher,
+                    if (pattern == "/api/v1/admin/invites/:invite_id/history" ||
+                        pattern == "/api/v1/admin/invites/:invite_id/revoke") {
+                        if (head.headers().contains("If-Match")) return reject(ProtocolError::InvalidArgument, id);
+                        auto raw = Router::findParam(selection->match.params, "invite_id");
+                        if (!raw) return reject(ProtocolError::InternalError, id);
+                        if (head.method() == HttpRequest::kPost)
+                            return bodylessDecision<RevokeInviteCommand, void>(parseRevokeInvite(*raw), *dispatcher,
+                                                                               context, noContentResponse, ready);
+                        auto key = InviteId::parse(*raw);
+                        if (!key) return reject(ProtocolError::InvalidArgument, id);
+                        return bodylessDecision<DeleteInviteCommand, void>(DeleteInviteCommand{ key.value() }, deletion,
                                                                            context, noContentResponse, ready);
                     }
-
                     if (pattern == "/api/v1/admin/users/:user_id") {
                         const auto userId = Router::findParam(selection->match.params, "user_id");
                         if (!userId) return reject(ProtocolError::InternalError, id);
@@ -522,10 +566,13 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                 }();
                 selected.attributes().merge(original.attributes());
                 // 覆盖不同业务的等待预算时保留路由已经施加的正文上限。
-                if (selection->match.endpoint->pattern != "/health/live" && selection->match.endpoint->pattern != "/health/ready") {
+                if (selection->match.endpoint->pattern != "/health/live" &&
+                    selection->match.endpoint->pattern != "/health/ready") {
                     const bool patch = head.method() == HttpRequest::kPatch &&
                                        selection->match.endpoint->pattern == "/api/v1/uploads/:upload_id";
-                    const bool content = selection->match.endpoint->pattern == "/api/v1/nodes/:node_id/content";
+                    const bool content =
+                        selection->match.endpoint->pattern == "/api/v1/nodes/:node_id/content" ||
+                        selection->match.endpoint->pattern == "/api/v1/shared/:share_id/nodes/:node_id/content";
                     selected.attributes()
                         .restrictBodyTimeout(patch ? options.patchBodySeconds : options.bodySeconds)
                         .restrictResponseTimeout(content ? options.contentResponseSeconds
@@ -560,7 +607,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
         if (auto* error = std::get_if<ProtocolError>(&inspected))
             return reject(*error, trace.requestId(metadata.exchange));
         const auto browser = std::get<BrowserRequest>(std::move(inspected));
-        auto admitted = compose([&](const auto& head, const auto& info) { return terminal(head, info, browser); }, { admission });
+        auto admitted =
+            compose([&](const auto& head, const auto& info) { return terminal(head, info, browser); }, { admission });
         auto decision = admitted(request, metadata);
         decision.attributes().addResponseHeaderPolicy(BrowserSecurity::responsePolicy(browser.response));
         return decision;

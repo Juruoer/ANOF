@@ -1,4 +1,5 @@
 #include <anof/application/drive/MaintenanceService.h>
+#include <anof/application/sharing/ShareService.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/runtime/MaintenanceExecutor.h>
 #include <muduox/net/EventLoop.h>
@@ -44,8 +45,29 @@ struct MaintenanceExecutor::Impl : std::enable_shared_from_this<Impl> {
     std::unique_ptr<BlobAccessRegistry::Lease> blocked;
     Impl(muduox::net::EventLoop& l, MetadataExecutor& m, DiskExecutor& d, BlobAccessRegistry& a)
         : loop(l), metadata(m), disk(d), access(a) {}
+    bool cleaningShares = false;
+    /// 分享清理与磁盘 GC 独立，慢磁盘不能阻止过期历史释放。满队列留待下一轮。
+    void cleanShares() {
+        if (stopping || cleaningShares) return;
+        auto self = shared_from_this();
+        cleaningShares = true;
+        auto run = [](MetadataWorkerResources& r) -> Result<void> {
+            if (!r.identity || !r.identity->shares) return {};
+            ShareService service(*r.metadata, *r.clock, *r.identity->shares, r.identity->sharing);
+            // 不确定提交不重放，下一轮从新连接读取已提交的状态。
+            r.needsFreshConnection = true;
+            auto result = service.maintain();
+            r.needsFreshConnection = !result && result.error().code == ErrorCode::CommitOutcomeUnknown;
+            return result;
+        };
+        auto submitted = metadata.submitOperation(run, [self](TaskCompletion<void>) {
+            self->cleaningShares = false;
+            self->stopped();
+        });
+        if (std::holds_alternative<SubmitError>(submitted)) cleaningShares = false;
+    }
     void stopped() {
-        if (stopping && !working) {
+        if (stopping && !working && !cleaningShares) {
             auto cb = std::move(onStopped);
             if (cb) cb();
         }
@@ -80,6 +102,7 @@ struct MaintenanceExecutor::Impl : std::enable_shared_from_this<Impl> {
         loop.runAfter(60, [weak] { if (auto self = weak.lock()) { if (self->stopping) return; self->tick(); self->periodic(); } });
     }
     void tick() {
+        if (started) cleanShares();
         if (working || stopping || halted) return;
         working = true;
         deferred = false;
@@ -301,7 +324,7 @@ MaintenanceExecutor::MaintenanceExecutor(muduox::net::EventLoop& l, MetadataExec
     : impl_(std::make_shared<Impl>(l, m, d, a)) {}
 MaintenanceExecutor::~MaintenanceExecutor() {
     impl_->loop.assertInLoopThread();
-    if (impl_->working) std::terminate();
+    if (busy()) std::terminate();
 }
 void MaintenanceExecutor::recover(std::function<void(Result<void>)> cb) {
     auto s = impl_;
@@ -320,6 +343,7 @@ void MaintenanceExecutor::start() {
     s->loop.assertInLoopThread();
     if (!s->started && !s->stopping) {
         s->started = true;
+        s->cleanShares();
         s->periodic();
     }
 }
@@ -333,7 +357,7 @@ void MaintenanceExecutor::requestStop(std::function<void()> cb) {
     impl_->onStopped = std::move(cb);
     impl_->stopped();
 }
-bool MaintenanceExecutor::stopped() const { return impl_->stopping && !impl_->working; }
-bool MaintenanceExecutor::busy() const { return impl_->working; }
+bool MaintenanceExecutor::stopped() const { return impl_->stopping && !busy(); }
+bool MaintenanceExecutor::busy() const { return impl_->working || impl_->cleaningShares; }
 bool MaintenanceExecutor::paused() const { return impl_->halted; }
 }  // namespace anof::runtime

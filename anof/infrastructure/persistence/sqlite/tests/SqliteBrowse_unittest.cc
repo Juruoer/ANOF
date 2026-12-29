@@ -1,5 +1,7 @@
 // 核对各类列表的排序续页、授权预算和回收站路径证据。
 
+#include <anof/application/ports/HistoryDeletion.h>
+
 #include "PlainContentFixture.h"
 #include "PlainUploadFixture.h"
 #define BOOST_TEST_MODULE SqliteBrowse
@@ -23,7 +25,7 @@ void errorIs(const Result<T>& r, ErrorCode code) {
     BOOST_CHECK(r.error().code == code);
 }
 void fileNode(BrowseFixture&, unsigned, std::int64_t);
-/// 混合活动与终态上传，供状态排序和历史隐藏测试使用。
+/// 混合活动与终态上传，供状态排序和历史删除测试使用。
 void uploads(BrowseFixture& f) {
     for (unsigned i = 1; i <= 9; ++i) {
         // 终态种子保留完整原始目标；生产插入仍只接受Creating。
@@ -166,25 +168,20 @@ BOOST_AUTO_TEST_CASE(children_and_search_sort_every_field_both_directions_over_p
         },
         key, id, true);
 }
-// 上传历史排序和个人可见性不能改变权威查询，隐藏须同时审计。
+// 上传历史排序和个人可见性不能改变权威查询，删除须同时审计。
 BOOST_AUTO_TEST_CASE(upload_fields_visibility_authoritative_lookup_and_atomic_audit) {
     BrowseFixture f;
     uploads(f);
     {
         auto tx = f.write();
-        auto hidden = tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(400));
-        BOOST_REQUIRE(hidden && hidden.value().hiddenAt == browseTime(400));
-        BOOST_REQUIRE(tx->browseAudit().append({ browseId<RequestId>(1), browseActor().userId, browseId<UploadId>(6), browseTime(400) }));
-        // 析构回滚隐藏与审计。
+        BOOST_REQUIRE(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseActor().userId, browseId<UploadId>(6), browseId<RequestId>(1), browseTime(400)));
+        // 析构回滚删除与审计。
     }
-    BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == 0);
+    BOOST_TEST(f.scalar("SELECT count(*) FROM upload_deletions") == 0);
     BOOST_TEST(f.scalar("SELECT count(*) FROM browse_audit_events") == 0);
     {
         auto tx = f.write();
-        BOOST_REQUIRE(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(400)));
-        auto repeated = tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(500));
-        BOOST_REQUIRE(repeated && repeated.value().hiddenAt == browseTime(400));
-        BOOST_REQUIRE(tx->browseAudit().append({ browseId<RequestId>(1), browseActor().userId, browseId<UploadId>(6), browseTime(400) }));
+        BOOST_REQUIRE(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseActor().userId, browseId<UploadId>(6), browseId<RequestId>(1), browseTime(400)));
         BOOST_REQUIRE(tx->commit());
     }
     f.reconnect();
@@ -194,7 +191,7 @@ BOOST_AUTO_TEST_CASE(upload_fields_visibility_authoritative_lookup_and_atomic_au
     BOOST_TEST(direct.value()->generation.value() == 1);
     BOOST_TEST(direct.value()->cleanupPending);
     auto byKey = snapshot->uploads().findByClientId(browseActor().userId, browseId<OperationId>(6));
-    BOOST_REQUIRE(byKey && byKey.value());
+    BOOST_REQUIRE(byKey && !byKey.value());
     auto first = snapshot->listings().uploads({ browseActor(), { kUploadOrder, PageSize::from(20).value(), {} }, {} });
     BOOST_REQUIRE(first);
     BOOST_TEST(first.value().items.size() == 9);
@@ -219,19 +216,24 @@ BOOST_AUTO_TEST_CASE(upload_fields_visibility_authoritative_lookup_and_atomic_au
         },
         [](const Upload& u) { return u.id; });
 }
-// 拒绝隐藏他人记录、活动上传或终态时间之前的记录。
-BOOST_AUTO_TEST_CASE(hide_rejects_other_owner_live_state_and_time_before_terminal) {
+// 拒绝删除他人记录和活动上传，处理时钟回拨。
+BOOST_AUTO_TEST_CASE(deletion_checks_ownership_state_and_clock_rollback) {
     BrowseFixture f;
     uploads(f);
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         auto tx = f.write();
-        if (scenario == 0) errorIs(tx->uploadHistory().hide(browseId<UserId>(99), browseId<UploadId>(6), browseTime(400)), ErrorCode::NotFound);
+        if (scenario == 0) errorIs(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseId<UserId>(99), browseId<UploadId>(6), browseId<RequestId>(1), browseTime(400)), ErrorCode::NotFound);
         if (scenario == 1)
-            errorIs(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(4), browseTime(400)),
+            errorIs(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseActor().userId, browseId<UploadId>(4), browseId<RequestId>(1), browseTime(400)),
                     ErrorCode::UploadStateConflict);
-        if (scenario == 2)
-            errorIs(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(299)),
-                    ErrorCode::InvalidArgument);
+        if (scenario == 2) {
+            // 时钟回拨时，删除时间不能早于上传终态。
+            auto& repo = dynamic_cast<UploadDeletionRepository&>(tx->uploads());
+            BOOST_REQUIRE(repo.deleteHistory(browseActor().userId, browseId<UploadId>(6), browseId<RequestId>(1), browseTime(299)));
+            auto record = repo.deletionById(browseActor().userId, browseId<UploadId>(6));
+            BOOST_REQUIRE(record && record.value() && record.value()->deletedAt == browseTime(300));
+            continue;
+        }
         BOOST_CHECK(!tx->commit());
     }
 }
@@ -298,7 +300,7 @@ BOOST_AUTO_TEST_CASE(user_and_invite_all_fields_ranks_nulls_and_fixed_time) {
         f.sql("UPDATE invites SET used_count=" + std::to_string(i % 3) + ",revoked_at=" + (i >= 5 ? "200" : "NULL") +
               " WHERE id='" + browseId<InviteId>(i).toString() + "'");
     }
-    f.sql("UPDATE invites SET hidden_at=400,sealed_token=NULL WHERE id='" + browseId<InviteId>(3).toString() + "'");
+    f.sql("DELETE FROM invites WHERE id='" + browseId<InviteId>(3).toString() + "'");
     auto snap = f.read();
     auto users = snap->listings().users({ browseActor(), { kUserOrder, PageSize::from(20).value(), {} }, {} });
     BOOST_REQUIRE(users);
@@ -424,20 +426,20 @@ BOOST_AUTO_TEST_CASE(trash_paths_are_immutable_transactional_and_required_before
     errorIs(snap->trashPaths().originalPath(browseId<TrashId>(1)), ErrorCode::IntegrityError);
 }
 
-// 隐藏不删除上传，保留期与清理条件满足后才级联删除可见性。
-BOOST_AUTO_TEST_CASE(visibility_cascades_after_retention_and_cleanup_not_after_hide) {
+// 待清理行保留至清理确认，防重键另按期限释放。
+BOOST_AUTO_TEST_CASE(deletion_evidence_outlives_pending_cleanup) {
     BrowseFixture f;
     uploads(f);
     {
         auto tx = f.write();
-        BOOST_REQUIRE(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(400)));
+        BOOST_REQUIRE(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseActor().userId, browseId<UploadId>(6), browseId<RequestId>(1), browseTime(400)));
         BOOST_REQUIRE(tx->commit());
     }
     {
         auto tx = f.write();
         BOOST_CHECK(!tx->uploads().eraseTerminal(browseId<UploadId>(6), {}, browseTime(300 + 8LL * 86400 * 1000000)));
     }
-    BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == 1);
+    BOOST_TEST(f.scalar("SELECT count(*) FROM upload_deletions") == 1);
     {
         auto tx = f.write();
         auto u = tx->uploads().find(browseId<UploadId>(6));
@@ -451,13 +453,14 @@ BOOST_AUTO_TEST_CASE(visibility_cascades_after_retention_and_cleanup_not_after_h
     }
     {
         auto tx = f.write();
-        BOOST_REQUIRE(tx->uploads().eraseTerminal(browseId<UploadId>(6), UploadGeneration::from(2).value(),
-                                                  browseTime(300 + 8LL * 86400 * 1000000)));
+        auto& repo = dynamic_cast<UploadDeletionRepository&>(tx->uploads());
+        auto removed = repo.pruneDeleted(browseTime(300 + 8LL * 86400 * 1000000), PageSize{});
+        BOOST_REQUIRE(removed && removed.value() == 1);
         BOOST_REQUIRE(tx->commit());
     }
-    BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == 0);
+    BOOST_TEST(f.scalar("SELECT count(*) FROM upload_deletions") == 0);
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
-    BOOST_CHECK(!f.db->execute("INSERT INTO upload_history_visibility VALUES('" + browseId<UploadId>(99).toString() + "',400)"));
+    BOOST_CHECK(!f.db->execute("INSERT INTO upload_deletions SELECT id,user_id,client_upload_id,400,500 FROM uploads WHERE state<5"));
 }
 // 按名称排序的计划应实际命中活动名称索引。
 BOOST_AUTO_TEST_CASE(sorted_query_plan_uses_name_index) {
@@ -502,16 +505,15 @@ BOOST_AUTO_TEST_CASE(private_space_and_admin_lists_reject_unauthorized_principal
     }
 }
 
-// 提交结果未知后重开，历史隐藏与审计仍是同一结果。
-BOOST_AUTO_TEST_CASE(hide_and_audit_remain_atomic_after_uncertain_wal_commit) {
+// 提交结果未知后重开，历史删除与审计仍是同一结果。
+BOOST_AUTO_TEST_CASE(deletion_and_audit_remain_atomic_after_uncertain_wal_commit) {
     for (auto failure : { SqliteFaultVfs::Failure::WalWrite, SqliteFaultVfs::Failure::WalSync }) {
         SqliteFaultVfs vfs;
         BrowseFixture f;
         uploads(f);
         {
             auto tx = f.write();
-            BOOST_REQUIRE(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(400)));
-            BOOST_REQUIRE(tx->browseAudit().append({ browseId<RequestId>(1), browseActor().userId, browseId<UploadId>(6), browseTime(400) }));
+            BOOST_REQUIRE(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseActor().userId, browseId<UploadId>(6), browseId<RequestId>(1), browseTime(400)));
             vfs.arm(failure);
             auto committed = tx->commit();
             BOOST_REQUIRE(vfs.triggered());
@@ -519,7 +521,7 @@ BOOST_AUTO_TEST_CASE(hide_and_audit_remain_atomic_after_uncertain_wal_commit) {
             BOOST_CHECK(committed.error().code == ErrorCode::CommitOutcomeUnknown || committed.error().code == ErrorCode::InternalError);
         }
         f.reconnect();
-        BOOST_TEST(f.scalar("SELECT count(*) FROM upload_history_visibility") == f.scalar("SELECT count(*) FROM browse_audit_events"));
+        BOOST_TEST(f.scalar("SELECT count(*) FROM upload_deletions") == f.scalar("SELECT count(*) FROM browse_audit_events"));
     }
 }
 // 恢复路径检查必须识别同名文件阻挡，并拒绝重复名称。
@@ -543,7 +545,7 @@ BOOST_AUTO_TEST_CASE(snapshot_database_copy_preserves_visibility_and_rejects_cor
     uploads(f);
     {
         auto tx = f.write();
-        BOOST_REQUIRE(tx->uploadHistory().hide(browseActor().userId, browseId<UploadId>(6), browseTime(400)));
+        BOOST_REQUIRE(dynamic_cast<UploadDeletionRepository&>(tx->uploads()).deleteHistory(browseActor().userId, browseId<UploadId>(6), browseId<RequestId>(1), browseTime(400)));
         BOOST_REQUIRE(tx->commit());
     }
     auto copy = SqliteConnection::open(f.root / "copy", {}, SqliteOpenMode::Create);
@@ -553,8 +555,8 @@ BOOST_AUTO_TEST_CASE(snapshot_database_copy_preserves_visibility_and_rejects_cor
     BOOST_REQUIRE_EQUAL(sqlite3_backup_step(backup, -1), SQLITE_DONE);
     BOOST_REQUIRE_EQUAL(sqlite3_backup_finish(backup), SQLITE_OK);
     BOOST_REQUIRE(verifySqliteSchema(*copy.value()));
-    BOOST_REQUIRE(copy.value()->execute("DROP TRIGGER upload_history_immutable; UPDATE upload_history_visibility SET hidden_at=0"));
-    errorIs(verifySqliteBrowseEvidence(*copy.value()), ErrorCode::IntegrityError);
+    BOOST_REQUIRE(copy.value()->execute("DROP TRIGGER immutable_upload_deletion; UPDATE upload_deletions SET deleted_at=0"));
+    errorIs(verifySqliteSchema(*copy.value()), ErrorCode::IntegrityError);
     BOOST_REQUIRE(verifySqliteSchema(*f.db));
 }
 

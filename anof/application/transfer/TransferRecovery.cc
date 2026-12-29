@@ -1,5 +1,6 @@
 #include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/ports/ContentStore.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
@@ -289,14 +290,27 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
     if (ledger.value().used != usedNodes || ledger.value().reserved != reservedNodes) return ErrorCode::IntegrityError;
     return {};
 }
-Result<void> forgetTerminalUploads(TransferMetadataStore& store, UtcTime now, PageSize limit, std::optional<UserId> user) {
+Result<void> forgetTerminalUploads(TransferMetadataStore& store, UtcTime now, PageSize limit, std::optional<UserId> user,
+                                   PruneOrder order) {
     auto opened = store.beginTransferWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
     auto* rows = dynamic_cast<UploadCapacityRepository*>(&tx.uploads());
     if (!rows) return ErrorCode::InternalError;
-    auto pruned = rows->pruneExpiredHistory(now, limit, user);
-    if (!pruned) return pruned.error();
+    auto* history = dynamic_cast<UploadDeletionRepository*>(&tx.uploads());
+    if (!history) return ErrorCode::InternalError;
+
+    // 清理共用一个批次。遇限时优先腾出业务名额，在线巡检每轮交换顺序，批量为 1 也能推进。
+    const bool evidenceFirst = order == PruneOrder::EvidenceFirst;
+    auto remaining = limit.value();
+    for (bool evidence : { evidenceFirst, !evidenceFirst }) {
+        auto budget = PageSize::from(remaining).value();
+        auto removed = evidence ? history->pruneDeleted(now, budget) : rows->pruneExpiredHistory(now, budget, user);
+        if (!removed) return removed.error();
+        if (removed.value() > static_cast<std::size_t>(remaining)) return ErrorCode::IntegrityError;
+        remaining -= static_cast<std::int64_t>(removed.value());
+        if (!remaining) break;
+    }
     return tx.commit();
 }
 }  // namespace anof

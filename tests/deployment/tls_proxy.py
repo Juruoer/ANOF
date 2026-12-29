@@ -151,7 +151,7 @@ def run(args):
                 server = subprocess.Popen([args.anof, "serve", "--root", str(root)], stdout=subprocess.PIPE,
                                           stderr=server_err)
                 backend, startup = ready(server)
-                passed_headers = ["Authorization", "Cookie", "Origin", "X-ANOF-Request", "Content-Type",
+                passed_headers = ["Authorization", "Cookie", "Origin", "X-ANOF-Request", "X-ANOF-Share", "Content-Type",
                                   "Content-Length",
                                   "If-Match", "If-None-Match", "Range", "If-Range", "Upload-Offset"]
                 forwards = "\n".join(
@@ -299,6 +299,35 @@ def run(args):
                 call("HEAD", content_path, 200, headers=read)
                 _, partial = call("GET", content_path, 206, headers=dict(read, Range="bytes=0-2"))
                 require(partial == payload[:3], "range bytes differ")
+                # 经代理验证短令牌、限路径 Cookie 与账户 Cookie 的组合。原生下载无需自定义头。
+                _, link = call("POST", "/api/v1/shares", 201, {
+                    "client_share_id": str(uuid.uuid4()), "node_id": upload["result_node_id"],
+                    "password": PASSWORD}, write)
+                share_id = link["share"]["id"]
+                guest = "/api/v1/shared/" + share_id
+                shared_file = guest + content_path.removeprefix("/api/v1")
+                body = {"mode": "cookie", "token": link["token"]}
+                call("POST", guest + "/access", 403, body, same)
+                body["password"] = PASSWORD
+                fields, grant = call("POST", guest + "/access", 200, body, same)
+                issued = fields["set-cookie"]
+                require(grant["access_token"] is None and grant["viewer"] == "anonymous" and
+                        all(x in issued.split("; ") for x in ("Secure", "HttpOnly", "SameSite=Strict", "Path=" + guest)),
+                        "share cookie attributes")
+                share_cookie = issued.split(";", 1)[0]
+                anonymous = {"Cookie": share_cookie}
+                dual = {"Cookie": share_cookie + "; " + cookie}
+                require(call("GET", guest, 200, headers=dual)[1]["viewer"] == "member", "account not recognized")
+                call("HEAD", shared_file, 200, headers=anonymous)
+                _, part = call("GET", shared_file, 206, headers=dict(dual, Range="bytes=1-5"))
+                require(part == payload[1:6], "shared range")
+                _, token_grant = call("POST", guest + "/access", 200, dict(body, mode="token"), same)
+                token_headers = {"X-ANOF-Share": token_grant["access_token"]}
+                require(call("GET", shared_file, 200, headers=token_headers)[1] == payload, "shared token download")
+                call("GET", shared_file, 400, headers={**anonymous, **token_headers})
+                call("POST", "/api/v1/shares/" + share_id + "/revoke", 204, headers=write)
+                call("GET", shared_file, 404, headers=dict(dual, Range="bytes=1-5"))
+                call("GET", shared_file, 404, headers=token_headers)
                 _, invite = call("POST", "/api/v1/admin/invites", 201, {}, auth)
                 member = {"login": "member", "password": PASSWORD, "credential_mode": "bearer"}
                 call("POST", "/api/v1/auth/register", 201, {**member, "display_name": "Member", "invite_token": invite["token"]})
@@ -317,7 +346,8 @@ def run(args):
                 logs = startup + stop(server)
                 server = None
                 logs += (base / "server.err").read_bytes() + (base / "nginx-error.log").read_bytes()
-                for secret in (PASSWORD, cookie, bearer["access_token"]):
+                for secret in (PASSWORD, cookie, bearer["access_token"], link["token"],
+                               share_cookie.split("=", 1)[1], token_grant["access_token"]):
                     require(secret.encode() not in logs, "secret found in process logs")
                 # 正常停止后锁已释放，真实本地校验无需恢复或重建。
                 result = subprocess.run([args.anof, "--json", "config", "validate", "--root", str(root)],

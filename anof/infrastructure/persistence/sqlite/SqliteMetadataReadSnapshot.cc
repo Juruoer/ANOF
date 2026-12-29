@@ -12,6 +12,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteQuotaRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSessionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSettingsRepository.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteShares.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSpaceRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTransferPolicy.h>
@@ -114,10 +115,12 @@ private:
 };
 
 /// 复用上传查询和巡检逻辑，不暴露状态替换入口。
-class UploadView final : public UploadReader, public UploadCapacityReader {
+class UploadView final : public UploadReader, public UploadCapacityReader, public UploadDeletionReader {
     SqliteUploadRepository impl_;
 
 public:
+    Result<std::optional<UploadDeletion>> deletionById(UserId user, UploadId id) override { return impl_.deletionById(user, id); }
+    Result<std::optional<UploadDeletion>> deletionByKey(UserId user, OperationId key) override { return impl_.deletionByKey(user, key); }
     explicit UploadView(SqliteTransactionContext& c) : impl_(c) {}
     Result<std::optional<Upload>> find(UploadId id) override { return impl_.find(id); }
     Result<std::optional<Upload>> findByClientId(UserId u, OperationId id) override { return impl_.findByClientId(u, id); }
@@ -193,15 +196,6 @@ public:
     Result<Page<BlobRecord, BlobId>> deleting(PageSize s, std::optional<BlobId> p) override { return impl_.deleting(s, p); }
     Result<GcStatistics> gcStatistics() override { return impl_.gcStatistics(); }
 };
-/// 按账户读取上传历史的可见性。
-class HistoryView final : public UploadHistoryReader {
-public:
-    explicit HistoryView(SqliteTransactionContext& c) : impl_(c) {}
-    Result<UploadHistoryVisibility> visibility(UserId u, UploadId id) override { return impl_.visibility(u, id); }
-
-private:
-    SqliteUploadHistoryRepository impl_;
-};
 /// 区分删除时保存的路径与现有活动子项。
 class PathView final : public TrashPathReader {
 public:
@@ -228,7 +222,7 @@ public:
 };
 /// 在一条只读事务中向各业务端口提供一致的元数据视图。
 /// 开始快照后，各读取器借用同一个上下文。销毁快照时先释放读取器，再结束事务并归还连接。
-class Snapshot final : public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader, public ContentReader {
+class Snapshot final : public ShareQueries<ShareReader>, public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader, public ContentReader {
 public:
     Result<ContentBinding> contentBinding() override { return detail::ContentRows(context_).contentBinding(); }
     /// 读取上传当前拥有的内容确认点。
@@ -239,27 +233,7 @@ public:
     Result<ByteCount> unwrittenPhysicalBytes() override { return detail::ContentRows(context_).unwrittenPhysicalBytes(); }
 
     Snapshot(SqliteConnection& connection, bool& active, PasswordHashLimits limits)
-        : context_(connection, active),
-          authorization_(context_),
-          users_(context_, limits),
-          sessions_(context_),
-          invites_(context_),
-          spaces_(context_),
-          nodes_(context_),
-          quotas_(context_),
-          settings_(context_),
-          uploads_(context_),
-          blobs_(context_),
-          storage_(context_),
-          tree_(context_),
-          trash_(context_),
-          lifecycle_(context_),
-          nodeAccounting_(context_),
-          maintenance_(context_),
-          listings_(context_, limits),
-          history_(context_),
-          paths_(context_),
-          deletions_(context_) {}
+        : ShareQueries(context_, limits), context_(connection, active), authorization_(context_), users_(context_, limits), sessions_(context_), invites_(context_), spaces_(context_), nodes_(context_), quotas_(context_), settings_(context_), uploads_(context_), blobs_(context_), storage_(context_), tree_(context_), trash_(context_), lifecycle_(context_), nodeAccounting_(context_), maintenance_(context_), listings_(context_, limits), paths_(context_), deletions_(context_) {}
     Result<ConcurrencyLimitSetting> downloadLimit(UserId id) override { return policies_.downloadLimit(id); }
     Result<UploadLimitSetting> uploadLimit(UserId id) override { return policies_.uploadLimit(id); }
     Result<RateSetting> instanceRates() override { return policies_.instanceRates(); }
@@ -285,7 +259,6 @@ public:
     BlobLifecycleReader& blobLifecycle() override { return lifecycle_; }
     NodeAccountingReader& nodeAccounting() override { return nodeAccounting_; }
     ListingReader& listings() override { return listings_; }
-    UploadHistoryReader& uploadHistory() override { return history_; }
     TrashPathReader& trashPaths() override { return paths_; }
     MaintenanceStateReader& maintenanceState() override { return maintenance_; }
 
@@ -308,7 +281,6 @@ private:
     NodeAccountingView nodeAccounting_;
     SqliteMaintenanceStateReader maintenance_;
     SqliteListingReader listings_;
-    HistoryView history_;
     PathView paths_;
     DeletionView deletions_;
     SqliteTransferPolicy policies_{ context_ };

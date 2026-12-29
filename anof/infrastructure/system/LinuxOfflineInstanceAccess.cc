@@ -1,7 +1,9 @@
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
+#include <anof/infrastructure/system/internal/DirectoryStream.h>
 #include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sodium.h>
@@ -39,6 +41,7 @@ class Capture final : public InspectionCapture {
 
 public:
     std::unique_ptr<InviteProtection> protection;
+    std::unique_ptr<ShareProtection> shares;
     Capture(std::filesystem::path p, MaintenanceFingerprint f, Sha256 configuration, OwnedFd fd)
         : path_(std::move(p)), fingerprint_(std::move(f)), configuration_(configuration), owned_(std::move(fd)) {}
     ~Capture() override {
@@ -68,7 +71,7 @@ Result<Sha256> inventoryFingerprint(const MaintenanceContext& c, int root) {
         std::function<Result<void>(int, const std::string&, int)> visit = [&](int parent, const std::string& prefix, int depth) -> Result<void> {
             OwnedFd duplicate(::openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
             if (duplicate.get() < 0) return detail::filesystemError(errno);
-            DIR* dir = ::fdopendir(::dup(duplicate.get()));
+            DIR* dir = detail::openDirectoryStream(duplicate.get());
             if (!dir) return detail::filesystemError(errno);
             std::unique_ptr<DIR, DirCloser> owned(dir);
             for (;;) {
@@ -152,6 +155,8 @@ public:
         auto protection = detail::instanceProtection(lease, keys_);
         auto loader = config::makeTomlContentConfigurationLoader();
         if (!loader || !protection) return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
+        auto shares = detail::loadShareKey(input, protection.value()->instance());
+        if (!shares) return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
         auto cfg = loader.value()->load(lease);
         if (!cfg || cfg.value().content.format != keys_->binding().format || !validateContentConfiguration(cfg.value().content, work))
             return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
@@ -222,6 +227,9 @@ public:
             return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
         auto capture = std::make_unique<Capture>(path, MaintenanceFingerprint{ Sha256(bytes), before.value() },
                                                  Sha256(configHash), std::move(output).value());
+        auto shareCheck = detail::loadShareKey(input, protection.value()->instance());
+        if (!shareCheck || shareCheck.value()->keyId().bytes != shares.value()->keyId().bytes) return failure(c, MaintenanceStage::Capture, MaintenanceError::IntegrityError);
+        capture->shares = std::move(shares).value();
         capture->protection = std::move(protection).value();
         return std::unique_ptr<InspectionCapture>(std::move(capture));
     }
@@ -268,6 +276,10 @@ public:
     }
 };
 }  // namespace
+const ShareProtection* detail::capturedShares(const InspectionCapture& copy) {
+    auto* local = dynamic_cast<const Capture*>(&copy);
+    return local ? local->shares.get() : nullptr;
+}
 const InviteProtection* detail::capturedProtection(const InspectionCapture& capture) {
     auto* local = dynamic_cast<const Capture*>(&capture);
     return local ? local->protection.get() : nullptr;

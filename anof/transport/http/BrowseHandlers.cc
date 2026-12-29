@@ -4,6 +4,7 @@
 #include <anof/transport/http/DriveResponse.h>
 #include <anof/transport/http/IdentityStream.h>
 #include <anof/transport/http/RequestCredentials.h>
+#include <anof/transport/http/internal/JsonOutput.h>
 namespace anof::http {
 namespace {
 using namespace muduox::net;
@@ -30,10 +31,10 @@ std::optional<HttpRequestDecision> browseDecision(const HttpRequest& r, std::str
     const bool uploads = pattern == "/api/v1/uploads" && r.method() == HttpRequest::kGet;
     const bool upload = pattern == "/api/v1/uploads/:upload_id" && r.method() == HttpRequest::kGet;
     const bool historical = pattern == "/api/v1/trash/:node_id" && r.method() == HttpRequest::kGet;
-    const bool hide = pattern == "/api/v1/uploads/:upload_id/history";
     const bool restore = pattern == "/api/v1/trash/:node_id/restore";
-    if (!children && !search && !trash && !users && !invites && !uploads && !upload && !historical && !hide && !restore) return {};
-    if (auto e = (hide || restore) ? validateJsonContentHeaders(r.headers()) : validateBodylessHeaders(r.headers()))
+    if (!children && !search && !trash && !users && !invites && !uploads && !upload && !historical && !restore)
+        return {};
+    if (auto e = restore ? validateJsonContentHeaders(r.headers()) : validateBodylessHeaders(r.headers()))
         return reject(*e, ctx.requestId);
     if (children) {
         if (!raw) return reject(ProtocolError::InternalError, ctx.requestId);
@@ -61,24 +62,28 @@ std::optional<HttpRequestDecision> browseDecision(const HttpRequest& r, std::str
         auto q = parseBrowseUploads(r.query(), a);
         if (!q) return reject(protocolError(q.error().code), ctx.requestId);
         if (auto find = std::get_if<FindUploadHistoryCommand>(&q.value()))
-            return read<FindUploadHistoryCommand, UploadHistoryView>(*find, ctx, d, uploadHistoryLookupResponse, ready);
+            return HttpRequestDecision::streaming(makeIdentityStream<FindUploadHistoryCommand, UploadHistoryView, true>(
+                d, ctx, RequestBody::None, [cmd = *find](auto) -> Parsed<FindUploadHistoryCommand> { return cmd; },
+                [](Result<UploadHistoryView> result, RequestId id) -> Result<JsonResponse> {
+                    // 精确键查询仍是列表。只转换未命中，原 ID 查询和其他业务错误保持原语义。
+                    if (result) return uploadHistoryLookupResponse(result.value(), id);
+                    if (result.error().code == ErrorCode::NotFound)
+                        return internal::jsonResponse(
+                            200, "OK", id, { { "items", nlohmann::json::array() }, { "next_cursor", nullptr } });
+                    return errorResponse(protocolError(result.error().code), id);
+                },
+                ready));
         return read<BrowseUploadsCommand, BrowseUploadPage>(
             std::get<BrowseUploadsCommand>(q.value()), ctx, d,
             [&a](const auto& v, auto id) { return browseUploadsResponse(v, id, a); }, ready);
     }
     if (auto e = validateNoQuery(r.query())) return reject(*e, ctx.requestId);
     if (!raw) return reject(ProtocolError::InternalError, ctx.requestId);
-    if (upload || hide) {
+    if (upload) {
         auto id = UploadId::parse(*raw);
         if (!id || id.value().toString() != *raw) return reject(ProtocolError::InvalidArgument, ctx.requestId);
-        if (upload)
-            return read<GetUploadHistoryCommand, UploadHistoryView>(GetUploadHistoryCommand{ id.value() }, ctx, d,
-                                                                    uploadHistoryResponse, ready);
-        if (r.headers().getSingle("If-Match").status != HttpHeaders::SingleStatus::Missing)
-            return reject(ProtocolError::InvalidArgument, ctx.requestId);
-        return HttpRequestDecision::streaming(makeIdentityStream<HideUploadHistoryCommand, UploadHistoryVisibility>(
-            d, ctx, RequestBody::Json, [id = id.value()](auto body) { return parseHideUploadHistory(body, id); },
-            hiddenHistoryResponse, ready));
+        return read<GetUploadHistoryCommand, UploadHistoryView>(GetUploadHistoryCommand{ id.value() }, ctx, d,
+                                                                uploadHistoryResponse, ready);
     }
     auto id = TrashId::parse(*raw);
     if (!id || id.value().toString() != *raw) return reject(ProtocolError::InvalidArgument, ctx.requestId);

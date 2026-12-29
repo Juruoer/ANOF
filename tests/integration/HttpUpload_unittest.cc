@@ -142,8 +142,8 @@ BOOST_AUTO_TEST_CASE(upload_http_isolation_pagination_cancel_and_storage_conditi
     f.call("GET", "/api/v1/uploads?limit=1&sort_by=name&cursor=" + cursor, 400, nullptr, alice);
     auto sorted = f.call("GET", "/api/v1/uploads?limit=1&sort_by=name&sort_order=asc", 200, nullptr, alice);
     BOOST_CHECK(sorted["items"][0]["id"] == first["id"]);
-    f.call("PUT", path(first) + "/history", 409, { { "hidden", true } }, alice);
-    f.call("PUT", path(first) + "/history", 404, { { "hidden", true } }, admin);
+    f.call("DELETE", path(first) + "/history", 409, nullptr, alice);
+    f.call("DELETE", path(first) + "/history", 404, nullptr, admin);
 
     auto filtered = f.call("GET", "/api/v1/uploads?client_upload_id=" + first["client_upload_id"].get<std::string>(), 200, nullptr, alice);
     BOOST_REQUIRE_EQUAL(filtered["items"].size(), 1);
@@ -162,23 +162,22 @@ BOOST_AUTO_TEST_CASE(upload_http_isolation_pagination_cancel_and_storage_conditi
     f.call("DELETE", path(first), 204, nullptr, alice);
     f.call("DELETE", path(first), 204, nullptr, alice);
     f.call("DELETE", path(second), 204, nullptr, alice);
-    auto concealed = f.call("PUT", path(first) + "/history", 200, { { "hidden", true } }, alice);
-    BOOST_CHECK(f.call("PUT", path(first) + "/history", 200, { { "hidden", true } }, alice) == concealed);
+    f.call("DELETE", path(first) + "/history", 204, nullptr, alice);
+    f.call("DELETE", path(first) + "/history", 404, nullptr, alice);
+    f.call("GET", path(first), 404, nullptr, alice);
     auto visible = f.call("GET", "/api/v1/uploads", 200, nullptr, alice);
     BOOST_REQUIRE_EQUAL(visible["items"].size(), 1);
     BOOST_CHECK(visible["items"][0]["id"] == second["id"]);
     auto lookup = f.call("GET", "/api/v1/uploads?client_upload_id=" + first["client_upload_id"].get<std::string>(), 200, nullptr, alice);
-    BOOST_CHECK(lookup["items"][0]["history_hidden_at"] == concealed["hidden_at"]);
-    auto replay = f.call("POST", "/api/v1/uploads", 200, creation(space, 1, 3), alice);
-    BOOST_CHECK(replay["id"] == first["id"]);
-    BOOST_CHECK(replay["original_parent_id"] == first["parent_id"]);
-    BOOST_CHECK(replay["history_hidden_at"] == concealed["hidden_at"]);
+    BOOST_CHECK(lookup["items"].empty());
+    auto replay = f.call("POST", "/api/v1/uploads", 409, creation(space, 1, 3), alice);
+    BOOST_CHECK(replay["error"]["code"] == "UPLOAD_KEY_CONFLICT");
 
     f.stop();
     f.start();
     BOOST_CHECK_EQUAL(f.call("GET", "/api/v1/admin/storage", 200, nullptr, admin)["reserved_bytes"].get<std::string>(), "0");
     BOOST_CHECK(!std::filesystem::exists(temporary(f, first)));
-    status(f.exchange(patchHead(first, alice, 0, 1) + "x"), 410);
+    status(f.exchange(patchHead(first, alice, 0, 1) + "x"), 404);
 }
 
 // 追加提交结果未知后按持久偏移恢复。

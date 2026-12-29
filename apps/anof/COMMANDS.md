@@ -72,7 +72,7 @@ READY。`stage=dependencies` 表示运行库检查失败，可按[构建说明](
 | `fsck --repair`                   | 上述检查参数加 `--plan-out FILE`；只生成有界可审查计划，不执行修复                                                                                |
 | `fsck --apply-plan FILE`          | `--root DIR --confirm-repair --backup-dir NEW_DIR [--work-dir DIR] [--report FILE]`；不能混用 `--full`/`--repair`，先保全原始元数据，再执行并复查 |
 | `backup`                          | `--root DIR --output NEW_DIR [--exclude-quarantine] [--work-dir DIR]`；完整哈希检查，排除项明确列出；只在副本移除凭据、上传和不引用内容           |
-| `restore`                         | `--backup DIR --root NEW_DIR --config FILE [--work-dir DIR]`；完整校验，新配置须完整显式给出，目标不得存在，不覆盖旧实例                          |
+| `restore`                         | `--backup DIR --root NEW_DIR --config FILE [--work-dir DIR]`；目标目录必须不存在。恢复配置仅可省略 `[sharing]` 或其中的字段，详见[分享设置](../../deploy/README.md#分享设置)                          |
 
 具体备份、恢复和修复示例见[部署说明](../../deploy/README.md)。报告、计划和备份目标使用新路径，避免覆盖已有证据。FSCK 的 JSON
 报告是逐行 JSON。首行 `header` 包含报告格式、实例及内容绑定，随后是零条或多条 `finding`，末行 `summary` 给出状态和计数。文本模式显示摘要与报告位置；未指定报告路径时，在外部工作目录生成随机名称。
@@ -80,7 +80,7 @@ READY。`stage=dependencies` 表示运行库检查失败，可按[构建说明](
 修复计划最多 10000 项动作、16 MiB；详细 finding 最多 10000 条，每行最多 4096 字节，报告最多 48
 MiB。报告不完整或空计划不能作为执行修复的依据。接续同一修复需提供原计划和匹配的完整原始副本，不能换一份副本继续。
 
-备份保留业务 ID、文件和密码哈希。命令只从副本中移除会话、邀请记录、邀请密钥绑定和上传任务，不复制原实例的 `.anof/invite.key`。恢复时会生成新的邀请密钥，原来的邀请码只能在原实例上继续使用。
+备份保留业务 ID、文件、账户密码哈希和分享历史。副本中不保留登录会话、邀请、上传任务、上传防重记录和分享凭据。恢复会新建 `.anof/invite.key` 和 `.anof/share.key`，旧邀请码和分享链接在恢复出的实例上无效。原实例不受影响。
 
 恢复加密备份仍需独立保管的原内容密钥。`backup` 输出的 `physical_bytes` 是对象文件的实际字节数，`version_bytes` 是版本索引的计量值，两者不包含整套备份的其他开销。
 

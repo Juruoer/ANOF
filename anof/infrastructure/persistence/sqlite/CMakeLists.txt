@@ -1,15 +1,9 @@
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS schema/current.sql)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/current.sql" ANOF_SQLITE_SCHEMA)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS schema/browse.sql)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/browse.sql" ANOF_SQLITE_BROWSE_ADDITIONS)
-set(ANOF_SQLITE_SCHEMA "${ANOF_SQLITE_SCHEMA}
-${ANOF_SQLITE_BROWSE_ADDITIONS}")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS schema/deletion.sql)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/deletion.sql" ANOF_SQLITE_DELETION_ADDITIONS)
-string(APPEND ANOF_SQLITE_SCHEMA "\n${ANOF_SQLITE_DELETION_ADDITIONS}")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS schema/content.sql)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/content.sql" ANOF_SQLITE_CONTENT)
-string(APPEND ANOF_SQLITE_SCHEMA "\n${ANOF_SQLITE_CONTENT}")
+set(ANOF_SQLITE_SCHEMA "")
+foreach (script IN ITEMS current history browse deletion content sharing)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "schema/${script}.sql")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/${script}.sql" sql)
+    string(APPEND ANOF_SQLITE_SCHEMA "${sql}\n")
+endforeach ()
 configure_file(SqliteSchemaSql.h.in generated/SqliteSchemaSql.h @ONLY)
 
 # 复用同一基础实现，低层校验可独立构建，不依赖尚在适配的仓储或 transport。
@@ -42,6 +36,7 @@ target_compile_features(anof_sqlite_identity PUBLIC cxx_std_17)
 target_compile_options(anof_sqlite_identity PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 
 add_library(anof_infrastructure STATIC
+        SqliteShares.cc
         SqliteContent.cc
         SqliteAccountDeletionRepository.cc
         SqliteBrowseRepositories.cc
@@ -51,6 +46,7 @@ add_library(anof_infrastructure STATIC
         SqliteMetadataSnapshot.cc
         internal/RepairInvariant.cc
         internal/InviteEvidence.cc
+        internal/ShareEvidence.cc
         SqliteMetadataInspection.cc
         SqliteAuditRetention.cc
         SqliteMetadataRepair.cc
@@ -72,6 +68,7 @@ add_library(anof_infrastructure STATIC
         SqliteDriveAuditRepository.cc
         SqliteBlobLifecycle.cc
         SqliteUploadRepository.cc
+        SqliteHistoryDeletion.cc
         SqliteTransferRepositories.cc
         SqliteMetadataStore.cc
         SqliteMaintenanceStateReader.cc

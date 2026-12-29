@@ -254,20 +254,19 @@ BOOST_AUTO_TEST_CASE(inviteAsOfAndApplicationShortenedPages) {
     p.page.next->binding.inviteAsOf = UtcTime{};
     BOOST_CHECK(!browseInvitesResponse(p, rid, a));
 }
-// 普通列表隐藏的任务按键仍可核对，原始目标不随改投改变。
-BOOST_AUTO_TEST_CASE(historyDtosRetainOriginalTargetAndHiddenLookup) {
+// 历史表示不暴露已移除的可见性字段，原始目标不随改投改变。
+BOOST_AUTO_TEST_CASE(historyDtosRetainOriginalTarget) {
     CursorFixture a;
     auto v = historyView();
     v.upload.original.target.name = "original";
     v.upload.original.target.parentId = driveNode;
-    v.visibility.hiddenAt = UtcTime{};
     auto r = uploadHistoryResponse(v, rid);
     BOOST_REQUIRE(r);
     auto j = Json::parse(r.value().body);
     BOOST_CHECK_EQUAL(j["original_name"], "original");
     BOOST_CHECK_EQUAL(j["original_parent_id"], driveNode.toString());
     BOOST_CHECK_EQUAL(j["target_path"]["status"], "available");
-    BOOST_CHECK(j["history_hidden_at"].is_string());
+    BOOST_CHECK(!j.contains("history_hidden_at"));
     for (auto name : { "generation", "location", "cleanup_pending", "pending_blob_id", "cancel_requested", "user_id" })
         BOOST_CHECK(!j.contains(name));
     v.targetPath = TargetPathUnavailable{};
@@ -306,16 +305,12 @@ BOOST_AUTO_TEST_CASE(responseByteBoundDoesNotTruncateOrAdvanceCursor) {
     p.items.clear();
     BOOST_CHECK(!browseTrashResponse(p, rid, a));
 }
-// 隐藏仅接受真值，还原只接受空对象，业务失败保留各自语义。
-BOOST_AUTO_TEST_CASE(hideAndRestoreStrictBodiesAndErrorMapping) {
+// 还原只接受空对象，业务失败保留各自语义。
+BOOST_AUTO_TEST_CASE(restoreStrictBodiesAndErrorMapping) {
     const auto condition = TrashCondition{ driveTrash, Revision::from(3).value() };
     BOOST_CHECK(std::holds_alternative<RestoreOriginalPathCommand>(parseRestoreOriginalPath("{}", driveTrash, condition)));
     for (auto body : { "{\"parent_id\":null}", "{\"name\":\"x\"}", "[]", "null", "{}{}" })
         BOOST_CHECK(std::holds_alternative<ProtocolError>(parseRestoreOriginalPath(body, driveTrash, condition)));
-    BOOST_CHECK(std::holds_alternative<HideUploadHistoryCommand>(parseHideUploadHistory("{\"hidden\":true}", uploadId)));
-    for (auto body : { "{}", "{\"hidden\":false}", "{\"hidden\":1}", "{\"hidden\":true,\"hidden\":true}",
-                       "{\"hidden\":true,\"x\":1}" })
-        BOOST_CHECK(std::holds_alternative<ProtocolError>(parseHideUploadHistory(body, uploadId)));
     BOOST_CHECK_EQUAL(errorResponse(protocolError(ErrorCode::QueryLimitExceeded), rid).headers.statusCode(), 503);
     BOOST_CHECK_EQUAL(errorResponse(protocolError(ErrorCode::CommitOutcomeUnknown), rid).headers.statusCode(), 500);
 }
@@ -367,7 +362,7 @@ BOOST_AUTO_TEST_CASE(historyAndMutationShareExactlyTheSamePublicSerialization) {
     history.targetPath = SpacePath::parse({ "renamed ancestor", "changed.txt" }).value();
     auto mutation = uploadView();
     mutation.target = history.upload.target;
-    mutation.presentation = { history.upload.original.target, {}, history.targetPath };
+    mutation.presentation = { history.upload.original.target, history.targetPath };
     for (bool unavailable : { false, true }) {
         if (unavailable) {
             history.targetPath = TargetPathUnavailable{};

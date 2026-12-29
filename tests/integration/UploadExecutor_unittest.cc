@@ -150,7 +150,6 @@ BOOST_AUTO_TEST_CASE(create_patch_complete_and_replay) {
     BOOST_REQUIRE(created);
     BOOST_CHECK(created.value().disposition == UploadCreateDisposition::Created);
     BOOST_CHECK(created.value().upload.presentation.originalTarget == command.parameters.target);
-    BOOST_CHECK(!created.value().upload.presentation.historyHiddenAt);
     BOOST_REQUIRE(std::holds_alternative<SpacePath>(created.value().upload.presentation.targetPath));
     BOOST_CHECK_EQUAL(std::get<SpacePath>(created.value().upload.presentation.targetPath).display(), "/payload");
     auto id = created.value().upload.id;

@@ -13,6 +13,8 @@ namespace anof::http {
 
 /// 表示会话 Cookie 的值、缺失或协议错误。值视图借用请求头，不得跨异步边界保存。
 using CookieSession = std::variant<std::optional<std::string_view>, ProtocolError>;
+/// 按账户 Cookie 相同的歧义检查提取分享凭据，返回视图只在请求头存活期间有效。
+CookieSession readShareCookie(const muduox::net::HttpHeaders&);
 /// 从请求头提取会话 Cookie，同时检查全部 Cookie 名和值。
 /// 缺少会话返回空选项，格式歧义单独报错，视图随请求头失效。
 CookieSession readCookieSession(const muduox::net::HttpHeaders&);

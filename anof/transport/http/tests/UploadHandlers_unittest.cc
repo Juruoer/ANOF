@@ -416,44 +416,37 @@ BOOST_AUTO_TEST_CASE(newPatchRequiresReadyButAcceptedPreparationSurvivesGrace) {
     status(client.bytes, 204);
 }
 
-// 仅允许单向隐藏历史，不能把隐藏解释为取消任务。
-BOOST_AUTO_TEST_CASE(historyHideIsStrictAndDoesNotCancelUpload) {
+// 删除只提交历史命令，拒绝旧方法、正文、查询和条件头。
+BOOST_AUTO_TEST_CASE(historyDeleteIsStrictAndDoesNotCancelUpload) {
     UploadFixture f;
     const auto path = uploadPath + "/history";
-    for (auto invalid : { "{}", "{\"hidden\":false}", "{\"hidden\":true,\"hidden\":true}", "{\"hidden\":true,\"unknown\":1}" })
-        status(f.exchange(uploadRequest("PUT", path, invalid, "Content-Type: application/json\r\n")), 400);
-    status(f.exchange(uploadRequest("PUT", path, "{\"hidden\":true}", "Content-Type: application/json\r\nIf-Match: *\r\n")), 400);
-    status(f.exchange(uploadRequest("PUT", path + "?limit=1", "{\"hidden\":true}", "Content-Type: application/json\r\n")), 400);
+    status(f.exchange(uploadRequest("PUT", path)), 405);
+    status(f.exchange(uploadRequest("DELETE", path, "{}")), 413);
+    status(f.exchange(uploadRequest("DELETE", path, "", "If-Match: *\r\n")), 400);
+    status(f.exchange(uploadRequest("DELETE", path + "?limit=1")), 400);
     BOOST_CHECK(f.dispatcher.jobs.empty());
-    auto wire = complete<HideUploadHistoryCommand, UploadHistoryVisibility>(
-        f, uploadRequest("PUT", path, "{\"hidden\":true}", "Content-Type: application/json\r\n"),
-        UploadHistoryVisibility{ uploadId, UtcTime{} });
-    status(wire, 200);
-    auto json = Json::parse(body(wire));
-    BOOST_CHECK_EQUAL(json.size(), 2);
-    BOOST_CHECK_EQUAL(json["id"], uploadId.toString());
-    BOOST_CHECK_EQUAL(json["hidden_at"], "1970-01-01T00:00:00.000000Z");
-    BOOST_CHECK((f.job<HideUploadHistoryCommand, UploadHistoryVisibility>()->command.id == uploadId));
+    auto wire = complete<DeleteUploadHistoryCommand, void>(f, uploadRequest("DELETE", path), Result<void>{});
+    status(wire, 204);
+    BOOST_CHECK(body(wire).empty());
+    BOOST_CHECK((f.job<DeleteUploadHistoryCommand, void>()->command.id == uploadId));
     for (auto entry :
          { std::pair{ ErrorCode::NotFound, 404 }, std::pair{ ErrorCode::UploadStateConflict, 409 },
            std::pair{ ErrorCode::CommitOutcomeUnknown, 500 }, std::pair{ ErrorCode::QueryLimitExceeded, 503 } }) {
-        wire = complete<HideUploadHistoryCommand, UploadHistoryVisibility>(
-            f, uploadRequest("PUT", path, "{\"hidden\":true}", "Content-Type: application/json\r\n"), entry.first);
+        wire = complete<DeleteUploadHistoryCommand, void>(f, uploadRequest("DELETE", path), entry.first);
         status(wire, entry.second);
     }
 }
-// 按创建键核对隐藏记录和普通列表应选择不同命令。
-BOOST_AUTO_TEST_CASE(hiddenUploadLookupAndOrdinaryListUseDistinctCommands) {
+// 按创建键核对记录和普通列表应选择不同命令。
+BOOST_AUTO_TEST_CASE(uploadLookupAndOrdinaryListUseDistinctCommands) {
     UploadFixture f;
-    auto hidden = historyView();
-    hidden.visibility.hiddenAt = UtcTime{};
-    auto wire = complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), hidden);
+    auto record = historyView();
+    auto wire = complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), record);
     status(wire, 200);
-    BOOST_CHECK(Json::parse(body(wire))["history_hidden_at"].is_string());
+    BOOST_CHECK(!Json::parse(body(wire)).contains("history_hidden_at"));
     wire = complete<FindUploadHistoryCommand, UploadHistoryView>(
-        f, uploadRequest("GET", "/api/v1/uploads?client_upload_id=" + operationId.toString()), hidden);
+        f, uploadRequest("GET", "/api/v1/uploads?client_upload_id=" + operationId.toString()), record);
     status(wire, 200);
-    BOOST_CHECK(Json::parse(body(wire))["items"][0]["history_hidden_at"].is_string());
+    BOOST_CHECK(!Json::parse(body(wire))["items"][0].contains("history_hidden_at"));
     wire = complete<BrowseUploadsCommand, BrowseUploadPage>(
         f, uploadRequest("GET", "/api/v1/uploads?sort_by=name&sort_order=desc"), BrowseUploadPage{});
     status(wire, 200);
@@ -463,10 +456,10 @@ BOOST_AUTO_TEST_CASE(hiddenUploadLookupAndOrdinaryListUseDistinctCommands) {
     BOOST_CHECK(job->command.order.direction == SortDirection::Descending);
     BOOST_CHECK_EQUAL(job->command.size.value(), 100);
 }
-// 隐藏请求的同步拒绝不等于已接纳任务超时，后者仍须交付。
-BOOST_AUTO_TEST_CASE(historyHideQueueRejectionTimeoutAndLateCompletion) {
+// 删除请求的同步拒绝不等于已接纳任务超时，后者仍须交付。
+BOOST_AUTO_TEST_CASE(historyDeleteQueueRejectionTimeoutAndLateCompletion) {
     UploadFixture f({ 128, 0.1, 0.03 });
-    const auto input = uploadRequest("PUT", uploadPath + "/history", "{\"hidden\":true}", "Content-Type: application/json\r\n");
+    const auto input = uploadRequest("DELETE", uploadPath + "/history");
     f.dispatcher.rejection = SubmitError::QueueFull;
     status(f.exchange(input), 503);
     BOOST_CHECK(f.dispatcher.jobs.empty());
@@ -474,7 +467,7 @@ BOOST_AUTO_TEST_CASE(historyHideQueueRejectionTimeoutAndLateCompletion) {
     Client client(f.server.listenAddress());
     client.send(input);
     f.until([&] { return f.dispatcher.jobs.size() == 1; });
-    auto job = f.job<HideUploadHistoryCommand, UploadHistoryVisibility>();
+    auto job = f.job<DeleteUploadHistoryCommand, void>();
     job->running = true;
     f.until([&] {client.read();return client.eof; });
     const auto before = client.bytes;
@@ -511,13 +504,13 @@ BOOST_AUTO_TEST_CASE(uploadMutationPresentationUsesAuthoritativeResultWithoutReq
     UploadFixture f;
     const auto original = uploadView().target;
     const auto targetParent = NodeId::parse("20000000-0000-4000-8000-000000000002").value();
-    auto check = [&](const std::string& wire, const UploadView& value, bool unavailable, bool hidden) {
+    auto check = [&](const std::string& wire, const UploadView& value, bool unavailable) {
         auto json = Json::parse(body(wire));
         BOOST_CHECK_EQUAL(json["original_parent_id"], original.parentId.toString());
         BOOST_CHECK_EQUAL(json["original_name"], original.name);
         BOOST_CHECK_EQUAL(json["parent_id"], value.target.parentId.toString());
         BOOST_CHECK_EQUAL(json["name"], value.target.name);
-        BOOST_CHECK_EQUAL(json["history_hidden_at"].is_string(), hidden);
+        BOOST_CHECK(!json.contains("history_hidden_at"));
         BOOST_CHECK_EQUAL(json["target_path"]["status"], unavailable ? "unavailable" : "available");
         if (unavailable)
             BOOST_CHECK(json["target_path"]["segments"].is_null());
@@ -534,18 +527,17 @@ BOOST_AUTO_TEST_CASE(uploadMutationPresentationUsesAuthoritativeResultWithoutReq
             value.presentation.targetPath =
                 unavailable ? UploadTargetPath(TargetPathUnavailable{})
                             : UploadTargetPath(SpacePath::parse({ "moved ancestor", "changed.txt" }).value());
-            const bool hidden = disposition == UploadCreateDisposition::Existing;
-            if (hidden) {
+            const bool replayed = disposition == UploadCreateDisposition::Existing;
+            if (replayed) {
                 value.state = UploadState::Cancelled;
                 value.terminalAt = UtcTime{};
-                value.presentation.historyHiddenAt = UtcTime{};
             }
             auto wire = complete<CreateUploadCommand, UploadCreated>(
                 f, uploadRequest("POST", "/api/v1/uploads", createUploadJson(), "Content-Type: application/json\r\n"),
                 UploadCreated{ value, disposition });
             status(wire, disposition == UploadCreateDisposition::Created ? 201 : disposition == UploadCreateDisposition::Creating ? 202
                                                                                                                                   : 200);
-            check(wire, value, unavailable, hidden);
+            check(wire, value, unavailable);
             BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), ++submitted);
         }
     }
@@ -564,7 +556,7 @@ BOOST_AUTO_TEST_CASE(uploadMutationPresentationUsesAuthoritativeResultWithoutReq
             f, uploadRequest("POST", uploadPath + "/complete", input, "Content-Type: application/json\r\n"),
             UploadCompletionAccepted{ value, disposition });
         status(wire, disposition == UploadCompleteDisposition::Completed ? 200 : 202);
-        check(wire, value, false, false);
+        check(wire, value, false);
         const auto job = f.job<CompleteUploadCommand, UploadCompletionAccepted>(submitted);
         BOOST_REQUIRE(job->command.target);
         BOOST_CHECK(job->command.target->parentId == targetParent);
@@ -719,4 +711,16 @@ BOOST_AUTO_TEST_CASE(patchDeadlineCancelsPendingAllowance) {
     BOOST_CHECK(credit->cancelled && !credit->wake);
     BOOST_CHECK_EQUAL(credit->charged, 0u);
     BOOST_CHECK(client.bytes.find("upload-offset:") == std::string::npos);
+}
+// 删除后按键未命中返回空页，按原标识查询仍为 404，不能吞掉身份错误。
+BOOST_AUTO_TEST_CASE(deletedUploadLookupIsEmptyOnlyForKeyMiss) {
+    UploadFixture f;
+    auto key = uploadRequest("GET", "/api/v1/uploads?client_upload_id=" + operationId.toString());
+    auto wire = complete<FindUploadHistoryCommand, UploadHistoryView>(f, key, ErrorCode::NotFound);
+    status(wire, 200);
+    BOOST_CHECK(Json::parse(body(wire)) == (Json{ { "items", Json::array() }, { "next_cursor", nullptr } }));
+    status(complete<FindUploadHistoryCommand, UploadHistoryView>(f, key, ErrorCode::Unauthenticated), 401);
+    status(
+        complete<GetUploadHistoryCommand, UploadHistoryView>(f, uploadRequest("GET", uploadPath), ErrorCode::NotFound),
+        404);
 }

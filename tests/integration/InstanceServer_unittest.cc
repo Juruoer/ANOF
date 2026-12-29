@@ -331,22 +331,24 @@ BOOST_AUTO_TEST_CASE(http_cleanup_precedes_upload_dispatcher_stop) {
     fixture.stopped();
 }
 
-// 即使没有邀请记录也要在监听前发现密钥已被替换。
-BOOST_AUTO_TEST_CASE(replaced_invite_key_fails_before_listening_even_with_no_invites) {
-    Fixture fixture;
-    fixture.production();
-    const auto key = fixture.root / ".anof/invite.key";
-    {
-        std::ofstream output(key, std::ios::binary | std::ios::trunc);
-        output << std::string(32, 'X');
-        BOOST_REQUIRE(output.good());
+// 即使尚未创建邀请和分享，也要在监听前发现对应密钥被替换。
+BOOST_AUTO_TEST_CASE(replaced_invite_or_share_key_fails_before_listening) {
+    for (const auto* name : { "invite.key", "share.key" }) {
+        Fixture fixture;
+        fixture.production();
+        const auto key = fixture.root / ".anof" / name;
+        {
+            std::ofstream output(key, std::ios::binary | std::ios::trunc);
+            output << std::string(32, 'X');
+            BOOST_REQUIRE(output.good());
+        }
+        fixture.start();
+        BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.stoppedCalls == 1; }));
+        BOOST_CHECK(fixture.startupError == ErrorCode::IntegrityError);
+        BOOST_CHECK(!fixture.server->port());
+        fixture.stopped();
+        BOOST_CHECK_EQUAL(std::filesystem::file_size(key), 32U);
     }
-    fixture.start();
-    BOOST_REQUIRE(drive(fixture.loop, [&] { return fixture.stoppedCalls == 1; }));
-    BOOST_CHECK(fixture.startupError == ErrorCode::IntegrityError);
-    BOOST_CHECK(!fixture.server->port());
-    fixture.stopped();
-    BOOST_CHECK_EQUAL(std::filesystem::file_size(key), 32U);
 }
 
 // 缺少数据库时拒绝监听且不创建空库。

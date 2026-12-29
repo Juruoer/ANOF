@@ -5,6 +5,7 @@
 #include <anof/infrastructure/crypto/SodiumSessionTokenCodec.h>
 #include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/InstanceIdentity.h>
+#include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/integration/InitializedInstance.h>
 #include <tests/integration/UnknownCommitStore.h>
@@ -630,7 +631,7 @@ BOOST_AUTO_TEST_CASE(disable_batch_stops_on_lost_commit_acknowledgement) {
     BOOST_CHECK(f.execute<AdminUserView>(ctx, GetUserCommand{ last.id }).value().user.enabled);
 }
 
-// 隐藏邀请按输入顺序返回，重复操作遵守可见性规则。
+// 删除邀请按输入顺序返回，重复操作报告未找到。
 BOOST_AUTO_TEST_CASE(invite_history_dispatch_preserves_batch_order_and_repeat_visibility) {
     Fixture f;
     f.start();
@@ -655,10 +656,10 @@ BOOST_AUTO_TEST_CASE(invite_history_dispatch_preserves_batch_order_and_repeat_vi
     BOOST_REQUIRE(visible);
     BOOST_CHECK(visible.value().token.view() == first.token.view());
     auto targets = BatchItems<InviteTarget>::from({ { id }, { valid.invite.id }, { absent }, { last.invite.id } }).value();
-    auto refused = f.execute<BatchReply<InviteId>>(accountContext(other), HideInvitesBatch{ targets, {} });
+    auto refused = f.execute<BatchReply<InviteId>>(accountContext(other), DeleteInvitesBatch{ targets, {} });
     BOOST_REQUIRE(!refused);
     BOOST_CHECK(refused.error().code == ErrorCode::Forbidden);
-    HideInvitesBatch cancelled{ targets, {} };
+    DeleteInvitesBatch cancelled{ targets, {} };
     cancelled.stop.requestStop();
     auto skipped = f.execute<BatchReply<InviteId>>(ctx, std::move(cancelled));
     BOOST_REQUIRE(skipped);
@@ -666,18 +667,17 @@ BOOST_AUTO_TEST_CASE(invite_history_dispatch_preserves_batch_order_and_repeat_vi
     for (const auto& item : skipped.value())
         BOOST_CHECK(std::get<BatchUnexecuted>(item.outcome).reason == BatchStop::ServiceUnavailable);
     BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ id }));
-    auto single = f.execute<InviteVisibility>(ctx, HideInviteCommand{ id });
+    auto single = f.execute<void>(ctx, DeleteInviteCommand{ id });
     BOOST_REQUIRE(single);
-    auto batch = f.execute<BatchReply<InviteId>>(ctx, HideInvitesBatch{ targets, {} });
+    auto batch = f.execute<BatchReply<InviteId>>(ctx, DeleteInvitesBatch{ targets, {} });
     BOOST_REQUIRE(batch);
     BOOST_REQUIRE_EQUAL(batch.value().size(), 4U);
-    BOOST_CHECK(std::holds_alternative<std::monostate>(batch.value()[0].outcome));
-    BOOST_CHECK(std::get<BatchRejected>(batch.value()[1].outcome).code == ErrorCode::InviteStillValid);
+    BOOST_CHECK(std::get<BatchRejected>(batch.value()[0].outcome).code == ErrorCode::NotFound);
+    BOOST_CHECK(std::holds_alternative<std::monostate>(batch.value()[1].outcome));
     BOOST_CHECK(std::get<BatchRejected>(batch.value()[2].outcome).code == ErrorCode::NotFound);
     BOOST_CHECK(std::holds_alternative<std::monostate>(batch.value()[3].outcome));
-    auto retry = f.execute<InviteVisibility>(ctx, HideInviteCommand{ id });
-    BOOST_REQUIRE(retry);
-    BOOST_CHECK(retry.value().hiddenAt == single.value().hiddenAt);
+    auto retry = f.execute<void>(ctx, DeleteInviteCommand{ id });
+    BOOST_REQUIRE(!retry && retry.error().code == ErrorCode::NotFound);
     auto hidden = f.execute<RevealedInvite>(ctx, RevealInviteCommand{ last.invite.id });
     BOOST_REQUIRE(!hidden);
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
@@ -711,7 +711,7 @@ BOOST_AUTO_TEST_CASE(invite_unknown_commit_reopens_connection_and_stops_the_batc
     BOOST_CHECK(uncertain.error().code == ErrorCode::CommitOutcomeUnknown);
     BOOST_REQUIRE(f.execute<RevealedInvite>(ctx, RevealInviteCommand{ first }));
     arm();
-    auto batch = f.execute<BatchReply<InviteId>>(ctx, HideInvitesBatch{
+    auto batch = f.execute<BatchReply<InviteId>>(ctx, DeleteInvitesBatch{
                                                           BatchItems<InviteTarget>::from({ { first }, { last } }).value(),
                                                           {} });
     BOOST_REQUIRE(batch);
@@ -761,11 +761,9 @@ BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_afte
     Fixture f;
     f.start();
     const auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
-    TransferPolicySettings policy;
-    policy.defaultUploads = TransferCount::from(13).value();
-    auto limits = InstanceTransferLimits::from(policy, {}).value();
-    AdminResourceExecutor executor(f.loop, f.metadata, limits);
-    policy.defaultUploads = TransferCount::from(4).value();
+    DiskExecutor disk(f.loop);
+    UploadExecutor transfers(f.loop, f.metadata, disk, {});
+    AdminResourceExecutor executor(f.loop, f.metadata, InstanceTransferLimits::from({}, {}).value(), &transfers);
     std::optional<QuotaDefaultsView> initial;
     auto get = executor.submit(ctx, GetQuotaDefaults{}, [&](TaskCompletion<QuotaDefaultsView> completed) {
         initial = std::get<Result<QuotaDefaultsView>>(completed.outcome).value();
@@ -789,10 +787,10 @@ BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_afte
     auto& handle = std::get<AcceptedTask>(queued).handle;
     BOOST_CHECK(handle->cancelBeforeStart() == CancelBeforeStartResult::Cancelled);
     auto submit = [&] {
-        return executor.submit(ctx, GetInstanceTransferLimits{}, [&](auto result) {
+        return executor.runtimeUsage(ctx, [&](auto result) {
             f.loop.assertInLoopThread();
-            auto& value = std::get<Result<InstanceTransferLimits>>(result.outcome);
-            BOOST_CHECK(value && value.value().defaultUploads().value() == 13);
+            auto& value = std::get<Result<RuntimeUsage>>(result.outcome);
+            BOOST_CHECK(value && value.value().valid());
             ++completed;
         });
     };
@@ -845,4 +843,26 @@ BOOST_AUTO_TEST_CASE(admin_resource_unknown_write_forces_fresh_read_without_repl
     BOOST_CHECK(latest.value().tag == initial.tag);
     BOOST_CHECK_EQUAL(reopens->load(), 1U);
     executor.requestStop();
+}
+
+// 磁盘执行器根本未启动，轻量刷新依然必须鉴权并在所属循环返回真实计数。
+BOOST_AUTO_TEST_CASE(runtime_sampling_does_not_require_disk_workers) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    DiskExecutor disk(f.loop);
+    UploadExecutor transfers(f.loop, f.metadata, disk, {});
+    AdminResourceExecutor executor(f.loop, f.metadata, InstanceTransferLimits::from({}, {}).value(), &transfers);
+    std::optional<Result<RuntimeUsage>> reply;
+    auto job = executor.runtimeUsage(ctx, [&](TaskCompletion<RuntimeUsage> done) { reply.emplace(std::get<Result<RuntimeUsage>>(done.outcome)); });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
+    BOOST_REQUIRE(!reply);
+    BOOST_REQUIRE(drive(f.loop, [&] { return bool(reply); }));
+    BOOST_REQUIRE(*reply);
+    auto& value = reply->value();
+    BOOST_CHECK(value.valid() && !value.concurrentUploads && !value.concurrentDownloads && !value.anonymousDownloads);
+    BOOST_CHECK(!disk.snapshot().ready && !disk.snapshot().outstanding);
+    executor.requestStop();
+    auto rejected = executor.runtimeUsage(ctx, [](TaskCompletion<RuntimeUsage>) { BOOST_FAIL("rejected task delivered"); });
+    BOOST_CHECK(std::get<SubmitError>(rejected) == SubmitError::Stopping);
 }

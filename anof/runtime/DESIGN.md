@@ -85,9 +85,9 @@ MetadataExecutor 停止时将尚未运行的任务标为取消，正在运行的
 
 ## 身份与密码任务
 
-[AdminResourceExecutor](AdminResourceExecutor.h) 使用同一条元数据队列校验管理员会话。注册默认额度从数据库读取，替换时带版本条件。实例传输限制取自本次启动的配置快照，查询不会重读配置文件。
+[AdminResourceExecutor](AdminResourceExecutor.h) 通过元数据队列校验管理员会话。注册默认额度从数据库读取，替换时带版本条件。完整概况由 [UploadExecutor](UploadExecutor.h) 分阶段读取元数据、磁盘状态和所属循环的传输名额。三处有各自的采样时间。轻量刷新在授权后只取循环上的计数，不排队等待磁盘。
 
-[InstanceIdentity](InstanceIdentity.cc) 在元数据线程读取实例 ID 与密钥标识，关闭读快照后通过实例锁加载邀请密钥。绑定不符时启动失败。密钥由工作线程持有，先于服务器释放实例锁销毁。只传数据库路径的离线工厂无法签发或回看邀请。
+[InstanceIdentity](InstanceIdentity.cc) 在元数据线程读取实例 ID 与密钥标识，关闭读快照后通过实例锁分别加载邀请和分享密钥。绑定不符时启动失败。密钥由工作线程持有，先于服务器释放实例锁销毁。只传数据库路径的离线工厂无法签发或回看邀请。
 
 [IdentityExecutor](IdentityExecutor.h) 借用已经就绪的 MetadataExecutor。登录和改密先读取资料、关闭快照，再交给单独的密码线程计算，最后回到元数据线程复核并提交。注册先计算哈希，再提交邀请消费和账户创建。不存在的账户也执行 dummy 验证。
 
@@ -136,6 +136,18 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 每次 `pull` 最多返回一个 64 KiB 块。HTTP writer 接纳多少字节，就通过 `consumed` 确认多少；上一块没有全部确认前不能继续 pull。零字节不刷新无进展期限。`blobPinned()` 只供观察，内容删除仍要取得注册表的排他资格。
 
 取消回调在 owner loop 调用；注册时若流已经取消，可以同步调用，因此回调必须幂等并弱引用请求状态。请求结束或流析构只发起停止，读资格要保持到文件在所属通道关闭并消费完成结果。已授权下载不随登出结束，但确认禁用账户或受理注销后，协调器会取消该用户的活动读流。提交结果未知时先重新核对账户状态。
+
+### 分享访问与下载
+
+[ShareExecutor](ShareExecutor.h) 将创建、回看、兑换和目录读取交给身份执行器。兑换使用独立的 [VisitLimiter](VisitLimiter.h)，按全局、来源及来源与分享的组合限制尝试次数。短期凭据由元数据线程保管，详见[访客读取](../application/sharing/README.md#访客读取)。
+
+分享内容交给传输执行器。所有下载共用实例总名额和实例速率。匿名访客跨链接共用一组名额和带宽，已登录访客与自己的普通下载共用账户限制。实例名额和访客名额同时耗尽时优先报告实例满。HEAD 仍需授权，不占正文名额。
+
+一次下载取得读取资格后，即使撤销链接或节点移出范围，已有流仍可读完。新的请求，包括断点续传，都要重新授权。停止时先拒绝新的分享读取，已接纳的传输继续按普通下载规则清理。
+
+[MaintenanceExecutor](MaintenanceExecutor.cc) 在启动和每 60 秒的巡检中尝试清理失效历史。分享清理不依赖磁盘 GC，元数据队列满时留到下一轮。
+
+成功兑换后尝试记录一次访问。下载计数要等 HTTP 首次写入非空文件正文，每个新的 Range 请求都有可能单独计数。元数据繁忙、已有计数在途或正在停机时可以丢弃通知，不重试，也不占用清理名额。这两个数都不能证明对端收到了完整文件。
 
 ## 启动恢复与后台清理
 
@@ -188,9 +200,9 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 ## 浏览查询与游标签名
 
-[BrowseExecutor](BrowseExecutor.h) 复用 MetadataExecutor 的队列和完成存储，最多保留 128 个未退休任务，不另建线程。读任务异常返回 InternalError；隐藏和恢复等写任务异常按 CommitOutcomeUnknown 处理。取消只能与任务开始竞争，运行中的事务仍须完成；回调抛出也会归还名额。
+[BrowseExecutor](BrowseExecutor.h) 复用 MetadataExecutor 的队列和完成存储，最多保留 128 个未退休任务，不另建线程。读任务异常返回 InternalError；上传记录删除和原路径恢复等写任务异常按 CommitOutcomeUnknown 处理。取消只能与任务开始竞争，运行中的事务仍须完成；回调抛出也会归还名额。
 
-InstanceServer 通过 `browseDispatcher()` 暴露该入口，并在停止时关闭其准入。metadata worker 退出并处理完完成回调后，才满足实例停止屏障。`cursorAuthenticator()` 返回本实例独有的签名器，密钥不持久化，生命周期覆盖 HTTP 对象及其回调清理。签名器构造失败使实例创建失败。
+[HistoryDeletionExecutor](HistoryDeletionExecutor.h) 通过浏览队列删除上传记录，通过身份队列删除邀请，不单独分配线程或队列。InstanceServer 通过 `browseDispatcher()` 暴露该入口，并在停止时关闭其准入。metadata worker 退出并处理完完成回调后，才满足实例停止屏障。`cursorAuthenticator()` 返回本实例独有的签名器，密钥不持久化，生命周期覆盖 HTTP 对象及其回调清理。签名器构造失败使实例创建失败。
 
 ## 账户注销与传输恢复
 

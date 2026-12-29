@@ -212,6 +212,22 @@ BOOST_AUTO_TEST_CASE(restore_rejects_invalid_marker_and_extra_files_without_publ
         BOOST_CHECK_EQUAL(error.at("outcome"), "not_started");
         BOOST_CHECK(!std::filesystem::exists(target));
     };
+    // 单独降级每个标记并重算摘要，确保拒绝来自格式核对，而非 COMPLETE 不匹配。
+    const auto path = backup / "manifest.json";
+    std::ifstream input(path);
+    const std::string original((std::istreambuf_iterator<char>(input)), {});
+    infrastructure::crypto::SodiumMaintenanceDigest digest;
+    for (const auto* field : { "backup_format", "schema", "format" }) {
+        auto old = Json::parse(original);
+        old[field] = old.at(field).get<int>() - 1;
+        const auto bytes = old.dump() + "\n";
+        auto hash = digest.digest(bytes);
+        BOOST_REQUIRE(hash);
+        file(path, bytes);
+        file(backup / "COMPLETE", hash.value().toString() + "\n");
+        rejected(field);
+    }
+    file(path, original);
     file(backup / "COMPLETE", std::string(64, '0') + "\n");
     rejected("bad-marker");
     file(backup / "COMPLETE", marker);

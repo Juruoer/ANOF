@@ -4,6 +4,7 @@
 #include <anof/application/ports/MaintenanceFileStore.h>
 #include <anof/domain/identity/InviteHistory.h>
 #include <anof/domain/identity/Secrets.h>
+#include <anof/domain/sharing/ShareSecrets.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
 #include <anof/infrastructure/system/internal/MaintenanceIo.h>
 namespace anof::infrastructure::system::maintenance {
@@ -46,6 +47,7 @@ public:
     mutable std::optional<InstanceId> restorePrepared;
     mutable std::optional<PasswordHashLimits> restoreLimits;
     mutable std::optional<InviteKeyId> restoreKey;
+    mutable std::optional<ShareKeyId> restoreShareKey;
     /// 返回目标的最终路径引用，路径由本对象持有。
     const std::filesystem::path& target() const noexcept override { return finalPath; }
     /// 返回当前暂存路径引用，发布后不能靠该路径判断目录是否存在。

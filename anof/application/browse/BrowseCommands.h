@@ -1,4 +1,4 @@
-// 定义列表查询、历史隐藏与恢复请求所需的筛选和游标信息。
+// 定义列表查询、历史详情与恢复请求所需的筛选和游标信息。
 
 #pragma once
 #include <anof/application/RequestContext.h>
@@ -119,11 +119,6 @@ struct GetHistoricalTrashCommand {
     TrashId id;
 };
 
-/// 隐藏上传历史，保留用于查重和清理的任务记录。
-struct HideUploadHistoryCommand {
-    UploadId id;
-};
-
 /// 按回收记录版本尝试恢复到原路径。
 struct RestoreOriginalPathCommand {
     TrashId id;
@@ -137,11 +132,10 @@ struct HistoricalTrashView {
     SpacePath originalPath;
 };
 
-/// 组合任务快照、可见性和目标路径的解析结果。
+/// 组合任务快照和目标路径的解析结果。
 struct UploadHistoryView {
     InstanceId instance;
     Upload upload;
-    UploadHistoryVisibility visibility;
     UploadTargetPath targetPath;
 };
 

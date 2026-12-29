@@ -8,7 +8,8 @@
 - [Upload.h](Upload.h)：上传记录、原始创建参数、可变发布目标、状态、固定候选 Blob、已确认偏移、清理责任和稳定失败原因。原始参数用于创建去重，不能被后续改名覆盖。
 - [TransferPolicy.h](TransferPolicy.h)：记录完整性、状态迁移边界、条件替换、到期和保留时间计算。每次有效替换递增 generation；终态不复活，取消标志不清除，已确认偏移不回退。`COMMITTING → CANCELLED` 供发布恢复使用，不代表允许直接取消正在发布的文件。
 - [TransferPolicySettings.h](TransferPolicySettings.h)：分别表示上传和下载的实例与账户并发数、速率。速率覆盖分别保留继承和显式不限速两种取值。
-- [UploadSettings.h](UploadSettings.h) 定义活动数与记录数上限、期限和每批处理量。每条记录保留登记时的空闲期和绝对截止时间，进入终态后另存最早可删除时间。
+- [UploadSettings.h](UploadSettings.h) 定义活动数与记录数上限、期限和每批处理量。每条记录保留登记时的空闲期和绝对截止时间，进入终态后另存最早自动清理时间。
+- [UploadDeletion.h](UploadDeletion.h) 保存手动删除后的原登记键、账户、上传 ID 和时间。记录名额立即释放，但在原保留期结束且文件清理责任解除前，原键仍不能重新登记。
 - [Storage.h](Storage.h) 记录内容预算、已保存内容占用 P、上传预留 R 和预算版本。调低预算后，即使现有用量超出预算，仍可以清理内容。
 
 ## 内容预算怎么算

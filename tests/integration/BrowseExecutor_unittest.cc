@@ -1,6 +1,7 @@
 // 检查浏览任务的准入、取消及写入异常后的完成通知。
 
 #define BOOST_TEST_MODULE BrowseExecutorIntegration
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/runtime/BrowseExecutor.h>
 #include <muduox/net/EventLoop.h>
 #include <tests/integration/DriveFixture.h>
@@ -82,7 +83,7 @@ BOOST_AUTO_TEST_CASE(all_commands_share_worker_and_shutdown_drains) {
     take(f.run<BrowseUploadPage>(BrowseUploadsCommand{ kUploadOrder, {}, {} }));
     take(f.run<UploadHistoryView>(GetUploadHistoryCommand{ upload.id }));
     take(f.run<UploadHistoryView>(FindUploadHistoryCommand{ upload.clientUploadId }));
-    take(f.run<UploadHistoryVisibility>(HideUploadHistoryCommand{ upload.id }));
+    BOOST_REQUIRE(f.run<void>(DeleteUploadHistoryCommand{ upload.id }));
     take(f.run<BrowseTrashPage>(BrowseTrashCommand{ { kTrashOrder, {}, {} }, f.personal->id, {} }));
     take(f.run<HistoricalTrashView>(GetHistoricalTrashCommand{ trash.entry.id }));
     auto restored = take(f.run<NodeDetails>(RestoreOriginalPathCommand{ trash.entry.id, TrashCondition{ trash.entry.id, trash.entry.revision } }));
@@ -172,11 +173,10 @@ BOOST_AUTO_TEST_CASE(running_write_rejects_cancellation_and_finishes_during_stop
         return std::move(r).value(); }, [&](auto r) {BOOST_REQUIRE(r); ready = true; }));
     BOOST_REQUIRE(anof::test::waitFor(f.loop, [&] { return ready; }));
     unsigned completed = 0;
-    auto task = f.drive.submit(*f.admin, HideUploadHistoryCommand{ upload.id },
-                               [&](TaskCompletion<UploadHistoryVisibility> c) {
-                                   BOOST_REQUIRE(std::holds_alternative<Result<UploadHistoryVisibility>>(c.outcome));
-                                   auto result = take(std::move(std::get<Result<UploadHistoryVisibility>>(c.outcome)));
-                                   BOOST_CHECK(result.hiddenAt.has_value());
+    auto task = f.drive.submit(*f.admin, DeleteUploadHistoryCommand{ upload.id },
+                               [&](TaskCompletion<void> c) {
+                                   BOOST_REQUIRE(std::holds_alternative<Result<void>>(c.outcome));
+                                   BOOST_REQUIRE(std::get<Result<void>>(c.outcome));
                                    ++completed;
                                });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
@@ -192,5 +192,6 @@ BOOST_AUTO_TEST_CASE(running_write_rejects_cancellation_and_finishes_during_stop
     BOOST_CHECK(f.drive.stopped());
     f.reopen();
     auto read = take(dynamic_cast<BrowseMetadataStore&>(f.store()).beginBrowseRead());
-    BOOST_CHECK(take(read->uploadHistory().visibility(upload.userId, upload.id)).hiddenAt.has_value());
+    auto& evidence = dynamic_cast<UploadDeletionReader&>(read->uploads());
+    BOOST_REQUIRE(take(evidence.deletionById(upload.userId, upload.id)));
 }

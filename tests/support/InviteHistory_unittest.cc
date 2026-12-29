@@ -1,7 +1,8 @@
-// 核对邀请可见性、隐藏时间和失效判断。
+// 核对邀请密文、登录失败分类和批量删除结果。
 
 #define BOOST_TEST_MODULE AnofInviteHistory
 #include <anof/application/batch/BatchProgress.h>
+#include <anof/application/ports/HistoryDeletionDispatcher.h>
 #include <anof/application/ports/InviteProtection.h>
 #include <anof/domain/identity/LoginPolicy.h>
 #include <tests/support/InviteHistoryFixture.h>
@@ -64,11 +65,9 @@ BOOST_AUTO_TEST_CASE(disabled_requires_correct_password_and_unchanged_identity) 
     rejected(checkLoginCredentials(true, &before, &current));
 }
 
-// 按当前时间隐藏并保留首次操作时间。
-BOOST_AUTO_TEST_CASE(hide_uses_current_time_and_preserves_first_timestamp) {
+// 回看密文必须带有正确版本和长度。
+BOOST_AUTO_TEST_CASE(sealed_invite_requires_exact_format) {
     InviteSample f;
-    const auto invite = f.invitation();
-    InviteHistoryRecord row{ invite.info, invite.digest, f.payload() };
     const auto bytes = f.payload().bytes();
     BOOST_CHECK(SealedInvite::decode(bytes.data(), bytes.size()));
     BOOST_CHECK(!SealedInvite::decode(nullptr, bytes.size()));
@@ -76,43 +75,23 @@ BOOST_AUTO_TEST_CASE(hide_uses_current_time_and_preserves_first_timestamp) {
     BOOST_CHECK(!SealedInvite::decode(bytes.data(), bytes.size() + 1));
     BOOST_CHECK(!SealedInvite::from({}));
     BOOST_CHECK(!SealedInvite::from(SealedInvite::Bytes{ 2 }));
-    BOOST_CHECK(!decideInviteHide(row, f.clock.now()));
-    row.info.usedCount = InviteUseCount::from(1).value();
-    f.clock.time = row.info.expiresAt - std::chrono::microseconds(1);
-    auto denied = decideInviteHide(row, f.clock.now());
-    BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::InviteStillValid);
-    auto expired = decideInviteHide(row, row.info.expiresAt);
-    BOOST_REQUIRE(expired && expired.value().changed);
-    row.history = HiddenInvite{ expired.value().hiddenAt };
-    auto again = decideInviteHide(row, f.clock.now());
-    BOOST_REQUIRE(again && !again.value().changed);
-    BOOST_CHECK(again.value().hiddenAt == row.info.expiresAt);
-    row.history = f.payload();
-    row.info.usedCount = InviteUseCount::from(2).value();
-    BOOST_CHECK(decideInviteHide(row, f.clock.now()));
-    row.info.usedCount = {};
-    row.info.revokedAt = f.clock.now();
-    auto revoked = decideInviteHide(row, row.info.createdAt);
-    BOOST_REQUIRE(revoked);
-    BOOST_CHECK(revoked.value().hiddenAt == *row.info.revokedAt);
 }
 
 // 混合批次在提交不明时停止且保留先前结果。
-BOOST_AUTO_TEST_CASE(mixed_hide_stops_on_commit_unknown_without_losing_prior_results) {
+BOOST_AUTO_TEST_CASE(mixed_delete_stops_on_commit_unknown_without_losing_prior_results) {
     std::vector<InviteTarget> ids;
     for (char suffix : std::string("1234"))
         ids.push_back({ InviteId::parse(std::string("00000000-0000-4000-8000-00000000000") + suffix).value() });
-    HideInvitesBatch batch{ BatchItems<InviteTarget>::from(ids).value(), {} };
+    DeleteInvitesBatch batch{ BatchItems<InviteTarget>::from(ids).value(), {} };
     BatchProgress<InviteId> progress(ids.size());
     progress.record(batch.targets, std::monostate{});
-    progress.record(batch.targets, ErrorCode::InviteStillValid);
+    progress.record(batch.targets, ErrorCode::NotFound);
     progress.record(batch.targets, ErrorCode::CommitOutcomeUnknown);
     auto items = progress.take();
     BOOST_REQUIRE_EQUAL(items.size(), ids.size());
     for (std::size_t i = 0; i < ids.size(); ++i) BOOST_CHECK(items[i].id == ids[i].id);
     BOOST_CHECK(std::holds_alternative<std::monostate>(items[0].outcome));
-    BOOST_CHECK(std::get<BatchRejected>(items[1].outcome).code == ErrorCode::InviteStillValid);
+    BOOST_CHECK(std::get<BatchRejected>(items[1].outcome).code == ErrorCode::NotFound);
     BOOST_CHECK(std::holds_alternative<BatchCommitUnknown>(items[2].outcome));
     BOOST_CHECK(std::get<BatchUnexecuted>(items[3].outcome).reason == BatchStop::CommitUnknown);
 }

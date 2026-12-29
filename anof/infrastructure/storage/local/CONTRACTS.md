@@ -55,14 +55,14 @@ Backup 和 Inventory 只保存创建时 operationId 的值，不保留上下文�
 
 ## 备份与恢复发布
 
-[格式 2 清单与 JSONL 索引](internal/BackupEncoding.cc)记录实例内容绑定、对象身份、原文长度与摘要、实际存储长度与摘要，并区分物理文件和版本字节总量。每个被引用的 Blob 只复制一次，按 ID 严格递增。加密对象原样复制，验证时还要借助副本中的版本页认证内容。`COMPLETE` 保存清单原始字节摘要，不能替代对数据库、配置、对象和文件集合的验证。
+[格式 3 清单与 JSONL 索引](internal/BackupEncoding.cc)记录实例内容绑定、对象身份、原文长度与摘要、实际存储长度与摘要，并区分物理文件和版本字节总量。每个被引用的 Blob 只复制一次，按 ID 严格递增。加密对象原样复制，验证时还要借助副本中的版本页认证内容。`COMPLETE` 保存清单原始字节摘要，不能替代对数据库、配置、对象和文件集合的验证。
 
 原始保全制品使用独立的 `raw-manifest.json`，记录源 metadata/inventory 摘要和文件清单。`verifyOriginal` 核对受限 JSON、完成标记、逐文件哈希及精确平面目录集合，不打开副本 SQLite。原始保全与规范化产品备份是不同格式，`openBackup` 不接受前者。
 
-[恢复用例](../../../application/maintenance/Backup.cc)在[新目标同级的暂存目录](../../system/README.md#离线获取和捕获)准备实例。产品备份不含内容主密钥或 `invite.key`。恢复保留实例 ID、内容身份和内容密钥绑定。加密备份必须提供原内容密钥，邀请密钥则重新生成。
+[恢复用例](../../../application/maintenance/Backup.cc)在[新目标同级的暂存目录](../../system/README.md#离线获取和捕获)准备实例。产品备份不含内容主密钥、`invite.key` 或 `share.key`。恢复保留实例 ID、内容身份和内容密钥绑定。加密备份必须提供原内容密钥，邀请和分享密钥分别重新生成。
 
 1. `openBackup` 打开备份，`copyBackup` 复制并核对数据库、对象和索引。全部复制成功后，文件适配器将来源清单保存到目标的 `restoreManifest`。单独复制数据库文件不能代替这一步。
-2. `writeConfiguration` 写入[显式提供的配置](../../config/README.md#初始化和恢复写入)。[prepareRestore](../../persistence/sqlite/MAINTENANCE.md#导出规范化与恢复准备) 校验来源清单与内容绑定，创建并绑定新邀请密钥。
-3. `sealRestoredInstance` 核对数据库、对象与密钥标识，将文件移入暂存实例的 `.anof`，写出格式标记并持锁验证能重新打开内容 Store。封存成功后才能调用 `publish`。
+2. `writeConfiguration` 写入[显式提供的配置](../../config/README.md#初始化和恢复写入)。[prepareRestore](../../persistence/sqlite/MAINTENANCE.md#导出规范化与恢复准备) 校验来源清单与内容绑定，创建并绑定新邀请和分享密钥。
+3. `sealRestoredInstance` 核对数据库、对象和暂存文件集合，重新读取分享密钥并比对恢复时的标识。密钥被替换时拒绝封存和发布。通过检查后，将文件移入暂存实例的 `.anof`，写出格式标记并持锁验证能重新打开内容 Store。封存成功后才能调用 `publish`。
 
 封存按文件、分片、objects、.anof、staging 的子到父顺序同步；空对象恢复也必须同步 objects。必要同步失败不能将目标标为 sealed 或 publishable，发生文件变化后保留 Unknown 和 staging。发布以不覆盖 rename 完成，再同步目标父目录。失败 staging 和已发布但同步未知的目标都留给调用者复核，不自动删除或覆盖重试。

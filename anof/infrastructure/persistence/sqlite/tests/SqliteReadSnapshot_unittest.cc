@@ -1,6 +1,7 @@
 // 比对独立读视图、写事务和新连接中相关资源的可见性。
 
 #include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/InviteHistoryRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
 
@@ -93,8 +94,8 @@ struct Fixture {
 };
 }  // namespace
 
-// 隐藏邀请后旧视图仍可见原记录，新事务才看到变更。
-BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_hide_and_fresh_transaction_observes_it) {
+// 删除邀请后旧视图仍可见原记录，新事务才看到变更。
+BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_deletion_and_fresh_transaction_observes_it) {
     Fixture f;
     auto invite = id<InviteId>(1);
     auto expires = now + std::chrono::hours(1);
@@ -115,20 +116,18 @@ BOOST_AUTO_TEST_CASE(invite_history_snapshot_precedes_hide_and_fresh_transaction
     {
         auto tx = other.value()->beginWrite();
         BOOST_REQUIRE(tx);
-        auto& history = dynamic_cast<InviteHistoryRepository&>(tx.value()->invites());
-        BOOST_REQUIRE(history.hide(invite, expires));
-        BOOST_REQUIRE(history.appendAccess({ id<RequestId>(2), expires, id<UserId>(1), invite, InviteAccessAction::Hidden }));
+        auto& deletion = dynamic_cast<InviteDeletionRepository&>(tx.value()->invites());
+        BOOST_REQUIRE(deletion.deleteInvite(id<UserId>(1), invite, id<RequestId>(2), expires));
         BOOST_REQUIRE(tx.value()->commit());
     }
     auto before = reader.history(invite);
     BOOST_REQUIRE(before && before.value());
-    BOOST_CHECK(std::holds_alternative<SealedInvite>(before.value()->history));
+    BOOST_CHECK(before.value()->sealed.bytes() == SealedInvite::from({ 1 }).value().bytes());
     snapshot.reset();
     auto fresh = f.write();
     auto& history = dynamic_cast<InviteHistoryRepository&>(fresh->invites());
     auto after = history.history(invite);
-    BOOST_REQUIRE(after && after.value());
-    BOOST_CHECK(std::holds_alternative<HiddenInvite>(after.value()->history));
+    BOOST_REQUIRE(after && !after.value());
     BOOST_CHECK(!fresh->invites().find(invite).value());
     BOOST_CHECK(history.inviteKeyId().value().bytes == binding.value().bytes);
 }

@@ -44,7 +44,7 @@ struct InviteSample {
     }
 };
 
-/// Tests can revoke a session, hide the row or fail decryption between the two snapshots.
+/// Tests can revoke a session, delete the row or fail decryption between the two snapshots.
 struct InviteProtectionFixture final : InviteProtection {
     InstanceId owner = InstanceId::parse("00000000-0000-4000-8000-000000000010").value();
     InviteKeyId fingerprint{ { 1 } };
@@ -68,17 +68,9 @@ struct InviteHistoryDispatcherFixture final : InviteHistoryDispatcher {
     using Handler = std::function<TaskSubmission(RequestContext, Command, Completion<Value>)>;
 
     Handler<RevealInviteCommand, RevealedInvite> reveal;
-    Handler<HideInviteCommand, InviteVisibility> hide;
-    Handler<HideInvitesBatch, BatchReply<InviteId>> batch;
 
     TaskSubmission submit(RequestContext ctx, RevealInviteCommand cmd, Completion<RevealedInvite> done) override {
         return reveal(std::move(ctx), cmd, std::move(done));
-    }
-    TaskSubmission submit(RequestContext ctx, HideInviteCommand cmd, Completion<InviteVisibility> done) override {
-        return hide(std::move(ctx), cmd, std::move(done));
-    }
-    TaskSubmission submit(RequestContext ctx, HideInvitesBatch cmd, Completion<BatchReply<InviteId>> done) override {
-        return batch(std::move(ctx), std::move(cmd), std::move(done));
     }
 };
 }  // namespace anof::testing

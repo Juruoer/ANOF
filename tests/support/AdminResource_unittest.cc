@@ -114,7 +114,6 @@ BOOST_AUTO_TEST_CASE(dispatcher_preserves_typed_condition_context_and_rejection)
     RequestContext ctx{ { SessionDigest({}), CredentialMode::Cookie }, RequestId::parse("00000000-0000-4000-8000-000000000004").value() };
     const auto view = quotaDefaultsView(settings()).value();
     fixture.getQuotaDefaults = [](auto, auto, auto) { return SubmitError::Stopping; };
-    fixture.getInstanceTransferLimits = [](auto, auto, auto) { return SubmitError::QueueFull; };
     fixture.setQuotaDefaults = [&](RequestContext actual, SetQuotaDefaults command, auto) {
         BOOST_CHECK(actual.requestId == ctx.requestId);
         BOOST_CHECK(actual.credential.mode == CredentialMode::Cookie);
@@ -124,7 +123,6 @@ BOOST_AUTO_TEST_CASE(dispatcher_preserves_typed_condition_context_and_rejection)
     };
     BOOST_CHECK(std::get<SubmitError>(dispatcher.submit(ctx, GetQuotaDefaults{}, {})) == SubmitError::Stopping);
     BOOST_CHECK(std::get<SubmitError>(dispatcher.submit(ctx, SetQuotaDefaults{ view.tag, view.value }, {})) == SubmitError::InternalError);
-    BOOST_CHECK(std::get<SubmitError>(dispatcher.submit(ctx, GetInstanceTransferLimits{}, {})) == SubmitError::QueueFull);
 }
 }  // namespace
 }  // namespace anof::testing

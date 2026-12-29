@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import http.client
+import json
 import re
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 from account_deletion import serving
 from tls_proxy import initialize, require
@@ -54,19 +56,54 @@ def check_limits(exe, root):
         extra = request(space, "extra", b"x")
         row = api.call("POST", "/uploads", 201, admin, first)
         path = "/uploads/" + row["id"]
-        cancel = "/uploads/" + api.upload(admin, space, "to-cancel", 1)
+        doomed = request(space, "to-cancel", b"x")
+        cancel = "/uploads/" + api.call("POST", "/uploads", 201, admin, doomed)["id"]
         denied(admin, extra, "USER_ACTIVE")
         denied(member, other, "INSTANCE_ACTIVE")
         api.call("DELETE", cancel, 204, admin)
-        api.call("PUT", cancel + "/history", 200, admin, {"hidden": True})
         denied(admin, extra, "USER_RECORDS")
         denied(member, other, "INSTANCE_RECORDS")
         require(api.call("POST", "/uploads", 200, admin, first)["id"] == row["id"], "replay")
         api.call("POST", "/uploads", 409, admin, {**first, "name": "changed"})
         api.call("GET", CAPACITY, 401)
         cap = api.call("GET", CAPACITY, auth=admin)
-        require(cap["active_count"] == "1" and cap["record_count"] == "2", "hidden history")
+        require(cap["active_count"] == "1" and cap["record_count"] == "2", "cancelled upload occupies a record")
         require(api.call("GET", CAPACITY, auth=member)["record_count"] == "0", "account isolation")
+        api.call("DELETE", cancel + "/history", 204, admin)
+        api.call("DELETE", cancel + "/history", 404, admin)
+        require(api.call("GET", CAPACITY, auth=admin)["record_count"] == "1", "user slot not released")
+        # 另一账户在原实例已满时被拒，删除后应立即取得唯一空位。
+        reused = api.call("POST", "/uploads", 201, member, other)
+        reused_path = "/uploads/" + reused["id"]
+        api.call("DELETE", reused_path, 204, member)
+        api.call("DELETE", reused_path + "/history", 204, member)
+    # 提高活动上限，确保接下来的拒绝只来自记录名额。
+    configure(root, max_active_uploads_total=3)
+    with serving(exe, root) as (api, _):
+        gate = Barrier(2)
+
+        def compete(owner, candidate):
+            with closing(http.client.HTTPConnection("127.0.0.1", api.port, timeout=5)) as conn:
+                gate.wait(timeout=3)
+                conn.request("POST", "/api/v1/uploads", json.dumps(candidate),
+                             {"Authorization": "Bearer " + owner, "Content-Type": "application/json"})
+                response = conn.getresponse()
+                return owner, response.status, json.load(response)
+
+        # 两个账户同时争用最后的实例名额。哪一方胜出都要清掉新增任务。
+        # 获胜任务删除后仍有防重证据，两个竞争者都不能复用后续额度检查的键。
+        candidate = request(space, "admin-contender", b"x")
+        contender = request(private(api, member), "contender", b"x")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(compete, admin, candidate), pool.submit(compete, member, contender)]
+            outcomes = sorted((job.result() for job in jobs), key=lambda result: result[1])
+        require([result[1] for result in outcomes] == [201, 429], "last record admitted twice")
+        require(outcomes[1][2]["error"]["details"]["reason"] == "INSTANCE_RECORDS", "last record slot")
+        owner, _, winner = outcomes[0]
+        resource = "/uploads/" + winner["id"]
+        api.call("DELETE", resource, 204, owner)
+        api.call("DELETE", resource + "/history", 204, owner)
+        api.call("POST", "/uploads", 409, admin, doomed)
     limit = [exe, "--json", "users", "limit", "set", "--root", root, "--max-users"]
     require(subprocess.run([*limit, "1"], capture_output=True, timeout=10).returncode == 3, "occupied users")
     configure(root, upload_idle_timeout_days=1, upload_max_lifetime_days=2, upload_history_retention_days=1,
@@ -74,9 +111,11 @@ def check_limits(exe, root):
     with serving(exe, root) as (api, _):
         admin = api.login()
         cap = api.call("GET", CAPACITY, auth=admin)
-        require(cap["upload_idle_timeout_days"] == 1 and cap["record_count"] == "2", "new configuration")
+        require(cap["upload_idle_timeout_days"] == 1 and cap["record_count"] == "1", "new configuration")
         require(api.call("GET", path, auth=admin)["expires_at"] == row["expires_at"], "shortened deadline")
-        require(api.call("GET", cancel, auth=admin)["history_hidden_at"], "lost hidden history")
+        api.call("GET", cancel, 404, admin)
+        conflict = api.call("POST", "/uploads", 409, admin, doomed)
+        require(conflict["error"]["code"] == "UPLOAD_KEY_CONFLICT", "lost deletion evidence")
         api.call("PATCH", path, 204, admin, b"abc", PATCH)
         api.call("POST", path + "/complete", 202, admin, {})
         api.wait(path, admin, "COMPLETED")

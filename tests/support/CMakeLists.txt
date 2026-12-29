@@ -29,3 +29,9 @@ set_tests_properties(anof_content_contract_unittest PROPERTIES TIMEOUT 15 LABELS
 target_sources(anof_content_contract_unittest PRIVATE ContentFixture.h)
 target_link_libraries(anof_content_contract_unittest PRIVATE anof_application)
 target_compile_options(anof_content_contract_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sharing_unittest Sharing_unittest.cc)
+set_tests_properties(anof_sharing_unittest PROPERTIES TIMEOUT 10 LABELS "unit;domain;application;security")
+target_sources(anof_sharing_unittest PRIVATE SharingFixture.h ShareDispatcherFixture.h)
+target_link_libraries(anof_sharing_unittest PRIVATE anof_application)
+target_compile_options(anof_sharing_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

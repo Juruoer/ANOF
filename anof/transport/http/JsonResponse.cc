@@ -34,8 +34,6 @@ ErrorDescription describe(ProtocolError error) {
         return { 401, "Unauthorized", "INVALID_CREDENTIALS", "Invalid credentials" };
     case ProtocolError::AccountDisabled:
         return { 403, "Forbidden", "ACCOUNT_DISABLED", "Account disabled" };
-    case ProtocolError::InviteStillValid:
-        return { 409, "Conflict", "INVITE_STILL_VALID", "Invite still valid" };
     case ProtocolError::InviteUnavailable:
         return { 409, "Conflict", "INVITE_UNAVAILABLE", "Invitation unavailable" };
     case ProtocolError::UserLimitReached:
@@ -73,6 +71,16 @@ ErrorDescription describe(ProtocolError error) {
         return { 413, "Content Too Large", "REQUEST_TOO_LARGE", "Request body too large" };
     case ProtocolError::UnsupportedMediaType:
         return { 415, "Unsupported Media Type", "UNSUPPORTED_MEDIA_TYPE", "Unsupported content type or encoding" };
+    case ProtocolError::ShareKeyConflict:
+        return { 409, "Conflict", "SHARE_KEY_CONFLICT", "Share key conflict" };
+    case ProtocolError::ShareLimitReached:
+        return { 409, "Conflict", "SHARE_LIMIT_REACHED", "Share limit reached" };
+    case ProtocolError::SharePasswordRequired:
+        return { 403, "Forbidden", "SHARE_PASSWORD_REQUIRED", "Share password required" };
+    case ProtocolError::SharePasswordInvalid:
+        return { 403, "Forbidden", "SHARE_PASSWORD_INVALID", "Invalid share password" };
+    case ProtocolError::VisitLimitReached:
+        return { 429, "Too Many Requests", "SESSION_LIMIT_REACHED", "Session limit reached" };
     case ProtocolError::RateLimited:
         return { 429, "Too Many Requests", "RATE_LIMITED", "Request rate exceeded" };
     case ProtocolError::CommitOutcomeUnknown:
@@ -227,8 +235,6 @@ ProtocolError protocolError(ErrorCode code) {
         return ProtocolError::InvalidCredentials;
     case ErrorCode::AccountDisabled:
         return ProtocolError::AccountDisabled;
-    case ErrorCode::InviteStillValid:
-        return ProtocolError::InviteStillValid;
     case ErrorCode::InviteUnavailable:
         return ProtocolError::InviteUnavailable;
     case ErrorCode::UserLimitReached:
@@ -239,6 +245,14 @@ ProtocolError protocolError(ErrorCode code) {
         return ProtocolError::PreconditionFailed;
     case ErrorCode::PreconditionRequired:
         return ProtocolError::PreconditionRequired;
+    case ErrorCode::ShareKeyConflict:
+        return ProtocolError::ShareKeyConflict;
+    case ErrorCode::ShareLimitReached:
+        return ProtocolError::ShareLimitReached;
+    case ErrorCode::SharePasswordRequired:
+        return ProtocolError::SharePasswordRequired;
+    case ErrorCode::SharePasswordInvalid:
+        return ProtocolError::SharePasswordInvalid;
     case ErrorCode::RateLimited:
         return ProtocolError::RateLimited;
     case ErrorCode::SessionLimitReached:

@@ -1,4 +1,4 @@
-// 提交注册默认额度读写和实例传输限制查询。
+// 提交注册默认额度读写。
 
 #pragma once
 
@@ -17,11 +17,8 @@ struct SetQuotaDefaults {
     QuotaDefaults value;
 };
 
-/// 查询实例级传输保护和默认策略。
-struct GetInstanceTransferLimits {};
-
 /// 异步查询实例资源和管理注册默认额度。
-/// 三项操作均须验证当前管理员身份。拒绝投递不回调，接纳后在所属循环异步完成一次。
+/// 两项操作均须验证当前管理员身份。拒绝投递不回调，接纳后在所属循环异步完成一次。
 class AdminResourceDispatcher {
 public:
     virtual ~AdminResourceDispatcher() = default;
@@ -31,8 +28,5 @@ public:
 
     /// 按版本更新新账户默认额度，既有账户不随之调整。
     virtual TaskSubmission submit(RequestContext, SetQuotaDefaults, Completion<QuotaDefaultsView>) = 0;
-
-    /// 异步查询实例级传输保护和默认策略。
-    virtual TaskSubmission submit(RequestContext, GetInstanceTransferLimits, Completion<InstanceTransferLimits>) = 0;
 };
 }  // namespace anof

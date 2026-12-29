@@ -410,13 +410,10 @@ BOOST_AUTO_TEST_CASE(invite_reveal_checks_current_authority_and_same_visible_rec
         gate.onOpen = {};
         return result;
     };
-    auto denied = service.execute(actor, HideInviteCommand{ id });
-    BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::InviteStillValid);
     auto revoked = revealDuring([&] { BOOST_REQUIRE(f.service->execute(actor, RevokeInviteCommand{ id })); });
     BOOST_REQUIRE(revoked && revoked.value().invite.revokedAt);
     BOOST_CHECK(revoked.value().token.view() == created.token.view());
-    auto hidden = revealDuring([&] { BOOST_REQUIRE(f.service->execute(actor, HideInviteCommand{ id })); });
+    auto hidden = revealDuring([&] { BOOST_REQUIRE(f.service->execute(actor, DeleteInviteCommand{ id })); });
     BOOST_REQUIRE(!hidden);
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
     auto second = f.invite(actor);
@@ -426,8 +423,8 @@ BOOST_AUTO_TEST_CASE(invite_reveal_checks_current_authority_and_same_visible_rec
     BOOST_CHECK(expired.error().code == ErrorCode::Unauthenticated);
 }
 
-// 回看或隐藏邀请的提交结果不明时不得报告成功。
-BOOST_AUTO_TEST_CASE(invite_disclosure_and_hide_do_not_claim_success_after_uncertain_commit) {
+// 回看或删除邀请的提交结果不明时不得报告成功。
+BOOST_AUTO_TEST_CASE(invite_disclosure_and_deletion_do_not_claim_success_after_uncertain_commit) {
     Fixture f;
     auto login = f.login();
     auto actor = f.context(login);
@@ -441,18 +438,18 @@ BOOST_AUTO_TEST_CASE(invite_disclosure_and_hide_do_not_claim_success_after_uncer
     auto reveal = uncertain.execute(actor, RevealInviteCommand{ id });
     BOOST_REQUIRE(!reveal);
     BOOST_CHECK(reveal.error().code == ErrorCode::CommitOutcomeUnknown);
-    auto hide = uncertain.execute(actor, HideInviteCommand{ id });
-    BOOST_REQUIRE(!hide);
-    BOOST_CHECK(hide.error().code == ErrorCode::CommitOutcomeUnknown);
-    auto repeated = f.service->execute(actor, HideInviteCommand{ id });
-    BOOST_REQUIRE(repeated);
+    auto erased = uncertain.execute(actor, DeleteInviteCommand{ id });
+    BOOST_REQUIRE(!erased);
+    BOOST_CHECK(erased.error().code == ErrorCode::CommitOutcomeUnknown);
+    auto repeated = f.service->execute(actor, DeleteInviteCommand{ id });
+    BOOST_REQUIRE(!repeated && repeated.error().code == ErrorCode::NotFound);
     auto hidden = f.service->execute(actor, RevealInviteCommand{ id });
     BOOST_REQUIRE(!hidden);
     BOOST_CHECK(hidden.error().code == ErrorCode::NotFound);
 }
 
-// 过期后不能回看，时钟回拨也不改写首次隐藏时间。
-BOOST_AUTO_TEST_CASE(expiry_and_clock_rollback_preserve_the_first_hide_and_forbid_late_reveal) {
+// 到期仍可回看，删除后回拨时钟不会恢复凭据。
+BOOST_AUTO_TEST_CASE(expired_invitation_can_be_revealed_until_deleted) {
     Fixture f;
     auto login = f.login();
     auto ctx = f.context(login);
@@ -462,21 +459,15 @@ BOOST_AUTO_TEST_CASE(expiry_and_clock_rollback_preserve_the_first_hide_and_forbi
     anof::testing::InviteClock clock;
     IdentityService service(*r.metadata, clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites,
                             r.identity->protection.get());
-    clock.time = created.invite.expiresAt - std::chrono::microseconds(1);
-    auto early = service.execute(ctx, HideInviteCommand{ id });
-    BOOST_REQUIRE(!early);
-    BOOST_CHECK(early.error().code == ErrorCode::InviteStillValid);
     clock.time = created.invite.expiresAt;
     auto expired = service.execute(ctx, RevealInviteCommand{ id });
     BOOST_REQUIRE(expired);
     BOOST_CHECK(expired.value().token.view() == created.token.view());
-    auto hidden = service.execute(ctx, HideInviteCommand{ id });
+    auto hidden = service.execute(ctx, DeleteInviteCommand{ id });
     BOOST_REQUIRE(hidden);
-    BOOST_CHECK(hidden.value().hiddenAt == clock.time);
     clock.time = created.invite.createdAt;
-    auto repeated = service.execute(ctx, HideInviteCommand{ id });
-    BOOST_REQUIRE(repeated);
-    BOOST_CHECK(repeated.value().hiddenAt == hidden.value().hiddenAt);
+    auto repeated = service.execute(ctx, DeleteInviteCommand{ id });
+    BOOST_REQUIRE(!repeated && repeated.error().code == ErrorCode::NotFound);
     auto lost = service.execute(ctx, RevealInviteCommand{ id });
     BOOST_REQUIRE(!lost);
     BOOST_CHECK(lost.error().code == ErrorCode::NotFound);

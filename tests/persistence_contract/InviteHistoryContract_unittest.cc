@@ -1,6 +1,7 @@
-// 验证邀请码回看、隐藏及审计的持久化语义。
+// 验证邀请码回看、删除及审计的持久化语义。
 
 #define BOOST_TEST_MODULE AnofInviteHistoryContract
+#include <anof/application/ports/HistoryDeletion.h>
 #include <tests/persistence_contract/TestMetadataBackend.h>
 #include <tests/support/InviteHistoryFixture.h>
 
@@ -43,39 +44,33 @@ struct Scenario : InviteSample {
         BOOST_REQUIRE(result && result.value());
         return *result.value();
     }
-    void hide(UtcTime now) {
+    Result<void> erase(MetadataTransaction& tx, UtcTime now) {
+        return dynamic_cast<InviteDeletionRepository&>(tx.invites()).deleteInvite(admin, id, request, now);
+    }
+    void removeAndVerify(UtcTime now) {
+        {
+            auto tx = write();
+            BOOST_REQUIRE(erase(*tx, now));
+            BOOST_REQUIRE(tx->commit());
+        }
         auto tx = write();
-        auto& repo = repository(*tx);
-        auto result = repo.hide(id, now);
-        BOOST_REQUIRE(result && result.value().changed);
-        BOOST_REQUIRE(repo.appendAccess({ request, result.value().hiddenAt, admin, id, InviteAccessAction::Hidden }));
-        BOOST_REQUIRE(tx->commit());
+        auto absent = repository(*tx).history(id);
+        BOOST_REQUIRE(absent && !absent.value());
+        auto retry = erase(*tx, now);
+        BOOST_REQUIRE(!retry && retry.error().code == ErrorCode::NotFound);
     }
 };
 }  // namespace
 
-// 隐藏回滚后可重试，成功后只清除密文且重复操作幂等。
-BOOST_FIXTURE_TEST_CASE(hide_rolls_back_then_erases_only_ciphertext_and_is_idempotent, Scenario) {
+// 到期邀请删除回滚时密文不变，提交后不能再消费或撤销。
+BOOST_FIXTURE_TEST_CASE(expired_invite_deletion_rolls_back_then_removes_history, Scenario) {
     const auto when = row.info.expiresAt;
     {
         auto tx = write();
-        BOOST_REQUIRE(repository(*tx).hide(id, when));
-        BOOST_REQUIRE(repository(*tx).appendAccess({ request, when, admin, id, InviteAccessAction::Hidden }));
-        // No commit: history, payload and audit must roll back together.
+        BOOST_REQUIRE(erase(*tx, when));
     }
-    auto visible = read();
-    BOOST_REQUIRE(std::get<SealedInvite>(visible.history).bytes() == payload().bytes());
-    hide(when);
-    auto hidden = read();
-    BOOST_CHECK(hidden.digest == row.digest);
-    BOOST_CHECK(std::get<HiddenInvite>(hidden.history).hiddenAt == when);
-    {
-        auto tx = write();
-        auto retry = repository(*tx).hide(id, clock.now());
-        BOOST_REQUIRE(retry && !retry.value().changed);
-        BOOST_CHECK(retry.value().hiddenAt == when);
-        BOOST_REQUIRE(tx->commit());
-    }
+    BOOST_REQUIRE(read().sealed.bytes() == payload().bytes());
+    removeAndVerify(when);
     {
         auto tx = write();
         auto used = tx->invites().consume(row.digest, clock.now());
@@ -90,28 +85,26 @@ BOOST_FIXTURE_TEST_CASE(hide_rolls_back_then_erases_only_ciphertext_and_is_idemp
     }
 }
 
-// 仅已耗尽或已撤销的邀请可提前隐藏。
-BOOST_FIXTURE_TEST_CASE(only_final_consumption_or_revocation_allows_early_hide, Scenario) {
+// 未使用和部分使用的邀请均允许删除，回滚后仍可继续使用。
+BOOST_FIXTURE_TEST_CASE(deletion_accepts_valid_and_exhausted_invites, Scenario) {
     for (int i = 0; i < 2; ++i) {
         {
             auto tx = write();
-            auto denied = repository(*tx).hide(id, clock.now());
-            BOOST_REQUIRE(!denied);
-            BOOST_CHECK(denied.error().code == ErrorCode::InviteStillValid);
+            BOOST_REQUIRE(erase(*tx, clock.now()));
         }
         auto tx = write();
         BOOST_REQUIRE(tx->invites().consume(row.digest, clock.now()));
         BOOST_REQUIRE(tx->commit());
     }
-    hide(clock.now());
     BOOST_CHECK_EQUAL(read().info.usedCount.value(), 2);
+    removeAndVerify(clock.now());
 }
 
-// 回看审计不消耗次数，隐藏后撤销保留原时间。
-BOOST_FIXTURE_TEST_CASE(reveal_audit_does_not_consume_and_hidden_revocation_keeps_time, Scenario) {
+// 回看审计不消耗次数，已撤销记录也允许删除。
+BOOST_FIXTURE_TEST_CASE(reveal_audit_does_not_consume_and_revoked_invites_can_be_deleted, Scenario) {
     {
         auto tx = write();
-        BOOST_REQUIRE(repository(*tx).appendAccess({ request, clock.now(), admin, id, InviteAccessAction::Revealed }));
+        BOOST_REQUIRE(repository(*tx).appendAccess({ request, clock.now(), admin, id }));
         BOOST_REQUIRE(tx->commit());
     }
     BOOST_CHECK_EQUAL(read().info.usedCount.value(), 0);
@@ -120,7 +113,7 @@ BOOST_FIXTURE_TEST_CASE(reveal_audit_does_not_consume_and_hidden_revocation_keep
         BOOST_REQUIRE(tx->invites().revoke(id, clock.now()));
         BOOST_REQUIRE(tx->commit());
     }
-    hide(clock.now() + std::chrono::seconds(1));
     BOOST_CHECK(read().info.revokedAt == clock.now());
+    removeAndVerify(clock.now());
 }
 }  // namespace anof::testing

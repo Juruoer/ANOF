@@ -1,12 +1,13 @@
 #include <anof/application/identity/AdminResourceService.h>
 #include <anof/runtime/AdminResourceExecutor.h>
+#include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
 
 #include <type_traits>
 
 namespace anof::runtime {
-AdminResourceExecutor::AdminResourceExecutor(muduox::net::EventLoop& loop, MetadataExecutor& metadata, InstanceTransferLimits limits)
-    : loop_(loop), metadata_(metadata), limits_(limits) {
+AdminResourceExecutor::AdminResourceExecutor(muduox::net::EventLoop& loop, MetadataExecutor& metadata, InstanceTransferLimits limits, UploadExecutor* transfers)
+    : loop_(loop), metadata_(metadata), limits_(limits), transfers_(transfers) {
     loop_.assertInLoopThread();
 }
 
@@ -54,7 +55,29 @@ TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, GetQuotaDefault
 TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, SetQuotaDefaults cmd, Completion<QuotaDefaultsView> cb) {
     return enqueue(ctx, cmd, std::move(cb));
 }
-TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, GetInstanceTransferLimits cmd, Completion<InstanceTransferLimits> cb) {
-    return enqueue(ctx, cmd, std::move(cb));
+TaskSubmission AdminResourceExecutor::overview(RequestContext ctx, Completion<AdminOverview> cb) {
+    loop_.assertInLoopThread();
+    if (stopping_) return SubmitError::Stopping;
+    if (!transfers_ || !cb) return SubmitError::InternalError;
+    return transfers_->overview(ctx, limits_, std::move(cb));
+}
+TaskSubmission AdminResourceExecutor::runtimeUsage(RequestContext ctx, Completion<RuntimeUsage> cb) {
+    loop_.assertInLoopThread();
+    if (stopping_) return SubmitError::Stopping;
+    if (!transfers_ || !cb) return SubmitError::InternalError;
+    try {
+        return metadata_.submitOperation(
+            [ctx, limits = limits_](MetadataWorkerResources& r) {
+                return AdminResourceService(*r.metadata, *r.clock, limits).authorizeRuntime(ctx);
+            },
+            [transfers = transfers_, cb = std::move(cb)](TaskCompletion<void> done) {
+                auto* result = std::get_if<Result<void>>(&done.outcome);
+                if (!result) return cb({ done.taskId, CancelledBeforeStart{} });
+                if (!*result) return cb({ done.taskId, Result<RuntimeUsage>{ result->error() } });
+                cb({ done.taskId, transfers->usage() });
+            });
+    } catch (const std::bad_alloc&) {
+        return SubmitError::InternalError;
+    }
 }
 }  // namespace anof::runtime

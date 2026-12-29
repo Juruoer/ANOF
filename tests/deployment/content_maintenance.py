@@ -87,7 +87,7 @@ def exercise(exe, base, key, limits):
     untouched = fingerprint(source)
     command("fsck")
     header = json.loads(command("fsck", "--full").splitlines()[0])
-    require(header["format"] == 2 and header["schema"] == header["instance_format"] == 12
+    require(header["format"] == 2 and header["schema"] == header["instance_format"] == 13
             and bool(header["key_id"]) == bool(key), "report identity")
     require(untouched == fingerprint(source), "inspection changed source")
     part, = source.rglob("*.part")

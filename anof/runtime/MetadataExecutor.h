@@ -9,8 +9,10 @@
 #include <anof/application/ports/IdentityIdGenerator.h>
 #include <anof/application/ports/InviteProtection.h>
 #include <anof/application/ports/InviteTokenCodec.h>
+#include <anof/application/ports/ShareProtection.h>
 #include <anof/application/ports/TransferIdGenerator.h>
 #include <anof/application/ports/TransferMetadataStore.h>
+#include <anof/application/sharing/VisitorService.h>
 
 #include <cstddef>
 #include <functional>
@@ -28,6 +30,10 @@ struct IdentityMetadataResources {
     std::unique_ptr<CredentialIssuer> issuer;
     std::unique_ptr<InviteTokenCodec> invites;
     std::unique_ptr<InviteProtection> protection{};
+    // 仅持锁实例工厂装载，测试用的裸数据库连接不具备签发资格。
+    std::unique_ptr<ShareProtection> shares{};
+    SharingSettings sharing{};
+    VisitSessions visits{};
 };
 
 /// 集中持有串行元数据任务共用的数据库和业务依赖。

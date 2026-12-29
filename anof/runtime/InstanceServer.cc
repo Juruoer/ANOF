@@ -34,10 +34,12 @@ InstanceServer::InstanceServer(muduox::net::EventLoop& loop, PreparedInstance pr
       identity_(loop, runtime_.metadataExecutor()),
       drive_(loop, runtime_.metadataExecutor()),
       browse_(loop, runtime_.metadataExecutor()),
-      adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration)),
+      historyDeletion_(browse_, identity_),
       disk_(loop),
       uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety,
                prepared_.configuration.transferPolicy, prepared_.configuration.uploads),
+      shares_(identity_, uploads_, runtime_.metadataExecutor()),
+      adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration), &uploads_),
       maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()),
       auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays,
                       prepared_.configuration.auditBatchSize) {
@@ -136,7 +138,8 @@ void InstanceServer::listen() {
             *crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(),
             inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(),
             browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(),
-            transferCapacityDispatcher(), adminResourceDispatcher(), cursorAuthenticator(), prepared_.configuration,
+            transferCapacityDispatcher(), adminResourceDispatcher(), shareDispatcher(), historyDeletionDispatcher(),
+            overviewDispatcher(), cursorAuthenticator(), prepared_.configuration,
             httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(
             muduox::net::HttpServer::DeferredListen{}, &loop_,
@@ -187,6 +190,7 @@ void InstanceServer::requestStop() {
     auditRetention_.requestStop([this] { stopMetadata(); });
     drive_.requestStop();
     browse_.requestStop();
+    shares_.requestStop();
     adminResources_.requestStop();
     maintenance_.requestStop([this] { stopDisk(); });
     identity_.requestStop();
@@ -301,8 +305,12 @@ Result<std::unique_ptr<InstanceServer>> makeInstanceServer(muduox::net::EventLoo
         auto requests = infrastructure::crypto::makeSodiumRequestIdentity();
         if (!requests) return requests.error();
         // prepared_ owns the lease until the metadata worker and its key have been destroyed.
-        auto worker = [lease = prepared.lease.get(), keys = prepared.protection.get()] {
-            return makeInstanceMetadataResources(*lease, *keys);
+        auto worker = [lease = prepared.lease.get(), keys = prepared.protection.get(), settings = prepared.configuration.sharing]() -> Result<MetadataWorkerResources> {
+            auto resources = makeInstanceMetadataResources(*lease, *keys);
+            if (!resources) return resources.error();
+            auto bound = bindInstanceShares(resources.value(), *lease, settings);
+            if (!bound) return bound.error();
+            return resources;
         };
         return std::make_unique<InstanceServer>(loop, std::move(prepared),
                                                 InstanceCrypto{ std::move(tokens).value(), std::move(requests).value() }, std::move(worker), makeInstancePasswordResources,

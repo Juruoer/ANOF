@@ -1,4 +1,5 @@
 #include <anof/application/identity/InviteBinding.h>
+#include <anof/application/ports/ShareMaintenance.h>
 #include <anof/application/transfer/ContentTransfer.h>
 #include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
@@ -13,6 +14,7 @@
 #include <anof/infrastructure/storage/local/LocalContentFileStore.h>
 #include <anof/infrastructure/storage/local/LocalTransferFileStore.h>
 #include <anof/infrastructure/system/LinuxInviteKeyStore.h>
+#include <anof/infrastructure/system/LinuxShareKeyStore.h>
 #include <anof/infrastructure/system/SystemClock.h>
 #include <anof/runtime/InstanceIdentity.h>
 #include <anof/runtime/InstancePasswordPolicy.h>
@@ -57,6 +59,30 @@ static Result<MetadataWorkerResources> resourcesFor(
                                        std::move(transfers).value(), std::move(reopen), std::move(driveIds).value(), std::move(retention) };
     resources.contentIds = std::move(contentIds).value();
     return resources;
+}
+
+Result<void> bindInstanceShares(MetadataWorkerResources& resources, const InstanceLease& lease, SharingSettings settings) {
+    if (!resources.identity || !resources.metadata || !settings.valid()) return ErrorCode::InvalidArgument;
+    auto read = resources.metadata->beginRead();
+    if (!read) return read.error();
+    auto* shares = dynamic_cast<ShareReader*>(read.value().get());
+    if (!shares) return ErrorCode::InternalError;
+    auto instance = read.value()->settings().get();
+    if (!instance) return instance.error();
+    if (!instance.value()) return ErrorCode::IntegrityError;
+    auto id = shares->shareKeyId();
+    if (!id) return id.error();
+    ShareBinding binding{ instance.value()->instanceId, id.value() };
+    // 先结束数据库快照，再打开持锁目录中的正式密钥。任一项缺失都不能重新生成。
+    read.value().reset();
+    auto keys = infrastructure::system::makeLinuxShareKeyStore();
+    if (!keys) return keys.error();
+    auto key = keys.value()->load(lease, binding.instance);
+    if (!key) return key.error();
+    if (!key.value() || !binding.matches(*key.value())) return ErrorCode::IntegrityError;
+    resources.identity->shares = std::move(key).value();
+    resources.identity->sharing = settings;
+    return {};
 }
 
 /// 按数据库绑定核对实例邀请密钥，空邀请表也不能跳过。

@@ -21,3 +21,7 @@ target_link_libraries(anof_instance_initializer_unittest PRIVATE anof_infrastruc
 target_compile_definitions(anof_instance_initializer_unittest PRIVATE INSTANCE_LOCK_PROBE="$<TARGET_FILE:anof_instance_lock_probe>")
 target_compile_options(anof_instance_initializer_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 add_dependencies(anof_instance_initializer_unittest anof_instance_lock_probe)
+
+anof_add_unit_test(anof_directory_stream_unittest DirectoryStream_unittest.cc)
+target_link_libraries(anof_directory_stream_unittest PRIVATE anof_infrastructure)
+set_tests_properties(anof_directory_stream_unittest PROPERTIES TIMEOUT 15 LABELS "system;filesystem")

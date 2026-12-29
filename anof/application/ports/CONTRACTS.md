@@ -19,7 +19,7 @@
 
 ### 默认配额与实例限制
 
-[AdminResourceDispatcher](AdminResourceDispatcher.h) 将管理员请求分为读取注册默认配额、替换默认配额和读取实例传输限制。三项请求都携带会话上下文。传输限制是启动配置的[只读快照](../../domain/transfer/InstanceTransferLimits.h)，其中的默认并发保留配置原值，不能用某个账户实际获准的并发数代替。
+[AdminResourceDispatcher](AdminResourceDispatcher.h) 读取和替换注册默认配额。[OverviewDispatcher](OverviewDispatcher.h) 提供管理员概况与轻量刷新。概况中的[传输限制](../../domain/transfer/InstanceTransferLimits.h)来自启动配置，账户实际额度单独查询。磁盘采样前结束元数据事务，轻量刷新只在鉴权后读取所属循环的名额计数。
 
 [SettingsRepository](InstanceSettingsRepository.h) 的 `replaceQuotaDefaults` 只接受两组完整额度。设置版本与用户数上限共用，所以即使额度数值相同，也要先匹配实例和版本。返回的 `current` 是事务中的值。仅当 `changed` 为真时，调用方在同一事务追加 `QuotaDefaultsChanged`。现有成员的额度由 `QuotaRepository` 单独管理。
 
@@ -27,7 +27,7 @@
 
 ## 注销任务
 
-[AccountDeletionStore](AccountDeletionStore.h) 在同一事务中提供会话、账户、上传与注销任务仓储。受理时冻结活动上传、撤销会话、创建唯一任务并写入审计。普通资料查询从此查不到目标；管理员按旧用户 ID 读取任务快照。同一登录名只在最终清理事务提交后释放。
+[AccountDeletionStore](AccountDeletionStore.h) 在同一事务中提供会话、账户、上传与注销任务仓储。受理时冻结活动上传、撤销会话、使分享失效、创建唯一任务并写入审计。普通资料查询从此查不到目标；管理员按旧用户 ID 读取任务快照。同一登录名只在最终清理事务提交后释放。
 
 后台按任务版本分批提交。每次文件操作前先结束数据库事务，操作后再确认文件责任和预留。提交结果未知时，调用方须重开连接，用任务和剩余资源核实进度。[AccountDeletionDispatcher](AccountDeletionDispatcher.h) 对外提供受理和查询，HTTP 超时后已提交的任务仍会继续。
 
@@ -45,7 +45,7 @@
 
 ## 批量命令
 
-[BatchDispatcher.h](BatchDispatcher.h) 定义两个入口。管理端口接收注销列表查询以及批量注销、禁用和撤邀；文件端口接收移动、移入回收站、恢复和永久删除。写命令持有 1～100 个按输入顺序排列的目标，规范化后的 ID 必须互异。批量撤邀和批量隐藏只需邀请 ID，其他操作每项携带自己的版本条件。[命令与结果类型](../batch/BatchCommands.h)
+[BatchDispatcher.h](BatchDispatcher.h) 定义两个入口。管理端口接收注销列表查询以及批量注销、禁用和撤邀；文件端口接收移动、移入回收站、恢复和永久删除。写命令持有 1～100 个按输入顺序排列的目标，规范化后的 ID 必须互异。批量撤邀只需邀请 ID，文件和账户变更每项携带自己的版本条件。[命令与结果类型](../batch/BatchCommands.h)
 
 一次接纳对应一个完成回调，每个目标各自提交事务。收到逐项回执时，调用方按原位置及 ID 对应目标：成功项给出该操作的结果，拒绝项给出已确认无写入的原因。提交结果未知时，该项可能已生效，余项标为未执行。断连或超时时，调用方通过命令共享的 `BatchStopSignal` 通知执行器；正在执行的事务仍可能提交。丢失回执后按资源 ID 查询当前状态，注销可按原用户 ID 查询永久任务记录。
 
@@ -55,7 +55,9 @@
 
 [TaskDispatcher.h](TaskDispatcher.h) 定义任务句柄、接纳/拒绝和完成类型。`TaskSubmission` 同步拒绝不回调；接受后恰一次延后完成，由所属 I/O loop 消费。RateLimited 表示速率拒绝（429），区别于 QueueFull/Stopping（503）。取消不强制中断正在执行的事务，销毁句柄不隐式取消。多阶段执行仍只有一个任务身份，不能持事务等待另一 worker。
 
-[InviteHistoryDispatcher](InviteHistoryDispatcher.h) 接收管理员回看、单项隐藏和批量隐藏。读取密文或写入隐藏时间时，从当前快照或事务的 invites() 取得 [InviteHistoryReader 或 InviteHistoryRepository](InviteHistoryRepository.h)。调用方在同一写事务追加访问审计，重复隐藏不再写入。列表只能读取邀请元信息。
+[InviteHistoryDispatcher](InviteHistoryDispatcher.h) 只接收管理员回看请求。通过快照或事务的 `invites()` 借用 [InviteHistoryReader 或 InviteHistoryRepository](InviteHistoryRepository.h)。回看审计提交成功后才交付原码，列表只能读取邀请元信息。
+
+[HistoryDeletionDispatcher](HistoryDeletionDispatcher.h) 接收上传记录删除及邀请的单项、批量删除。[删除仓储](HistoryDeletion.h) 由事务的 `uploads()` 或 `invites()` 提供。邀请删除与审计同进退，上传删除还要处理两层记录数和登记键。批量请求只有明确提交的项可以报告成功。
 
 [InviteKeyStore](InviteProtection.h) 在持锁期间加载实例密钥。InviteProtection 使用内存中的密钥加解密。调用方须核对实例 ID 和密钥标识，并在加解密前释放数据库事务。
 
@@ -81,7 +83,7 @@
 
 [TransferMetadataStore.h](TransferMetadataStore.h) 定义传输能力接口。`TransferMetadataStore` 继承 `MetadataStore`， `TransferTransaction` / `TransferReadSnapshot` 继承已有事务/快照，增加 uploads、blobs、storage 与传输审计。写事务的 `nodes()`、`quotas()` 分别返回支持文件插入、配额预留的派生仓储。这是同一连接与同一事务的能力视图，不能把两个事务拼在一起。基础和传输 begin 方法共享“最多一个活动事务/快照”的限制。接口没有默认空实现；SQLite 已实现传输能力和生产初始化接入，提供类型化 TransferMetadataStore 打开入口。
 
-[UploadRepository.h](UploadRepository.h) 使用自有记录和有界 seek 页。[UploadCapacityRepository](UploadCapacityRepository.h) 在同一写事务按账户和实例检查活动数、记录数及唯一键，按最早可删除时间和 ID 分批清理到期历史；replace 比较 state/generation/offset，并验证不可变字段、单调 generation 和状态不变量。业务授权、独占写资格与配额联动由应用负责；仓储不得自行提交。账户禁用用同一事务的 `markUserCancellation` 标记全部活动上传；重复标记不再递增 generation。终态删除必须满足保留期且无清理责任。
+[UploadRepository.h](UploadRepository.h) 使用自有记录和有界 seek 页。[UploadCapacityRepository](UploadCapacityRepository.h) 在同一写事务按账户和实例检查活动数、记录数及唯一键，按最早可删除时间和 ID 分批清理到期历史；replace 比较 state/generation/offset，并验证不可变字段、单调 generation 和状态不变量。业务授权、独占写资格与配额联动由应用负责；仓储不得自行提交。账户禁用用同一事务的 `markUserCancellation` 标记全部活动上传；重复标记不再递增 generation。自动清除终态历史要求保留期结束且无清理责任。手动删除可提前释放记录名额，文件责任和防重证据由[上传清理](../transfer/README.md#删除后的登记与清理)继续处理。
 
 [StorageRepository.h](StorageRepository.h) 与 [BlobRepository.h](BlobRepository.h) 分离预算和不可变内容；后者没有任意删除接口。逻辑预留的三个操作由 `ReservationQuotaRepository` 提供，实际计量变化递增 quota revision，溢出不能部分提交。物理释放与上传清理标记必须同事务，避免重复扣账。[TransferAuditRepository.h](TransferAuditRepository.h) 只接受封闭事件分类及类型化身份，不记录秘密或文件路径。
 
@@ -143,6 +145,12 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 
 ## 排序浏览与历史证据
 
-[BrowseMetadataStore](BrowseMetadataStore.h) 的快照通过 ListingReader 提供六类展示列表的排序分页。恢复扫描、离线账户枚举和上传名称检查继续使用各仓储的有界枚举接口。Browse 写事务复用目录、额度、树和身份仓储，并增加历史路径、上传隐藏及隐藏审计。移入回收站必须在该事务中保存完整原路径。恢复不能使用独立提交的目录创建操作拼接。
+[BrowseMetadataStore](BrowseMetadataStore.h) 的快照通过 ListingReader 提供六类展示列表的排序分页。恢复扫描、离线账户枚举和上传名称检查继续使用各仓储的有界枚举接口。Browse 写事务复用目录、额度、树和身份仓储，并提供历史路径与上传记录删除能力。移入回收站必须在该事务中保存完整原路径。恢复不能使用独立提交的目录创建操作拼接。
 
 [BrowseDispatcher](BrowseDispatcher.h) 接收自有命令。应用重新验证已解码游标的身份和查询绑定；[CursorAuthenticator](CursorAuthenticator.h) 只签验有界字节，不解释查询或替代授权。结果与分页截断规则见 [浏览用例](../browse/README.md)。
+
+## 分享授权
+
+[ShareDispatcher](ShareDispatcher.h) 区分所有者命令和访客请求。所有者必须有账户会话。访客每次读取都要出示短期凭据，附带账户凭据时也必须验证该账户。服务不能把失效的登录态改作匿名访问。
+
+[ShareRepository](ShareRepository.h) 在元数据快照或写事务内提供分享及节点范围查询。[ShareProtection](ShareProtection.h) 负责签发、回看和校验凭据，密码计算在事务外完成。授权与签发之间需要重新检查的条件见[分享用例](../sharing/README.md)。[ShareMaintenance](ShareMaintenance.h) 约定维护时的密钥核对和历史转换，恢复不能重新签发旧链接。

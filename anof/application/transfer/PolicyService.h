@@ -5,6 +5,8 @@
 #include <anof/application/ports/TransferPolicyDispatcher.h>
 
 namespace anof {
+/// 复用管理员概况的当前快照，保留配置默认值、在线覆盖和版本标记。
+Result<RateDefaultsView> readRateDefaults(TransferPolicyReader&, InstanceId, const TransferPolicySettings&);
 /// 读取并合并账户策略，供当前传输决定可用并发数和速率。
 Result<TransferAdmissionPolicy> readAdmission(TransferPolicyReader&, UserId, const TransferPolicySettings&);
 

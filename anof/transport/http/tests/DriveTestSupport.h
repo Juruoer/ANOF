@@ -62,10 +62,6 @@ public:
                           Completion<HistoricalTrashView> cb) override {
         return queue.accept<GetHistoricalTrashCommand, HistoricalTrashView>(ctx, std::move(cmd), std::move(cb));
     }
-    TaskSubmission submit(RequestContext ctx, HideUploadHistoryCommand cmd,
-                          Completion<UploadHistoryVisibility> cb) override {
-        return queue.accept<HideUploadHistoryCommand, UploadHistoryVisibility>(ctx, std::move(cmd), std::move(cb));
-    }
     TaskSubmission submit(RequestContext ctx, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) override {
         return queue.accept<RestoreOriginalPathCommand, NodeDetails>(ctx, std::move(cmd), std::move(cb));
     }
@@ -112,8 +108,8 @@ public:
                   return {};
               },
               identities, invitesDispatcher, identities, transfers, dispatcher, dispatcher, batches, batches, policy,
-              policy.capacity, policy.resources, cursors, developmentConfiguration(),
-              { {}, [this](auto) { ++finished; } }, options) {
+              policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview, cursors,
+              developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();
     }

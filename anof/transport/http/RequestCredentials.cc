@@ -20,9 +20,8 @@ bool equalAscii(std::string_view a, std::string_view b) {
     }
     return true;
 }
-}  // namespace
-
-CookieSession readCookieSession(const muduox::net::HttpHeaders& headers) {
+/// 完整检查 Cookie 列表后返回指定名称的值，拒绝重复名称。
+CookieSession readCookie(const muduox::net::HttpHeaders& headers, std::string_view target) {
     using Single = muduox::net::HttpHeaders::SingleStatus;
     const auto field = headers.getSingle("Cookie");
     if (field.status == Single::Missing) return std::optional<std::string_view>{};
@@ -48,12 +47,15 @@ CookieSession readCookieSession(const muduox::net::HttpHeaders& headers) {
         for (unsigned char c : value)
             if (c <= 32 || c >= 127) return ProtocolError::InvalidArgument;
         if (!names.insert(name).second || names.size() > 64) return ProtocolError::InvalidArgument;
-        if (name == "__Host-anof_session") session = value;
+        if (name == target) session = value;
         if (separator == std::string_view::npos) break;
         rest.remove_prefix(separator + 1);
     } while (true);
     return session;
 }
+}  // namespace
+CookieSession readCookieSession(const muduox::net::HttpHeaders& h) { return readCookie(h, "__Host-anof_session"); }
+CookieSession readShareCookie(const muduox::net::HttpHeaders& h) { return readCookie(h, "__Secure-anof_share"); }
 
 std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const muduox::net::HttpHeaders& headers,
                                                                        const SessionTokenCodec& codec) {

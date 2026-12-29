@@ -1,5 +1,6 @@
 #include <anof/application/batch/BatchSession.h>
 #include <anof/application/browse/BrowseService.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 
 #include <algorithm>
@@ -56,8 +57,12 @@ Result<TrashEntry> visible(TrashReader& trash, SpaceReader& spaces, const Princi
 /// 仅为上传者组合历史视图。目标路径失效时保留任务自身的事实。
 Result<UploadHistoryView> history(BrowseReadSnapshot& tx, const Principal& actor, Upload upload) {
     if (upload.userId != actor.userId) return ErrorCode::NotFound;
-    auto visibility = tx.uploadHistory().visibility(actor.userId, upload.id);
-    if (!visibility) return visibility.error();
+    // 物理清理可能滞后，按 ID 或登记键读取时也必须在同一快照核对删除证据。
+    auto* historyReader = dynamic_cast<UploadDeletionReader*>(&tx.uploads());
+    if (!historyReader) return ErrorCode::InternalError;
+    auto deleted = historyReader->deletionById(actor.userId, upload.id);
+    if (!deleted) return deleted.error();
+    if (deleted.value()) return ErrorCode::NotFound;
     UploadTargetPath target = TargetPathUnavailable{};
     auto space = accessible(tx.spaces(), actor, upload.original.spaceId);
     if (!space && space.error().code != ErrorCode::NotFound && space.error().code != ErrorCode::Forbidden) return space.error();
@@ -82,7 +87,7 @@ Result<UploadHistoryView> history(BrowseReadSnapshot& tx, const Principal& actor
     }
     auto identity = binding(tx, actor, ListingScope::Uploads);
     if (!identity) return identity.error();
-    return UploadHistoryView{ identity.value().instance, std::move(upload), visibility.value(), std::move(target) };
+    return UploadHistoryView{ identity.value().instance, std::move(upload), std::move(target) };
 }
 // 为路径富化保守预留JSON转义和固定字段空间；transport仍检查最终512KiB上限。
 std::size_t pathBytes(const SpacePath& path) {
@@ -296,31 +301,20 @@ Result<HistoricalTrashView> BrowseService::execute(const RequestContext& ctx, co
     if (!path) return path.error();
     return HistoricalTrashView{ b.value().instance, std::move(entry).value(), std::move(path).value() };
 }
-Result<UploadHistoryVisibility> BrowseService::execute(const RequestContext& ctx, const HideUploadHistoryCommand& c) {
+Result<void> BrowseService::execute(const RequestContext& ctx, const DeleteUploadHistoryCommand& c) {
     auto opened = store_.beginBrowseWrite();
     if (!opened) return opened.error();
     auto& tx = *opened.value();
     auto actor = tx.authorization().requireActiveSession(ctx.credential, clock_.now());
     if (!actor) return actor.error();
-    auto before = tx.uploadHistory().visibility(actor.value().userId, c.id);
-    if (!before) return before.error();
-    // 重复请求不追加审计、不推进时间；仍复验身份并结束事务。
-    auto result = before;
-    if (!before.value().hiddenAt) {
-        auto upload = tx.uploads().find(c.id);
-        if (!upload) return upload.error();
-        if (!upload.value()) return ErrorCode::NotFound;
-        if (!upload.value()->terminalAt) return ErrorCode::UploadStateConflict;
-        const auto at = std::max(clock_.now(), *upload.value()->terminalAt);
-        result = tx.uploadHistory().hide(actor.value().userId, c.id, at);
-        if (!result) return result.error();
-        auto audit = tx.browseAudit().append({ ctx.requestId, actor.value().userId, c.id, at });
-        if (!audit) return audit.error();
-    }
-    auto committed = finish(tx, ctx, actor.value(), clock_);
-    if (!committed) return committed.error();
-    return result;
+    auto* records = dynamic_cast<UploadDeletionRepository*>(&tx.uploads());
+    if (!records) return ErrorCode::InternalError;
+    // 在删除事务内核对归属与终态，写入证据和审计后复验本次会话。
+    auto removed = records->deleteHistory(actor.value().userId, c.id, ctx.requestId, clock_.now());
+    if (!removed) return removed.error();
+    return finish(tx, ctx, actor.value(), clock_);
 }
+
 Result<NodeDetails> BrowseService::execute(const RequestContext& ctx, const RestoreOriginalPathCommand& c, const Principal* batchActor) {
     auto opened = store_.beginBrowseWrite();
     if (!opened) return opened.error();

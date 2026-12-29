@@ -4,7 +4,9 @@
 #include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/BrowseExecutor.h>
 #include <anof/runtime/DriveExecutor.h>
+#include <anof/runtime/HistoryDeletionExecutor.h>
 #include <anof/runtime/IdentityExecutor.h>
+#include <anof/runtime/ShareExecutor.h>
 #include <anof/runtime/UploadExecutor.h>
 #include <tests/support/EventLoopWait.h>
 #define BOOST_TEST_MODULE AnofHttpCreateDirectoryIntegration
@@ -211,10 +213,12 @@ struct Fixture {
     IdentityExecutor identities{ loop, runtime.metadataExecutor() };
     DriveExecutor files{ loop, runtime.metadataExecutor() };
     BrowseExecutor browse{ loop, runtime.metadataExecutor() };
-    AdminResourceExecutor adminResources{ loop, runtime.metadataExecutor(), InstanceTransferLimits::from({}, {}).value() };
     std::unique_ptr<CursorAuthenticator> cursors = std::move(infrastructure::crypto::makeSodiumCursorAuthenticator()).value();
     DiskExecutor disk{ loop };
     UploadExecutor uploads{ loop, runtime.metadataExecutor(), disk, DiskSafetyPolicy{} };
+    AdminResourceExecutor adminResources{ loop, runtime.metadataExecutor(), InstanceTransferLimits::from({}, {}).value(), &uploads };
+    HistoryDeletionExecutor deletion{ browse, identities };
+    ShareExecutor shares{ identities, uploads, runtime.metadataExecutor() };
     CreateDirectoryHandler handler{ runtime.dispatcher(), [this] { return runtime.ready(); },
                                     [this](auto value) { record(tasks, std::move(value)); } };
     std::unique_ptr<HttpApi> api;
@@ -254,7 +258,7 @@ struct Fixture {
         BOOST_REQUIRE(backend->reset(seed));
         api = std::make_unique<HttpApi>(
             *codec, *identity, [this] { return runtime.ready(); }, handler.stream(), identities, identities, identities,
-            uploads, files, browse, identities, files, uploads, uploads, adminResources, *cursors,
+            uploads, files, browse, identities, files, uploads, uploads, adminResources, shares, deletion, adminResources, *cursors,
             [] {
                 InstanceConfiguration c;
                 c.developmentHttp = true;
@@ -283,6 +287,7 @@ struct Fixture {
         if (stopping) return;
         stopping = true;
         browse.requestStop();
+        shares.requestStop();
         adminResources.requestStop();
         runtime.requestStop();
         if (started) server.stop(grace, [this] { httpStopped = true; BOOST_CHECK(runtime.markHttpStopped()); });

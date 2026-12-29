@@ -32,7 +32,7 @@ TaskSubmission BrowseExecutor::enqueue(RequestContext context, C command, Comple
     if (stopping_) return SubmitError::Stopping;
     if (!callback) return SubmitError::InternalError;
     if (outstanding_ >= limit_) return SubmitError::QueueFull;
-    constexpr bool read = !std::is_same_v<C, HideUploadHistoryCommand> && !std::is_same_v<C, RestoreOriginalPathCommand>;
+    constexpr bool read = !std::is_same_v<C, DeleteUploadHistoryCommand> && !std::is_same_v<C, RestoreOriginalPathCommand>;
     try {
         auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
         auto submitted = metadata_.submitOperation(
@@ -40,7 +40,10 @@ TaskSubmission BrowseExecutor::enqueue(RequestContext context, C command, Comple
                 auto* store = dynamic_cast<BrowseMetadataStore*>(resources.metadata.get());
                 if (!store || !resources.clock || !resources.nodeIds) return ErrorCode::InternalError;
                 BrowseService service(*store, *resources.clock, *resources.nodeIds);
+                if constexpr (!read) resources.needsFreshConnection = true;
                 *result = service.execute(context, command);
+                if constexpr (!read)
+                    resources.needsFreshConnection = !*result && result->error().code == ErrorCode::CommitOutcomeUnknown;
                 return {};
             },
             [this, result, callback = std::move(callback)](TaskCompletion<void> completion) mutable {
@@ -75,6 +78,8 @@ TaskSubmission BrowseExecutor::submit(RequestContext c, BrowseUploadsCommand cmd
 TaskSubmission BrowseExecutor::submit(RequestContext c, GetUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission BrowseExecutor::submit(RequestContext c, FindUploadHistoryCommand cmd, Completion<UploadHistoryView> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 TaskSubmission BrowseExecutor::submit(RequestContext c, GetHistoricalTrashCommand cmd, Completion<HistoricalTrashView> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
-TaskSubmission BrowseExecutor::submit(RequestContext c, HideUploadHistoryCommand cmd, Completion<UploadHistoryVisibility> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
+TaskSubmission BrowseExecutor::submit(RequestContext c, DeleteUploadHistoryCommand cmd, Completion<void> cb) {
+    return enqueue(std::move(c), cmd, std::move(cb));
+}
 TaskSubmission BrowseExecutor::submit(RequestContext c, RestoreOriginalPathCommand cmd, Completion<NodeDetails> cb) { return enqueue(std::move(c), std::move(cmd), std::move(cb)); }
 }  // namespace anof::runtime

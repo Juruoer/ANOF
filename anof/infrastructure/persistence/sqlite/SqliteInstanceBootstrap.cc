@@ -6,6 +6,8 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ShareEvidence.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 
 #include <new>
 
@@ -31,6 +33,14 @@ public:
             if (!keys) return detail::maintenanceFailure(keys.error().code, stage);
             auto protection = keys.value()->load(lease, seed.identity.instanceId);
             if (!protection) return detail::maintenanceFailure(protection.error().code, stage);
+            ShareKeyId shareId{};
+            {
+                auto shareKeys = system::makeLinuxShareKeyStore();
+                if (!shareKeys) return detail::maintenanceFailure(shareKeys.error().code, stage);
+                auto key = shareKeys.value()->load(lease, seed.identity.instanceId);
+                if (!key) return detail::maintenanceFailure(key.error().code, stage);
+                shareId = key.value()->keyId();
+            }
             stage = InitStage::CreateDatabase;
             auto database = detail::openInstanceDatabase(lease, options_.connection, true);
             if (!database) return database.error();
@@ -42,6 +52,10 @@ public:
                 if (hook_) {
                     auto result = hook_(*database.value()->connection, detail::BootstrapPoint::Begun);
                     if (!result) return detail::maintenanceFailure(result.error().code, stage);
+                }
+                {
+                    auto binding = detail::bindShareKey(*database.value()->connection, shareId);
+                    if (!binding) return detail::maintenanceFailure(binding.error().code, stage);
                 }
                 auto boundKey = detail::bindInviteKey(*database.value()->connection, protection.value()->keyId());
                 if (!boundKey) return detail::maintenanceFailure(boundKey.error().code, stage);
@@ -122,7 +136,7 @@ public:
             stage = InitStage::Verify;
             auto checked = detail::verifyInitialized(*database.value()->connection, options_.passwordHashLimits, true);
             if (!checked) return detail::maintenanceFailure(checked.error().code, stage);
-            if (!detail::verifyInvites(*database.value()->connection, *protection.value()))
+            if (!detail::verifyInvites(*database.value()->connection, *protection.value()) || !detail::verifyShareFile(*database.value()->connection, lease, protection.value()->instance(), options_.passwordHashLimits))
                 return InitFailure{ InitError::IntegrityError, stage };
             if (auto closed = database.value()->close(lease, true, stage); !closed) return closed.error();
             return checked.value();
@@ -149,7 +163,7 @@ public:
                 checked.value().identity.instanceId != identity.instanceId ||
                 checked.value().identity.operationId != identity.operationId)
                 return InitFailure{ InitError::IntegrityError, stage };
-            if (!detail::verifyInvites(*database.value()->connection, *protection.value()))
+            if (!detail::verifyInvites(*database.value()->connection, *protection.value()) || !detail::verifyShareFile(*database.value()->connection, lease, protection.value()->instance(), options_.passwordHashLimits))
                 return InitFailure{ InitError::IntegrityError, stage };
             if (auto closed = database.value()->close(lease, true, stage); !closed) return closed.error();
             return checked.value();

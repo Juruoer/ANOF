@@ -63,7 +63,7 @@ sudo -u anof /usr/local/bin/anof init --root /var/lib/anof/instance \
 
 ## 配置 ANOF
 
-复制 [config.toml](config.toml)，修改后保存为自己的配置文件。示例末尾的 `[content]` 使用明文模式。
+复制 [config.toml](config.toml)，修改后保存为自己的配置文件。示例中的 `[content]` 使用明文模式。
 如果初始化时启用了加密，请保留实例初始配置里的整个 `[content]` 段。例如：
 
 ```toml
@@ -118,7 +118,9 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 
 ### 控制并发和带宽
 
-管理员可以用 `GET /api/v1/admin/transfer-limits` 查看当前进程加载的并发、速率、上传记录和期限设置。修改配置文件后要重启服务才会生效。这里显示的是启动配置，在线修改的默认速率和成员个人设置另行查询。
+管理员通过 `GET /api/v1/admin/overview` 查看在册人数、活动分享数、存储用量、默认额度、速率和当前传输限制。修改配置文件后需要重启才能生效。在线修改配额、速率或存储预算前，请从对应的独立接口读取最新的 ETag。
+
+只想刷新正在传输的数量时，用 `GET /api/v1/admin/runtime`。其中 `concurrent_downloads` 已经包括 `anonymous_downloads`，不要再把两项相加。
 
 默认可以同时上传 5 个文件、下载 5 个文件。即使上传名额已满，仍能下载。一个成员在几台设备上登录，同方向的名额和带宽都要一起算。
 
@@ -137,9 +139,30 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 
 默认情况下，连续 7 天没有写入新进度的上传会到期，从登记算起最多保留 30 天。两项分别由 `upload_idle_timeout_days` 和 `upload_max_lifetime_days` 控制，前者不能大于后者。已结束的上传记录默认再保留 7 天（`upload_history_retention_days`）。这三项都可以设为 1～3650 天。前两项在登记时确定，后一项在任务结束时确定，重启改配置不会缩短已经确定的期限。
 
-暂停或中断的上传仍占活动名额和预留空间。每个账户默认最多有 128 个活动上传（`max_active_uploads_per_user`，1～100000），全实例可另设 `max_active_uploads_total`（0～100000）。如果要限制包括已结束和已隐藏任务在内的总记录数，可设 `max_upload_records_per_user` 和 `max_upload_records_total`（0～2147483647）。这三项可选上限默认都为 0，表示不限制。
+暂停或中断的上传仍占活动名额和预留空间。每个账户默认最多有 128 个活动上传（`max_active_uploads_per_user`，1～100000），全实例可另设 `max_active_uploads_total`（0～100000）。如果要限制活动任务和未删除的历史记录总数，可设 `max_upload_records_per_user` 和 `max_upload_records_total`（0～2147483647）。这三项可选上限默认都为 0，表示不限制。
 
-满额只会阻止新登记。取消任务可以腾出活动名额，隐藏历史不会腾出记录名额。到期记录要等相关文件清理完毕才会删除。后台每次分别检查最多 `upload_scan_batch_size` 条活动记录和待清理记录，默认各 64 条。每批最多删除 `upload_history_prune_batch_size` 条到期历史，默认 100 条。两项可设为 1～200。
+满额只会阻止新登记。取消任务可以腾出活动名额，但仍保留记录。用 `DELETE /api/v1/uploads/{upload_id}/history` 删除已结束的记录，会立即释放个人和实例的记录名额，不影响已经上传的文件。防重信息仍在时，使用原 `client_upload_id` 登记会返回 `409 UPLOAD_KEY_CONFLICT`。重新上传请使用新的登记键。
+
+到期记录要等相关文件清理完毕才会删除。后台每次分别检查最多 `upload_scan_batch_size` 条活动记录和待清理记录，默认各 64 条。每批最多删除 `upload_history_prune_batch_size` 条到期历史，默认 100 条。两项可设为 1～200。
+
+### 分享设置
+
+`[sharing]` 是可选配置段。只需填写要改的项，下面列出的是[示例配置](config.toml)中的默认值。
+
+| 设置 | 默认值 | 可选范围 |
+| --- | ---: | --- |
+| 未指定期限时的天数 `default_expiration_days` | 7 | 1～3650 |
+| 最长有效天数 `max_expiration_days` | 365 | 1～3650 |
+| 每人最多同时生效的链接数 `max_active_shares_per_user` | 1000 | 1～100000 |
+| 实例最多同时生效的链接数 `max_active_shares_total` | 10000 | 1～1000000 |
+| 失效历史保留天数 `share_history_retention_days` | 30 | 1～3650 |
+| 访客凭据的有效分钟数 `access_session_lifetime_minutes` | 120 | 1～10080 |
+| 匿名下载总并发数 `max_concurrent_anonymous_downloads` | 2 | 1～16 |
+| 匿名下载总速率 `max_anonymous_download_rate_kib_s` | 1024 | 1～1048576 KiB/s |
+
+默认有效期不能超过最长期限。修改期限不改变已创建链接的到期时间，调低名额也不会自动撤销已有链接。历史保留期按当前设置从链接失效时算起。
+
+所有匿名访客共用一组下载名额和带宽。按默认值，即使访问不同链接，匿名访客也只能同时下载两个文件，合计速率为 1 MiB/s。已登录的访客使用自己的下载额度。两种访问都受实例总上限约束。其他人下载你分享的文件不会占用你的个人下载额度。
 
 ### 修改账户数量上限
 
@@ -164,7 +187,7 @@ sudo install -m 0644 /path/to/anof.conf /etc/nginx/conf.d/anof.conf
 sudo nginx -t
 ```
 
-模板中已经包含上传、下载、Cookie 和来源检查所需的代理设置，修改时保留这些配置。使用 Cookie 写入时，Origin 须匹配配置的 HTTPS 地址。
+模板中已经包含上传、下载、Cookie 和来源检查所需的代理设置，修改时保留这些配置，尤其要转发 `Cookie` 和 `X-ANOF-Share`。不要记录请求头或分享凭据。使用 Cookie 写入时，Origin 须匹配配置的 HTTPS 地址。
 
 模板开启 HSTS，浏览器访问后会记住使用 HTTPS。启用前应确保域名和证书可持续使用。它只监听 443，没有配置 HTTP 跳转或证书验证站点。
 
@@ -223,11 +246,11 @@ sudo -u anof /usr/local/bin/anof --json backup \
   --work-dir /var/lib/anof/maintenance
 ```
 
-备份保留文件、目录、回收站和用户密码哈希，不保留登录会话、邀请码和上传任务。加密实例的文件仍以密文保存，备份里没有内容主密钥。请限制备份目录的访问权限，将副本转存到其他设备，并另行保护包含元数据的整个备份包。
+备份保留文件、目录、回收站、用户密码哈希和分享历史，不保留会话、邀请码、分享凭据和上传任务。加密实例的文件仍以密文保存，备份里没有内容主密钥。请限制备份目录的访问权限，将副本转存到其他设备，并另行保护包含元数据的整个备份包。
 
 如果实例中有隔离文件，备份默认会拒绝。确认不需要将这些文件纳入备份时，可以使用 `--exclude-quarantine`，排除项会记录在备份中。
 
-恢复到一个新目录，并提供完整配置：
+恢复时使用新目录，提供包含 `[content]` 的目标配置。若省略 `[sharing]` 中的设置，将采用默认值。
 
 ```sh
 sudo -u anof /usr/local/bin/anof --json restore \
@@ -247,7 +270,7 @@ sudo -u anof /usr/local/bin/anof --json fsck \
 正式切换时，将 systemd 的 `ExecStartPre` 和 `ExecStart` 中的实例路径改为恢复目录，再执行
 `daemon-reload` 和 `start`。保留原实例，等重新登录、核对目录和下载文件都正常后再决定如何处理它。
 
-恢复后需要重新登录。新实例会生成独立的邀请密钥，原来的邀请码不能用于注册。还有成员没加入的话，请重新发出邀请。不要直接把备份文件覆盖到正在使用的实例上。
+恢复后需要重新登录。新实例生成独立的邀请和分享密钥。旧邀请码无法注册，旧分享链接无法访问，保留的分享历史也无法回看原令牌。请重新邀请尚未加入的成员，并按需重新分享文件。不要直接把备份文件覆盖到正在使用的实例上。
 
 ## 检查和修复
 
@@ -297,11 +320,33 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 | 想做什么 | 请求 | 结果 |
 | --- | --- | --- |
 | 再看一次邀请码 | `POST /{invite_id}/reveal`，提交 `{}` | 返回原码，不消耗次数，也不延长有效期。失效后仍可查看 |
-| 让邀请码立即失效 | `DELETE /{invite_id}`，不带正文 | 撤销邀请，保留记录 |
-| 从列表中隐藏记录 | `PUT /{invite_id}/history`，提交 `{"hidden":true}` | 隐藏后所有管理员都无法再查看原码，不能撤回 |
-| 批量隐藏 | `POST /batch/hide`，提交 `{"items":[{"invite_id":"…"}]}` | 每次提交 1 到 100 个不同的 ID。即使返回 200，也要逐项检查结果 |
+| 让邀请码立即失效 | `POST /{invite_id}/revoke`，不带正文 | 撤销邀请，保留记录 |
+| 删除邀请 | `DELETE /{invite_id}/history`，不带正文 | 同时停止注册并删除记录，无法回看 |
+| 批量撤销或删除 | `POST /batch/revoke` 或 `POST /batch/delete`，提交 `{"items":[{"invite_id":"…"}]}` | 每批 1～100 个不同的 ID。收到 200 后仍需逐项检查结果 |
 
-只有已撤销、已过期或次数用尽的邀请才能隐藏。还有剩余次数且仍在有效期内的邀请，单项隐藏会返回 409 `INVITE_STILL_VALID`。如果确定不再使用，先撤销再隐藏。
+想保留使用次数等信息时，选择撤销。无需保留时，可以直接删除仍有效的邀请。两种操作都不会影响已注册的成员。
+
+## 分享文件和目录
+
+可以分享自己私有空间中的文件和非根目录。同一个文件能创建多条链接，例如给家人和临时访客分别创建，到期时间、密码和撤销操作互不影响。公共空间暂不支持分享。
+
+例如，要创建一个有效期为 3 天的分享，请用自己的账户向 `POST /api/v1/shares` 发送下面的 JSON。把 `node_id` 换成要分享的文件或目录 ID，每次新建分享都生成一个新的 `client_share_id`。
+
+```json
+{
+  "node_id": "00000000-0000-4000-8000-000000000002",
+  "client_share_id": "00000000-0000-4000-8000-000000000001",
+  "expiration_days": 3
+}
+```
+
+省略 `expiration_days` 时采用[默认期限](#分享设置)。需要密码时再添加 `password` 字段。服务返回分享 ID 和令牌。只有分享者能回看令牌，密码无法回看。忘记密码或需要改期限时，请创建新分享并撤销旧链接。不要将令牌放入请求路径、查询参数或日志。访客如何换取临时访问凭据，见 [OpenAPI](../api/openapi.yaml) 中的 `openShare`。
+
+目录分享会反映目录当前的内容。后来移入的文件也能访问，移出的文件不再可见。将分享目标或其祖先移入回收站会使链接失效，从回收站恢复不会重新开放访问。
+
+想立即停止访问但保留历史，用 `POST /api/v1/shares/{share_id}/revoke`。不需要保留记录时，用 `DELETE /api/v1/shares/{share_id}/history`。这两个请求都不带正文。两者都会释放活动分享名额。已经开始的下载可继续，新的请求和断点续传会被拒绝。访问次数和下载次数仅供参考，不能据此确认对方已收完整个文件。
+
+正常重启后，尚未失效的链接仍能使用，访客需要重新兑换访问凭据。从备份恢复时则需要重新分享。
 
 ## 永久注销账户
 
@@ -329,7 +374,7 @@ nginx 模板的访问日志位于 `/var/log/anof/nginx/access.log`，记录方�
 |-----------------------------|------------------------------------------------------------|
 | 登录返回 401 `INVALID_CREDENTIALS` | 核对登录名和密码。即使账户已禁用，密码错误时也只会收到这个提示 |
 | 登录返回 403 `ACCOUNT_DISABLED` | 密码已通过验证，请联系管理员重新启用账户 |
-| 邀请密钥检查失败 | 检查 `.anof/invite.key` 是否为该实例的原文件，由服务账户持有且权限为 `0600`。即使没有邀请也不能自行换钥 |
+| 邀请或分享密钥检查失败 | 核对 `.anof/invite.key`、`.anof/share.key` 是否为本实例的原文件，由服务账户持有且权限为 `0600`。即使没有记录也不要自行换钥 |
 | 端口已占用                  | 查看哪个进程使用了监听端口，调整 ANOF 与 nginx 的对应配置  |
 | 实例锁冲突                  | 是否还有 ANOF 或维护命令运行；等待它退出，不删除锁文件     |
 | 浏览器返回 Origin/CSRF 错误 | 服务地址、Host、可信代理设置是否一致                       |

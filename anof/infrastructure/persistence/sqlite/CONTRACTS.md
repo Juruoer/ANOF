@@ -6,7 +6,7 @@
 
 业务写连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。磁盘线程的在线只读连接与离线备份副本使用不同的[打开模式](SqliteConnection.h)。
 
-[current.sql](schema/current.sql)、[browse.sql](schema/browse.sql)、[deletion.sql](schema/deletion.sql) 和 [content.sql](schema/content.sql) 共同构成 schema 12 的唯一建库定义，由 [CMake](CMakeLists.txt) 合并嵌入。`createSqliteDatabase` 独占创建 0600 主库，已有空文件或伴随文件也会导致拒绝。`verifySqliteSchema` 核对 `PRAGMA user_version`、`schema_info` 中的版本及完整 DDL。实例路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[history.sql](schema/history.sql)、[browse.sql](schema/browse.sql)、[deletion.sql](schema/deletion.sql)、[content.sql](schema/content.sql) 和 [sharing.sql](schema/sharing.sql) 共同构成 schema 13 的唯一建库定义，由 [CMake](CMakeLists.txt) 合并嵌入。`createSqliteDatabase` 独占创建 0600 主库，已有空文件或伴随文件也会导致拒绝。`verifySqliteSchema` 核对 `PRAGMA user_version`、`schema_info` 中的版本及完整 DDL。实例路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -26,9 +26,9 @@
 
 | 操作 | 当前目标的事务 |
 |---|---|
-| 管理员注销 | 整批在事务外验密一次，每项在注销事务内复核会话、密码快照和用户版本，再受理任务并撤销目标会话。 |
-| 禁用账户、撤销邀请 | 沿用身份写事务。已撤销且仍可见的邀请再次撤销仍成功，只保留首次撤销的审计。 |
-| 隐藏邀请 | 每项重新验证管理员权限并判断邀请是否失效。首次隐藏与审计一起提交，重复隐藏返回首次时间。 |
+| 管理员注销 | 整批在事务外验密一次，每项在注销事务内复核会话、密码快照和用户版本，再受理任务并撤销目标会话和分享。 |
+| 禁用账户、撤销邀请 | 沿用身份写事务。已撤销且未删除的邀请再次撤销仍成功，只保留首次撤销的审计。 |
+| 删除邀请、删除上传历史 | 复核管理员权限或上传所有权及终态。仓储同事务写审计，重复删除返回 `NotFound`。 |
 | 移动节点、永久删除回收站条目 | 使用 Drive 写事务，按该项实际涉及的节点、引用和账目提交变更。 |
 | 移入回收站、按原路径恢复 | 使用 Browse 写事务，将树变更、删除时的路径证据及相应账目一起提交。 |
 
@@ -66,15 +66,27 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 [邀请仓储](SqliteInviteRepository.cc) 为读快照的 `invites()` 提供 [InviteHistoryReader](../../../application/ports/InviteHistoryRepository.h)，为写事务提供 `InviteHistoryRepository`。创建时，[身份用例](../../../application/identity/IdentityService.cc) 在事务外生成并[加密邀请码](../../crypto/CONTRACTS.md#邀请码的认证加密)，事务内核对管理员权限、实例和密钥标识，将摘要、密文与创建审计一起提交。缺少密文时插入返回 `InvalidArgument`。
 
-注册使用 `token_hash` 条件消费，列表和普通查询只读可见记录的元信息。管理员可以回看任何未隐藏的邀请，包括已撤销、用尽或到期的邀请。回看不增加使用次数，也不恢复注册资格。
+注册使用 `token_hash` 条件消费，列表和普通查询只读元信息。管理员可以回看任何未删除的邀请，包括已撤销、用尽或到期的邀请。回看不增加使用次数，也不恢复注册资格。
 
-1. 在读快照中验证管理员权限和实例密钥绑定，通过 `history` 取得摘要和密文。记录不存在或已隐藏时返回 `NotFound`。
-2. 释放快照后解密。再开写事务复核操作者、绑定和可见性。期间若发生消费或撤销，返回最终事务中的最新元信息。若已隐藏则拒绝交付，摘要或密文变化则返回 `IntegrityError`。
+1. 在读快照中验证管理员权限和实例密钥绑定，通过 `history` 取得摘要和密文。记录不存在或已删除时返回 `NotFound`。
+2. 释放快照后解密。再开写事务复核操作者、绑定和记录是否仍存在。期间若发生消费或撤销，返回最终事务中的最新元信息。若已删除则拒绝交付，摘要或密文变化则返回 `IntegrityError`。
 3. 通过 `appendAccess` 写入 `invite_revealed` 并复核会话，确认提交后才返回原码。审计记录操作者、邀请 ID、请求 ID、动作和时间，只能证明服务端准许读取。提交结果未知时不交付明文。
 
-单项与批量隐藏共用 [隐藏判定](../../../domain/identity/InviteHistory.h)。仍然有效的邀请即使已部分使用也返回 `InviteStillValid`。首次隐藏已撤销、用尽或到期的邀请时，条件更新清空 `sealed_token`，写入不早于创建和撤销的 `hidden_at`，保留摘要、使用次数和原始元信息。调用者仅在 `changed=true` 时同事务追加 `invite_hidden`。重复隐藏从 `history` 取得首次时间。隐藏后普通查询和撤销看不到该行，即使时钟回拨也不能再消费。
+管理员通过 [InviteDeletionRepository](../../../application/ports/HistoryDeletion.h) 的 `deleteInvite` 删除任意状态的邀请，包括仍可注册的邀请。删除整行、摘要、回看密文和写入 `invite_deleted` 共用一个事务。删除与注册消费由写事务串行，删除提交后不能再注册或回看。撤销只停止注册资格，保留记录和回看能力。删除不会附带撤销审计。
 
-[快照测试](tests/SqliteReadSnapshot_unittest.cc) 对照隐藏前后的读取结果。[身份测试](tests/SqliteIdentity_unittest.cc) 和 [WAL 故障测试](tests/SqliteAcceptance_unittest.cc) 分别核对审计失败回滚和重开后密文、隐藏时间与审计的一致性。
+[快照测试](tests/SqliteReadSnapshot_unittest.cc)验证删除前的快照仍可读取原密文，新快照已查不到邀请。[删除测试](tests/SqliteHistoryDeletion_unittest.cc)覆盖消费竞争、审计失败回滚和重开后的持久状态。
+
+## 分享范围与生命周期
+
+[分享仓储](SqliteShares.cc)在元数据读快照上提供 `ShareReader`，在写事务上提供 `ShareRepository`。调用方在同一视图中核对身份、节点和分享。`shares` 保存所有者、创建键、节点 ID、创建时名称与类型、期限、失效事实及计数。[凭据表](schema/sharing.sql)单独保存[长凭据摘要、回看密文](../../crypto/CONTRACTS.md#分享凭据)和可选密码哈希。匿名访问资格只在服务内存中保存。
+
+- 创建时复核节点、期限、凭据和[两级名额](../../config/README.md#分享设置)。同一节点可以有多个分享。所有者与客户端创建键在保留的记录中唯一，仓储插入重复键返回 `ShareKeyConflict`。活动数按无失效原因且 `expires_at > now` 统计，停用账户的未到期分享仍占名额。
+- `resolve` 沿目标的活动祖先链向上查找，必须同时经过分享节点和所有者的私有空间根。所有者须在册且启用，空间根自身不能分享，文件只允许 AVAILABLE Blob。范围随当前目录树变化，复制不继承分享。`children` 按名称二进制顺序、ID 升序分页，所有者列表按创建时间降序、ID 升序分页。
+- 节点进入回收站或所有者开始注销时，触发器在原事务内使关联分享失效。恢复节点不会恢复分享。失效历史不阻止节点永久删除。撤销保留回看材料，删除分享则级联删除凭据。`linkAvailable` 表示有无回看材料，匿名访问仍须核对有效期、失效状态和当前范围。
+- 创建、回看、主动撤销和删除分别记录 `share_created`、`share_revealed`、`share_revoked` 和 `share_deleted`。重复撤销或已自然到期不追加撤销审计。访问和下载计数达到有符号 64 位上限后停止增长。
+- `maintainShares` 每批最多处理 100 条，先按失效时间和 ID 删除保留期已满的历史，再用剩余预算按到期时间和 ID 固定自然到期事实。到期即停止授权并释放活动名额，无需等待维护批次。
+
+[分享测试](tests/SqliteShare_unittest.cc)覆盖范围、生命周期、凭据和[恢复后的历史](MAINTENANCE.md#导出规范化与恢复准备)。
 
 ## 传输策略与目录复制
 
@@ -88,17 +100,30 @@ Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session
 
 ## 上传与物理计量
 
-[上传仓储](SqliteUploadRepository.cc)同时实现[容量端口](../../../application/ports/UploadCapacityRepository.h)。读快照的 `userCounts` 返回本账户活动数和记录总数，查询不预留名额。活动记录包括 COMMITTING，记录总数还包括全部终态历史和已隐藏记录。
+[上传仓储](SqliteUploadRepository.cc)同时实现[容量端口](../../../application/ports/UploadCapacityRepository.h)。读快照的 `userCounts` 返回本账户活动数和记录总数，查询不预留名额。活动记录包括 COMMITTING，记录总数还包括未删除的终态历史，排除仅供清理的残行。
 
-[上传登记](../../../application/transfer/UploadService.cc)先按账户与客户端创建键查重，相同原始参数可取回原任务。新请求校验目标和权限后，调用 [activeNameExists](SqliteNodeRepository.cc) 按空间、父目录和二进制名称查 `nodes_active_name`。现有活动文件或目录同名时返回 `NameConflict`，不建立上传或预留。回收站成员不占名，登记也不锁定名称。提交发布前还要复查，发生冲突可保留 READY 任务改投。
+[上传登记](../../../application/transfer/UploadService.cc)先按账户与客户端创建键查重，未删除的任务可用相同原始参数取回。新请求校验目标和权限后，调用 [activeNameExists](SqliteNodeRepository.cc) 按空间、父目录和二进制名称查 `nodes_active_name`。现有活动文件或目录同名时返回 `NameConflict`，不建立上传或预留。回收站成员不占名，登记也不锁定名称。提交发布前还要复查，发生冲突可保留 READY 任务改投。
 
 写事务通过 `insertWithLimits` 依次检查账户活动数、实例活动数、账户记录总数和实例记录总数。默认仅限制每账户 128 条活动上传。仓储跳过值为 0 的限制，对启用的上限只探测是否已到阈值。登记失败时额度和物理预留随事务回滚。下调上限只影响新登记。
 
-上传保留原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消请求不可逆，包括 COMMITTING。停用账户时，`markUserCancellation` 在同一事务中批量标记尚未请求取消的活动记录，仅对这些记录推进 generation。进入终态释放活动名额，实际删除记录才释放总记录名额。
+上传保留原始参数，可变目标按状态、generation 和 durable offset 条件替换。取消请求不可逆，包括 COMMITTING。停用账户时，`markUserCancellation` 在同一事务中批量标记尚未请求取消的活动记录，仅对这些记录推进 generation。进入终态释放活动名额，删除历史提交后即释放账户和实例的记录名额。
 
 登记时固定 `idle_days` 和 `absolute_deadline`。每次更新进度后，`expires_at` 取最后进度时间加空闲期与绝对截止时间中的较早者。到期扫描排除 COMMITTING。活动和待清理扫描分别维护创建时间与 ID 游标。进入终态时固定 `forget_after`，等于终态时间加当时的保留期。[期限计算](../../../domain/transfer/TransferPolicy.cc)
 
 `pruneExpiredHistory` 只删除已到 `forget_after` 且 `cleanup_pending=0` 的终态记录，可限定账户，按最早清理时间和 ID 分批删除。记录总数满额时，调用方先结束失败的登记事务，再用独立短事务清理合格历史，提交后重新检查登记条件。
+
+### 删除上传历史
+
+通过 `uploads()` 借用[删除端口](../../../application/ports/HistoryDeletion.h)。[deleteHistory](SqliteHistoryDeletion.cc) 只接受本人的终态记录，活动上传返回 `UploadStateConflict`，他人、缺失或已删除的记录返回 `NotFound`。删除、释放两级记录名额、写 `upload_history_deleted` 和保存防重证据同事务提交。提交结果未知时重开连接查证据。
+
+| 删除时的责任 | 持久结果 |
+|---|---|
+| 无待清理文件 | 立即删除上传主行。已发布的节点、Blob 和内容计费保持不变 |
+| `cleanup_pending=1` | 保留原代次、内容归属和物理预留。文件删除及目录同步确认后按原代次结算，清除标志时[触发器](schema/history.sql)在同一事务删除残行 |
+
+`upload_deletions` 仅保存用户、客户端创建键、上传 ID、删除时间和原 `forget_after`。登记前及写事务内检查 `deletionByKey`，只要证据仍在，同键同参或异参均返回 `UploadKeyConflict`。即使到期也要等文件责任解除且证据清理提交后才能复用。`pruneDeleted` 与 `pruneExpiredHistory` 共用[巡检预算](../../../application/transfer/TransferRecovery.cc)。全实例最多保留 100 万条防重证据，满时先尝试清理至多 200 条，仍满返回 `Retryable` 并回滚。注销有独立的[按账户遗忘流程](ACCOUNT-DELETION.md#阶段推进)。
+
+### 上传计量
 
 逻辑配额按原文长度 `N` 和一个节点预留。物理账本分开记录已计费量和预留量，按 [contentCharge](../../../domain/transfer/Content.cc) 计算。加密内容的块数 `K = ceil(N / 32768)`，以下各项单位为字节。
 
@@ -145,6 +170,6 @@ UNAVAILABLE 保留内容身份、损坏证据及 `charged_bytes`，禁止新引�
 
 ## 展示分页与内部枚举
 
-可排序业务列表由 [ListingReader](../../../application/ports/BrowseMetadataStore.h) 提供，具体排序和隐藏规则见 [Browse 查询](BROWSE.md)。基础仓储的 `listChildren`、`users().list` 和 `uploads().list` 仍承担内部枚举：启动树遍历、账户额度与已完成上传对账依赖这些读取。上传的内部列表包含已隐藏历史，不能用带隐藏过滤的展示列表替代。`uploads().scan`、`trash().expired` 及 Blob 扫描保留各自清理顺序与资格条件。
+可排序业务列表由 [ListingReader](../../../application/ports/BrowseMetadataStore.h) 提供，具体排序见 [Browse 查询](BROWSE.md)。`listChildren`、`users().list` 和 `uploads().list` 仍用于启动树遍历、账户额度和上传结果对账。`uploads().list`、`findByClientId` 和展示列表排除已删记录。按 ID 的 `find` 保留待清理残行，业务查询必须在同一快照核对所有者和 `deletionById`。内部恢复仍可按原 ID 和代次核对文件责任。`uploads().scan`、`trash().expired` 及 Blob 扫描保留各自清理顺序与资格条件。
 
 `tree().restore` 是事务内的树更新原语，原路径恢复仍使用它；路径查找、补建父目录、额度及审计由应用在同一 BrowseTransaction 中组合。

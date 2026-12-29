@@ -11,9 +11,11 @@
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCall.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
 #include <anof/infrastructure/persistence/sqlite/internal/RepairInvariant.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ShareEvidence.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 #include <sqlite3.h>
 namespace anof::infrastructure::sqlite {
 namespace {
@@ -58,7 +60,7 @@ class Reader final : public MetadataInspectionReader, public ContentReader {
 
     /// 核对格式标记与数据库的实例身份，保留发现供后续读取。
     void inspectIdentity(const MaintenanceContext& call, const CallProgress& progress) {
-        if (formatIdentity_) identity_.formatVersion = kContentInstanceFormat;
+        if (formatIdentity_) identity_.formatVersion = kSqliteSchemaVersion;
         auto q = detail::query(
             *ctx_,
             "SELECT instance_id,(SELECT version FROM schema_info WHERE singleton=1) FROM instance_settings WHERE singleton=1");
@@ -131,11 +133,11 @@ public:
           formatIdentity_(format),
           keys_(keys) {}
     /// 在交付读取器前完成结构和身份检查，按需核验邀请保护。
-    MaintenanceResult<void> initialize(const MaintenanceContext& call, const InviteProtection* protection) {
+    MaintenanceResult<void> initialize(const MaintenanceContext& call, const InviteProtection* protection, const ShareProtection* shares) {
         CallProgress progress(db_.get(), call, std::nullopt);
         inspect(call, progress);
         ctx_.reset();
-        if (db_ && !call.cancelled.load() && (!protection || !detail::verifyInvites(*db_, *protection, &call.cancelled))) {
+        if (db_ && !call.cancelled.load() && ((!shares || !detail::verifyShares(*db_, *shares, detail::inspectionHashLimits, &call.cancelled)) || !protection || !detail::verifyInvites(*db_, *protection, &call.cancelled))) {
             if (!call.cancelled.load()) finding(FindingCode::DatabaseCorrupt);
             report_.complete = false;
             inviteDamage_ = true;
@@ -569,7 +571,7 @@ public:
         }
         auto reader = std::make_unique<Reader>(c, std::move(file).value(), db ? std::move(db).value() : nullptr, format,
                                                repairDigestBudget_, keys_);
-        auto initialized = reader->initialize(c, system::detail::capturedProtection(copy));
+        auto initialized = reader->initialize(c, system::detail::capturedProtection(copy), system::detail::capturedShares(copy));
         if (!initialized) return initialized.error();
         return std::unique_ptr<MetadataInspectionReader>(std::move(reader));
     }

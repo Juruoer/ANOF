@@ -4,6 +4,7 @@
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/tests/BootstrapFixture.h>
+#include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <tests/persistence_contract/TestAccountDeletionBackend.h>
 
 #include <cstdlib>
@@ -14,9 +15,9 @@ namespace anof::infrastructure::sqlite::testing {
 struct DeletionFixture {
     std::filesystem::path root;
     anof::testing::DeletionFixtureAccounts accounts;
-    DeletionFixture()
+    explicit DeletionFixture(UserId member = bootstrapId<UserId>(8), ContentConfiguration configuration = {}, ContentBinding binding = {})
         : accounts{ bootstrapId<UserId>(2),
-                    { bootstrapId<UserId>(8),
+                    { member,
                       LoginName::parse("member").value(),
                       DisplayName::parse("Member").value(),
                       UserRole::Member,
@@ -40,14 +41,15 @@ struct DeletionFixture {
         }
         InstanceConfiguration config;
         config.developmentHttp = true;
+        config.content = configuration;
         auto text = anof::infrastructure::config::detail::serializeConfiguration(config);
         BOOST_REQUIRE(text);
         std::ofstream(root / ".anof/config.toml") << text.value();
         std::ofstream(root / ".anof/instance.lock").close();
         for (const auto* name : { "config.toml", "instance.lock" })
             std::filesystem::permissions(root / ".anof" / name, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-        createBootstrappedTestDatabase(database());
-        std::ofstream(root / ".anof/instance.json") << bootstrapFormat() << '\n';
+        createBootstrappedTestDatabase(database(), binding);
+        std::ofstream(root / ".anof/instance.json") << system::detail::formatText({ bootstrapId<InstanceId>(12), bootstrapId<OperationId>(1), binding });
         std::filesystem::permissions(root / ".anof/instance.json", std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         auto store = openSqliteAccountDeletionStore(database(), { bootstrapBudget, {} });
         BOOST_REQUIRE(store);

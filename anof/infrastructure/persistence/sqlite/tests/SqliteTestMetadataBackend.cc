@@ -248,6 +248,7 @@ Result<void> SqliteTestMetadataBackend::reset(const anof::testing::MetadataSeed&
     if (!begun) return begun.error();
     auto seeded = seedDatabase(*connection.value(), seed);
     if (!seeded) return seeded.error();
+    if (!connection.value()->execute("INSERT INTO share_key VALUES(1,randomblob(32))")) return ErrorCode::IntegrityError;
     auto storage = connection.value()->execute(
         "INSERT INTO invite_key VALUES(1,randomblob(32));INSERT INTO storage_accounting VALUES(1,100000,0,0,1)");
     if (!storage) return storage.error();

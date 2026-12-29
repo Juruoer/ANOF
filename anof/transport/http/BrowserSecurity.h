@@ -38,6 +38,9 @@ public:
     /// 创建响应头策略，提交时按共享状态决定是否设置过期的会话 Cookie。策略持有该状态。
     static muduox::net::HttpResponseHeaderPolicy responsePolicy(std::shared_ptr<CookieResponseState>);
 
+    /// 判断此实例是否允许浏览器通过安全 Cookie 携带分享访问资格。
+    bool shareCookiesEnabled() const noexcept { return web_; }
+
 private:
     bool development_, web_;
     std::string origin_, authority_;

@@ -1,5 +1,6 @@
 #include <anof/application/browse/BrowseService.h>
 #include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/application/transfer/PolicyService.h>
 #include <anof/application/transfer/TransferRecovery.h>
@@ -34,11 +35,29 @@ void traceFailure(const char* stage, Error error, const Upload& before, const Up
     }  // 诊断分配失败不得替换原始业务错误。
 }
 
+/// 登记预查与最终写入都先查防重证据，避免删除后因磁盘不足或重名掩盖原键冲突。
+Result<std::optional<Upload>> lookup(UploadReader& rows, UserId user, OperationId key) {
+    auto* history = dynamic_cast<UploadDeletionReader*>(&rows);
+    if (!history) return ErrorCode::InternalError;
+    auto deleted = history->deletionByKey(user, key);
+    if (!deleted) return deleted.error();
+    if (deleted.value()) return ErrorCode::UploadKeyConflict;
+    return rows.findByClientId(user, key);
+}
+
 /// 按标识加载上传。指定所有者时，把其他账户的任务和不存在的任务统一报为未找到。
 Result<Upload> require(UploadReader& rows, UploadId id, std::optional<UserId> owner = {}) {
     auto row = rows.find(id);
     if (!row) return row.error();
     if (!row.value() || (owner && row.value()->userId != *owner)) return ErrorCode::NotFound;
+    // 只有终态能被删除。内部恢复仍需按原 ID 和代次取回待清理行。
+    if (owner && isTerminal(row.value()->state)) {
+        auto* history = dynamic_cast<UploadDeletionReader*>(&rows);
+        if (!history) return ErrorCode::InternalError;
+        auto deleted = history->deletionById(*owner, id);
+        if (!deleted) return deleted.error();
+        if (deleted.value()) return ErrorCode::NotFound;
+    }
     return std::move(*row.value());
 }
 
@@ -195,7 +214,7 @@ Result<std::optional<Upload>> UploadService::findReplay(const RequestContext& ct
     if (!read) return read.error();
     auto actor = authenticate(read.value()->authorization(), ctx, clock_);
     if (!actor) return actor.error();
-    auto row = read.value()->uploads().findByClientId(actor.value().userId, command.clientUploadId);
+    auto row = lookup(read.value()->uploads(), actor.value().userId, command.clientUploadId);
     if (!row) return row.error();
     if (!row.value()) return std::optional<Upload>{};
     if (!(row.value()->original == command.parameters)) return ErrorCode::UploadKeyConflict;
@@ -217,7 +236,7 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
     auto actor = authenticate(tx.authorization(), ctx, clock_);
     if (!actor) return actor.error();
     // 预查和登记之间可能已有相同请求提交。先处理重放，再检查同名和容量，避免把自己的结果当成冲突。
-    auto existing = tx.uploads().findByClientId(actor.value().userId, command.clientUploadId);
+    auto existing = lookup(tx.uploads(), actor.value().userId, command.clientUploadId);
     if (!existing) return existing.error();
     if (existing.value()) {
         if (!(existing.value()->original == command.parameters)) return ErrorCode::UploadKeyConflict;
@@ -276,7 +295,8 @@ Result<UploadCreation> UploadService::registerUpload(const RequestContext& ctx, 
         // 释放失败的登记事务后单独清一批历史。只重试一次，重新鉴权和查重，即使登记失败也保留清理结果。
         std::optional<UserId> owner;
         if (reason == ErrorCode::UserUploadRecordLimit) owner = u.userId;
-        auto pruned = forgetTerminalUploads(store_, clock_.now(), uploads_.pruneBatch, owner);
+        const auto order = PruneOrder::RecordsFirst;
+        auto pruned = forgetTerminalUploads(store_, clock_.now(), uploads_.pruneBatch, owner, order);
         if (!pruned) return pruned.error();
         return registerUpload(ctx, command, free, margin, false);
     }
@@ -326,7 +346,7 @@ Result<UploadView> UploadService::view(const RequestContext& ctx, UploadId id) {
     auto result = service.execute(ctx, GetUploadHistoryCommand{ id });
     if (!result) return result.error();
     auto& h = result.value();
-    return wire(h.instance, h.upload, { h.upload.original.target, h.visibility.hiddenAt, std::move(h.targetPath) });
+    return wire(h.instance, h.upload, { h.upload.original.target, std::move(h.targetPath) });
 }
 Result<Upload> UploadService::refresh(const RequestContext& ctx, UploadId id) {
     auto begun = store_.beginTransferWrite();
@@ -744,9 +764,12 @@ Result<StorageView> UploadService::storage(const RequestContext& ctx) {
     if (actor.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
     auto id = instance(read.value()->settings());
     if (!id) return id.error();
-    auto accounting = read.value()->storage().get();
+    return readStorage(*read.value(), id.value());
+}
+Result<StorageView> readStorage(TransferReadSnapshot& read, InstanceId id) {
+    auto accounting = read.storage().get();
     if (!accounting) return accounting.error();
-    auto* drive = dynamic_cast<DriveReadSnapshot*>(read.value().get());
+    auto* drive = dynamic_cast<DriveReadSnapshot*>(&read);
     if (!drive) return ErrorCode::InternalError;
     auto gc = drive->blobLifecycle().gcStatistics();
     if (!gc) return gc.error();
@@ -754,7 +777,7 @@ Result<StorageView> UploadService::storage(const RequestContext& ctx) {
     if (!nodes) return nodes.error();
     if (!validateStorageStatistics(gc.value(), accounting.value().retained) || !validateNodeAccounting(nodes.value()))
         return ErrorCode::IntegrityError;
-    return StorageView{ id.value(), accounting.value(), {}, gc.value(), nodes.value() };
+    return StorageView{ id, accounting.value(), {}, gc.value(), nodes.value() };
 }
 Result<StorageView> UploadService::setBudget(const RequestContext& ctx, const SetStorageBudgetCommand& command) {
     auto begun = store_.beginTransferWrite();

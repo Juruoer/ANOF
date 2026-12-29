@@ -11,7 +11,20 @@ std::string_view route(const std::optional<std::string>& target) {
     path = path.substr(0, path.find('?'));
     static constexpr std::string_view patterns[] = {
         "/api/v1/admin/quota-defaults",
-        "/api/v1/admin/transfer-limits",
+        "/api/v1/admin/overview",
+        "/api/v1/admin/runtime",
+        "/api/v1/uploads/:upload_id/history",
+        "/api/v1/shares/batch/delete",
+        "/api/v1/shares/batch/revoke",
+        "/api/v1/shares",
+        "/api/v1/shares/:share_id",
+        "/api/v1/shares/:share_id/history",
+        "/api/v1/shares/:share_id/reveal",
+        "/api/v1/shares/:share_id/revoke",
+        "/api/v1/shared/:share_id",
+        "/api/v1/shared/:share_id/access",
+        "/api/v1/shared/:share_id/nodes/:node_id/children",
+        "/api/v1/shared/:share_id/nodes/:node_id/content",
         "/api/v1/users/me/upload-capacity",
         "/api/v1/users/me/download-concurrency",
         "/api/v1/admin/users/:user_id/download-concurrency",
@@ -24,7 +37,7 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/admin/user-deletions/batch",
         "/api/v1/admin/users/batch/disable",
         "/api/v1/admin/invites/batch/revoke",
-        "/api/v1/admin/invites/batch/hide",
+        "/api/v1/admin/invites/batch/delete",
         "/api/v1/admin/invites/:invite_id/reveal",
         "/api/v1/admin/invites/:invite_id/history",
         "/api/v1/nodes/batch/move",
@@ -32,7 +45,7 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/trash/batch/restore",
         "/api/v1/trash/batch/purge",
         "/api/v1/admin/invites",
-        "/api/v1/admin/invites/:invite_id",
+        "/api/v1/admin/invites/:invite_id/revoke",
         "/api/v1/admin/spaces/:space_id/contributions/:user_id/quota",
         "/api/v1/admin/spaces/:space_id/quota",
         "/api/v1/admin/storage",
@@ -87,9 +100,20 @@ std::string_view route(const std::optional<std::string>& target) {
 HttpTraceRecord record(RequestId id, const muduox::net::HttpExchangeReport& report) {
     std::optional<int> status;
     if (report.status) status = static_cast<int>(*report.status);
-    return { id, report.exchange.id, report.method, status, report.source, report.input,
-             report.requestBodyBytes, report.responseBodyBytes, report.exchange.started,
-             report.committed, report.ended, report.outcome, report.reason, route(report.rawTarget) };
+    return { id,
+             report.exchange.id,
+             report.method,
+             status,
+             report.source,
+             report.input,
+             report.requestBodyBytes,
+             report.responseBodyBytes,
+             report.exchange.started,
+             report.committed,
+             report.ended,
+             report.outcome,
+             report.reason,
+             route(report.rawTarget) };
 }
 }  // namespace
 
@@ -104,7 +128,8 @@ muduox::net::HttpResponseHeaderPolicy RequestTrace::headerPolicy() const {
     return [trace = *this](const auto& request, auto, auto, auto& headers) {
         headers.set("X-Request-ID", trace.requestId(request.exchange).toString());
         // 下载表示要求 private；其余响应仍强制 no-store。
-        if (headers.view().getSingle("Cache-Control").value != "private,no-store") headers.set("Cache-Control", "no-store");
+        if (headers.view().getSingle("Cache-Control").value != "private,no-store")
+            headers.set("Cache-Control", "no-store");
     };
 }
 
@@ -113,10 +138,14 @@ muduox::net::HttpExchangeObserverFactory RequestTrace::observerFactory() const {
         const auto id = trace.requestId(start.id);
         muduox::net::HttpExchangeObserver observer;
         if (trace.observation_.committed) {
-            observer.committed = [id, sink = trace.observation_.committed](const auto& report) { sink(record(id, report)); };
+            observer.committed = [id, sink = trace.observation_.committed](const auto& report) {
+                sink(record(id, report));
+            };
         }
         if (trace.observation_.finished) {
-            observer.finished = [id, sink = trace.observation_.finished](const auto& report) { sink(record(id, report)); };
+            observer.finished = [id, sink = trace.observation_.finished](const auto& report) {
+                sink(record(id, report));
+            };
         }
         return observer;
     };

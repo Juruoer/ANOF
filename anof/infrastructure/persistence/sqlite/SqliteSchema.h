@@ -10,6 +10,7 @@
 namespace anof::infrastructure::sqlite {
 
 inline constexpr std::int64_t kSqliteSchemaVersion = kContentSchemaVersion;
+
 /// 在无活动事务且没有用户对象的数据库上原子建立当前结构。
 /// 已有当前库只校验；旧/未知/损坏布局拒绝，不升级或重置。
 Result<void> createSqliteSchema(SqliteConnection& connection);

@@ -6,7 +6,7 @@ HTTP 收到完整请求时，业务工作往往还没结束。接入层把阻塞
 
 选择器在 HTTP 所属事件循环上同步运行，只做来源、凭据格式、路径、查询和头部检查，不访问数据库、磁盘或密码算法。路由参数、query 和正文都是借用；需要在异步阶段使用的内容，必须先转换为自有命令、条件值或有限头部副本。
 
-多数控制操作使用 [makeIdentityStream](IdentityStream.h)，它接收 dispatcher、自有 RequestId 或 RequestContext、正文种类、parser、formatter、ready 回调和错误映射函数。需要通知在途任务的操作还可提供取消回调。每次进入流式回调都会建立一份 [AsyncRequestState](internal/AsyncRequestState.h)。收齐请求后，状态拒绝 trailer，再检查 ready，解析正文并最多提交一次任务。
+多数控制操作使用 [makeIdentityStream](IdentityStream.h)，它接收 dispatcher、自有 RequestId、RequestContext 或 VisitorContext、正文种类、parser、formatter、ready 回调和错误映射函数。需要通知在途任务的操作还可提供取消回调。每次进入流式回调都会建立一份 [AsyncRequestState](internal/AsyncRequestState.h)。收齐请求后，状态拒绝 trailer，再检查 ready，解析正文并最多提交一次任务。
 
 ```mermaid
 sequenceDiagram
@@ -28,7 +28,7 @@ sequenceDiagram
 
 同步拒绝没有完成回调。接纳后保存 TaskHandle，dispatcher 必须在所属 loop 延后恰好完成一次，不能在 submit 内同步回调。完成时先核对任务 ID 和 writer 是否仍活动，再调用 formatter。`mapError` 只处理已接纳任务的业务错误，同步提交拒绝保持公共映射。格式转换不负责事务或重试。
 
-完成闭包只弱引用 HTTP 状态，不持有 writer。若请求已经结束，迟到结果直接销毁，不再格式化成功结果，尤其不能序列化迟到的登录凭据或邀请码。错误任务 ID 会中止交换；重复完成不会生成第二份响应。接纳后抛异常且不给句柄属于 dispatcher 违约，HTTP 无法补建取消和完成关系。
+完成闭包只弱引用 HTTP 状态，不持有 writer。若请求已经结束，迟到结果直接销毁，不再格式化成功结果，尤其不能序列化迟到的登录凭据、邀请码、分享链接令牌或短期访问令牌。错误任务 ID 会中止交换；重复完成不会生成第二份响应。接纳后抛异常且不给句柄属于 dispatcher 违约，HTTP 无法补建取消和完成关系。
 
 创建目录使用独立 [CreateDirectoryHandler](CreateDirectoryHandler.cc)，以保留 `CreateDirectoryAttempt` 事务诊断。它同样只提交一次，并将 request ID、task ID、可选 attempt、取消／错误及交付时 HTTP 是否活动传给 `DirectoryTaskObserver`。观测异常不会改变业务结果。
 
@@ -38,11 +38,11 @@ sequenceDiagram
 
 JSON 响应先检查 512 KiB 上限，再复制到自有固定缓冲并清零临时正文。producer 每次最多取 writer 允许的 64 KiB，取出的区间立即清零，取消时清理剩余部分。[HttpStreamSender](../../../third_party/muduox/muduox/net/router/HttpStreamSender.h) 负责部分接纳、WouldBlock 和 writable 恢复；请求状态保留 sender 到结束或取消。
 
-这些清理只覆盖 transport 管理的存储，不能保证 JSON lexer、sender、连接或内核中的所有副本被擦除。Bearer 登录、邀请创建和回看只把秘密写入最终成功正文；Cookie 登录把秘密写入最终 Set-Cookie。其清除响应策略与构造失败限制见[安全说明](SECURITY.md#哪些响应清除-cookie)。
+这些清理只覆盖 transport 管理的存储，不能保证 JSON lexer、sender、连接或内核中的所有副本被擦除。Bearer 登录、邀请与分享的创建和回看、token 模式兑换只把令牌写入最终成功正文。Cookie 登录和 cookie 模式兑换把令牌写入最终 Set-Cookie。其清除响应策略与构造失败限制见[安全说明](SECURITY.md#哪些响应清除-cookie)。
 
 ## 回看邀请码与审计提交
 
-`POST /api/v1/admin/invites/{invite_id}/reveal` 通过公共异步入口提交一次 `RevealInviteCommand`。[身份服务](../../application/identity/IdentityService.cc) 在读快照内确认管理员和邀请可见性，关闭快照后解密，再在写事务中复核同一操作者、目标可见性、摘要及密文。若期间发生注册消费或撤销，成功响应采用最终事务中的使用次数和撤销时间。若邀请已隐藏，回看返回 404。
+`POST /api/v1/admin/invites/{invite_id}/reveal` 通过公共异步入口提交一次 `RevealInviteCommand`。[身份服务](../../application/identity/IdentityService.cc) 在读快照内确认管理员和邀请可见性，关闭快照后解密，再在写事务中复核同一操作者、目标可见性、摘要及密文。若期间发生注册消费或撤销，成功响应采用最终事务中的使用次数和撤销时间。若邀请已删除，回看返回 404。
 
 审计提交确认后，应用才交付 `RevealedInvite`。HTTP 先核对任务与交换状态，再核对返回的邀请 ID，最后由[响应转换器](IdentityResponse.cc) 校验元信息并追加原码。提交未知时返回 500 `COMMIT_OUTCOME_UNKNOWN`，正文不含原码。断连或超时后，即使审计已提交，迟到的原码也随结果释放。审计记录只能证明服务端处理了回看请求，无法证明管理员收到了响应。
 
@@ -120,13 +120,17 @@ route 字段根据登记路径形状生成静态模板，去除 query；未知�
 
 ## 浏览任务与签名器寿命
 
-排序列表、历史记录查询、隐藏和原路径恢复均经 `makeIdentityStream` 接入 `BrowseDispatcher`。选择器只解析有限参数和验证内存签名；数据库与路径解析留给 worker。参数和正文形成自有命令，输出仍使用同一 owner-loop writer 和部分写入状态。
+六类排序列表、上传历史查询、回收站详情和原路径恢复均经 `makeIdentityStream` 接入 `BrowseDispatcher`。选择器只解析有限参数和验证内存签名；数据库与路径解析留给 worker。参数和正文形成自有命令，输出仍使用同一 owner-loop writer 和部分写入状态。
 
 Browse 任务同样区分 HTTP 完成和外部任务退出。取消、超时或停止后的迟到结果不会再次序列化、签名或发送；签名器及 dispatcher 的借用寿命必须覆盖所有回调退休。页面过大时不发送部分成功，也不生成跨过未返回项的游标。上传变更结果包含必填 UploadPresentation，来自 runtime 的同一授权快照。HTTP 只消费该结果，不串接第二个任务；已确认写入后展示读取失败的 CommitOutcomeUnknown 原样映射为 500，不能据此推断写入回滚。
 
+上传历史删除通过 [HistoryDeletionDispatcher](../../application/ports/HistoryDeletionDispatcher.h) 投递。读取历史时，[BrowseService](../../application/browse/BrowseService.cc) 在同一快照核对所有者与删除证据。文件清理可能还需要底层记录，HTTP 不能据此推断上传仍可见。[BrowseHandlers](BrowseHandlers.cc) 只把按创建键查找的 NotFound 映射为空页，原 ID 查询仍返回 404。授权错误等其他失败保留原语义。
+
+分享列表和访客子项使用 [ShareDispatcher](../../application/ports/ShareDispatcher.h)。每次翻页都重新授权。[分享响应](internal/Sharing.cc) 核对末项与续页位置后再签名。精确键查询不生成游标。
+
 ## 批次如何停止
 
-批量隐藏邀请和批量撤销共用目标解析及取消机制。两者分别通过 `InviteHistoryDispatcher` 和 `ManagementBatchDispatcher` 提交。批量隐藏只接收逐项结果，HTTP 按输入顺序核对每个 ID，数量或顺序不符时拒绝生成成功回执。
+批量删除邀请和批量撤销共用目标解析及取消机制。两者分别通过 `HistoryDeletionDispatcher` 和 `ManagementBatchDispatcher` 提交。分享的批量撤销与删除使用不同的 ShareBatch 动作，均提交给 ShareDispatcher。[批量处理器](internal/BatchHandler.cc) 按输入顺序核对逐项结果的 ID，数量或顺序不符时拒绝生成成功回执。
 
 执行器每次只处理一个目标，每项在独立事务中完成。首项开始时启动 5 秒单调时钟预算，项间检查期限并让出元数据 worker。预算耗尽时保留已有结果，将剩余项标为 `NOT_EXECUTED / BUDGET_EXCEEDED`。这段预算与 HTTP 收体和响应期限分别计时。[批量进度实现](../../application/batch/BatchProgress.h)
 
@@ -143,3 +147,18 @@ PATCH 对当前可见片段申请最多一块的额度，只复制获准的前�
 在线修改账户速率会更新活动流。下调并发只影响后续准入。等待额度期间仍占并发名额，PATCH 正文及内容响应仍受各自绝对期限约束。低速或多流共享时可缩小 PATCH，下载可用 Range 分段；请求级超时后按已确认偏移或已收到的范围恢复。
 
 断连后，runtime 仍需完成在途文件工作、处理未确认的尾部并关闭句柄。此时 HEAD 可能已经能读取持久偏移，而同一上传的新 PATCH 仍返回 `UPLOAD_BUSY`。等旧流释放名额后重新 HEAD，按最新偏移续传。
+
+## 分享下载
+
+[分享入口](internal/Sharing.cc) 先将访问令牌、可选账户凭据、节点和 metadataOnly 转为自有值。每次 GET 或 HEAD 都通过 [ShareExecutor](../../runtime/ShareExecutor.h) 提交 OpenSharedDownload。取得 OpenedDownload 后复用[下载状态机](DownloadStream.cc)，条件求值、短写、等待可写和释放读取流的规则与普通下载一致。
+
+所有分享和普通下载共用实例下载总池。匿名访客跨链接共享匿名并发和速率预算，已登录访客与本人其他设备共享账户预算。两种访问都不占用分享者的个人额度，除非访问者就是分享者。实例满优先返回 503，匿名池或访问者账户满返回 429 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。HEAD 不占正文名额。GET 即使最后没有正文，也要释放打开时取得的名额。
+
+撤销、到期、移出范围或删除会阻止后续打开。已获准的单次读取可继续，断连、停机和内容读取失败仍按通常路径取消。超时后迟到的打开结果也要关闭额度、取消读取流，不再写响应。
+
+| 参考统计 | 通知时机 |
+| --- | --- |
+| access_count | [分享执行器](../../runtime/ShareExecutor.cc)收到成功的访问兑换结果。查询根、翻页不会再次通知 |
+| download_count | writer 首次实际接受非零文件正文时，HTTP 调用一次 downloadStarted。短写后继续发送不重复通知。HEAD、空文件、304、412、416、错误正文和正文前失败均不计 |
+
+每次新的 Range GET 都可能计一次。执行器只在没有待处理元数据任务、没有在途计数且未停机时尝试提交。通知丢失后不重试，也不占用清理槽。统计不能证明客户端收到了完整文件，迟到通知不能恢复已删除记录。

@@ -320,6 +320,12 @@ Result<AccountDeletionTask> SqliteAccountDeletionRepository::finishTransfers(Del
         return context_.fail(ErrorCode::PreconditionFailed);
     auto ready = transfersClear(c.user);
     if (!ready) return ready.error();
+    {
+        // 由注销调用方分批遗忘。未完成时不得越过传输阶段，也不能在这里无界删除。
+        auto forgotten = truth(context_, "SELECT NOT EXISTS(SELECT 1 FROM upload_deletions WHERE user_id=?1)", c.user);
+        if (!forgotten) return forgotten.error();
+        if (!forgotten.value()) return context_.fail(ErrorCode::UploadBusy);
+    }
     auto accounting = verifyTargetQuotas(context_, c.user);
     if (!accounting) return context_.fail(accounting.error());
     auto reservations = verifyTransferReservations(context_, c.user);

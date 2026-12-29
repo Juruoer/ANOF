@@ -3,6 +3,7 @@
 #pragma once
 #include <anof/application/identity/IdentityCommands.h>
 #include <anof/application/ports/CredentialIssuer.h>
+#include <anof/application/ports/HistoryDeletionDispatcher.h>
 #include <anof/application/ports/IdentityIdGenerator.h>
 #include <anof/application/ports/InviteHistoryDispatcher.h>
 #include <anof/application/ports/InviteProtection.h>
@@ -41,8 +42,8 @@ public:
     /// 读取仍可回看的邀请码明文。
     Result<RevealedInvite> execute(const RequestContext&, RevealInviteCommand);
 
-    /// 隐藏失效邀请并移除可回看的密文。
-    Result<InviteVisibility> execute(const RequestContext&, HideInviteCommand, const Principal* batchActor = nullptr);
+    /// 删除任意状态的邀请，批量调用时还须匹配首次授权的管理员。
+    Result<void> execute(const RequestContext&, DeleteInviteCommand, const Principal* batchActor = nullptr);
 
     /// 按指定使用次数和期限签发邀请码。
     Result<CreatedInvite> execute(const RequestContext&, CreateInviteCommand);

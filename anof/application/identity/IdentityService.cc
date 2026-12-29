@@ -1,5 +1,6 @@
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/identity/InviteBinding.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/domain/identity/LoginPolicy.h>
 
@@ -226,7 +227,7 @@ Result<CreatedInvite> IdentityService::execute(const RequestContext& context, Cr
     return result;
 }
 namespace {
-/// 核对密钥所属实例和邀请可见性，已隐藏的记录不能用于回看。
+/// 核对密钥所属实例和邀请是否仍在册，已删除的记录不能用于回看。
 template <class View>
 Result<InviteHistoryRecord> visibleInvite(View& view, InviteId id, const InviteProtection& protection) {
     auto binding = readInviteBinding(view);
@@ -236,7 +237,7 @@ Result<InviteHistoryRecord> visibleInvite(View& view, InviteId id, const InviteP
     if (!reader) return ErrorCode::InternalError;
     auto row = reader->history(id);
     if (!row) return row.error();
-    if (!row.value() || std::holds_alternative<HiddenInvite>(row.value()->history)) return ErrorCode::NotFound;
+    if (!row.value()) return ErrorCode::NotFound;
     if (row.value()->info.id != id) return ErrorCode::IntegrityError;
     return *row.value();
 }
@@ -253,7 +254,7 @@ Result<RevealedInvite> IdentityService::execute(const RequestContext& context, R
     if (!before) return before.error();
     read.value().reset();
 
-    const auto& sealed = std::get<SealedInvite>(before.value().history);
+    const auto& sealed = before.value().sealed;
     auto token = protection_->open(command.id, sealed, before.value().digest);
     if (!token) return token.error();
 
@@ -267,39 +268,33 @@ Result<RevealedInvite> IdentityService::execute(const RequestContext& context, R
     auto latest = visibleInvite(*tx, command.id, *protection_);
     if (!latest) return latest.error();
     if (!(latest.value().digest == before.value().digest) ||
-        std::get<SealedInvite>(latest.value().history).bytes() != sealed.bytes())
+        latest.value().sealed.bytes() != sealed.bytes())
         return ErrorCode::IntegrityError;
     auto* history = dynamic_cast<InviteHistoryRepository*>(&tx->invites());
     if (!history) return ErrorCode::InternalError;
-    auto audit = history->appendAccess({ context.requestId, clock_.now(), user.value().userId, command.id,
-                                         InviteAccessAction::Revealed });
+    auto audit = history->appendAccess({ context.requestId, clock_.now(), user.value().userId, command.id });
     if (!audit) return audit.error();
     if (auto valid = recheck(*tx, context, clock_, actor.value()); !valid) return valid.error();
     if (auto committed = tx->commit(); !committed) return committed.error();
     return RevealedInvite{ latest.value().info, std::move(token).value() };
 }
 
-Result<InviteVisibility> IdentityService::execute(const RequestContext& context, HideInviteCommand command,
-                                                  const Principal* batchActor) {
+Result<void> IdentityService::execute(const RequestContext& context, DeleteInviteCommand command, const Principal* batchActor) {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();
-    auto tx = std::move(opened).value();
+    auto& tx = opened.value();
     if (!tx) return ErrorCode::InternalError;
     auto user = authorize(tx->authorization(), context, clock_, true, batchActor);
     if (!user) return user.error();
-    auto* history = dynamic_cast<InviteHistoryRepository*>(&tx->invites());
+    auto* history = dynamic_cast<InviteDeletionRepository*>(&tx->invites());
     if (!history) return ErrorCode::InternalError;
-    auto hidden = history->hide(command.id, clock_.now());
-    if (!hidden) return hidden.error();
-    if (hidden.value().changed) {
-        auto audit = history->appendAccess({ context.requestId, hidden.value().hiddenAt, user.value().userId,
-                                             command.id, InviteAccessAction::Hidden });
-        if (!audit) return audit.error();
-    }
+    // 仓储同时删除凭据并追加一次审计，不需要先撤销。
+    auto deleted = history->deleteInvite(user.value().userId, command.id, context.requestId, clock_.now());
+    if (!deleted) return deleted.error();
     if (auto valid = recheck(*tx, context, clock_, user.value()); !valid) return valid.error();
-    if (auto committed = tx->commit(); !committed) return committed.error();
-    return InviteVisibility{ command.id, hidden.value().hiddenAt };
+    return tx->commit();
 }
+
 Result<void> IdentityService::execute(const RequestContext& context, RevokeInviteCommand command, const Principal* batchActor) {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();

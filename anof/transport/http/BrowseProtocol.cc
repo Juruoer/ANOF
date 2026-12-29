@@ -1,6 +1,7 @@
 #include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/internal/BatchHandler.h>
 #include <anof/transport/http/internal/FlatJson.h>
+#include <anof/transport/http/internal/Sharing.h>
 #include <muduox/net/http/HttpQueryParams.h>
 
 #include <charconv>
@@ -51,7 +52,8 @@ Result<std::int64_t> decimal(const Json& j) {
     const auto& s = j.get_ref<const std::string&>();
     std::int64_t n = 0;
     auto r = std::from_chars(s.data(), s.data() + s.size(), n);
-    if (r.ec != std::errc{} || r.ptr != s.data() + s.size() || std::to_string(n) != s) return ErrorCode::InvalidArgument;
+    if (r.ec != std::errc{} || r.ptr != s.data() + s.size() || std::to_string(n) != s)
+        return ErrorCode::InvalidArgument;
     return n;
 }
 /// 把 JSON 字符串转换为目标类型的标识，拒绝无法原样输出的写法。
@@ -101,7 +103,8 @@ const std::vector<std::string_view>& fields<UserSort>() {
 }
 template <>
 const std::vector<std::string_view>& fields<InviteSort>() {
-    static const std::vector<std::string_view> value{ "status", "used_count", "max_uses", "created_at", "expires_at", "revoked_at" };
+    static const std::vector<std::string_view> value{ "status", "used_count", "max_uses",
+                                                      "created_at", "expires_at", "revoked_at" };
     return value;
 }
 template <>
@@ -165,13 +168,15 @@ Result<Query> queryValues(std::string_view input, std::initializer_list<std::str
     for (const auto& p : *params) {
         bool allowed = p.name == "sort_by" || p.name == "sort_order" || p.name == "limit" || p.name == "cursor";
         for (auto e : extra) allowed = allowed || p.name == e;
-        if (!allowed || !p.hasEquals || p.value.empty() || !q.emplace(p.name, p.value).second) return ErrorCode::InvalidArgument;
+        if (!allowed || !p.hasEquals || p.value.empty() || !q.emplace(p.name, p.value).second)
+            return ErrorCode::InvalidArgument;
     }
     return q;
 }
 /// 组合页大小与排序约束，续页还须符合原位置的范围。
 template <class F, class Id>
-Result<BrowsePageCommand<F, Id>> pageQuery(const Query& q, ListingOrder<F> order, ListingScope scope, const CursorAuthenticator& auth) {
+Result<BrowsePageCommand<F, Id>> pageQuery(const Query& q, ListingOrder<F> order, ListingScope scope,
+                                           const CursorAuthenticator& auth) {
     BrowsePageCommand<F, Id> out{ order, PageSize::from(100).value(), {} };
     if (auto it = q.find("sort_by"); it != q.end()) {
         auto f = fieldValue<F>(it->second);
@@ -205,7 +210,8 @@ Result<std::string> signCursor(const Json& j, const CursorAuthenticator& auth) {
     if (payload.size() > kListingCursorPayloadBytes) return ErrorCode::InternalError;
     auto tag = auth.sign(payload);
     if (!tag) return ErrorCode::InternalError;
-    auto out = base64(payload) + "." + base64(std::string_view(reinterpret_cast<const char*>(tag.value().data()), tag.value().size()));
+    auto out = base64(payload) + "." +
+               base64(std::string_view(reinterpret_cast<const char*>(tag.value().data()), tag.value().size()));
     if (out.size() > kListingCursorBytes) return ErrorCode::InternalError;
     return out;
 }
@@ -232,7 +238,8 @@ Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth,
                 const auto key = v.get<std::string>();
                 if (!names.count(key) || !seen.insert(key).second) valid = false;
             }
-            if (event == Json::parse_event_t::array_start || (event == Json::parse_event_t::object_start && depth != 0)) valid = false;
+            if (event == Json::parse_event_t::array_start || (event == Json::parse_event_t::object_start && depth != 0))
+                valid = false;
             return true;
         });
     } catch (const Json::exception&) {
@@ -388,7 +395,8 @@ Result<ListDeletions> internal::parseDeletionList(std::string_view input, const 
         command.state = state.value();
     }
     if (!q.count("cursor")) return command;
-    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id", "state", "limit", "accepted_at", "id" };
+    static const std::set<std::string> names{ "v", "scope", "instance_id", "user_id",
+                                              "state", "limit", "accepted_at", "id" };
     auto parsed = readCursor(q.at("cursor"), auth, names);
     if (!parsed) return parsed.error();
     const auto& j = parsed.value();
@@ -396,8 +404,9 @@ Result<ListDeletions> internal::parseDeletionList(std::string_view input, const 
     auto actor = idValue<UserId>(j.at("user_id"));
     auto id = idValue<UserId>(j.at("id"));
     auto time = decimal(j.at("accepted_at"));
-    if (j.at("scope") != "user_deletions" || !instance || !actor || !id || !time ||
-        j.at("limit") < 1 || j.at("limit") > 200) return ErrorCode::InvalidArgument;
+    if (j.at("scope") != "user_deletions" || !instance || !actor || !id || !time || j.at("limit") < 1 ||
+        j.at("limit") > 200)
+        return ErrorCode::InvalidArgument;
     std::optional<DeletionState> state;
     if (!j.at("state").is_null()) {
         auto value = readState(j.at("state"));
@@ -411,7 +420,8 @@ Result<ListDeletions> internal::parseDeletionList(std::string_view input, const 
                                         { UtcTime(std::chrono::microseconds(time.value())), id.value() } };
     return command;
 }
-Result<BrowseChildrenCommand> parseBrowseChildren(std::string_view parent, std::string_view input, const CursorAuthenticator& a) {
+Result<BrowseChildrenCommand> parseBrowseChildren(std::string_view parent, std::string_view input,
+                                                  const CursorAuthenticator& a) {
     auto id = idValue<NodeId>(std::string(parent));
     auto q = queryValues(input, {});
     if (!id || !q) return ErrorCode::InvalidArgument;
@@ -468,32 +478,117 @@ Result<UploadHistoryQuery> parseBrowseUploads(std::string_view input, const Curs
     if (!page) return page.error();
     if (q.value().count("client_upload_id")) {
         // 创建键定位已有任务，不沿用普通历史列表的排序位置。
-        if (q.value().count("cursor") || q.value().count("sort_by") || q.value().count("sort_order")) return ErrorCode::InvalidArgument;
+        if (q.value().count("cursor") || q.value().count("sort_by") || q.value().count("sort_order"))
+            return ErrorCode::InvalidArgument;
         auto id = idValue<OperationId>(q.value()["client_upload_id"]);
         if (!id) return id.error();
         return UploadHistoryQuery{ FindUploadHistoryCommand{ id.value() } };
     }
     return UploadHistoryQuery{ page.value() };
 }
-Parsed<HideUploadHistoryCommand> parseHideUploadHistory(std::string_view body, UploadId id) {
-    internal::FlatJson j{ { "hidden", internal::FieldType::Boolean } };
-    if (auto e = j.parse(body)) return *e;
-    if (!j[0].boolean) return ProtocolError::InvalidArgument;
-    return HideUploadHistoryCommand{ id };
-}
-Parsed<RestoreOriginalPathCommand> parseRestoreOriginalPath(std::string_view body, TrashId id, DriveCondition condition) {
+Parsed<RestoreOriginalPathCommand> parseRestoreOriginalPath(std::string_view body, TrashId id,
+                                                            DriveCondition condition) {
     internal::FlatJson j{};
     if (auto e = j.parse(body)) return *e;
     return RestoreOriginalPathCommand{ id, condition };
 }
-template Result<std::string> encodeListingCursor(const BoundListingCursor<NodeSort, NodeId>&, const CursorAuthenticator&);
+template Result<std::string> encodeListingCursor(const BoundListingCursor<NodeSort, NodeId>&,
+                                                 const CursorAuthenticator&);
 template Result<BoundListingCursor<NodeSort, NodeId>> decodeListingCursor(std::string_view, const CursorAuthenticator&);
-template Result<std::string> encodeListingCursor(const BoundListingCursor<TrashSort, TrashId>&, const CursorAuthenticator&);
-template Result<BoundListingCursor<TrashSort, TrashId>> decodeListingCursor(std::string_view, const CursorAuthenticator&);
-template Result<std::string> encodeListingCursor(const BoundListingCursor<UserSort, UserId>&, const CursorAuthenticator&);
+template Result<std::string> encodeListingCursor(const BoundListingCursor<TrashSort, TrashId>&,
+                                                 const CursorAuthenticator&);
+template Result<BoundListingCursor<TrashSort, TrashId>> decodeListingCursor(std::string_view,
+                                                                            const CursorAuthenticator&);
+template Result<std::string> encodeListingCursor(const BoundListingCursor<UserSort, UserId>&,
+                                                 const CursorAuthenticator&);
 template Result<BoundListingCursor<UserSort, UserId>> decodeListingCursor(std::string_view, const CursorAuthenticator&);
-template Result<std::string> encodeListingCursor(const BoundListingCursor<InviteSort, InviteId>&, const CursorAuthenticator&);
-template Result<BoundListingCursor<InviteSort, InviteId>> decodeListingCursor(std::string_view, const CursorAuthenticator&);
-template Result<std::string> encodeListingCursor(const BoundListingCursor<UploadSort, UploadId>&, const CursorAuthenticator&);
-template Result<BoundListingCursor<UploadSort, UploadId>> decodeListingCursor(std::string_view, const CursorAuthenticator&);
+template Result<std::string> encodeListingCursor(const BoundListingCursor<InviteSort, InviteId>&,
+                                                 const CursorAuthenticator&);
+template Result<BoundListingCursor<InviteSort, InviteId>> decodeListingCursor(std::string_view,
+                                                                              const CursorAuthenticator&);
+template Result<std::string> encodeListingCursor(const BoundListingCursor<UploadSort, UploadId>&,
+                                                 const CursorAuthenticator&);
+template Result<BoundListingCursor<UploadSort, UploadId>> decodeListingCursor(std::string_view,
+                                                                              const CursorAuthenticator&);
+namespace internal {
+namespace {
+/// 首次查询默认取 100 项，续页未重发 limit 时继承签名值。
+Result<PageSize> shareLimit(const Query& q, const Json* cursor = nullptr) {
+    if (q.count("sort_by") || q.count("sort_order")) return ErrorCode::InvalidArgument;
+    if (cursor && (cursor->at("limit") < 1 || cursor->at("limit") > 200)) return ErrorCode::InvalidArgument;
+    auto limit = cursor ? cursor->at("limit").get<int>() : 100;
+    if (!q.count("limit")) return PageSize::from(limit);
+    auto n = decimal(q.at("limit"));
+    if (!n || (cursor && n.value() != limit)) return ErrorCode::InvalidArgument;
+    return PageSize::from(n.value());
+}
+}  // namespace
+Result<std::string> shareCursor(UserId owner, PageSize limit, const SharePosition& p, const CursorAuthenticator& auth) {
+    return signCursor({ { "v", 2 },
+                        { "scope", "shares" },
+                        { "owner", owner.toString() },
+                        { "limit", limit.value() },
+                        { "created", std::to_string(p.createdAt.time_since_epoch().count()) },
+                        { "id", p.id.toString() } },
+                      auth);
+}
+Result<ListShares> shareQuery(std::string_view input, const CursorAuthenticator& auth) {
+    auto query = queryValues(input, { "client_share_id" });
+    if (!query) return query.error();
+    const auto& q = query.value();
+    auto size = shareLimit(q);
+    if (!size) return size.error();
+    ListShares cmd{ {}, size.value(), {}, {} };
+    if (q.count("client_share_id")) {
+        auto key = idValue<OperationId>(q.at("client_share_id"));
+        if (!key || q.size() != 1) return ErrorCode::InvalidArgument;
+        cmd.clientShareId = key.value();
+    }
+    if (!q.count("cursor")) return cmd;
+    auto parsed = readCursor(q.at("cursor"), auth, { "v", "scope", "owner", "limit", "created", "id" });
+    if (!parsed) return parsed.error();
+    const auto& j = parsed.value();
+    auto owner = idValue<UserId>(j.at("owner"));
+    auto key = idValue<ShareId>(j.at("id"));
+    auto at = decimal(j.at("created"));
+    auto limit = shareLimit(q, &j);
+    if (j.at("scope") != "shares" || !owner || !key || !at || !limit) return ErrorCode::InvalidArgument;
+    cmd.limit = limit.value();
+    cmd.cursorOwner = owner.value();
+    cmd.after = SharePosition{ UtcTime{ std::chrono::microseconds{ at.value() } }, key.value() };
+    return cmd;
+}
+Result<std::string> childCursor(ShareId share, NodeId parent, PageSize limit, const ChildPosition& p,
+                                const CursorAuthenticator& auth) {
+    return signCursor({ { "v", 2 },
+                        { "scope", "shared_children" },
+                        { "share", share.toString() },
+                        { "parent", parent.toString() },
+                        { "limit", limit.value() },
+                        { "name", p.name },
+                        { "id", p.id.toString() } },
+                      auth);
+}
+Result<ListSharedChildren> childQuery(std::string_view input, ShareAccess access, NodeId parent,
+                                      const CursorAuthenticator& auth) {
+    auto query = queryValues(input, {});
+    if (!query) return query.error();
+    const auto& q = query.value();
+    auto size = shareLimit(q);
+    if (!size) return size.error();
+    ListSharedChildren cmd{ std::move(access), parent, size.value(), {} };
+    if (!q.count("cursor")) return cmd;
+    auto parsed = readCursor(q.at("cursor"), auth, { "v", "scope", "share", "parent", "limit", "name", "id" });
+    if (!parsed) return parsed.error();
+    const auto& j = parsed.value();
+    auto key = idValue<NodeId>(j.at("id"));
+    auto limit = shareLimit(q, &j);
+    if (!key || !limit || j.at("scope") != "shared_children" || j.at("share") != cmd.access.id.toString() ||
+        j.at("parent") != parent.toString() || !j.at("name").is_string())
+        return ErrorCode::InvalidArgument;
+    cmd.limit = limit.value();
+    cmd.after = ChildPosition{ j.at("name").get<std::string>(), key.value() };
+    return cmd;
+}
+}  // namespace internal
 }  // namespace anof::http

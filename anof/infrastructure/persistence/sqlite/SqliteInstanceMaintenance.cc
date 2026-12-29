@@ -3,8 +3,10 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceFiles.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ShareEvidence.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -39,7 +41,7 @@ InitResult<std::unique_ptr<detail::InstanceDatabase>> detail::openVerifiedInstan
     if (!(checked.value().identity.content == ContentBinding{}) || checked.value().identity.instanceId != format.value())
         return InitFailure{ InitError::IntegrityError, stage };
     auto protection = files::instanceProtection(lease);
-    if (!protection || !detail::verifyInvites(*database.value()->connection, *protection.value()))
+    if (!protection || !detail::verifyShareFile(*database.value()->connection, lease, protection.value()->instance(), options.passwordHashLimits) || !detail::verifyInvites(*database.value()->connection, *protection.value()))
         return InitFailure{ InitError::IntegrityError, stage };
     return std::move(database).value();
 }

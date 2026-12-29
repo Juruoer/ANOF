@@ -1,6 +1,7 @@
 // 在独立连接和真实 WAL 上核对提交可见性与异常后可恢复的状态。
 
 #define BOOST_TEST_MODULE AnofSqliteAcceptance
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
@@ -129,8 +130,8 @@ void verifyWalFailure(SqliteFaultVfs::Failure failure, int extendedCode) {
 
 }  // namespace
 
-// 隐藏邀请遇到日志故障后重开核对，密文和审计必须同进退。
-BOOST_AUTO_TEST_CASE(invite_hide_wal_failure_reopens_with_matching_audit_and_ciphertext) {
+// 删除邀请遇到日志故障后重开核对，密文和审计必须同进退。
+BOOST_AUTO_TEST_CASE(invite_erase_wal_failure_reopens_with_matching_audit_and_ciphertext) {
     SqliteFaultVfs vfs;
     Scenario s;
     SqliteTestMetadataBackend backend;
@@ -146,20 +147,19 @@ BOOST_AUTO_TEST_CASE(invite_hide_wal_failure_reopens_with_matching_audit_and_cip
                                                 InviteDigest{ InviteDigest::Bytes{ 1 } },
                                                 SealedInvite::from({ 1 }).value() }));
         BOOST_REQUIRE(create.commit());
-        SqliteMetadataTransaction hide(*db, active, { 8192, 1, 1 });
-        BOOST_REQUIRE(hide.begin());
-        auto& repo = dynamic_cast<InviteHistoryRepository&>(hide.invites());
-        BOOST_REQUIRE(repo.hide(invite, expires));
-        BOOST_REQUIRE(repo.appendAccess({ id<RequestId>(5), expires, s.user, invite, InviteAccessAction::Hidden }));
+        SqliteMetadataTransaction erase(*db, active, { 8192, 1, 1 });
+        BOOST_REQUIRE(erase.begin());
+        auto& deletion = dynamic_cast<InviteDeletionRepository&>(erase.invites());
+        BOOST_REQUIRE(deletion.deleteInvite(s.user, invite, id<RequestId>(5), expires));
         vfs.arm(SqliteFaultVfs::Failure::WalSync);
-        auto result = hide.commit();
+        auto result = erase.commit();
         BOOST_REQUIRE(vfs.triggered() && !result);
         BOOST_CHECK(result.error().code == ErrorCode::CommitOutcomeUnknown);
     }
     auto reopened = connect(backend);
-    auto events = scalar(*reopened, "SELECT count(*) FROM identity_audit_events WHERE action='invite_hidden'");
-    BOOST_CHECK_EQUAL(scalar(*reopened, "SELECT count(*) FROM invites WHERE hidden_at IS NOT NULL AND sealed_token IS NULL"), events);
-    BOOST_CHECK_EQUAL(scalar(*reopened, "SELECT count(*) FROM invites WHERE hidden_at IS NULL AND length(sealed_token)=96"), 1 - events);
+    auto events = scalar(*reopened, "SELECT count(*) FROM identity_audit_events WHERE action='invite_deleted'");
+    BOOST_CHECK_EQUAL(scalar(*reopened, "SELECT count(*) FROM invites WHERE sealed_token IS NULL"), 0);
+    BOOST_CHECK_EQUAL(scalar(*reopened, "SELECT count(*) FROM invites WHERE length(sealed_token)=96"), 1 - events);
 }
 
 // 旧读视图允许写提交，但会限制日志检查点推进。

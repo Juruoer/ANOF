@@ -3,9 +3,11 @@
 #pragma once
 #include <anof/application/ports/AccountDeletionDispatcher.h>
 #include <anof/application/ports/BatchDispatcher.h>
+#include <anof/application/ports/HistoryDeletionDispatcher.h>
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <anof/application/ports/InviteHistoryDispatcher.h>
 #include <anof/application/ports/PasswordHasher.h>
+#include <anof/application/ports/ShareDispatcher.h>
 #include <anof/runtime/MetadataExecutor.h>
 
 namespace anof::runtime {
@@ -24,8 +26,27 @@ struct IdentityExecutorOptions {
 
 /// 调度身份、账户和邀请操作，将耗时的口令计算从串行的元数据读写中分离。
 /// 跨线程只传递自有快照。所属事件循环处理取消和最终通知，分别限制身份任务总量与需要口令计算的任务数。
-class IdentityExecutor final : public IdentityDispatcher, public AccountDeletionDispatcher, public ManagementBatchDispatcher, public InviteHistoryDispatcher {
+class IdentityExecutor final : public IdentityDispatcher, public AccountDeletionDispatcher, public ManagementBatchDispatcher, public InviteHistoryDispatcher, public ShareManagementDispatcher {
 public:
+    /// 访客兑换和只读请求独立验证账户，不能借用普通节点授权。
+    TaskSubmission submit(VisitorContext, OpenShare, Completion<ShareGrant>);
+    TaskSubmission submit(VisitorContext, ShareAccess, Completion<ShareVisit>);
+    TaskSubmission submit(VisitorContext, ListSharedChildren, Completion<Page<SharedNode, ChildPosition>>);
+
+    /// 分享管理复用身份调度。只有带密码的创建操作占用口令工作流名额。
+    TaskSubmission submit(RequestContext, CreateShare, Completion<ShareLink>) override;
+    TaskSubmission submit(RequestContext, ListShares, Completion<Page<ShareInfo, SharePosition>>) override;
+    TaskSubmission submit(RequestContext, GetShare, Completion<ShareInfo>) override;
+    TaskSubmission submit(RequestContext, RevealShare, Completion<ShareLink>) override;
+    TaskSubmission submit(RequestContext, RevokeShare, Completion<void>) override;
+    TaskSubmission submit(RequestContext, DeleteShareHistory, Completion<void>) override;
+    /// 每项重新验证本人身份并单独提交。
+    TaskSubmission submit(RequestContext, ShareBatch, Completion<BatchReply<ShareId>>) override;
+
+    /// 删除单条邀请或逐项执行管理员批次，仍使用身份执行器的在途名额。
+    TaskSubmission submit(RequestContext, DeleteInviteCommand, Completion<void>);
+    TaskSubmission submit(RequestContext, DeleteInvitesBatch, Completion<BatchReply<InviteId>>);
+
     /// 在口令线程创建资源，避免从事件循环移交正在使用的计算对象。
     using Factory = std::function<Result<PasswordWorkerResources>()>;
 
@@ -57,12 +78,6 @@ public:
 
     /// 异步读取仍可回看的邀请码明文。
     TaskSubmission submit(RequestContext, RevealInviteCommand, Completion<RevealedInvite>) override;
-
-    /// 异步隐藏失效邀请并移除可回看的密文。
-    TaskSubmission submit(RequestContext, HideInviteCommand, Completion<InviteVisibility>) override;
-
-    /// 按邀请逐项隐藏历史，仍有效的邀请会被拒绝。
-    TaskSubmission submit(RequestContext, HideInvitesBatch, Completion<BatchReply<InviteId>>) override;
 
     /// 逐项撤销邀请，保留可见的历史记录。
     TaskSubmission submit(RequestContext, RevokeInvitesBatch, Completion<BatchReply<InviteId>>) override;

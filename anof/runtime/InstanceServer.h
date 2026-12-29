@@ -9,8 +9,10 @@
 #include <anof/runtime/AuditRetentionExecutor.h>
 #include <anof/runtime/BrowseExecutor.h>
 #include <anof/runtime/DriveExecutor.h>
+#include <anof/runtime/HistoryDeletionExecutor.h>
 #include <anof/runtime/IdentityExecutor.h>
 #include <anof/runtime/MaintenanceExecutor.h>
+#include <anof/runtime/ShareExecutor.h>
 #include <anof/runtime/UploadExecutor.h>
 #include <anof/transport/http/CreateDirectoryHandler.h>
 
@@ -67,6 +69,12 @@ public:
     // 以下调度器和游标认证器均由服务持有，借用者不得跨实例保存引用。
     /// 借用处理注册、登录、会话和账户管理请求的调度器。
     IdentityDispatcher& identityDispatcher();
+    /// 分享管理与身份操作共用密码预算，管理员也只能管理本人的分享。
+    ShareDispatcher& shareDispatcher() { return shares_; }
+    /// 为管理首页提供完整概况和独立的轻量刷新。
+    OverviewDispatcher& overviewDispatcher() { return adminResources_; }
+    /// 历史删除依赖身份和浏览执行器，邀请回看和撤销保留各自的入口。
+    HistoryDeletionDispatcher& historyDeletionDispatcher() { return historyDeletion_; }
     InviteHistoryDispatcher& inviteHistoryDispatcher();
     ManagementBatchDispatcher& managementBatchDispatcher();
     AccountDeletionDispatcher& accountDeletionDispatcher();
@@ -115,9 +123,11 @@ private:
     IdentityExecutor identity_;
     DriveExecutor drive_;
     BrowseExecutor browse_;
-    AdminResourceExecutor adminResources_;
+    HistoryDeletionExecutor historyDeletion_;
     DiskExecutor disk_;
     UploadExecutor uploads_;
+    ShareExecutor shares_;
+    AdminResourceExecutor adminResources_;
     MaintenanceExecutor maintenance_;
     AuditRetentionExecutor auditRetention_;
     std::unique_ptr<http::HttpApi> api_;

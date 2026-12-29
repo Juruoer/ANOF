@@ -1,5 +1,6 @@
 target_sources(anof_infrastructure PRIVATE
         LinuxInviteKeyStore.cc
+        LinuxShareKeyStore.cc
         LinuxOfflineInstanceAccess.cc
         internal/MaintenanceFiles.cc
         internal/MaintenanceIo.cc

@@ -1,4 +1,4 @@
-// 提交列表翻页、历史隐藏和目标路径恢复请求。
+// 提交列表翻页、历史查询和目标路径恢复请求。
 
 #pragma once
 #include <anof/application/browse/BrowseCommands.h>
@@ -36,9 +36,6 @@ public:
 
     /// 异步读取回收记录及删除时保存的路径。
     virtual TaskSubmission submit(RequestContext, GetHistoricalTrashCommand, Completion<HistoricalTrashView>) = 0;
-
-    /// 异步隐藏上传历史，保留用于查重和清理的任务记录。
-    virtual TaskSubmission submit(RequestContext, HideUploadHistoryCommand, Completion<UploadHistoryVisibility>) = 0;
 
     /// 按回收记录版本尝试恢复到原路径。
     virtual TaskSubmission submit(RequestContext, RestoreOriginalPathCommand, Completion<NodeDetails>) = 0;

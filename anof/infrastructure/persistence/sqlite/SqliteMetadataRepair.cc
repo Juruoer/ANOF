@@ -8,7 +8,9 @@
 #include <anof/infrastructure/persistence/sqlite/internal/InviteEvidence.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceCall.h>
 #include <anof/infrastructure/persistence/sqlite/internal/OfflineContent.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ShareEvidence.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 namespace anof::infrastructure::sqlite {
 namespace {
 using namespace maintenance;
@@ -613,7 +615,7 @@ public:
         auto db = detail::openInstanceDatabase(lease, {}, false);
         if (!db) return failure(c, ErrorCode::IntegrityError);
         auto protection = system::detail::instanceProtection(lease, keys_);
-        if (!protection || !detail::verifyInvites(*db.value()->connection, *protection.value(), &c.cancelled))
+        if (!protection || !detail::verifyShareFile(*db.value()->connection, lease, protection.value()->instance(), detail::inspectionHashLimits, &c.cancelled) || !detail::verifyInvites(*db.value()->connection, *protection.value(), &c.cancelled))
             return system::maintenance::failure(
                 c, MaintenanceStage::Recover,
                 c.cancelled.load() ? MaintenanceError::Cancelled : MaintenanceError::IntegrityError);

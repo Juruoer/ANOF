@@ -1,6 +1,7 @@
 #include <anof/domain/transfer/TransferValues.h>
 #include <anof/transport/http/IdentityStream.h>
 #include <anof/transport/http/RequestCredentials.h>
+#include <anof/transport/http/internal/AdminResourceHandler.h>
 #include <anof/transport/http/internal/FlatJson.h>
 #include <anof/transport/http/internal/JsonOutput.h>
 #include <anof/transport/http/internal/TransferPolicyHandler.h>
@@ -133,11 +134,7 @@ Result<JsonResponse> representation(const DownloadConcurrencyView& v, RequestId 
 }
 /// 输出账户默认速率和配置依赖。
 Result<JsonResponse> representation(const RateDefaultsView& v, RequestId id) {
-    return tagged(id,
-                  { { "configured", rates(v.tag.configured) },
-                    { "override", rates(v.overrides) },
-                    { "effective", rates(v.effective) } },
-                  "rd." + v.tag.instance.toString() + rateSuffix(v.tag));
+    return tagged(id, defaultRatesJson(v), "rd." + v.tag.instance.toString() + rateSuffix(v.tag));
 }
 /// 用户速率标签同时绑定用户版本和默认策略。
 Result<JsonResponse> representation(const UserRatesView& v, RequestId id) {
@@ -170,6 +167,11 @@ HttpRequestDecision setConcurrency(Dispatcher& dispatcher, RequestContext ctx, U
 }
 }  // namespace
 
+Json defaultRatesJson(const RateDefaultsView& v) {
+    return { { "configured", rates(v.tag.configured) },
+             { "override", rates(v.overrides) },
+             { "effective", rates(v.effective) } };
+}
 std::optional<HttpRequestDecision> policyDecision(const HttpRequest& head, std::string_view pattern,
                                                   std::optional<std::string_view> rawUser, RequestContext ctx,
                                                   TransferPolicyDispatcher& dispatcher,

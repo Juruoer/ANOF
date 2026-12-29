@@ -1,6 +1,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/PasswordEncoding.h>
 
 namespace anof::infrastructure::sqlite {
 namespace {
@@ -30,18 +31,6 @@ Result<UserProfile> profile(SqliteStatement& s) {
                         revision.value(),
                         created.value(),
                         updated.value() };
-}
-/// 按配置预算检查存量编码，不执行口令计算。
-bool validHash(const EncodedPasswordHash& hash, PasswordHashLimits limits) {
-    if (limits.maxMemoryKiB < 8 || limits.maxMemoryKiB > 262144 || !limits.maxIterations || limits.maxIterations > 10 ||
-        limits.maxParallelism != 1)
-        return false;
-    auto checked = EncodedPasswordHash::parse(hash.view(), limits);
-    const auto text = hash.view();
-    const auto saltStart = text.find('$', 16);
-    const auto hashStart = saltStart == text.npos ? text.npos : text.find('$', saltStart + 1);
-    return checked && saltStart != text.npos && hashStart != text.npos &&
-           hashStart - saltStart - 1 == 22 && text.size() - hashStart - 1 == 43;
 }
 }  // namespace
 
@@ -103,7 +92,7 @@ Result<std::optional<PasswordSnapshot>> SqliteUserRepository::password(std::stri
     auto enabled = readBoolean(s, 5);
     if (!id || !text || !version || !epoch || !revision || !enabled) return context_.fail(ErrorCode::IntegrityError);
     auto hash = EncodedPasswordHash::parse(text.value(), limits_);
-    if (!hash || !validHash(hash.value(), limits_)) return context_.fail(ErrorCode::IntegrityError);
+    if (!hash || !detail::validHash(hash.value(), limits_)) return context_.fail(ErrorCode::IntegrityError);
     return std::optional<PasswordSnapshot>{ PasswordSnapshot{ id.value(), std::move(hash).value(), version.value(),
                                                               epoch.value(), revision.value(), enabled.value() } };
 }
@@ -132,7 +121,7 @@ Result<void> SqliteUserRepository::insert(const NewUser& user) {
     if (!ready) return ready.error();
     const auto& u = user.profile;
     if (u.revision.value() != 1 || u.authEpoch.value() != 0 || user.passwordVersion.value() != 1 || !u.enabled ||
-        u.createdAt != u.updatedAt || !validHash(user.encodedHash, limits_) ||
+        u.createdAt != u.updatedAt || !detail::validHash(user.encodedHash, limits_) ||
         (u.role != UserRole::Member && u.role != UserRole::Administrator))
         return context_.fail(ErrorCode::InvalidArgument);
     // ID 碰撞不能误报为登录名冲突。
@@ -213,7 +202,7 @@ Result<UserProfile> SqliteUserRepository::replacePassword(UserId id, const Passw
     if (!snapshot.enabled || snapshot.passwordVersion != expected.passwordVersion ||
         snapshot.authEpoch != expected.authEpoch || snapshot.userRevision != expected.userRevision)
         return context_.fail(ErrorCode::PreconditionFailed);
-    if (!validHash(hash, limits_)) return context_.fail(ErrorCode::InvalidArgument);
+    if (!detail::validHash(hash, limits_)) return context_.fail(ErrorCode::InvalidArgument);
     auto pv = snapshot.passwordVersion.add(1);
     auto epoch = snapshot.authEpoch.add(1);
     auto rev = snapshot.userRevision.add(1);

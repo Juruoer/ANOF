@@ -9,6 +9,7 @@ system 为实例提供 Linux 排他锁、初始化文件协议、离线捕获和
 | [makeLinuxInstanceLockProvider](LinuxInstanceLock.h) | 普通启动时获取已有实例的锁，返回独占 InstanceLease |
 | [makeLinuxContentInitializer](LinuxInstanceInitializer.h) | 带配置时创建实例并校验内容密钥，无参数时重开 pending 续作 |
 | [makeLinuxInviteKeyStore](LinuxInviteKeyStore.h) | 在持锁实例上加载邀请保护对象，管理初始化与恢复时的新密钥 |
+| [makeLinuxShareKeyStore](LinuxShareKeyStore.h) | 加载分享保护对象，在初始化和恢复时创建独立分享密钥 |
 | [makeLinuxOfflineInstanceAccess](LinuxOfflineInstanceAccess.h) | 借用内容保护对象，获取既有锁、捕获检查副本、准备新目标 |
 | [makeSystemClock](SystemClock.h) | 将系统墙上时间转换为应用使用的 UTC 微秒值 |
 
@@ -16,17 +17,17 @@ system 为实例提供 Linux 排他锁、初始化文件协议、离线捕获和
 
 [实例启动契约](../InstanceStartupContract.md) 是路径、权限、锁文件、初始化标记和普通启动顺序的主要参考。这里的目录/文件工具只提供安全访问，TOML 由 [config](../config/README.md) 解析，SQL 由 [SQLite](../persistence/sqlite/README.md) 处理。
 
-## 邀请密钥的创建与加载
+## 邀请与分享密钥的创建和加载
 
-[LinuxInviteKeyStore](LinuxInviteKeyStore.cc) 只在新初始化或新目录恢复时创建密钥。`create` 只接受新初始化 lease 的一次创建机会，重开 pending 时只核验已有文件。`createForRestore` 要求目标携带与实例 ID 匹配的[恢复清单](../storage/local/CONTRACTS.md#备份与恢复发布)，同一目标不能重复创建。
+[LinuxInviteKeyStore](LinuxInviteKeyStore.cc) 和 [LinuxShareKeyStore](LinuxShareKeyStore.cc) 各自只在新初始化或新目录恢复时创建密钥。`create` 只接受新初始化 lease 的一次创建机会，重开 pending 时只核验已有文件。`createForRestore` 要求目标携带与实例 ID 匹配的[恢复清单](../storage/local/CONTRACTS.md#备份与恢复发布)，同一目标不能重复创建。
 
-[运行时装配](../../runtime/InstanceIdentity.cc) 先读取数据库中的实例 ID 和密钥标识，结束快照后再持锁调用 `load`。返回的 [InviteProtection](../crypto/CONTRACTS.md#邀请码的认证加密) 必须与读取的绑定匹配才能交给身份用例。加载失败时保留现场，不补建文件。
+[运行时装配](../../runtime/InstanceIdentity.cc) 先读取数据库中的实例 ID 和密钥标识，结束快照后再持锁调用 `load`。返回的 [InviteProtection](../crypto/CONTRACTS.md#邀请码的认证加密) 和 [ShareProtection](../crypto/CONTRACTS.md#分享凭据) 分别与读取的绑定匹配后才可用于服务。加载失败时保留现场，不补建文件。
 
 ## 离线获取和捕获
 
 [离线命令](../../runtime/InstanceMaintenance.cc)先持有源实例锁，按配置和格式标记加载内容保护对象。`makeLinuxOfflineInstanceAccess(keys)` 借用它，明文也要传入。无保护对象的入口拒绝取锁、捕获和准备目标。`acquireExisting` 只打开已有锁，不补建文件。
 
-`captureInspection` 将数据库、WAL/journal、配置和格式文件复制到实例外的私有临时目录，前后核对文件身份、大小、时间及目录成员。捕获不打开源 SQLite。SHM 保存为原始证据，不作为恢复依据。捕获前校验配置、工作目录与密钥路径，前后复验邀请密钥标识，缺少有效保护对象时拒绝捕获。两类密钥文件均不复制，捕获对象在内存中持有验证邀请所需的保护对象。
+`captureInspection` 将数据库、WAL/journal、配置和格式文件复制到实例外的私有临时目录，前后核对文件身份、大小、时间及目录成员。捕获不打开源 SQLite。SHM 保存为原始证据，不作为恢复依据。捕获前校验配置、工作目录与密钥路径，前后复验邀请及分享密钥标识，缺少有效保护对象时拒绝捕获。捕获不复制密钥文件，捕获对象在内存中持有验证邀请和分享所需的保护对象。
 
 捕获的 `configurationFingerprint` 单独绑定配置和格式文件原始字节，用于修复重入时识别配置变化。目录清单通过小批次扫描保持内存上限；这可能重复遍历大目录，不能视为恒定耗时。检查 Reader 必须先于 capture 销毁，capture 再先于实例 lease 销毁。成功返回的 capture 拥有临时副本并在析构时清理；失败后残留的现场不靠再次操作源目录来修复。
 
@@ -45,5 +46,7 @@ system 为实例提供 Linux 排他锁、初始化文件协议、离线捕获和
 ## 修改时检查什么
 
 [锁测试](tests/InstanceLock_unittest.cc)及其 [exec helper](tests/InstanceLockProbe.cc)覆盖独立进程竞争、描述符继承、路径类型、权限和锁身份。[初始化测试](tests/InstanceInitializer_unittest.cc)覆盖文件发布、重开、短写、同步/rename/unlink 故障与中断现场。[时钟测试](tests/SystemClock_unittest.cc)使用合成输入验证 epoch 两侧取整、倒退和整数边界，不修改系统时钟。
+
+[离线目录遍历](internal/DirectoryStream.h)复制目录描述符后再调用 `fdopendir`。建流失败时关闭副本并保留错误码，成功时由 `closedir` 关闭副本。[目录流测试](tests/DirectoryStream_unittest.cc)验证两条路径都保留原描述符。
 
 离线捕获、目标锁与维护文件组合由 [SQLite 维护专项](../persistence/sqlite/tests/SqliteMaintenance_unittest.cc)覆盖。测试注册见 [tests/CMakeLists.txt](tests/CMakeLists.txt)，运行方法统一见 [BUILDING](../../../BUILDING.md#测试)。

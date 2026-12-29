@@ -2,21 +2,32 @@
 
 #pragma once
 #include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/UploadCapacityRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteTransactionContext.h>
 namespace anof::infrastructure::sqlite {
 /// 登记上传并按条件推进上传状态。查询和写入借用调用方的事务。
 /// 重复创建按账户和客户端键识别。推进时须匹配原状态、代次与确认偏移，文件同步和清理由调用方查证。
-class SqliteUploadRepository final : public DriveUploadRepository, public UploadCapacityRepository {
+class SqliteUploadRepository final : public DriveUploadRepository, public UploadCapacityRepository, public UploadDeletionRepository {
 public:
+    /// 查询仍占用登记键的删除证据，过期但未清理的证据仍然有效。
+    Result<std::optional<UploadDeletion>> deletionByKey(UserId, OperationId) override;
+    /// 按原所有者和上传身份检查删除事实，不暴露历史内容。
+    Result<std::optional<UploadDeletion>> deletionById(UserId, UploadId) override;
+    /// 同事务释放业务名额并审计，仍待清理时保留原上传和物理责任。
+    Result<void> deleteHistory(UserId, UploadId, RequestId, UtcTime) override;
+    /// 分批清除到期证据。残行随清理确认移除，存在残行时保留原键。
+    Result<std::size_t> pruneDeleted(UtcTime, PageSize) override;
+    /// 注销阶段在全部上传责任解除后按账户分批遗忘原键。
+    Result<std::size_t> forgetDeletedByUser(UserId, PageSize) override;
     explicit SqliteUploadRepository(SqliteTransactionContext& c) : context_(c) {}
-    /// 按上传标识读取当前记录。
+    /// 按 ID 取回原始上传，供清理和恢复核对代次。对外查询须先在同一快照排除删除证据。
     Result<std::optional<Upload>> find(UploadId) override;
     /// 按账户与客户端创建键查询，不能跨账户复用。
     Result<std::optional<Upload>> findByClientId(UserId, OperationId) override;
     /// 取得账户和实例的活动数及记录总量。
     Result<UploadCounts> counts(UserId) override;
-    /// 按账户遍历上传记录，不承担浏览端的可见性筛选。
+    /// 按账户遍历上传记录，删除证据在分页前排除，清理责任另由 scan 查询。
     Result<Page<Upload, UploadPosition>> list(UserId, PageSize, std::optional<UploadPosition>) override;
     /// 按巡检目的和截止时间分批选择上传。
     Result<Page<Upload, UploadPosition>> scan(UploadScan, UtcTime, PageSize, std::optional<UploadPosition>) override;

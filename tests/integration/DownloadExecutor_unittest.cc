@@ -238,7 +238,8 @@ BOOST_AUTO_TEST_CASE(sixteen_streams_per_direction_hold_slots_until_stop_drains_
     }
     auto denied = open(f, token, id);
     BOOST_REQUIRE(!denied);
-    BOOST_CHECK(denied.error().code == ErrorCode::DownloadConcurrencyLimitReached);
+    // 总池和个人池同时占满时，先报告实例暂时不可用。
+    BOOST_CHECK(denied.error().code == ErrorCode::Retryable);
     auto head = open(f, token, id, true);
     BOOST_REQUIRE(head);
     BOOST_CHECK(!head.value().stream && !head.value().allowance);

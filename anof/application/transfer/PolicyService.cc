@@ -25,16 +25,18 @@ Result<DownloadConcurrencyView> downloadConcurrency(TransferPolicyReader& r, Ins
                                     resolveAdmission(cfg, {}, {}, {}, v.value().value).downloads };
 }
 
+}  // namespace
 /// 以启动配置为基础，逐方向应用在线默认速率。
-Result<RateDefaultsView> defaults(TransferPolicyReader& r, InstanceId instance, const TransferPolicySettings& cfg) {
+Result<RateDefaultsView> readRateDefaults(TransferPolicyReader& r, InstanceId instance, const TransferPolicySettings& cfg) {
     auto v = r.instanceRates();
     if (!v) return v.error();
     return RateDefaultsView{ { instance, v.value().revision, cfg.defaultRates }, v.value().value, resolveRates(cfg.defaultRates, v.value().value) };
 }
+namespace {
 
 /// 先解析默认值，再合并个人速率，同时保留两层设置的版本。
 Result<UserRatesView> rates(TransferPolicyReader& r, InstanceId instance, UserId user, const TransferPolicySettings& cfg) {
-    auto d = defaults(r, instance, cfg);
+    auto d = readRateDefaults(r, instance, cfg);
     if (!d) return d.error();
     auto v = r.userRates(user);
     if (!v) return v.error();
@@ -117,7 +119,7 @@ Result<UserRatesView> PolicyService::execute(const RequestContext& ctx, GetUserR
     });
 }
 Result<RateDefaultsView> PolicyService::execute(const RequestContext& ctx, GetRateDefaults) {
-    return read<RateDefaultsView>(ctx, true, [&](auto& r, auto id, auto) { return defaults(r, id, settings_); });
+    return read<RateDefaultsView>(ctx, true, [&](auto& r, auto id, auto) { return readRateDefaults(r, id, settings_); });
 }
 Result<UploadConcurrencyView> PolicyService::execute(const RequestContext& ctx, SetUploadConcurrency c) {
     return write<UploadConcurrencyView>(ctx, [&](auto& r, auto id, auto actor) -> Result<UploadConcurrencyView> {
@@ -149,13 +151,13 @@ Result<DownloadConcurrencyView> PolicyService::execute(const RequestContext& ctx
 }
 Result<RateDefaultsView> PolicyService::execute(const RequestContext& ctx, SetRateDefaults c) {
     return write<RateDefaultsView>(ctx, [&](auto& r, auto id, auto actor) -> Result<RateDefaultsView> {
-        auto v = defaults(r, id, settings_);
+        auto v = readRateDefaults(r, id, settings_);
         if (!v) return v.error();
         auto t = std::get_if<RateDefaultsTag>(&c.expected);
         if (!t || !matches(*t, v.value().tag)) return ErrorCode::PreconditionFailed;
         auto changed = r.setInstanceRates(t->revision, c.value, actor);
         if (!changed) return changed.error();
-        return defaults(r, id, settings_);
+        return readRateDefaults(r, id, settings_);
     });
 }
 Result<UserRatesView> PolicyService::execute(const RequestContext& ctx, SetUserRates c) {

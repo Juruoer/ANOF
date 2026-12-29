@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 12 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
+static_assert(kSqliteSchemaVersion == 13 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
 /// 保护结构检查和建库中途返回的路径，活动事务由析构清理。
 class RollbackGuard {
 public:
@@ -105,6 +105,36 @@ Result<void> verifyInside(SqliteConnection& connection) {
                                "AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events e JOIN users u ON e.actor_id=u.id WHERE u.role<>1)");
     if (!policyOwners) return policyOwners.error();
     if (policyOwners.value() != 1) return ErrorCode::IntegrityError;
+    // 完整核验只在建库、重开和离线检查执行。普通提交由唯一键、触发器和延迟外键保护。
+    {
+        // 完整核验按活动分享沿父链检查，不要求已失效的节点仍然存在。
+        auto broken = scalar(connection, R"sql(
+SELECT EXISTS(SELECT 1 FROM shares s LEFT JOIN share_credentials c ON c.id=s.id
+ WHERE (s.origin=0)<>(c.id IS NOT NULL) OR (s.origin=0 AND s.protected<>(c.password_hash IS NOT NULL))
+ OR (s.reason IS NULL AND NOT EXISTS(
+ WITH RECURSIVE chain(id,parent,space,depth) AS (
+ SELECT id,parent_id,space_id,0 FROM nodes WHERE id=s.node_id AND kind=s.kind AND trashed=0
+ UNION ALL SELECT n.id,n.parent_id,n.space_id,p.depth+1 FROM chain p JOIN nodes n ON n.id=p.parent
+ WHERE n.space_id=p.space AND n.kind=0 AND n.trashed=0 AND p.depth<128)
+ SELECT 1 FROM chain p JOIN spaces sp ON sp.id=p.space JOIN users u ON u.id=sp.owner_id
+ WHERE sp.kind=0 AND u.id=s.owner AND u.lifecycle=0 AND sp.root_node_id=p.id AND p.parent IS NULL AND p.depth>0)))
+)sql");
+        if (!broken) return broken.error();
+        if (broken.value()) return ErrorCode::IntegrityError;
+        auto invalid = scalar(connection, R"sql(
+            SELECT EXISTS(SELECT 1 FROM upload_deletions d
+                LEFT JOIN users a ON a.id=d.user_id
+                LEFT JOIN account_deletions task ON task.user_id=d.user_id
+                LEFT JOIN uploads u ON u.id=d.upload_id
+                LEFT JOIN uploads k ON k.user_id=d.user_id AND k.client_upload_id=d.client_upload_id
+                WHERE a.id IS NULL OR a.lifecycle=2 OR task.phase>0 OR (k.id IS NOT NULL AND k.id<>d.upload_id)
+                   OR (u.id IS NOT NULL AND (u.user_id<>d.user_id OR u.client_upload_id<>d.client_upload_id
+                       OR u.state<6 OR u.cleanup_pending<>1 OR u.terminal_at IS NULL
+                       OR u.terminal_at>d.deleted_at OR u.forget_after IS NOT d.forget_after)))
+        )sql");
+        if (!invalid) return invalid.error();
+        if (invalid.value()) return ErrorCode::IntegrityError;
+    }
     auto foreignKeys = SqliteStatement::prepare(connection, "PRAGMA foreign_key_check");
     if (!foreignKeys) return foreignKeys.error();
     row = foreignKeys.value()->step();
@@ -191,14 +221,12 @@ Result<void> createSqliteSchema(SqliteConnection& connection) {
 }
 
 Result<void> verifySqliteBrowseEvidence(SqliteConnection& c) {
-    auto invalid = scalar(c,
-                          "SELECT EXISTS(SELECT 1 FROM upload_history_visibility v LEFT JOIN uploads u ON u.id=v.upload_id "
-                          "WHERE u.id IS NULL OR u.state NOT IN (5,6,7,8) OR u.terminal_at IS NULL OR typeof(v.hidden_at)<>'integer' OR v.hidden_at<u.terminal_at) "
-                          "OR EXISTS(SELECT 1 FROM trash_entries t LEFT JOIN trash_paths p ON p.trash_id=t.id WHERE p.trash_id IS NULL) "
-                          "OR EXISTS(SELECT 1 FROM trash_paths p LEFT JOIN trash_entries t ON t.id=p.trash_id WHERE t.id IS NULL "
-                          "OR CASE WHEN NOT json_valid(p.segments) THEN 1 ELSE json_type(p.segments)<>'array' OR json_array_length(p.segments) NOT BETWEEN 1 AND 128 "
-                          "OR json_extract(p.segments,'$[#-1]') IS NOT t.original_name "
-                          "OR EXISTS(SELECT 1 FROM json_each(p.segments) WHERE type<>'text' OR NOT anof_node_name(value)) END)");
+    auto invalid = scalar(c, std::string("SELECT ") +
+                                 "EXISTS(SELECT 1 FROM trash_entries t LEFT JOIN trash_paths p ON p.trash_id=t.id WHERE p.trash_id IS NULL) "
+                                 "OR EXISTS(SELECT 1 FROM trash_paths p LEFT JOIN trash_entries t ON t.id=p.trash_id WHERE t.id IS NULL "
+                                 "OR CASE WHEN NOT json_valid(p.segments) THEN 1 ELSE json_type(p.segments)<>'array' OR json_array_length(p.segments) NOT BETWEEN 1 AND 128 "
+                                 "OR json_extract(p.segments,'$[#-1]') IS NOT t.original_name "
+                                 "OR EXISTS(SELECT 1 FROM json_each(p.segments) WHERE type<>'text' OR NOT anof_node_name(value)) END)");
     if (!invalid) return invalid.error();
     if (invalid.value()) return ErrorCode::IntegrityError;
     return {};

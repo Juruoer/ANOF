@@ -139,7 +139,7 @@ BOOST_AUTO_TEST_CASE(registration_observes_committed_pair_and_existing_members_k
     BOOST_CHECK(s.quotas(s.backend->administrator()) == original);
     auto member = s.session(first, 3, CredentialMode::Bearer);
     rejected(s.run(member, GetQuotaDefaults{}), ErrorCode::Forbidden);
-    rejected(s.run(member, GetInstanceTransferLimits{}), ErrorCode::Forbidden);
+    rejected(AdminResourceService(*s.backend->connect(), s.clock, s.limits).authorizeRuntime(member), ErrorCode::Forbidden);
     rejected(s.run(member, command), ErrorCode::Forbidden);
     auto events = s.backend->quotaDefaultsAudit();
     BOOST_REQUIRE_EQUAL(events.size(), 1U);
@@ -154,7 +154,7 @@ BOOST_AUTO_TEST_CASE(recheck_expiry_and_audit_failure_roll_back_before_unknown_c
     auto old = checked(s.run(s.admin, GetQuotaDefaults{}));
     auto invalid = s.admin;
     invalid.credential.mode = CredentialMode::Cookie;
-    rejected(s.run(invalid, GetInstanceTransferLimits{}), ErrorCode::Unauthenticated);
+    rejected(AdminResourceService(*s.backend->connect(), s.clock, s.limits).authorizeRuntime(invalid), ErrorCode::Unauthenticated);
     rejected(s.run(invalid, GetQuotaDefaults{}), ErrorCode::Unauthenticated);
     rejected(s.run(invalid, command), ErrorCode::Unauthenticated);
     s.clock.ticksUntilExpiry = 3;

@@ -22,8 +22,6 @@ Result<JsonResponse> loginResponse(LoginResult result, RequestId requestId);
 Result<JsonResponse> createdInviteResponse(CreatedInvite result, RequestId requestId);
 /// 将已授权的邀请回看结果编码为含原码的响应，发送结束或取消时须清理正文。
 Result<JsonResponse> revealedInviteResponse(RevealedInvite result, RequestId requestId);
-/// 返回邀请标识和隐藏时间，不回送原码。
-Result<JsonResponse> hiddenInviteResponse(const InviteVisibility& result, RequestId requestId);
 /// 生成带请求标识的空成功响应。
 JsonResponse noContentResponse(RequestId requestId);
 /// 检查空间类别和额度关联，输出当前会话可见的空间。

@@ -1,6 +1,7 @@
 target_sources(anof_infrastructure PRIVATE
         SodiumContentKeyStore.cc
         SodiumInviteProtection.cc
+        SodiumShareProtection.cc
         SodiumCursorAuthenticator.cc
         SodiumMaintenanceDigest.cc
         SodiumPasswordPolicy.cc

@@ -6,6 +6,7 @@
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
 #include <anof/infrastructure/system/internal/InviteKeys.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -164,6 +165,7 @@ public:
                              InitializationFileOps ops, std::optional<InstanceConfiguration> config, bool resumed)
         : lease_(std::move(lease)), identity_(identity), pending_(pending), ops_(ops), configuration_(std::move(config)), resumed_(resumed) {}
     /// 尝试取得一次创建邀请密钥的资格，只有首次创建者能够成功。
+    bool takeFreshShareKeySlot() const { return !resumed_ && std::exchange(freshShare_, false); }
     bool takeFreshKeySlot() const { return !resumed_ && std::exchange(fresh_, false); }
     const InstanceLease& lease() const override { return *lease_; }
     const InitializationIdentity& identity() const override { return identity_; }
@@ -294,7 +296,7 @@ private:
     struct stat pending_;
     InitializationFileOps ops_;
     std::optional<InstanceConfiguration> configuration_;
-    mutable bool fresh_ = true;
+    mutable bool fresh_ = true, freshShare_ = true;
     bool resumed_;
     bool published_ = false;
 };
@@ -361,6 +363,10 @@ public:
             if (!keys) return initializationError(keys.error().code, stage);
             auto createdKey = keys.value()->create(*init);
             if (!createdKey) return createdKey.error();
+            auto shares = makeLinuxShareKeyStore();
+            if (!shares) return initializationError(shares.error().code, stage);
+            auto createdShare = shares.value()->create(*init);
+            if (!createdShare) return createdShare.error();
             return init;
         } catch (const std::bad_alloc&) {
             return InitFailure{ InitError::InternalError, stage };
@@ -425,6 +431,10 @@ private:
 };
 }  // namespace
 
+bool detail::takeFreshShareKeySlot(const InitializationLease& lease) {
+    auto* local = dynamic_cast<const LinuxInitializationLease*>(&lease);
+    return local && local->takeFreshShareKeySlot();
+}
 bool detail::takeFreshKeySlot(const InitializationLease& lease) {
     auto* local = dynamic_cast<const LinuxInitializationLease*>(&lease);
     return local && local->takeFreshKeySlot();

@@ -9,6 +9,9 @@
 #include <anof/domain/transfer/TransferPolicySettings.h>
 
 namespace anof {
+/// 管理员鉴权后在现有传输快照读取账目，不采集文件系统信息。
+Result<StorageView> readStorage(TransferReadSnapshot&, InstanceId);
+
 /// 区分本次新增与幂等命中，避免重复创建临时文件。
 struct UploadCreation {
     Upload upload;

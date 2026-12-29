@@ -10,13 +10,14 @@ infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。
 |---|---|
 | 连接、快照、目录和账户仓储 | [SQLite](persistence/sqlite/README.md)；详细规则见[事务与仓储](persistence/sqlite/CONTRACTS.md) |
 | 成员默认配额、设置版本及审计 | [默认配额与设置版本](persistence/sqlite/CONTRACTS.md#默认配额与设置版本) |
-| 上传重名、期限与历史清理 | [上传与物理计量](persistence/sqlite/CONTRACTS.md#上传与物理计量) |
+| 上传重名、期限与历史删除 | [上传与物理计量](persistence/sqlite/CONTRACTS.md#上传与物理计量) |
 | 内容密钥、加密块与中断恢复 | [内容密钥与身份](crypto/CONTRACTS.md#内容密钥与身份) · [文件确认与恢复](storage/local/CONTRACTS.md#确认一次-patch) |
 | 停机查询或调整最大用户数 | [离线调整用户数上限](persistence/sqlite/MAINTENANCE.md#离线调整用户数上限) |
 | 账户传输策略和跨空间目录复制 | [SQLite 传输策略与目录复制](persistence/sqlite/CONTRACTS.md#传输策略与目录复制)及[启动配置](config/README.md#文件内容和模式) |
 | 批量操作的逐项提交与失败处理 | [批量写入的事务边界](persistence/sqlite/CONTRACTS.md#批量写入的事务边界) |
 | 登录验密与账户状态复核 | [身份与账户更新](persistence/sqlite/CONTRACTS.md#身份与账户更新) · [密码验证](crypto/README.md) |
-| 邀请密钥、回看与隐藏 | [认证加密](crypto/CONTRACTS.md#邀请码的认证加密)、[邀请历史与审计](persistence/sqlite/CONTRACTS.md#邀请历史与审计) |
+| 邀请密钥、回看与删除 | [认证加密](crypto/CONTRACTS.md#邀请码的认证加密)、[邀请历史与审计](persistence/sqlite/CONTRACTS.md#邀请历史与审计) |
+| 分享创建、匿名访问范围和恢复后的历史 | [分享仓储](persistence/sqlite/CONTRACTS.md#分享范围与生命周期) · [分享配置](config/README.md#分享设置) · [分享凭据](crypto/CONTRACTS.md#分享凭据) |
 | 账户注销受理、管理员任务分页、分批清理和任务恢复 | [账户注销持久化](persistence/sqlite/ACCOUNT-DELETION.md) |
 | 实例创建、锁、路径权限和启动检查 | [实例启动契约](InstanceStartupContract.md)；系统工厂见 [system](system/README.md) |
 | TOML 读取、初始化及恢复配置 | [config](config/README.md) |
@@ -28,7 +29,7 @@ infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。
 
 工厂位于 `anof::infrastructure::{sqlite,system,config,crypto,storage}`，返回类型化端口的独占对象。先检查构造结果，再将对象交给使用它的线程；成功创建一个适配器并不意味着实例已经可以监听请求。
 
-[prepareContentInstance](../runtime/InstanceInitialization.cc) 取得实例锁，读取配置，核对内容绑定和密钥，再验证数据库。明文实例也携带 `ContentProtection`。成功后 runtime 持有锁、配置和保护对象，完成上传恢复和对账后才允许监听。[资源装配](../runtime/InstanceIdentity.cc)为元数据线程打开业务 Store 和审计保留连接，为每个磁盘线程分别打开文件仓储、只读内容索引和磁盘工具。所有任务、回调和借用对象退出后，先销毁保护对象，再释放实例锁。
+[prepareContentInstance](../runtime/InstanceInitialization.cc) 取得实例锁，读取配置，核对内容绑定和密钥，再验证数据库及邀请、分享密钥绑定。明文实例也携带 `ContentProtection`。成功后 runtime 持有锁、配置和保护对象，完成上传恢复和对账后才允许监听。[资源装配](../runtime/InstanceIdentity.cc)为元数据线程打开业务 Store 和审计保留连接，为每个磁盘线程分别打开文件仓储、只读内容索引和磁盘工具。所有任务、回调和借用对象退出后，先销毁保护对象，再释放实例锁。
 
 Store、快照和事务在所属元数据线程构造、使用和销毁；文件操作在磁盘线程同步执行。密码计算在密码线程或离线流程中完成，计算前结束数据库快照。密码验证的接纳预算需要与 SQLite 读取密码编码的预算一致。请求 ID provider 在启动时创建并由实例复用，销毁前等待所有使用者退出。
 

@@ -152,8 +152,8 @@ public:
                   return stream(context, request, writer);
               },
               identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher,
-              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, cursors,
-              developmentConfiguration(),
+              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, policy.shares,
+              policy.deletion, policy.overview, cursors, developmentConfiguration(),
               { {},
                 [this](auto record) {
                     exchanges.push_back(std::move(record));

@@ -717,12 +717,11 @@ BOOST_AUTO_TEST_CASE(invite_missing_ciphertext_and_failed_access_audit_rollback)
     {
         Transaction t(*f.connection, f.active);
         BOOST_REQUIRE(t.context.begin());
-        BOOST_REQUIRE(t.invites.hide(id<InviteId>(3), time(100)));
-        BOOST_CHECK(!t.invites.appendAccess({ id<RequestId>(4), time(100), id<UserId>(1), id<InviteId>(3), InviteAccessAction::Hidden }));
+        BOOST_CHECK(!t.invites.deleteInvite(id<UserId>(1), id<InviteId>(3), id<RequestId>(4), time(100)));
         BOOST_CHECK(!t.context.commit());
     }
-    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM invites WHERE hidden_at IS NULL AND length(sealed_token)=96"), 1);
-    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events WHERE action='invite_hidden'"), 0);
+    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM invites WHERE length(sealed_token)=96"), 1);
+    BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events WHERE action='invite_deleted'"), 0);
 }
 
 // 邀请消费可回滚，失效后不能再使用，列表续页必须完整。

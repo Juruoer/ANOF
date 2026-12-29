@@ -80,7 +80,7 @@ public:
     virtual DriveQuotaRepository& quotas() override = 0;
     virtual DriveStorageRepository& storage() override = 0;
     virtual DriveUploadRepository& uploads() override = 0;
-    virtual NodeAccountingRepository& nodeAccounting() = 0;
+    NodeAccountingRepository& nodeAccounting() override = 0;
     virtual DriveAuditRepository& driveAudit() = 0;
 };
 

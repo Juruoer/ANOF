@@ -74,6 +74,9 @@ using InstanceId = Id<struct InstanceIdTag>;
 /// 标识一次业务操作，同一操作的重试可跨多个请求。
 using OperationId = Id<struct OperationIdTag>;
 
+/// 同一节点的每条独立分享都有自己的标识，标识本身不授予访问权。
+using ShareId = Id<struct ShareIdTag>;
+
 /// 标识邀请记录，不能用来兑换邀请码。
 using InviteId = Id<struct InviteIdTag>;
 

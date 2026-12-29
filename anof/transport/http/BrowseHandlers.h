@@ -5,7 +5,7 @@
 #include <anof/transport/http/BrowseProtocol.h>
 #include <muduox/net/http/HttpServer.h>
 namespace anof::http {
-/// 为分页、历史详情、上传历史隐藏和原路径恢复选择处理方式，未匹配时返回空选项。
+/// 为分页、历史详情、原路径恢复选择处理方式，未匹配时返回空选项。
 /// 请求和路径只在选择时借用，调度器和游标签名器须活过完成回调。
 std::optional<muduox::net::HttpRequestDecision> browseDecision(const muduox::net::HttpRequest&,
                                                                std::string_view pattern,

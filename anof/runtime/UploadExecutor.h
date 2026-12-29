@@ -1,6 +1,8 @@
 // 声明实例传输协调器的启动恢复、流准入、策略管理和停止条件。
 
 #pragma once
+#include <anof/application/ports/OverviewDispatcher.h>
+#include <anof/application/ports/ShareDispatcher.h>
 #include <anof/application/ports/TransferDispatcher.h>
 #include <anof/application/ports/TransferPolicyDispatcher.h>
 #include <anof/domain/transfer/TransferValues.h>
@@ -17,6 +19,12 @@ public:
     UploadExecutor(muduox::net::EventLoop&, MetadataExecutor&, DiskExecutor&, DiskSafetyPolicy, TransferPolicySettings = {}, UploadSettings = {});
     ~UploadExecutor() override;
 
+    /// 仅从所属循环读取已占用名额，调用者须先验证管理员权限。
+    RuntimeUsage usage() const;
+    /// 通过现有命令名额协调元数据和磁盘取样。
+    TaskSubmission overview(RequestContext, InstanceTransferLimits, Completion<AdminOverview>);
+    /// 分享下载与普通下载共享实例名额、账户速率和文件清理流程。
+    TaskSubmission submit(VisitorContext, OpenSharedDownload, Completion<OpenedDownload>);
     /// 监听前恢复上传及清理责任，并核对持久账目。
     void recover(std::function<void(Result<void>)>);
 

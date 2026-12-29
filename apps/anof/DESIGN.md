@@ -4,7 +4,7 @@
 
 ## 参数解析与装配
 
-[Main.cc](Main.cc) 负责命令解析；[Serve.cc](Serve.cc) 调用 [prepareContentInstance](../../anof/runtime/InstanceInitialization.cc)，核对配置、格式标记、数据库和内容密钥绑定，再将实例锁、配置和保护对象一起交给 `InstanceServer`。业务连接由元数据线程打开，密码和磁盘资源在各自的工作线程初始化。资源就绪后，runtime 先恢复上传、待删除对象和空间计数，再开始监听
+[Main.cc](Main.cc) 负责命令解析；[Serve.cc](Serve.cc) 调用 [prepareContentInstance](../../anof/runtime/InstanceInitialization.cc)，核对配置、格式标记、数据库和内容密钥绑定，再将实例锁、配置和保护对象一起交给 `InstanceServer`。元数据线程打开业务连接并读取邀请和分享的密钥标识。结束读快照后，持锁加载实例密钥并核对绑定。密码和磁盘资源在各自的工作线程初始化。资源就绪后，runtime 先恢复上传、待删除对象和空间计数，再开始监听
 HTTP；具体顺序见 [runtime 生命周期](../../anof/runtime/DESIGN.md)。
 
 CLI11 负责参数解析。服务命令通过 process_support、instance_runtime 和 infrastructure 装配依赖；离线初始化通过

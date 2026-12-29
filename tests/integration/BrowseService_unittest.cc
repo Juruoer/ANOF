@@ -2,6 +2,7 @@
 
 #define BOOST_TEST_MODULE BrowseServiceIntegration
 #include <anof/application/browse/BrowseService.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/runtime/InstanceMaintenance.h>
 #include <tests/integration/BrowseFaultStore.h>
 #include <tests/integration/DriveFixture.h>
@@ -78,36 +79,29 @@ BOOST_AUTO_TEST_CASE(invite_chain_retains_first_expiry_reference) {
     error(s.execute(*f.admin, c), ErrorCode::InvalidArgument);
 }
 
-// 隐藏历史不改变上传标识、占用计数和登记重放结果。
-BOOST_AUTO_TEST_CASE(hiding_preserves_upload_identity_counts_and_replay) {
+// 删除历史后列表与详情同时失效，并释放记录名额。
+BOOST_AUTO_TEST_CASE(deletion_releases_capacity_and_removes_history) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "file"));
     auto member = f.member("alice");
     auto s = service(f);
-    error(s.execute(member, HideUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
+    error(s.execute(member, DeleteUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
     auto open = f.createUpload(f.personal->rootNodeId, "pending");
-    error(s.execute(*f.admin, HideUploadHistoryCommand{ open.id }), ErrorCode::UploadStateConflict);
-    auto hidden = take(s.execute(*f.admin, HideUploadHistoryCommand{ u.id }));
-    BOOST_REQUIRE(hidden.hiddenAt);
-    BOOST_CHECK(hidden.hiddenAt == take(s.execute(*f.admin, HideUploadHistoryCommand{ u.id })).hiddenAt);
+    error(s.execute(*f.admin, DeleteUploadHistoryCommand{ open.id }), ErrorCode::UploadStateConflict);
+    BOOST_REQUIRE(s.execute(*f.admin, DeleteUploadHistoryCommand{ u.id }));
+    error(s.execute(*f.admin, DeleteUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
     auto list = take(s.execute(*f.admin, BrowseUploadsCommand{ kUploadOrder, {}, {} }));
     BOOST_REQUIRE_EQUAL(list.items.size(), 1);
     BOOST_CHECK(list.items[0].upload.id == open.id);
-    auto view = take(s.execute(*f.admin, FindUploadHistoryCommand{ u.clientUploadId }));
-    BOOST_CHECK(view.visibility.hiddenAt == hidden.hiddenAt);
-    auto presented = take(f.uploads().view(*f.admin, u.id));
-    BOOST_CHECK(presented.presentation.historyHiddenAt == hidden.hiddenAt);
-    BOOST_CHECK(presented.presentation.originalTarget == u.original.target);
+    error(s.execute(*f.admin, FindUploadHistoryCommand{ u.clientUploadId }), ErrorCode::NotFound);
+    error(f.uploads().view(*f.admin, u.id), ErrorCode::NotFound);
     error(f.uploads().view(member, u.id), ErrorCode::NotFound);
-    BOOST_CHECK(view.upload.generation == u.generation);
-    BOOST_CHECK(view.upload.terminalAt == u.terminalAt);
-    BOOST_CHECK(view.upload.cleanupPending == u.cleanupPending);
     {
         auto r = take(store(f).beginBrowseRead());
-        BOOST_CHECK_EQUAL(take(r->uploads().counts(u.userId)).retainedUser, 2);
+        BOOST_CHECK_EQUAL(take(r->uploads().counts(u.userId)).retainedUser, 1);
     }
     f.reopen();
-    BOOST_CHECK(take(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id })).visibility.hiddenAt == hidden.hiddenAt);
+    error(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
 }
 
 // 目标目录消失后不能仅凭同名目录重定向上传。
@@ -204,25 +198,24 @@ BOOST_AUTO_TEST_CASE(restore_conflict_file_obstacle_and_quota_failure_leave_evid
     (void)collision;
 }
 
-// 隐藏审计失败回滚，提交结果未知时不再次隐藏。
-BOOST_AUTO_TEST_CASE(hide_audit_failure_rolls_back_and_unknown_commit_is_not_retried) {
+// 删除在提交前失败时回滚，结果未知时不重复提交。
+BOOST_AUTO_TEST_CASE(deletion_failure_rolls_back_and_unknown_commit_is_not_retried) {
     Fixture f;
     auto u = f.publish(f.createUpload(f.personal->rootNodeId, "file"));
     anof::testing::browse::FaultStore faulty(store(f));
     BrowseService s(faulty, *f.resources.clock, *f.resources.nodeIds);
     faulty.auditFailure = true;
-    error(s.execute(*f.admin, HideUploadHistoryCommand{ u.id }), ErrorCode::InternalError);
+    error(s.execute(*f.admin, DeleteUploadHistoryCommand{ u.id }), ErrorCode::InternalError);
     BOOST_CHECK_EQUAL(faulty.commits, 0);
-    BOOST_CHECK(!take(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id })).visibility.hiddenAt);
+    BOOST_CHECK(take(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id })).upload.id == u.id);
     faulty.auditFailure = false;
     faulty.unknownCommit = true;
-    error(s.execute(*f.admin, HideUploadHistoryCommand{ u.id }), ErrorCode::CommitOutcomeUnknown);
+    error(s.execute(*f.admin, DeleteUploadHistoryCommand{ u.id }), ErrorCode::CommitOutcomeUnknown);
     BOOST_CHECK_EQUAL(faulty.commits, 1);
-    auto hidden = take(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id })).visibility.hiddenAt;
-    BOOST_REQUIRE(hidden);
+    error(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
     faulty.unknownCommit = false;
-    BOOST_CHECK(take(s.execute(*f.admin, HideUploadHistoryCommand{ u.id })).hiddenAt == hidden);
-    BOOST_CHECK_EQUAL(faulty.hiddenAudits, 2);  // 一次回滚，一次成功；重复请求无审计。
+    error(s.execute(*f.admin, DeleteUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
+    BOOST_CHECK_EQUAL(faulty.commits, 1);
 }
 
 // 恢复审计失败须连同新建祖先回滚，丢失提交确认后保留实际结果。
@@ -324,7 +317,7 @@ BOOST_AUTO_TEST_CASE(current_format_fsck_backup_restore_preserves_trash_paths_an
     auto u = f.createUpload(f.personal->rootNodeId, "cancelled");
     u = take(f.uploads().cancel(*f.admin, u.id));
     u = take(f.uploads().confirmCleanup(u.id, u.generation));
-    auto hidden = take(service(f).execute(*f.admin, HideUploadHistoryCommand{ u.id }));
+    BOOST_REQUIRE(service(f).execute(*f.admin, DeleteUploadHistoryCommand{ u.id }));
     f.resources = {};
     std::atomic<bool> cancelled{ false };
     MaintenanceContext call{ u.clientUploadId, cancelled };
@@ -349,9 +342,10 @@ BOOST_AUTO_TEST_CASE(current_format_fsck_backup_restore_preserves_trash_paths_an
     auto resources = take(runtime::makeInstanceMetadataResources(work / "restored/.anof/metadata.sqlite3"));
     auto read = take(dynamic_cast<BrowseMetadataStore&>(*resources.metadata).beginBrowseRead());
     BOOST_CHECK_EQUAL(take(read->trashPaths().originalPath(trash.entry.id)).display(), "/kept-path");
-    BOOST_CHECK(!take(read->uploads().find(u.id)));  // 备份仍排除上传记录及其从属隐藏证据。
+    BOOST_CHECK(!take(read->uploads().find(u.id)));  // 备份仍排除上传记录及其从属防重证据。
+    BOOST_CHECK(!take(dynamic_cast<UploadDeletionReader&>(read->uploads()).deletionById(u.userId, u.id)));
     read.reset();
     resources = {};
     f.reopen();
-    BOOST_CHECK(take(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id })).visibility.hiddenAt == hidden.hiddenAt);
+    error(service(f).execute(*f.admin, GetUploadHistoryCommand{ u.id }), ErrorCode::NotFound);
 }

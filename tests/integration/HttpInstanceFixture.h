@@ -3,6 +3,7 @@
 #pragma once
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/InviteHistoryRepository.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/crypto/SodiumRequestIdentity.h>
@@ -78,7 +79,7 @@ std::string request(std::string method, std::string path, const Json& body = nul
     return text + "Content-Type: application/json\r\nContent-Length: " + std::to_string(json.size()) + "\r\n\r\n" + json;
 }
 Json loginBody(std::string name = "administrator") { return { { "login", name }, { "password", "fixture-password-only" }, { "credential_mode", "bearer" } }; }
-Json registration(std::string name, std::string token) { return { { "login", name }, { "display_name", name }, { "password", "fixture-password-only" }, { "invite_token", token } }; }
+inline Json registration(std::string name, std::string token) { return { { "login", name }, { "display_name", name }, { "password", "fixture-password-only" }, { "invite_token", token } }; }
 /// 由测试显式放行被阻塞的工作，避免依靠固定延时构造竞争。
 struct Gate {
     std::mutex mutex;
@@ -128,7 +129,7 @@ struct DriveAuditProbe final : DriveAuditRepository {
     }
 };
 /// 跟踪邀请相关写入，供提交边界注入故障。
-struct InviteAuditProbe final : InviteRepository, InviteHistoryRepository {
+struct InviteAuditProbe final : InviteRepository, InviteHistoryRepository, InviteDeletionRepository {
     InviteRepository& inner;
     InviteHistoryRepository& historyRepo;
     bool wrote = false;
@@ -140,7 +141,11 @@ struct InviteAuditProbe final : InviteRepository, InviteHistoryRepository {
     Result<bool> revoke(InviteId id, UtcTime now) override { return inner.revoke(id, now); }
     Result<InviteKeyId> inviteKeyId() override { return historyRepo.inviteKeyId(); }
     Result<std::optional<InviteHistoryRecord>> history(InviteId id) override { return historyRepo.history(id); }
-    Result<InviteHideResult> hide(InviteId id, UtcTime now) override { return historyRepo.hide(id, now); }
+    Result<void> deleteInvite(UserId actor, InviteId id, RequestId request, UtcTime now) override {
+        auto result = dynamic_cast<InviteDeletionRepository&>(inner).deleteInvite(actor, id, request, now);
+        wrote = bool(result);
+        return result;
+    }
     Result<void> appendAccess(const InviteAccessEvent& event) override {
         wrote = true;
         return historyRepo.appendAccess(event);
@@ -301,11 +306,14 @@ struct Fixture {
             BOOST_REQUIRE(codec && ids);
             auto* lease = prepared.value().lease.get();
             auto* keys = prepared.value().protection.get();
+            auto sharing = prepared.value().configuration.sharing;
             server = std::make_unique<InstanceServer>(
                 loop, std::move(prepared).value(), InstanceCrypto{ std::move(codec).value(), std::move(ids).value() },
-                [this, uncertain, transferFaults, lease, keys]() -> Result<MetadataWorkerResources> {
+                [this, uncertain, transferFaults, lease, keys, sharing]() -> Result<MetadataWorkerResources> {
                     auto resources = makeInstanceMetadataResources(*lease, *keys);
                     if (!resources) return resources.error();
+                    auto bound = bindInstanceShares(resources.value(), *lease, sharing);
+                    if (!bound) return bound.error();
                     if (configureMetadata) configureMetadata(resources.value());
                     if (controlledUtc) resources.value().clock = std::make_unique<ControlledClock>(controlledUtc);
                     if (transferFaults) {

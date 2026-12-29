@@ -422,3 +422,66 @@ BOOST_AUTO_TEST_CASE(format_ten_upload_settings_round_trip) {
     fixture.write(input);
     BOOST_CHECK(!config::loadExplicitInstanceConfiguration(fixture.path()));
 }
+
+// 普通加载允许缺项，初始化续作必须能证明八项设置完整写出。
+BOOST_AUTO_TEST_CASE(sharing_settings_exact_limits_and_roundtrip) {
+    const std::string prefix = enabled + "[sharing]\n";
+    auto defaults = config::detail::parseConfiguration(enabled);
+    BOOST_REQUIRE(defaults);
+    auto text = config::detail::serializeConfiguration(defaults.value());
+    BOOST_REQUIRE(text);
+    std::string settings;
+    struct Field {
+        const char* key;
+        int initial;
+        int maximum;
+    };
+    for (auto field : { Field{ "default_expiration_days", 7, 3650 }, Field{ "max_expiration_days", 365, 3650 }, Field{ "max_active_shares_per_user", 1000, 100000 }, Field{ "max_active_shares_total", 10000, 1000000 }, Field{ "share_history_retention_days", 30, 3650 }, Field{ "access_session_lifetime_minutes", 120, 10080 }, Field{ "max_concurrent_anonymous_downloads", 2, 16 }, Field{ "max_anonymous_download_rate_kib_s", 1024, 1048576 } }) {
+        auto name = std::string(field.key) + " = ";
+        BOOST_CHECK(text.value().find(name + std::to_string(field.initial) + "\n") != std::string::npos);
+        for (auto bad : { std::string("0"), std::to_string(field.maximum + 1), std::string("true"), std::string("1.0"), std::string("\"1\"") }) BOOST_CHECK(!config::detail::parseConfiguration(prefix + name + bad));
+        settings += name + std::to_string(field.maximum) + "\n";
+    }
+    auto max = config::detail::parseConfiguration(prefix + settings);
+    BOOST_REQUIRE(max);
+    auto encoded = config::detail::serializeConfiguration(max.value());
+    BOOST_REQUIRE(encoded);
+    auto again = config::detail::parseConfiguration(encoded.value(), true, true);
+    BOOST_REQUIRE(again);
+    BOOST_CHECK(config::detail::sameConfiguration(max.value(), again.value()));
+    BOOST_CHECK(!config::detail::sameConfiguration(max.value(), defaults.value()));
+    BOOST_CHECK(!config::detail::parseConfiguration(encoded.value().substr(0, encoded.value().find("max_active_shares_total")), true, true));
+    BOOST_CHECK(config::detail::parseConfiguration(prefix + "max_active_shares_total=1"));
+    for (auto bad : { "unknown=5", "default_expiration_days=2\nmax_expiration_days=1", "max_active_shares_total=1\nmax_active_shares_total=2" }) BOOST_CHECK(!config::detail::parseConfiguration(prefix + bad));
+}
+
+// 恢复入参可省略分享项，封存副本和初始化续作则须拒绝同样的缺项。
+BOOST_AUTO_TEST_CASE(restore_accepts_optional_sharing_only) {
+    Fixture f;
+    auto initial = config::detail::parseConfiguration(enabled);
+    BOOST_REQUIRE(initial);
+    auto serialized = config::detail::serializeConfiguration(initial.value());
+    BOOST_REQUIRE(serialized);
+    const auto& full = serialized.value();
+    const auto section = full.find("[sharing]");
+    BOOST_REQUIRE(section != std::string::npos);
+    const auto base = full.substr(0, section);
+    f.write(base);
+    auto defaults = config::loadExplicitContentConfiguration(f.path());
+    BOOST_REQUIRE(defaults);
+    BOOST_CHECK(config::detail::sameConfiguration(defaults.value(), initial.value()));
+    BOOST_CHECK(!config::detail::parseConfiguration(base, true, true));
+    const auto partial = base + "[sharing]\ndefault_expiration_days=3\n";
+    f.write(partial);
+    auto overridden = config::loadExplicitContentConfiguration(f.path());
+    BOOST_REQUIRE(overridden);
+    BOOST_CHECK_EQUAL(overridden.value().sharing.defaultExpirationDays.value(), 3);
+    BOOST_CHECK_EQUAL(overridden.value().sharing.maxExpirationDays.value(), 365);
+    BOOST_CHECK(!config::detail::parseConfiguration(partial, true, true));
+    for (const auto& invalid : { full.substr(full.find('\n') + 1), base.substr(0, base.find("[content]")),
+                                 partial + "unknown=1", partial + "max_expiration_days=2",
+                                 partial + "default_expiration_days=3" }) {
+        f.write(invalid);
+        BOOST_CHECK(!config::loadExplicitContentConfiguration(f.path()));
+    }
+}

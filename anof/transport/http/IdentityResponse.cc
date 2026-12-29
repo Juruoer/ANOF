@@ -143,11 +143,6 @@ Result<JsonResponse> createdInviteResponse(CreatedInvite result, RequestId id) {
 Result<JsonResponse> revealedInviteResponse(RevealedInvite result, RequestId id) {
     return inviteWithToken(result.invite, result.token, 200, id);
 }
-Result<JsonResponse> hiddenInviteResponse(const InviteVisibility& result, RequestId id) {
-    auto time = formatUtcTimestamp(result.hiddenAt);
-    if (!time) return time.error();
-    return response(200, id, { { "id", result.id.toString() }, { "hidden_at", time.value() } });
-}
 JsonResponse noContentResponse(RequestId id) {
     JsonResponse output;
     output.headers.setStatusCode(static_cast<muduox::net::HttpResponse::HttpStatusCode>(204));

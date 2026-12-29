@@ -2,6 +2,8 @@
 
 [ContentFixture.h](ContentFixture.h) 和 [Content_unittest.cc](Content_unittest.cc) 用于构造和检查内容描述、检查点与计量结果。管理员资源请求的调度夹具见 [AdminResourceDispatcherFixture.h](AdminResourceDispatcherFixture.h)，默认额度和实例限制的约束见 [AdminResource_unittest.cc](AdminResource_unittest.cc)。
 
+[SharingFixture.h](SharingFixture.h) 提供可重建的 ID 和可回拨的时钟。[ShareDispatcherFixture.h](ShareDispatcherFixture.h) 允许测试控制任务接纳、取消和完成顺序。只需检查期限、状态和名额边界时，可直接参考[分享值测试](Sharing_unittest.cc)。
+
 ## 事件循环等待
 
 异步测试需要让事件循环继续运行，直到条件满足或等待超时。[EventLoopWait.h](EventLoopWait.h) 为此提供 `anof::test::waitFor(loop, predicate, seconds, file, line)`。 它只能在所属 loop 线程、loop 未运行时调用，不支持嵌套事件循环。默认轮询间隔为 1ms，等待上限为 3s；调用方仍应配置有限 CTest 超时，因为 loop 内的阻塞回调无法由定时器抢占。

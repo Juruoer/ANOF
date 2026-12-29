@@ -1,5 +1,6 @@
 #include <anof/application/maintenance/Initialization.h>
 #include <anof/infrastructure/storage/local/internal/BackupEncoding.h>
+#include <anof/infrastructure/system/internal/ManifestFormat.h>
 
 #include <charconv>
 #include <set>
@@ -88,7 +89,7 @@ Json encode(const BackupContent& b) {
 Result<BackupContent> entry(const Json& j, const BackupManifest& m) {
     try {
         auto fields = j;
-        if (m.backupFormat != kContentBackupFormat) return ErrorCode::IntegrityError;
+        if (m.backupFormat != system::maintenance::backupVersion) return ErrorCode::IntegrityError;
         for (auto name : { "content_id", "physical_bytes", "stored_sha256" }) fields.erase(name);
         auto b = object(fields);
         if (!b) return b.error();
@@ -140,8 +141,8 @@ Result<BackupManifest> manifest(const Json& j) {
         keys(e, { "quarantine_objects", "quarantine_bytes", "unreferenced_objects", "unreferenced_bytes", "uploads" });
         for (auto key : { "backup_format", "schema", "format" })
             if (!j.at(key).is_number_integer()) return ErrorCode::IntegrityError;
-        if (j.at("backup_format") != kContentBackupFormat || j.at("schema") != kContentSchemaVersion ||
-            j.at("format") != kContentInstanceFormat)
+        if (j.at("backup_format") != system::maintenance::backupVersion || j.at("schema") != system::maintenance::schemaVersion ||
+            j.at("format") != system::maintenance::instanceVersion)
             return ErrorCode::IntegrityError;
         BackupManifest m{ j.at("backup_format").get<int>(),
                           j.at("backend").get<std::string>(),
@@ -167,7 +168,7 @@ Result<BackupManifest> manifest(const Json& j) {
         if (!j.at("key_id").is_null()) m.content.keyId = hash(j.at("key_id"));
         m.physicalBytes = ByteCount::from(number(j.at("physical_bytes"))).value();
         m.versionBytes = ByteCount::from(number(j.at("version_bytes"))).value();
-        if (!validateContentManifest(m) || encode(m) != j) return ErrorCode::IntegrityError;
+        if (!system::maintenance::checkManifest(m) || encode(m) != j) return ErrorCode::IntegrityError;
         return m;
     } catch (const std::exception&) {
         return ErrorCode::IntegrityError;

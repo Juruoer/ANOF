@@ -4,6 +4,7 @@
 #include <anof/application/ports/BrowseMetadataStore.h>
 #include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/application/ports/ShareRepository.h>
 #include <anof/application/ports/TransferPolicyRepository.h>
 
 #include <atomic>
@@ -20,10 +21,28 @@ struct CommitFault {
 /// 包装真实连接，让读取和提交故障可独立控制。
 class TransferFaultStore final : public BrowseMetadataStore {
     /// 所有仓储共用底层事务，故障只改变指定阶段的可观察结果。
-    struct Transaction final : BrowseTransaction, ContentRepository, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository {
+    struct Transaction final : BrowseTransaction, ContentRepository, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository, ShareRepository {
         std::unique_ptr<BrowseTransaction> tx;
         CommitFault& fault;
         Transaction(std::unique_ptr<BrowseTransaction> t, CommitFault& f) : tx(std::move(t)), fault(f) {}
+        /// 分享与树写入共用底层事务。只改变提交回执，不旁路凭据与名额检查。
+        ShareRepository& shares() { return dynamic_cast<ShareRepository&>(*tx); }
+        Result<ShareKeyId> shareKeyId() override { return shares().shareKeyId(); }
+        Result<std::optional<ShareInfo>> findShare(ShareId id) override { return shares().findShare(id); }
+        Result<std::optional<ShareInfo>> findShareByKey(UserId u, OperationId id) override { return shares().findShareByKey(u, id); }
+        Result<std::optional<ShareCredentials>> credentials(ShareId id) override { return shares().credentials(id); }
+        Result<Page<ShareInfo, SharePosition>> listShares(UserId u, PageSize n, std::optional<SharePosition> p) override { return shares().listShares(u, n, p); }
+        Result<ShareCounts> shareCounts(UserId u, UtcTime at) override { return shares().shareCounts(u, at); }
+        Result<SharedNode> resolve(ShareId id, NodeId node, UtcTime now) override { return shares().resolve(id, node, now); }
+        Result<Page<SharedNode, ChildPosition>> children(ShareId id, NodeId parent, UtcTime now, PageSize n, std::optional<ChildPosition> p) override { return shares().children(id, parent, now, n, p); }
+        Result<void> createShare(const ShareInfo& info, const ShareCredentials& c, const SharingSettings& settings, RequestId request) override { return shares().createShare(info, c, settings, request); }
+        Result<void> recordReveal(UserId u, ShareId id, RequestId r, UtcTime now) override { return shares().recordReveal(u, id, r, now); }
+        Result<bool> revokeShare(UserId u, ShareId id, RequestId r, UtcTime now) override { return shares().revokeShare(u, id, r, now); }
+        Result<void> deleteShare(UserId u, ShareId id, RequestId r, UtcTime now) override { return shares().deleteShare(u, id, r, now); }
+        Result<void> revokeSubtree(NodeId n, UtcTime now) override { return shares().revokeSubtree(n, now); }
+        Result<void> revokeOwner(UserId u, UtcTime now) override { return shares().revokeOwner(u, now); }
+        Result<void> observe(ShareId id, ShareObservation event) override { return shares().observe(id, event); }
+        Result<std::size_t> maintainShares(UtcTime now, ShareDays days, PageSize n) override { return shares().maintainShares(now, days, n); }
         ContentRepository& contents() { return dynamic_cast<ContentRepository&>(*tx); }
         Result<ContentBinding> contentBinding() override { return contents().contentBinding(); }
         Result<ContentCheckpoint> checkpoint(UploadId id) override { return contents().checkpoint(id); }
@@ -65,9 +84,7 @@ class TransferFaultStore final : public BrowseMetadataStore {
         Result<NodeDetails> copyDirectory(const DirectoryCopyPlan& plan, RequestId request) override {
             return dynamic_cast<DirectoryCopyRepository&>(*tx).copyDirectory(plan, request);
         }
-        UploadHistoryRepository& uploadHistory() override { return tx->uploadHistory(); }
         TrashPathRepository& trashPaths() override { return tx->trashPaths(); }
-        BrowseAuditRepository& browseAudit() override { return tx->browseAudit(); }
         TreeRepository& tree() override { return tx->tree(); }
         TrashRepository& trash() override { return tx->trash(); }
         DriveAuditRepository& driveAudit() override { return tx->driveAudit(); }

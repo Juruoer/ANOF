@@ -238,3 +238,12 @@ anof_add_unit_test(anof_sqlite_content_unittest SqliteContent_unittest.cc)
 set_tests_properties(anof_sqlite_content_unittest PROPERTIES TIMEOUT 90 LABELS "integration;sqlite;storage")
 target_link_libraries(anof_sqlite_content_unittest PRIVATE anof_infrastructure SQLite::SQLite3 PkgConfig::Sodium)
 target_compile_options(anof_sqlite_content_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sqlite_history_deletion_unittest SqliteTestTransferBackend.cc)
+target_sources(anof_sqlite_history_deletion_unittest PRIVATE SqliteTestMetadataBackend.cc SqliteHistoryDeletion_unittest.cc)
+target_link_libraries(anof_sqlite_history_deletion_unittest PRIVATE anof_infrastructure anof_history_deletion_contract_cases SQLite::SQLite3)
+set_tests_properties(anof_sqlite_history_deletion_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sqlite;transfer;identity;persistence_contract")
+
+anof_add_unit_test(anof_sqlite_share_unittest SqliteShare_unittest.cc)
+target_link_libraries(anof_sqlite_share_unittest PRIVATE anof_infrastructure anof_share_contract_cases SQLite::SQLite3)
+set_tests_properties(anof_sqlite_share_unittest PROPERTIES TIMEOUT 90 LABELS "integration;sqlite;sharing;persistence_contract")

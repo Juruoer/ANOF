@@ -7,11 +7,11 @@ namespace anof::testing::browse {
 struct FaultStore : BrowseMetadataStore {
     BrowseMetadataStore& inner;
     bool auditFailure = false, unknownCommit = false;
-    unsigned commits = 0, hiddenAudits = 0;
+    unsigned commits = 0;
     explicit FaultStore(BrowseMetadataStore& s) : inner(s) {}
 
     /// 将仓储访问转交给同一个被测事务，仅在指定边界改变结果。
-    struct Transaction : BrowseTransaction, BrowseAuditRepository, DriveAuditRepository {
+    struct Transaction : BrowseTransaction, DriveAuditRepository {
         std::unique_ptr<BrowseTransaction> tx;
         FaultStore& owner;
         Transaction(std::unique_ptr<BrowseTransaction> t, FaultStore& o) : tx(std::move(t)), owner(o) {}
@@ -32,24 +32,16 @@ struct FaultStore : BrowseMetadataStore {
         TreeRepository& tree() override { return tx->tree(); }
         TrashRepository& trash() override { return tx->trash(); }
         NodeAccountingRepository& nodeAccounting() override { return tx->nodeAccounting(); }
-        UploadHistoryRepository& uploadHistory() override { return tx->uploadHistory(); }
         TrashPathRepository& trashPaths() override { return tx->trashPaths(); }
-        BrowseAuditRepository& browseAudit() override { return *this; }
         DriveAuditRepository& driveAudit() override { return *this; }
         Result<void> append(const DriveEvent& e) override {
             auto written = tx->driveAudit().append(e);
             if (!written) return written;
             return owner.auditFailure ? Result<void>{ ErrorCode::InternalError } : Result<void>{};
         }
-        Result<void> append(const UploadHistoryHiddenEvent& e) override {
-            ++owner.hiddenAudits;
-            auto written = tx->browseAudit().append(e);
-            if (!written) return written;
-            return owner.auditFailure ? Result<void>{ ErrorCode::InternalError } : Result<void>{};
-        }
-
         /// 按注入条件返回故障，用底层状态区分真实写入与调用方看到的结果。
         Result<void> commit() override {
+            if (owner.auditFailure) return ErrorCode::InternalError;
             ++owner.commits;
             auto result = tx->commit();
             return result && owner.unknownCommit ? Result<void>{ ErrorCode::CommitOutcomeUnknown } : result;

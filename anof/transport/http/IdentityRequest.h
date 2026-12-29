@@ -33,17 +33,11 @@ Parsed<CreateInviteCommand> parseCreateInviteJson(std::string_view body);
 Parsed<GetNodeCommand> parseGetNode(std::string_view id);
 /// 根据路径中的邀请标识构造原码回看命令，请求正文须为空对象。
 Parsed<RevealInviteCommand> parseRevealInvite(std::string_view body, InviteId id);
-/// 构造邀请历史隐藏命令，拒绝反向操作。
-Parsed<HideInviteCommand> parseHideInvite(std::string_view body, InviteId id);
 /// 解析撤销目标，保留业务层判断重复撤销的机会。
 Parsed<RevokeInviteCommand> parseRevokeInvite(std::string_view id);
 
-/// 拒绝授权头并检查 Cookie 结构，具体登录模式仍需结合正文判断。
-std::optional<ProtocolError> validateAnonymousCredentials(const muduox::net::HttpHeaders& headers);
 /// 检查无正文请求的定界头。收体时仍须拒绝实际正文和尾部字段并关闭连接。
 std::optional<ProtocolError> validateBodylessHeaders(const muduox::net::HttpHeaders& headers);
-/// 完整输入到达后拒绝任何正文或尾部字段。
-std::optional<ProtocolError> validateBodylessContent(std::string_view body, const muduox::net::HttpHeaders& trailers);
 /// 校验查询语法并拒绝参数，不把无效转义当作空查询。
 std::optional<ProtocolError> validateNoQuery(std::string_view query);
 /// 从连接元数据提取限流来源，返回独立值。此函数不读取代理转发头。

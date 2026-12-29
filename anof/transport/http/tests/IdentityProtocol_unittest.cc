@@ -230,16 +230,10 @@ BOOST_AUTO_TEST_CASE(inviteDefaultsAndIntegerBounds) {
            "{\"max_uses\":1,\"max_uses\":2}", "{\"expires_at\":\"x\"}" })
         invalid(parseCreateInviteJson(text));
 }
-// 分别检查匿名凭据、无正文定界和路径标识。
+// 分别检查无正文定界和路径标识。
 BOOST_AUTO_TEST_CASE(anonymousCredentialsBodylessFramingAndPathIds) {
     HttpHeaders head;
-    BOOST_CHECK(!validateAnonymousCredentials(head));
     BOOST_CHECK(!validateBodylessHeaders(head));
-    for (const auto& name : { "AUTHORIZATION", "Cookie" }) {
-        head.clear();
-        head.append(name, "");
-        BOOST_CHECK(validateAnonymousCredentials(head).has_value());
-    }
     for (const auto& length : { "0", "00", "\t0 " }) {
         head.clear();
         head.append("Content-Length", length);
@@ -259,11 +253,6 @@ BOOST_AUTO_TEST_CASE(anonymousCredentialsBodylessFramingAndPathIds) {
         head.append(name, "");
         BOOST_CHECK(validateBodylessHeaders(head).has_value());
     }
-    head.clear();
-    BOOST_CHECK(!validateBodylessContent("", head));
-    BOOST_CHECK(validateBodylessContent("x", head).has_value());
-    head.append("X-Trailer", "x");
-    BOOST_CHECK(validateBodylessContent("", head).has_value());
     BOOST_CHECK(!validateNoQuery(""));
     BOOST_CHECK(!validateNoQuery("?"));
     for (const auto& query : { "?x=1", "limit=1", "=", "%zz", "#fragment" }) BOOST_CHECK(validateNoQuery(query).has_value());
@@ -497,7 +486,6 @@ BOOST_AUTO_TEST_CASE(newErrorsAndSubmissionRejectionsRemainDistinct) {
     };
     for (const auto& entry : { Case{ ErrorCode::InvalidCredentials, 401, "INVALID_CREDENTIALS" },
                                Case{ ErrorCode::AccountDisabled, 403, "ACCOUNT_DISABLED" },
-                               Case{ ErrorCode::InviteStillValid, 409, "INVITE_STILL_VALID" },
                                Case{ ErrorCode::LoginConflict, 409, "LOGIN_CONFLICT" },
                                Case{ ErrorCode::InviteUnavailable, 409, "INVITE_UNAVAILABLE" },
                                Case{ ErrorCode::UserLimitReached, 409, "USER_LIMIT_REACHED" },

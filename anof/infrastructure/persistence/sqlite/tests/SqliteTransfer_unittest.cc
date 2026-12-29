@@ -249,7 +249,6 @@ BOOST_AUTO_TEST_CASE(scans_prune_and_capacity_survive_rollback_and_reopen) {
         s.uploads.push_back(u);
     }
     Fixture f(s);
-    BOOST_REQUIRE(f.raw()->execute("INSERT INTO upload_history_visibility VALUES('" + id<UploadId>(2).toString() + "',1000000)"));
     {
         auto tx = f.write();
         auto& repo = dynamic_cast<UploadCapacityRepository&>(tx->uploads());

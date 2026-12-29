@@ -6,6 +6,7 @@
 #include <anof/transport/http/HttpApi.h>
 #include <sys/socket.h>
 #include <tests/support/AdminResourceDispatcherFixture.h>
+#include <tests/support/ShareDispatcherFixture.h>
 #include <tests/support/TransferCapacityDispatcherFixture.h>
 #include <unistd.h>
 
@@ -219,6 +220,9 @@ private:
 };
 /// 将各策略命令分派给用例设置的回调，另持有容量和管理员资源替身。
 struct PolicyFixture final : TransferPolicyDispatcher {
+    anof::testing::ShareDispatcherFixture shares;
+    anof::testing::HistoryDeletionDispatcherFixture deletion;
+    anof::testing::OverviewDispatcherFixture overview;
     anof::testing::TransferCapacityDispatcherFixture capacity;
     anof::testing::AdminResourceDispatcherFixture resources;
     std::function<TaskSubmission(RequestContext, GetUploadConcurrency, Completion<UploadConcurrencyView>)> getUploadConcurrency;
@@ -306,10 +310,6 @@ public:
     }
     TaskSubmission submit(RequestContext, GetHistoricalTrashCommand, Completion<HistoricalTrashView>) override {
         BOOST_ERROR("Unexpected browse submission: GetHistoricalTrashCommand");
-        return SubmitError::InternalError;
-    }
-    TaskSubmission submit(RequestContext, HideUploadHistoryCommand, Completion<UploadHistoryVisibility>) override {
-        BOOST_ERROR("Unexpected browse submission: HideUploadHistoryCommand");
         return SubmitError::InternalError;
     }
     TaskSubmission submit(RequestContext, RestoreOriginalPathCommand, Completion<NodeDetails>) override {

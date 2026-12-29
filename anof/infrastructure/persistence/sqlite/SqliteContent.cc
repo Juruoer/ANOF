@@ -7,7 +7,9 @@
 #include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 #include <anof/infrastructure/persistence/sqlite/internal/MaintenanceSql.h>
 #include <anof/infrastructure/persistence/sqlite/internal/OfflineContent.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ShareEvidence.h>
 #include <anof/infrastructure/system/internal/InstanceFiles.h>
+#include <anof/infrastructure/system/internal/ManifestFormat.h>
 #include <fcntl.h>
 #include <sodium.h>
 #include <unistd.h>
@@ -390,9 +392,10 @@ Result<std::unique_ptr<OfflineContent>> OfflineContent::open(const std::filesyst
     auto actual = ContentRows(ctx).contentBinding();
     if (!actual || !(actual.value() == binding) || (manifest && !verifyContentRows(ctx))) return ErrorCode::IntegrityError;
     if (manifest) {
-        if (!validateContentManifest(*manifest) || !(manifest->content == binding)) return ErrorCode::IntegrityError;
+        if (!system::maintenance::checkManifest(*manifest) || !(manifest->content == binding)) return ErrorCode::IntegrityError;
         auto q = query(ctx,
-                       "SELECT instance_id=?1 AND (SELECT count(*) FROM blobs)=?2 AND (SELECT count(*) FROM invite_key)=?3 "
+                       "SELECT (SELECT count(*) FROM share_key)=?3 AND NOT EXISTS(SELECT 1 FROM share_credentials) AND NOT EXISTS(SELECT 1 FROM shares WHERE origin<>1+?3) AND NOT EXISTS(SELECT 1 FROM upload_deletions) AND "
+                       "instance_id=?1 AND (SELECT count(*) FROM blobs)=?2 AND (SELECT count(*) FROM invite_key)=?3 "
                        "AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM invites) AND NOT EXISTS(SELECT 1 FROM sessions) "
                        "AND NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) "
                        "AND NOT EXISTS(SELECT 1 FROM blobs b WHERE state<>0 OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.blob_id=b.id)) "

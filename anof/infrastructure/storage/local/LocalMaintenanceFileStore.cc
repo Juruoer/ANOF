@@ -8,9 +8,12 @@
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
 #include <anof/infrastructure/system/internal/BoundedFileRead.h>
+#include <anof/infrastructure/system/internal/DirectoryStream.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <anof/infrastructure/system/internal/InviteKeys.h>
 #include <anof/infrastructure/system/internal/MaintenanceFiles.h>
+#include <anof/infrastructure/system/internal/ManifestFormat.h>
+#include <anof/infrastructure/system/internal/ShareKeys.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sodium.h>
@@ -97,7 +100,7 @@ Result<std::size_t> scanFiles(int root, const std::set<std::string>& allowed) {
     std::function<Result<void>(int, int, const std::string&)> scan = [&](int fd, int depth,
                                                                          const std::string& prefix) -> Result<void> {
         OwnedFd dup(::openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        DIR* dir = ::fdopendir(::dup(dup.get()));
+        DIR* dir = fs::openDirectoryStream(dup.get());
         if (!dir) return ErrorCode::InternalError;
         std::unique_ptr<DIR, DirCloser> owned(dir);
         for (;;) {
@@ -203,7 +206,7 @@ class Files final : public MaintenanceFileStore, public ContentMaintenance {
     ContentReader* capture_ = nullptr;
     /// 检查备份声明的内容模式和标识是否与当前保护对象相符。
     bool matches(const BackupManifest& m) const {
-        return keys_ && validateContentManifest(m) && m.content == keys_->binding();
+        return keys_ && system::maintenance::checkManifest(m) && m.content == keys_->binding();
     }
     /// 验证配置与目标路径对内容密钥的约束。
     bool validConfiguration(const InstanceConfiguration& cfg, const MaintenanceDestination& d) {
@@ -671,7 +674,7 @@ MaintenanceResult<std::unique_ptr<MaintenanceBackupSource>> Files::openBackup(co
         ++expected;
     }
     rows.reset();
-    if (keys_ && !contentIndex.finish(manifestValue)) return bad(c);
+    if (keys_ && !system::maintenance::checkManifest(manifestValue, &contentIndex)) return bad(c);
     if (!validator.finish(manifest.value().objects)) return bad(c);
     auto actual = scanFiles(root.value().rootFd.get(), { "metadata.sqlite3", "config.toml", "manifest.json", "objects.jsonl", "COMPLETE" });
     if (!actual || actual.value() != expected) return bad(c);
@@ -790,11 +793,14 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
         if (io_->sync(file.value().get()) || io_->sync(loc.value().parent.get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     }
     rows.reset();
-    if (keys_ && !contentIndex.finish(manifestValue)) return bad(c);
+    if (keys_ && !system::maintenance::checkManifest(manifestValue, &contentIndex)) return bad(c);
     if (!validator.finish(expected)) return bad(c);
     auto key = fs::loadInviteKey(dest.value()->stage.get(), id);
     if (!key || !dest.value()->restoreKey || key.value()->keyId().bytes != dest.value()->restoreKey->bytes) return bad(c);
-    auto count = scanFiles(dest.value()->stage.get(), { "metadata.sqlite3", "config.toml", "objects.jsonl", "invite.key" });
+    // 暂存目录仍可能发生变化。封存前重新读取密钥，确认它与恢复事务建立的绑定一致。
+    auto share = fs::loadShareKey(dest.value()->stage.get(), id);
+    if (!share || !dest.value()->restoreShareKey || share.value()->keyId().bytes != dest.value()->restoreShareKey->bytes) return bad(c);
+    auto count = scanFiles(dest.value()->stage.get(), { "metadata.sqlite3", "config.toml", "objects.jsonl", "invite.key", "share.key" });
     if (!count || count.value() != static_cast<std::size_t>(expected.count.value())) return bad(c);
     auto config = fs::openPrivateFile(dest.value()->stage.get(), "config.toml", false);
     if (!config) return bad(c);
@@ -813,7 +819,7 @@ MaintenanceResult<void> Files::sealRestoredInstance(const MaintenanceContext& c,
     // shard 的目录项属于 objects；必须先同步这一层，再同步其父目录。
     if (io_->sync(objects.value().get())) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     // 此处只整理暂存目录的内部布局，最终名称必须等所有目录层级同步并封存后才能发布。
-    for (auto name : { "metadata.sqlite3", "config.toml", "objects", "invite.key" })
+    for (auto name : { "metadata.sqlite3", "config.toml", "objects", "invite.key", "share.key" })
         if (io_->rename(dest.value()->stage.get(), name, anof.value().get(), name)) return safe::ioFailure(c, MaintenanceStage::Verify, true);
     for (auto name : { "uploads", "quarantine" }) {
         auto sub = safe::directory(anof.value().get(), name, true);
@@ -957,7 +963,7 @@ MaintenanceResult<void> Files::verifyOriginal(const MaintenanceContext& c, const
         if (entries.size() + 2 != allowed.size()) return bad(c, MaintenanceStage::PreserveOriginal);
         OwnedFd scanFd(::openat(root.value().rootFd.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (scanFd.get() < 0) return bad(c, MaintenanceStage::PreserveOriginal);
-        std::unique_ptr<DIR, DirCloser> directory(::fdopendir(::dup(scanFd.get())));
+        std::unique_ptr<DIR, DirCloser> directory(fs::openDirectoryStream(scanFd.get()));
         if (!directory) return bad(c, MaintenanceStage::PreserveOriginal);
         std::size_t count = 0;
         for (;;) {
@@ -1001,7 +1007,7 @@ class Inventory final : public MaintenanceInventory {
         auto dir = safe::directory(base.value(), names[area_]);
         if (!dir) return dir.error();
         areaFd_ = std::move(dir).value();
-        auto* stream = ::fdopendir(::dup(areaFd_.get()));
+        auto* stream = fs::openDirectoryStream(areaFd_.get());
         if (!stream) return ErrorCode::InternalError;
         if (area_ == 0)
             prefixes_.reset(stream);
@@ -1053,7 +1059,7 @@ public:
                     continue;
                 }
                 prefixFd_ = std::move(sub).value();
-                auto* stream = ::fdopendir(::dup(prefixFd_.get()));
+                auto* stream = fs::openDirectoryStream(prefixFd_.get());
                 if (!stream) return safe::ioFailure(call, MaintenanceStage::Inspect);
                 entries_.reset(stream);
             }

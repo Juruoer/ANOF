@@ -39,7 +39,7 @@ const std::string registerPath = "/api/v1/auth/register";
 const std::string loginPath = "/api/v1/auth/sessions";
 const std::string logoutPath = "/api/v1/auth/session";
 const std::string invitesPath = "/api/v1/admin/invites";
-const std::string revokePath = invitesPath + "/" + iid.toString();
+const std::string revokePath = invitesPath + "/" + iid.toString() + "/revoke";
 UserProfile user() {
     return { uid, LoginName::parse("alice").value(), DisplayName::parse("家庭").value(), UserRole::Member,
              true, AuthEpoch::from(1).value(), Revision::from(1).value(), UtcTime{},
@@ -107,7 +107,8 @@ public:
                   return {};
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
-              batches, policy, policy.capacity, policy.resources, cursors, developmentConfiguration(),
+              batches, policy, policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview,
+              cursors, developmentConfiguration(),
               { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
@@ -211,7 +212,7 @@ BOOST_AUTO_TEST_CASE(logoutAndRevokeUseProtectedVoidCompletion) {
     BOOST_CHECK(wire.find("content-type:") == std::string::npos);
     BOOST_CHECK(f.job<LogoutJob>()->context.credential.mode == CredentialMode::Bearer);
     Client client(f.server.listenAddress());
-    client.send(request("DELETE", revokePath));
+    client.send(request("POST", revokePath));
     f.until([&] { return f.dispatcher.jobs.size() == 2; });
     auto job = f.job<RevokeJob>(1);
     BOOST_CHECK(job->command->id == iid);
@@ -221,7 +222,7 @@ BOOST_AUTO_TEST_CASE(logoutAndRevokeUseProtectedVoidCompletion) {
     status(client.bytes, "204 No Content");
     common(client.bytes, job->context.requestId);
     // 是否已经撤销由应用判断；成功仍为 204。
-    status(f.success<RevokeJob>(request("DELETE", revokePath), Result<void>{}), "204 No Content");
+    status(f.success<RevokeJob>(request("POST", revokePath), Result<void>{}), "204 No Content");
 }
 // 创建邀请区分省略参数的默认值和显式边界。
 BOOST_AUTO_TEST_CASE(createInviteDefaultsAndExplicitBounds) {
@@ -289,7 +290,7 @@ BOOST_AUTO_TEST_CASE(anonymousRoutesRejectAnyCredentialHeaderBeforeContinue) {
 BOOST_AUTO_TEST_CASE(protectedIdentityOperationsRequireCanonicalBearer) {
     Fixture f;
     for (const auto& route : { std::make_pair("DELETE", logoutPath),
-                               { "DELETE", revokePath },
+                               { "POST", revokePath },
                                { "GET", invitesPath },
                                { "POST", invitesPath } }) {
         const auto wire = f.exchange(request(route.first, route.second, ""));
@@ -322,7 +323,7 @@ BOOST_AUTO_TEST_CASE(jsonRoutesRejectMalformedUnknownDuplicateAndOversizedInput)
 // 无正文路由拒绝异常定界与非法查询。
 BOOST_AUTO_TEST_CASE(bodylessRoutesRejectFramingAndInvalidQueries) {
     Fixture f;
-    for (const auto& route : { std::make_pair("DELETE", logoutPath), { "DELETE", revokePath }, { "GET", invitesPath } }) {
+    for (const auto& route : { std::make_pair("DELETE", logoutPath), { "POST", revokePath }, { "GET", invitesPath } }) {
         // 非零 Content-Length 先触发框架的零正文上限，其余由协议入口拒绝。
         status(f.exchange(request(route.first, route.second, auth + "Content-Length: 1\r\n")), "413 Content Too Large");
         for (const auto* framing : { "Transfer-Encoding: chunked\r\n", "Trailer: X-Test\r\n" })
@@ -331,7 +332,7 @@ BOOST_AUTO_TEST_CASE(bodylessRoutesRejectFramingAndInvalidQueries) {
     }
     for (const auto* query : { "?limit=0", "?limit=201", "?limit=1&limit=2", "?cursor=bad", "?cursor=&cursor=" })
         status(f.exchange(request("GET", invitesPath + query)), "400 Bad Request");
-    status(f.exchange(request("DELETE", invitesPath + "/bad")), "400 Bad Request");
+    status(f.exchange(request("POST", invitesPath + "/bad/revoke")), "400 Bad Request");
     BOOST_CHECK(f.dispatcher.jobs.empty());
 }
 // 区分来源限流、任务满额和停止接纳。
@@ -376,7 +377,7 @@ BOOST_AUTO_TEST_CASE(applicationErrorsRemainSecretFreeAndSessionLimitIs409) {
     }
     status(f.success<RegisterJob>(request("POST", registerPath, "", registration), ErrorCode::InviteUnavailable), "409 Conflict");
     status(f.success<CreateJob>(request("POST", invitesPath, auth, "{}"), ErrorCode::Forbidden), "403 Forbidden");
-    status(f.success<RevokeJob>(request("DELETE", revokePath), ErrorCode::NotFound), "404 Not Found");
+    status(f.success<RevokeJob>(request("POST", revokePath), ErrorCode::NotFound), "404 Not Found");
     const auto expired = f.success<LogoutJob>(request("DELETE", logoutPath), ErrorCode::Unauthenticated);
     status(expired, "401 Unauthorized");
     BOOST_CHECK(expired.find("www-authenticate:") != std::string::npos);
@@ -397,7 +398,7 @@ BOOST_AUTO_TEST_CASE(methodPolicyHasNoAutomaticHeadOptionsOrCors) {
     for (const auto& route : { std::make_pair(registerPath, "POST"),
                                { loginPath, "POST" },
                                { logoutPath, "DELETE" },
-                               { revokePath, "DELETE" },
+                               { revokePath, "POST" },
                                { invitesPath, "GET, POST" } }) {
         for (const auto* method : { "HEAD", "OPTIONS", "PUT" }) {
             auto wire = f.exchange(request(method, route.first));

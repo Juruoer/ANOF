@@ -1,6 +1,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteDriveIntegrity.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteInitializedState.h>
+#include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSettingsRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStorageRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
@@ -23,7 +24,8 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
     if (!stored.value()) return ErrorCode::NotFound;
     auto check = detail::query(
         context,
-        "SELECT EXISTS(SELECT 1 FROM node_accounting WHERE singleton=1 AND used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)) "
+        "SELECT (SELECT count(*) FROM share_key)=?3 AND NOT EXISTS(SELECT 1 FROM shares WHERE (origin=1)=?3) AND "
+        "EXISTS(SELECT 1 FROM node_accounting WHERE singleton=1 AND used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=(SELECT count(*) FROM uploads WHERE state<5)) "
         "AND (SELECT count(*) FROM invite_key)=?3 "
         "AND (SELECT count(*) FROM users WHERE role=1 AND enabled=1)=1 "
         "AND (SELECT count(*) FROM spaces WHERE kind=1)=1 "
@@ -90,7 +92,8 @@ Result<InitReceipt> verifyInitialized(SqliteConnection& connection, PasswordHash
     // 初次收尾需要精确的初始账目。普通启动允许已有用户、传输和目录变更，不能复用初始数量断言。
     if (initial) {
         auto exact = detail::query(context,
-                                   "SELECT NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM maintenance_actions) AND NOT EXISTS(SELECT 1 FROM maintenance_audit_events) AND NOT EXISTS(SELECT 1 FROM trash_entries) AND NOT EXISTS(SELECT 1 FROM drive_audit_events) AND EXISTS(SELECT 1 FROM node_accounting WHERE used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=0 AND revision=1) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM transfer_audit_events) "
+                                   "SELECT NOT EXISTS(SELECT 1 FROM shares) AND NOT EXISTS(SELECT 1 FROM share_audit_events) AND NOT EXISTS(SELECT 1 FROM upload_deletions) AND NOT EXISTS(SELECT 1 FROM browse_audit_events) AND "
+                                   "NOT EXISTS(SELECT 1 FROM quarantine_entries) AND NOT EXISTS(SELECT 1 FROM maintenance_runs) AND NOT EXISTS(SELECT 1 FROM maintenance_actions) AND NOT EXISTS(SELECT 1 FROM maintenance_audit_events) AND NOT EXISTS(SELECT 1 FROM trash_entries) AND NOT EXISTS(SELECT 1 FROM drive_audit_events) AND EXISTS(SELECT 1 FROM node_accounting WHERE used_nodes=(SELECT count(*) FROM nodes) AND reserved_nodes=0 AND revision=1) AND NOT EXISTS(SELECT 1 FROM uploads) AND NOT EXISTS(SELECT 1 FROM transfer_audit_events) "
                                    "AND NOT EXISTS(SELECT 1 FROM user_limit_audit_events) AND NOT EXISTS(SELECT 1 FROM transfer_policy) AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events) "
                                    "AND NOT EXISTS(SELECT 1 FROM storage_accounting WHERE retained_bytes<>0 OR reserved_bytes<>0 OR revision<>1) "
                                    "AND (SELECT count(*) FROM users)=1 AND (SELECT count(*) FROM spaces)=2 "
