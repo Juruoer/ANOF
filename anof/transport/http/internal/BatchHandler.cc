@@ -17,6 +17,9 @@ using Json = nlohmann::json;
 /// 字段名借用至解析结束，析构时清理附加字段中的密码。
 template <class Item>
 class BatchInput final : public nlohmann::json_sax<Json> {
+    static constexpr bool idOnly = std::is_same_v<Item, InviteTarget> || std::is_same_v<Item, ShareTarget> ||
+                                   std::is_same_v<Item, SharedNodeTarget>;
+
 public:
     BatchInput(std::string_view idKey, std::string_view extraKey) : idKey_(idKey), extraKey_(extraKey) {}
     ~BatchInput() override { clearText(extra); }
@@ -38,7 +41,10 @@ public:
         using Id = decltype(Item::id);
         auto id = Id::parse(*id_);
         if (!id) return false;
-        if constexpr ((std::is_same_v<Item, InviteTarget> || std::is_same_v<Item, ShareTarget>)) {
+        if constexpr (idOnly) {
+            if constexpr (std::is_same_v<Item, SharedNodeTarget>) {
+                if (id.value().toString() != *id_) return false;
+            }
             items.push_back({ id.value() });
         } else {
             if (!tag_) return false;
@@ -63,8 +69,7 @@ public:
             key_ = extraKey_;
         else if (level_ == 3 && name == idKey_ && !id_)
             key_ = idKey_;
-        else if (level_ == 3 && name == "if_match" &&
-                 !(std::is_same_v<Item, InviteTarget> || std::is_same_v<Item, ShareTarget>) && !tag_)
+        else if (level_ == 3 && name == "if_match" && !idOnly && !tag_)
             key_ = "if_match";
         else
             return false;
@@ -155,7 +160,8 @@ Result<JsonResponse> batchResponse(const BatchReply<Id, Success>& reply, const s
             } else if constexpr (std::is_same_v<Success, TrashId>)
                 row["trash_id"] = std::get<Success>(item.outcome).toString();
             else if constexpr (std::is_same_v<Success, NodeId>)
-                row["node_id"] = std::get<Success>(item.outcome).toString();
+                row[std::is_same_v<Id, NodeId> ? "result_node_id" : "node_id"] =
+                    std::get<Success>(item.outcome).toString();
         }
         items.push_back(std::move(row));
     }
@@ -228,6 +234,31 @@ Result<JsonResponse> listResponse(const BoundDeletionPage& page, const ListDelet
                         128 * 1024);
 }
 }  // namespace
+HttpRequestDecision saveDecision(ShareActionDispatcher& actions, RequestContext ctx, ShareAccess access,
+                                 const std::function<bool()>& ready) {
+    BatchStopSignal stop;
+    auto ids = std::make_shared<std::vector<NodeId>>();
+    // 只移动一次短期凭据。流回调需要可复制，解析完毕后命令持有令牌。
+    auto source = std::make_shared<ShareAccess>(std::move(access));
+    auto parse = [source, ids, stop](std::string_view body) -> Parsed<SaveSharedNodes> {
+        BatchInput<SharedNodeTarget> input("node_id", "parent_id");
+        if (body.find('\0') != std::string_view::npos || !Json::sax_parse(body, &input))
+            return ProtocolError::InvalidArgument;
+        auto parent = NodeId::parse(input.extra);
+        auto targets = BatchItems<SharedNodeTarget>::from(std::move(input.items));
+        if (!parent || parent.value().toString() != input.extra || !targets) return ProtocolError::InvalidArgument;
+        for (const auto& target : targets.value().items()) ids->push_back(target.id);
+        return SaveSharedNodes{ std::move(*source), parent.value(), std::move(targets).value(), stop };
+    };
+    return HttpRequestDecision::streaming(makeIdentityStream<SaveSharedNodes, SaveSharedNodesReply>(
+        actions, ctx, RequestBody::Json, parse,
+        [ids](const auto& reply, RequestId id) { return batchResponse(reply, *ids, id); }, ready,
+        [](ErrorCode code) {
+            return code == ErrorCode::IntegrityError ? ProtocolError::IntegrityError : protocolError(code);
+        },
+        [stop] { stop.requestStop(); }));
+}
+
 std::optional<muduox::net::HttpRequestDecision> batchDecision(
     const HttpRequest& head, std::string_view pattern, RequestContext ctx, AuthenticationSource source,
     ManagementBatchDispatcher& management, DriveBatchDispatcher& drive, HistoryDeletionDispatcher& deletion,

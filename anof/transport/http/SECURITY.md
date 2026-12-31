@@ -29,7 +29,7 @@ Cookie 解析先处理头部歧义，再提取会话值。只允许一个 Cookie
 | 唯一规范会话 Cookie，无 Authorization | 在 Cookie 模式启用且来源检查通过后，使用 Cookie 模式 |
 | Authorization 与会话 Cookie 同时存在 | 400 `INVALID_ARGUMENT`，即使其中一个值无效也不选择优先身份 |
 | 重复 Authorization 或 Cookie 语法歧义 | 400 `INVALID_ARGUMENT` |
-| 两者皆无 | 受保护路由返回 401；健康、注册、登录及分享访客操作不要求已有账户会话 |
+| 两者皆无 | 受保护路由返回 401；健康、注册、登录、分享兑换和访客读取不要求已有账户会话 |
 
 Bearer 方案名比较不区分 ASCII 大小写；分隔方案和 token 的位置要求空格，token 内不能含空白或逗号。两模式均通过 `SessionTokenCodec.digestBearer` 对裸 token 做规范解码和摘要。返回的 `RequestCredentials` 包含 digest 与独立的模式；业务请求把二者放入 `RequestContext`。真正的会话有效期、撤销、用户状态及 digest＋mode 匹配由应用和 repository 验证，不能因为 transport 解码成功就认为已授权。
 
@@ -42,7 +42,7 @@ Cookie 解析器返回的视图仅供同步调用。选择器结束前把必要�
 1. 唯一 Origin 按 PublicOrigin 规则解析并规范化后，与配置的 Origin 相等。
 2. 唯一 `X-ANOF-Request` 去掉两端空格／制表符后，值恰为 `1`。
 
-缺少或错误 Origin 返回 403 `REQUEST_ORIGIN_REJECTED`；Origin 已通过但确认头缺少或值错误，返回 403 `CSRF_REQUIRED`。重复头或多值歧义返回 400。未启用的 Cookie 业务模式返回 403 `COOKIE_MODE_DISABLED`。GET／HEAD 可省略 Origin，以支持直接下载；若提供仍须匹配。模块不开放跨域 CORS 或自动 OPTIONS。
+缺少或错误 Origin 返回 403 `REQUEST_ORIGIN_REJECTED`；Origin 已通过但确认头缺少或值错误，返回 403 `CSRF_REQUIRED`。重复头或多值歧义返回 400。未启用的 Cookie 业务模式返回 403 `COOKIE_MODE_DISABLED`。GET／HEAD 可省略 Origin，以支持原生预览和下载；若提供仍须匹配。模块不开放跨域 CORS 或自动 OPTIONS。
 
 `BrowserSecurity` 先检查 Cookie／头部歧义和来源，再执行 Origin／CSRF 检查；通过后才进入 HTTP 容量、路由和业务凭据处理。来源或语法错误因此可能先于 401、404、405 或业务条件错误返回。安全预检不查询数据库，也不替代随后由应用执行的授权。
 
@@ -105,7 +105,7 @@ Set-Cookie: __Host-anof_session=<新会话值>; Path=/; Secure; HttpOnly; SameSi
 
 本人并发与速率 GET 省略命令的 target。管理员路由把路径中的用户 ID 作为显式目标，即使目标就是操作者，也按管理员权限授权。策略 PUT 先通过公共来源与凭据检查，再解析策略值及 If-Match。格式正确的条件交给应用在授权后比较，避免通过 412 探测其他账户的策略。
 
-PATCH 和已登录的下载 GET 使用打开结果中已绑定授权账户的额度。同一账户换用 Bearer、Cookie 或另一个上传 ID，仍共享同方向的并发名额和账户速率预算。客户端可读取的并发和速率字段见[传输策略](WIRE.md#传输策略)。
+PATCH 和已登录的预览、下载 GET 使用打开结果中已绑定授权账户的额度。同一账户换用 Bearer、Cookie 或另一个上传 ID，仍共享同方向的并发名额和账户速率预算。客户端可读取的并发和速率字段见[传输策略](WIRE.md#传输策略)。
 
 ## 分享访客凭据
 
@@ -120,10 +120,29 @@ PATCH 和已登录的下载 GET 使用打开结果中已绑定授权账户的额
 
 分享 Cookie 名为 `__Secure-anof_share`，带 Secure、HttpOnly、SameSite=Strict，无 Domain。Path 精确到 `/api/v1/shared/<share_id>`，末尾不加斜线，使根查询和子路径都能携带它。Max-Age 取剩余整秒，访问截止还受链接到期时间约束。兑换保留账户 Cookie。页面片段不会随 HTTP 请求发送。不得将分享秘密放入请求路径、查询串、跳转地址、错误正文、观测模板或日志。
 
+兑换时只有 [ShareExchange](../../application/ports/ShareDispatcher.h) 中的 `ShareGrant` 能交付短期凭据。[分享处理器](internal/Sharing.cc) 将 `SharePasswordChallenge` 交给 [shareChallengeResponse](JsonResponse.cc)，由 `ProtocolError::SharePasswordRequired` 生成带[来源提示](WIRE.md#分享来源提示)的 403。错误密码走 `ErrorCode::SharePasswordInvalid`。不要用普通业务错误构造挑战，也不要在分享失效、密码错误或限流时复用先前的提示。
+
 ### 浏览和下载
 
-1. 浏览器用同源地址读取分享根，再列目录或直接打开文件下载地址。原生下载无需添加自定义头。程序客户端使用 `X-ANOF-Share` 发送短期令牌。[代理示例](../../../deploy/nginx/anof.conf)转发该头及 Cookie。不要把访问令牌拼到查询串中。
-2. 每次访问只接受一种分享凭据，可叠加一种账户凭据。分享头和分享 Cookie 同时出现、账户 Bearer 和会话 Cookie 同时出现都返回 400。只有缺少账户凭据时才按匿名处理，提供失效账户凭据返回 401。viewer 反映本次身份，不能在失败后自动改用匿名请求。
+1. 浏览器用同源地址读取分享根，再列目录或直接打开文件下载地址。同源图片、音视频预览和原生下载都无需添加自定义头。程序客户端使用 `X-ANOF-Share` 发送短期令牌。[代理示例](../../../deploy/nginx/anof.conf)转发该头及 Cookie。不要把访问令牌拼到查询串中。
+2. 每次访问只接受一种分享凭据，可叠加一种账户凭据。分享头和分享 Cookie 同时出现、账户 Bearer 和会话 Cookie 同时出现都返回 400。兑换和访客读取仅在缺少账户凭据时按匿名处理，提供失效账户凭据返回 401。viewer 反映本次身份，不能在失败后自动改用匿名请求。
 3. 分享凭据缺失、过期、错配或目标越界返回 404。访问会话仅保留在当前进程，重启后重新兑换。恢复备份后原链接不能继续使用。分享范围由当前节点和祖先链决定，撤销或移出范围会阻止新的 HEAD、Range 和重试。已开始传输的处理见[分享下载](STREAMS.md#分享下载)。
 
 访问会话上限为每实例 4096 个、每分享 128 个。达到上限返回 429 `SESSION_LIMIT_REACHED`，账户登录会话满则返回 409。兑换还受全局、可信来源以及来源与分享组合的限流，触发时返回 429 `RATE_LIMITED`。错误响应不会交付短期令牌。
+
+### 保存时如何组合凭据
+
+[保存副本](WIRE.md#保存分享副本)需要一种账户凭据和一种短期分享凭据。登录或切换账户后，仍可使用有效期内的匿名访问资格。接收者取自本次请求的账户。保存不续期，也不签发新凭据。
+
+| 账户 | 分享 | POST 的来源检查 |
+| --- | --- | --- |
+| Bearer | `X-ANOF-Share` | 可省略 Origin 和确认头。若发送其中之一，必须成对通过校验 |
+| 会话 Cookie | `X-ANOF-Share` | 启用浏览器模式，同源 HTTPS Origin 和 `X-ANOF-Request: 1` 均必需 |
+| Bearer | 分享 Cookie | 同上，Bearer 不能免除分享 Cookie 的写保护 |
+| 会话 Cookie | 分享 Cookie | 同上 |
+
+同一类凭据重复或混用返回 400。通过来源检查后，账户缺失或失效返回 401，有账户但缺少有效分享资格返回 404。不要用长期令牌或密码代替短期凭据。
+
+### 原生预览的安全边界
+
+普通文件使用账户 Cookie，分享文件使用路径匹配的分享 Cookie，并可携带账户 Cookie。直接将同源预览 URL 交给图片或媒体元素，不能在 URL 附加令牌。页面的 `media-src` 应允许同源媒体。代理还需保留[预览响应](WIRE.md#在线预览)自己的沙箱策略、nosniff 和禁止缓存的响应头。文本只显示源码，不能作为 HTML 插入页面。获准预览的用户能取得原始字节，下载计数无法证明内容是否已被保存。

@@ -6,6 +6,7 @@
 #include <anof/core/Page.h>
 #include <anof/domain/drive/Blob.h>
 #include <anof/domain/drive/NodeAccounting.h>
+#include <anof/domain/transfer/Preview.h>
 #include <anof/domain/transfer/Storage.h>
 #include <anof/domain/transfer/Upload.h>
 
@@ -43,6 +44,7 @@ struct PreparePatchCommand {
 struct OpenDownloadCommand {
     NodeId id;
     bool metadataOnly = false;
+    ContentPurpose purpose = ContentPurpose::Attachment;
 };
 
 /// 读取实例存储账目与可用的磁盘采样。

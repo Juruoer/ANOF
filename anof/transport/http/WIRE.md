@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。[分享访客](#分享管理和访客访问)可匿名访问，除健康、注册、登录和访客操作外均要求账户凭据。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。健康检查、注册、登录、[分享兑换和访客读取](#分享管理和访客访问)允许匿名请求。其余操作均需账户凭据，包括保存分享副本。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -58,6 +58,8 @@ OPTIONS。
 | `POST /api/v1/uploads/{upload_id}/complete`                         | 接纳后台校验/发布 202，已完成 200                                       |
 | `GET /api/v1/nodes/{node_id}/content`                               | 授权 open 后发送完整内容/单范围，支持条件请求                           |
 | `HEAD /api/v1/nodes/{node_id}/content`                              | metadataOnly open，返回完整表示头，无正文、无流式槽                     |
+| `GET /api/v1/nodes/{node_id}/preview` | [在线预览](#在线预览)，支持条件请求和单范围 |
+| `HEAD /api/v1/nodes/{node_id}/preview` | 识别预览类型并返回表示头，无正文 |
 | `GET /api/v1/admin/storage`                                         | 预算、计量、独立 ETag 与磁盘采样                                        |
 | `PUT /api/v1/admin/storage`                                         | 强 If-Match 条件更新预算，200                                           |
 
@@ -91,7 +93,7 @@ challenge。普通错误形状如下，ID 仅为格式示例：
 }
 ```
 
-错误不回显秘密或当前资源值。只有授权后的 PATCH 偏移冲突专用结果会在 `details` 中给出 `offset`。框架错误、HEAD 与连接中止不保证
+错误不回显秘密。`details` 按场景提供有限信息，包括授权后 PATCH 偏移冲突的 `offset`、[上传登记受限](#上传登记容量)的 `reason` 和[分享密码挑战](#分享来源提示)的 `sharer_masked_name`。框架错误、HEAD 与连接中止不保证
 JSON；客户端不能无条件解析正文。204 无正文和 Content-Type，仍保留缓存与请求关联头。
 
 分页和身份类 JSON 响应的公共上限为 512 KiB。注销任务页另限 128 KiB，批量回执限 64 KiB。发送器按块发送。`JsonResponse` 将正文与头分开保存，不自行指定
@@ -170,15 +172,42 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 
 | 访客操作 | 请求与成功响应 |
 | --- | --- |
-| `POST /shared/{share_id}/access` | 提交 token、mode 和可选 password。200 返回 viewer、root、expires_at、access_token，交付方式见[访客凭据](SECURITY.md#分享访客凭据) |
-| `GET /shared/{share_id}` | 200 返回本次请求的 viewer、root 和访问截止时间 |
+| `POST /shared/{share_id}/access` | 提交 token、mode 和可选 password。200 返回 viewer、root、sharer_masked_name、expires_at、access_token，交付方式见[访客凭据](SECURITY.md#分享访客凭据) |
+| `GET /shared/{share_id}` | 200 返回本次请求的 viewer、root、sharer_masked_name 和 expires_at |
 | `GET /shared/{share_id}/nodes/{node_id}/children` | 按名称 UTF-8 字节、ID 升序分页，只列直接子项 |
 | `GET /shared/{share_id}/nodes/{node_id}/content` | 读取文件，支持[条件和范围请求](#内容下载与条件请求) |
 | `HEAD /shared/{share_id}/nodes/{node_id}/content` | 查询文件表示头，无正文 |
+| `GET /shared/{share_id}/nodes/{node_id}/preview` | [在线预览](#在线预览)，每次打开重新检查访问范围 |
+| `HEAD /shared/{share_id}/nodes/{node_id}/preview` | 识别预览类型，无正文 |
+| `POST /shared/{share_id}/save` | 同时验证账户与分享资格，返回[逐项保存回执](#保存分享副本) |
 
 根节点与子项只提供 id、name、kind、size。文件 size 是原文字节数的十进制字符串，目录为 null。分享列表和访客子项均返回 items 与 next_cursor，默认 100 项，limit 范围 1～200。游标不可跨集合、所有者、分享、父节点或页大小使用。
 
-仅在链接有效时，缺少所需密码返回 403 `SHARE_PASSWORD_REQUIRED`，密码错误返回 403 `SHARE_PASSWORD_INVALID`。给无密码链接提供密码返回 400。失效链接、访问资格不匹配和越界目标统一返回 404。
+### 分享来源提示
+
+兑换成功和查询分享根时，顶层 `sharer_masked_name` 取本次授权快照中分享创建者的当前显示名。`viewer` 表示本次访问者。[脱敏名称](../../domain/sharing/MaskedSharerName.h)通常保留首个 Unicode 标量，再加三个 ASCII 星号。例如 `😀测试` 显示为 `😀***`。首字符为空白、不可见字符或组合标记时显示为 `****`。单字显示名会露出该字，提示不能用于确认身份。
+
+有效链接需要密码而请求未提供时，返回 403 `SHARE_PASSWORD_REQUIRED`。此时来源只在 `error.details.sharer_masked_name`，没有节点、令牌或新 Cookie。提供错误密码返回 403 `SHARE_PASSWORD_INVALID`，无密码链接收到密码返回 400。失效链接、访问资格不匹配和越界目标统一返回 404。除密码挑战外，错误响应均不提供来源提示。
+
+### 保存分享副本
+
+向 `POST /api/v1/shared/{share_id}/save` 同时提交[账户和短期分享凭据](SECURITY.md#保存时如何组合凭据)。请求不接受查询参数和 `If-Match`。以下是保存一个目录或文件的 `application/json` 正文。
+
+```json
+{
+  "parent_id": "1ee61c4a-e163-48dd-aacd-088ed5ab8e45",
+  "items": [{"node_id": "9f92a3cc-553a-4522-a345-6095b7dbe94c"}]
+}
+```
+
+只允许示例中的字段。ID 必须是小写规范形式的非零 UUID。`parent_id` 指向当前账户私人空间内可写的活动目录，可以是空间根。`items` 选择 1～100 个不同的源节点。请求和回执各限 64 KiB。
+
+- 整批预检确认访问范围，拒绝所选根互为祖先（400）或目标目录与所选目录相同或位于其子树内（409 `DIRECTORY_CYCLE`）。目录包含自身及全部活动后代，包括空目录和未翻页看到的节点。累计超过 1000 个节点返回 409 `TREE_LIMIT_EXCEEDED`。目标不可见返回 404，无权写入返回 403，目标是自己的文件返回 409 `PARENT_NOT_DIRECTORY`。
+- 预检与执行共用 5 秒预算。每项独立提交，重新检查权限、范围、目标、复制后的深度上限 128 和可用额度。副本保留相对层级，使用新 ID，计入接收者的逻辑用量并占用节点名额。副本复用不可变内容，撤销原分享不会删除已保存的副本。
+- 进入逐项处理后，200 的 `items` 按输入顺序返回源 `id` 和 `outcome`。仅 `SUCCEEDED` 增加新根的 `result_node_id`。其余结果增加 `code`。同名冲突或额度不足可使单项 `REJECTED`，后续项仍可执行。公共授权失效、预算耗尽或服务故障会使余项 `NOT_EXECUTED`。
+- 提交无法确认时，该项为 `UNKNOWN`，后续项为 `NOT_EXECUTED`，两者的 `code` 均为 `COMMIT_OUTCOME_UNKNOWN`。保存没有幂等键。超时、丢失回执或提交未知时先只读核对目标目录，同名本身不能证明保存成功，勿自动重发。
+
+预检阶段的完整性错误、服务暂不可用或查询超限、存储已满分别返回 500、503、507。若在逐项执行期间发生这些错误，检查 200 回执中的失败项及未执行项。代理错误和响应生成失败也可能发生在写入之后。
 
 ## 永久注销账户
 
@@ -292,7 +321,7 @@ INVALID_ARGUMENT。实例重启会更换签名密钥，旧游标需要重新从�
 
 首次加载用 `GET /api/v1/admin/overview`。users 包含 registered 与 limit，shares.active 是活动分享数，metadata_sampled_at 标记元数据采样时间。storage 和 runtime 各有自己的采样时间。quota_defaults、transfer_rate_defaults 给出当前默认值。需要修改配额、存储或默认速率时，从对应独立资源读取强 ETag，概况和实时响应都不提供条件标签。
 
-只刷新占用时使用 `GET /api/v1/admin/runtime`，响应直接对应概况内的 runtime 对象。concurrent_uploads、concurrent_downloads 和 anonymous_downloads 是同一次采样的整数，sampled_at 是采样时间。下载总数已经包含匿名下载，客户端无需再相加。
+只刷新占用时使用 `GET /api/v1/admin/runtime`，响应直接对应概况内的 runtime 对象。concurrent_uploads、concurrent_downloads 和 anonymous_downloads 是同一次采样的整数，sampled_at 是采样时间。下载总数包含正在传输的预览。匿名下载和匿名预览都计入 anonymous_downloads，该值是总数的子集。
 
 [实例配置](../../../deploy/config.toml)的 sharing 表对应两组响应字段。已发布实例可以省略该表或其中部分设置，加载时为缺项应用默认值，保留显式设置，不回写配置文件。
 
@@ -300,7 +329,7 @@ INVALID_ARGUMENT。实例重启会更换签名密钥，旧游标需要重新从�
 | --- | --- |
 | sharing_limits | default_expiration_days 为 7，max_expiration_days 为 365，share_history_retention_days 为 30，access_session_lifetime_minutes 为 120 |
 | sharing_limits | max_active_shares_per_user 为 1000，max_active_shares_total 为 10000 |
-| transfer_limits | max_concurrent_anonymous_downloads 为 2，max_anonymous_download_rate_kib_s 为 1024 |
+| transfer_limits | max_concurrent_anonymous_downloads 为 3，max_anonymous_download_rate_kib_s 为 1024 |
 
 ### 实例传输限制
 
@@ -377,9 +406,24 @@ Last-Modified，日期条件不据此生效。先普通条件再 Range：
 | 非法／多范围／未知单位／空文件 Range    | 忽略 Range，使用完整表示                                  |
 | HEAD 的 Range／不匹配的 If-Range        | HEAD 忽略 Range；If-Range 不匹配退回完整表示              |
 
-200／206 带精确 Content-Length、application/octet-stream、Accept-Ranges、ETag、private,no-store、nosniff 和 attachment。ASCII
+附件路径 `/content` 的 200／206 带精确 Content-Length、application/octet-stream、Accept-Ranges、ETag、private,no-store、nosniff 和 attachment。ASCII
 filename 固定为 download；filename* 按原名 UTF-8 字节百分号编码。HEAD 保留表示头而不发正文。其他错误使用普通 JSON 表示，HEAD
 仍保留其类型和长度。响应已开始后发生读取或发送错误只能中止，不能追加一段 JSON。
+
+### 在线预览
+
+普通和分享文件均可用 `/preview` 替换末尾的 `/content`。两者复用上面的授权、条件与范围规则，正文都是文件原始字节。预览在授权后、条件求值前，读取同一对象开头最多 32768 个原文字节来识别类型。HEAD 也需要探测。扩展名不决定类型，探测成功也不保证浏览器能解码整个文件。
+
+| 类型 | 允许的 Content-Type |
+| --- | --- |
+| 文本 | `text/plain`，不附加 charset。空文件按文本处理，HTML、SVG 和脚本源码只按纯文本展示 |
+| 图片 | `image/jpeg`、`image/png`、`image/gif`、`image/webp` |
+| 音频 | `audio/mpeg`、`audio/wav`、`audio/flac`、`audio/ogg`、`audio/mp4` |
+| 视频 | `video/mp4`、`video/webm` |
+
+预览 200／206 使用 `Content-Disposition: inline`，省略文件名。响应保留精确长度、强 ETag、`Accept-Ranges: bytes`、`X-Request-ID`，并设置 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'`。304 保留 ETag 和缓存限制。
+
+无法识别或不支持的内容（例如 PDF、压缩包或探测窗口内缺少必要信息的 MP4）返回 415 `PREVIEW_UNSUPPORTED`。GET 返回 JSON 错误，HEAD 不发正文。即使条件命中也不会改成 304。用户仍可主动通过附件地址下载。
 
 ## 错误分类
 
@@ -389,13 +433,14 @@ filename 固定为 download；filename* 按原名 UTF-8 字节百分号编码。
 |------------------------------------------------------------|--------------------------------------------------------------------------|
 | 账户登录会话达到上限 | 409 SESSION_LIMIT_REACHED |
 | 分享访问会话达到上限 | 429 SESSION_LIMIT_REACHED |
+| 请求媒体类型不支持／文件无法预览 | 415 UNSUPPORTED_MEDIA_TYPE／415 PREVIEW_UNSUPPORTED |
 | 分享兑换限流 | 429 RATE_LIMITED |
 | 来源／登录名速率限制                                       | 429 RATE_LIMITED，包括同步拒绝和已接纳任务的业务错误                     |
 | 队列满、停止接纳、可重试冲突                               | 503 TEMPORARILY_UNAVAILABLE                                              |
 | 查询工作量限制                                             | 503 QUERY_LIMIT_EXCEEDED                                                 |
 | 逻辑额度不足／已有空间或贡献额度下调至占用量以下                | 403 QUOTA_EXCEEDED／409 QUOTA_EXCEEDED                                   |
 | 上传、storage 及下载路径的磁盘不足／默认元数据写入磁盘不足 | 503 STORAGE_FULL／507 STORAGE_FULL                                       |
-| 打开下载、复制或分享材料的完整性错误                           | 500 INTEGRITY_ERROR；其他操作的通用 IntegrityError 为 500 INTERNAL_ERROR |
+| 打开下载或预览、复制、保存副本或分享材料的完整性错误                           | 500 INTEGRITY_ERROR；其他操作的通用 IntegrityError 为 500 INTERNAL_ERROR |
 | 提交结果未知                                               | 500 COMMIT_OUTCOME_UNKNOWN；写入可能已提交，不自动重试                   |
 | 上传已终止／上传记录限额                                   | 410 UPLOAD_TERMINATED／429 UPLOAD_LIMIT_REACHED                          |
 
@@ -411,7 +456,7 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 
 ## 批量操作与注销任务分页
 
-以下路径以 `/api/v1` 为前缀。写入都接受 JSON 对象，`items` 按输入顺序包含 1～100 个不同目标。每项的 ID 可用大小写，重复检查使用规范化后的 ID。
+以下路径以 `/api/v1` 为前缀。写入都接受 JSON 对象，`items` 按输入顺序包含 1～100 个不同目标。下表每项的 ID 可用大小写，重复检查使用规范化后的 ID。[保存分享副本](#保存分享副本)另有小写 ID 要求和专用回执。
 
 | 方法与路径 | 命令 | 输入及成功回执 |
 | --- | --- | --- |
@@ -453,7 +498,7 @@ CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、
 | GET、PUT | `/admin/users/{user_id}/transfer-rates` | `user_id`、`default`、`override`、`effective` |
 | GET | `/users/me/transfer-rates` | 本人同一速率表示 |
 
-实例默认可同时接纳 5 条上传和 5 条下载，每账户各 2 条。四项配置均为 1～16。每个方向的 `effective` 取账户覆盖值（继承时取默认值）与本方向 `instance_max` 的较小值。下调并发只影响新接纳，正在进行的流仍可完成。
+实例默认可同时接纳 5 条上传和 8 条下载，每账户默认上传 2 条、下载 4 条。预览和附件共用下载名额。四项配置均为 1～16。每个方向的 `effective` 取账户覆盖值（继承时取默认值）与本方向 `instance_max` 的较小值。下调并发只影响新接纳，正在进行的流仍可完成。
 
 并发 PUT 仅接收 `{"override":3}` 形式的对象。允许 1～16 或 null，null 恢复继承，有效值受实例总量约束。速率 PUT 同时提交两个方向，如 `{"upload_kib_s":0,"download_kib_s":null}`。每个方向接受 0～1048576 的整数 KiB/s，0 解除账户这一层的限速，实例总带宽仍按方向生效，null 继承上一层。用户覆盖优先于在线默认，再回退到启动配置。只修改一个方向时，另一字段传最近 GET 中的覆盖值。
 

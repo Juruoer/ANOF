@@ -152,7 +152,7 @@ public:
                   return stream(context, request, writer);
               },
               identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher,
-              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, policy.shares,
+              unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions,
               policy.deletion, policy.overview, cursors, developmentConfiguration(),
               { {},
                 [this](auto record) {

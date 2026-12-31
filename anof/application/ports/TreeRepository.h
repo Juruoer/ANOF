@@ -18,6 +18,8 @@ public:
     virtual ~TreeReader() = default;
 
     /// 返回完整活动树或最多1001个节点的超限证据；不得静默截断成可写树。
+    /// 指定 activeTreeLimit 时最多读取该上限加一项，超出返回 TreeLimitExceeded。
+    /// 查询本身的候选、时间或指令预算耗尽仍返回 QueryLimitExceeded。
     virtual Result<TreeSnapshot> activeSubtree(NodeId, QueryBudget) = 0;
 
     /// 读取回收记录对应的子树，供恢复或永久清除前检查。

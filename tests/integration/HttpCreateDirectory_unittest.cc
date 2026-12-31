@@ -258,7 +258,7 @@ struct Fixture {
         BOOST_REQUIRE(backend->reset(seed));
         api = std::make_unique<HttpApi>(
             *codec, *identity, [this] { return runtime.ready(); }, handler.stream(), identities, identities, identities,
-            uploads, files, browse, identities, files, uploads, uploads, adminResources, shares, deletion, adminResources, *cursors,
+            uploads, files, browse, identities, files, uploads, uploads, adminResources, shares, shares, deletion, adminResources, *cursors,
             [] {
                 InstanceConfiguration c;
                 c.developmentHttp = true;

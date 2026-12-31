@@ -6,6 +6,38 @@
 #include <limits>
 namespace anof::http {
 using namespace muduox::net;
+namespace {
+/// 仅使用已探测的安全类型，不从扩展名或请求头推断。
+const char* mediaType(PreviewType type) {
+    switch (type) {
+    case PreviewType::PlainText:
+        return "text/plain";
+    case PreviewType::Jpeg:
+        return "image/jpeg";
+    case PreviewType::Png:
+        return "image/png";
+    case PreviewType::Gif:
+        return "image/gif";
+    case PreviewType::WebP:
+        return "image/webp";
+    case PreviewType::Mp3:
+        return "audio/mpeg";
+    case PreviewType::Wav:
+        return "audio/wav";
+    case PreviewType::Flac:
+        return "audio/flac";
+    case PreviewType::OggAudio:
+        return "audio/ogg";
+    case PreviewType::Mp4Audio:
+        return "audio/mp4";
+    case PreviewType::Mp4Video:
+        return "video/mp4";
+    case PreviewType::WebMVideo:
+        return "video/webm";
+    }
+    return nullptr;
+}
+}  // namespace
 Parsed<HttpHeaders> copyDownloadConditions(const HttpHeaders& input) {
     HttpHeaders result;
     std::size_t bytes = 0, count = 0;
@@ -17,7 +49,9 @@ Parsed<HttpHeaders> copyDownloadConditions(const HttpHeaders& input) {
     }
     return result;
 }
-Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const HttpHeaders& conditions, bool head, RequestId id) {
+Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const HttpHeaders& conditions, bool head, RequestId id, std::optional<PreviewType> preview) {
+    const auto* type = preview ? mediaType(*preview) : "application/octet-stream";
+    if (!type) return ErrorCode::InternalError;
     if (!validateDirectoryName(value.name)) return ErrorCode::InternalError;
     const auto size = static_cast<std::uint64_t>(value.blob.size.value());
     if (size > std::numeric_limits<std::size_t>::max()) return ErrorCode::InternalError;
@@ -31,7 +65,7 @@ Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const
     if (condition == HttpConditional::Result::PreconditionFailed) return ErrorCode::PreconditionFailed;
     DownloadResponse response;
     response.headers.addHeader("ETag", tag->toString());
-    response.headers.addHeader("Cache-Control", "private,no-store");
+    response.headers.addHeader("Cache-Control", preview ? "private, no-store" : "private,no-store");
     response.headers.addHeader("X-Request-ID", id.toString());
     if (condition == HttpConditional::Result::NotModified) {
         response.headers.setStatusCode(HttpResponse::k304NotModified);
@@ -58,9 +92,14 @@ Result<DownloadResponse> downloadResponse(const DownloadDescriptor& value, const
         response.headers.addHeader("Content-Range", *HttpRange::contentRange(*range.range, size));
     }
     response.content = !head && *response.length != 0;
-    response.headers.setContentType("application/octet-stream");
+    response.headers.setContentType(type);
     response.headers.addHeader("Accept-Ranges", "bytes");
     response.headers.addHeader("X-Content-Type-Options", "nosniff");
+    if (preview) {
+        response.headers.addHeader("Content-Disposition", "inline");
+        response.headers.addHeader("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'");
+        return response;
+    }
     // 全部 UTF-8 字节 percent 编码，避免引号、分号、反斜杠进入字段语法。
     std::string filename;
     constexpr char hex[] = "0123456789ABCDEF";

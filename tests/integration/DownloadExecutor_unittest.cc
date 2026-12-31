@@ -1,13 +1,14 @@
 // 验证下载范围、读取资格、背压与取消后的文件释放。
 
 #define BOOST_TEST_MODULE DownloadExecutorIntegration
+#include <tests/integration/ContentRuntimeFixture.h>
 #include <tests/integration/DownloadFixture.h>
 
 #include <fstream>
 namespace {
-Result<OpenedDownload> open(Fixture& f, const std::string& token, NodeId id, bool head = false) {
+Result<OpenedDownload> open(Fixture& f, const std::string& token, NodeId id, bool head = false, ContentPurpose purpose = ContentPurpose::Attachment) {
     std::optional<Result<OpenedDownload>> result;
-    auto submission = f.server->transferDispatcher().submit(context(token), OpenDownloadCommand{ id, head }, [&](TaskCompletion<OpenedDownload> c) {
+    auto submission = f.server->transferDispatcher().submit(context(token), OpenDownloadCommand{ id, head, purpose }, [&](TaskCompletion<OpenedDownload> c) {
         result = std::move(std::get<Result<OpenedDownload>>(c.outcome));
     });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submission));
@@ -75,7 +76,8 @@ BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_download_limit_leaves_uploa
     auto token = f.login();
     auto upload = publish(f, token);
     auto a = open(f, token, node(upload)), b = open(f, token, node(upload));
-    BOOST_REQUIRE(a && b);
+    auto third = open(f, token, node(upload)), fourth = open(f, token, node(upload));
+    BOOST_REQUIRE(a && b && third && fourth);
     auto denied = open(f, token, node(upload));
     BOOST_REQUIRE(!denied);
     BOOST_CHECK(denied.error().code == ErrorCode::DownloadConcurrencyLimitReached);
@@ -86,7 +88,7 @@ BOOST_AUTO_TEST_CASE(head_validates_without_slot_and_download_limit_leaves_uploa
     auto rejected = a.value().stream->pull(UploadOffset::from(3).value(), 1, zero, [](auto) {});
     BOOST_CHECK(std::holds_alternative<SubmitError>(rejected));
     BOOST_CHECK(zero);
-    // 两条下载占满账户下载名额，上传仍有独立的方向名额。
+    // 四条下载占满账户下载名额，上传仍有独立的方向名额。
     auto pending = f.call("POST", "/api/v1/uploads", 201,
                           { { "client_upload_id", "10000000-0000-4000-8000-000000000002" },
                             { "space_id", upload["space_id"] },
@@ -240,6 +242,9 @@ BOOST_AUTO_TEST_CASE(sixteen_streams_per_direction_hold_slots_until_stop_drains_
     BOOST_REQUIRE(!denied);
     // 总池和个人池同时占满时，先报告实例暂时不可用。
     BOOST_CHECK(denied.error().code == ErrorCode::Retryable);
+    auto preview = open(f, token, id, false, ContentPurpose::Preview);
+    BOOST_REQUIRE(!preview);
+    BOOST_CHECK(preview.error().code == ErrorCode::Retryable);
     auto head = open(f, token, id, true);
     BOOST_REQUIRE(head);
     BOOST_CHECK(!head.value().stream && !head.value().allowance);
@@ -273,4 +278,119 @@ BOOST_AUTO_TEST_CASE(sixteen_streams_per_direction_hold_slots_until_stop_drains_
     for (auto& r : active) r.stream->setCancellationCallback([&] { ++cancellations; });
     f.stop();
     BOOST_CHECK_EQUAL(cancellations, 16U);
+}
+
+// 同一内容前缀以半个码点结束，正文从非零偏移横跨两个认证块。
+BOOST_AUTO_TEST_CASE(preview_range_uses_same_object_without_prefix_or_extra_charge) {
+    for (bool encrypted : { false, true }) {
+        ContentFixture f(encrypted);
+        f.start();
+        auto token = f.login();
+        auto bytes = std::string(kPreviewProbeBytes - 1, 'x') + "测tail";
+        auto id = node(publishBytes(f, token, bytes));
+        auto head = open(f, token, id, true, ContentPurpose::Preview);
+        BOOST_REQUIRE(head);
+        BOOST_CHECK(!head.value().stream && !head.value().allowance);
+        BOOST_CHECK(std::get<PreviewType>(head.value().presentation) == PreviewType::PlainText);
+        BOOST_CHECK(!executor(f).blobPinned(head.value().descriptor.blob.id));
+        auto get = open(f, token, id, false, ContentPurpose::Preview);
+        BOOST_REQUIRE(get && get.value().stream && get.value().allowance);
+        BOOST_CHECK(get.value().descriptor.blob.sha256 == head.value().descriptor.blob.sha256);
+        auto block = std::make_unique<TransferBlock>();
+        auto read = pull(f, *get.value().stream, UploadOffset::from(kPreviewProbeBytes - 1).value(), 7, block);
+        BOOST_REQUIRE(read);
+        BOOST_CHECK_EQUAL(std::string(reinterpret_cast<char*>(read.value()->bytes.data()), read.value()->size), "测tail");
+        get.value().stream->consumed(7);
+        get.value().stream.reset();
+        BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).usage().concurrentDownloads; }));
+    }
+}
+
+// 同名内容只按原文字节识别。拒绝后已释放读资格，附件仍然可取。
+BOOST_AUTO_TEST_CASE(preview_rejection_and_empty_file_have_distinct_outcomes) {
+    for (bool empty : { false, true }) {
+        ContentFixture f(true);
+        f.start();
+        auto token = f.login();
+        auto id = node(publishBytes(f, token, empty ? "" : "%PDF-1.7"));
+        for (bool head : { true, false }) {
+            auto opened = open(f, token, id, head, ContentPurpose::Preview);
+            BOOST_REQUIRE(opened);
+            auto& value = opened.value();
+            if (empty)
+                BOOST_CHECK(std::get<PreviewType>(value.presentation) == PreviewType::PlainText);
+            else
+                BOOST_CHECK(std::holds_alternative<PreviewUnsupported>(value.presentation));
+            if (head || !empty) {
+                BOOST_CHECK(!value.stream && !value.allowance);
+                BOOST_CHECK(!executor(f).blobPinned(value.descriptor.blob.id));
+            }
+        }
+        auto attachment = open(f, token, id);
+        BOOST_REQUIRE(attachment && attachment.value().stream);
+        BOOST_CHECK(std::holds_alternative<Attachment>(attachment.value().presentation));
+    }
+}
+
+// 尾部认证数据被改写，长度正确也不能交付类型或正文。
+BOOST_AUTO_TEST_CASE(preview_rejects_damaged_first_authenticated_block) {
+    ContentFixture f(true);
+    f.start();
+    auto token = f.login();
+    auto id = node(publish(f, token));
+    auto initial = open(f, token, id, true);
+    BOOST_REQUIRE(initial);
+    auto blob = initial.value().descriptor.blob;
+    std::fstream file(f.root / ".anof" / blob.storageKey(), std::ios::in | std::ios::out | std::ios::binary);
+    file.seekg(-1, std::ios::end);
+    int last = file.get();
+    BOOST_REQUIRE(last >= 0);
+    file.seekp(-1, std::ios::end);
+    file.put(static_cast<char>(last ^ 1));
+    file.close();
+    BOOST_REQUIRE(file);
+    for (bool head : { true, false }) {
+        auto opened = open(f, token, id, head, ContentPurpose::Preview);
+        BOOST_REQUIRE(!opened);
+        BOOST_CHECK(opened.error().code == ErrorCode::IntegrityError);
+        BOOST_CHECK(!executor(f).blobPinned(blob.id));
+        BOOST_CHECK_EQUAL(executor(f).usage().concurrentDownloads, 0U);
+    }
+}
+
+// 预览不能抢占在途附件。旧流关闭退休后重新接纳，排队的读取取消后也要归还名额。
+BOOST_AUTO_TEST_CASE(preview_shares_account_slots_across_devices) {
+    TransferPolicySettings settings;
+    settings.downloadsPerUser = TransferCount::from(1).value();
+    Fixture f(1048576, false, "127.0.0.1", 32, settings);
+    f.start();
+    auto token = f.login(), device = f.login();
+    auto id = node(publish(f, token));
+    auto active = open(f, token, id);
+    BOOST_REQUIRE(active);
+    auto denied = open(f, device, id, false, ContentPurpose::Preview);
+    BOOST_REQUIRE(!denied);
+    BOOST_CHECK(denied.error().code == ErrorCode::DownloadConcurrencyLimitReached);
+    auto head = open(f, device, id, true, ContentPurpose::Preview);
+    BOOST_REQUIRE(head && !head.value().stream && !head.value().allowance);
+    auto block = std::make_unique<TransferBlock>();
+    auto read = pull(f, *active.value().stream, {}, 1, block);
+    BOOST_REQUIRE(read && read.value()->bytes[0] == 'a');
+    active.value().stream->consumed(1);
+    active.value().stream.reset();
+    BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).usage().concurrentDownloads; }));
+    auto preview = open(f, device, id, false, ContentPurpose::Preview);
+    BOOST_REQUIRE(preview && preview.value().stream);
+    block = std::move(read).value();
+    unsigned completed = 0;
+    auto task = preview.value().stream->pull({}, 1, block, [&](TaskCompletion<OwnedTransferBlock> c) {
+        BOOST_CHECK(std::holds_alternative<CancelledBeforeStart>(c.outcome));
+        ++completed;
+    });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
+    BOOST_REQUIRE(std::get<AcceptedTask>(task).handle->cancelBeforeStart() == CancelBeforeStartResult::Cancelled);
+    preview.value().stream.reset();
+    BOOST_REQUIRE(drive(f.loop, [&] { return completed && !executor(f).usage().concurrentDownloads; }));
+    BOOST_CHECK_EQUAL(completed, 1U);
+    BOOST_REQUIRE(open(f, token, id));
 }

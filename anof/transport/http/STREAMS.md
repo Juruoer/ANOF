@@ -64,11 +64,20 @@ prepare／feed 拒绝时可能还留有未消费输入。小型错误响应自�
 
 PATCH 可以在加密块中间结束。文件适配器先同步候选数据，元数据事务再确认偏移和对应的块版本。遇到断连或 `COMMIT_OUTCOME_UNKNOWN` 时，客户端用上传 HEAD 读取已确认的 `Upload-Offset`，从该位置续传。服务端如何处理未确认的尾部见[确认一次 PATCH](../../infrastructure/storage/local/CONTRACTS.md#确认一次-patch)。
 
-下载时，文件适配器[验证与读取范围相交的块](../../infrastructure/storage/local/CONTRACTS.md#内容格式与随机读取)，只交付请求范围内的原文。HEAD 不读取正文，局部 Range 成功也只证明该范围可读。认证失败时，本次读取的数据不会交给 writer。若响应头已经发出，客户端可能收到 200 或 206 后连接中断，需核对实际接收长度。
+下载时，文件适配器[验证与读取范围相交的块](../../infrastructure/storage/local/CONTRACTS.md#内容格式与随机读取)，只交付请求范围内的原文。附件 HEAD 无需读取文件正文。预览 HEAD 仍需认证并探测文件前缀。局部 Range 成功也只证明该范围可读。认证失败时，本次读取的数据不会交给 writer。若响应头已经发出，客户端可能收到 200 或 206 后连接中断，需核对实际接收长度。
 
 ## 下载如何等待输出
 
-[DownloadStream](DownloadStream.cc) 收齐无正文请求后异步 open。应用／runtime 完成授权和文件检查，再交付描述与读取流；HTTP 此时才求值 ETag 和 Range。HEAD 只返回描述，不带流。GET 即使最终是 304、412、416 或空文件，也必须释放已取得的读取流。
+[DownloadStream](DownloadStream.cc) 收齐无正文请求后异步打开文件。普通和分享入口都传递读取用途，附件使用 `ContentPurpose::Attachment`，预览使用 `ContentPurpose::Preview`。应用和 runtime 完成授权、GET 准入、文件检查及所需的[预览探测](WIRE.md#在线预览)。探测在工作线程执行，使用同一已打开对象。返回非零偏移的范围时，不得将探测前缀拼入响应或重复计费。
+
+打开回调先核对任务、节点与用途，再求值条件和范围。处理结果时必须同时检查读取流和字节额度。
+
+| 打开结果 | HTTP 处理 |
+| --- | --- |
+| `PreviewUnsupported` | 不应附带流或额度。直接返回 415，跳过条件和范围 |
+| 支持的 HEAD | 只有描述，无流、无额度。即使不占正文名额，仍可能因工作队列过载而失败 |
+| 支持的 GET | 必须同时取得流和额度。即使结果为 304、412、416 或空文件，也要释放两者 |
+| 用途或资源组合错误 | 清理已交付的资源并返回 500 |
 
 下载同样只保留一个 64 KiB 块和一个在途 pull。pull 接纳后移走唯一缓冲，回调必须归还同一块及要求的长度。writer 完全接纳当前块后才读取下一块。`WouldBlock` 表示输出暂不可继续，不是失败；`acceptedBytes` 仍可能大于零，必须推进偏移并调用流的 consumed，保留未接纳部分等待 writable。零字节不报告进展。
 
@@ -132,7 +141,9 @@ Browse 任务同样区分 HTTP 完成和外部任务退出。取消、超时或�
 
 批量删除邀请和批量撤销共用目标解析及取消机制。两者分别通过 `HistoryDeletionDispatcher` 和 `ManagementBatchDispatcher` 提交。分享的批量撤销与删除使用不同的 ShareBatch 动作，均提交给 ShareDispatcher。[批量处理器](internal/BatchHandler.cc) 按输入顺序核对逐项结果的 ID，数量或顺序不符时拒绝生成成功回执。
 
-执行器每次只处理一个目标，每项在独立事务中完成。首项开始时启动 5 秒单调时钟预算，项间检查期限并让出元数据 worker。预算耗尽时保留已有结果，将剩余项标为 `NOT_EXECUTED / BUDGET_EXCEEDED`。这段预算与 HTTP 收体和响应期限分别计时。[批量进度实现](../../application/batch/BatchProgress.h)
+执行器每次只处理一个目标，每项在独立事务中完成。上述批次从首项开始计算 5 秒单调时钟预算，项间检查期限并让出元数据 worker。预算耗尽时保留已有结果，将剩余项标为 `NOT_EXECUTED / BUDGET_EXCEEDED`。这段预算与 HTTP 收体和响应期限分别计时。[批量进度实现](../../application/batch/BatchProgress.h)
+
+[保存分享副本](WIRE.md#保存分享副本)通过 `ShareActionDispatcher` 提交一次 `SaveSharedNodes`。5 秒预算从整批预检开始。预检快照不预留名额，每项写事务重新验证访问资格与复制条件。[保存处理器](internal/BatchHandler.cc) 核对回执数量及各位置的源 ID。提交未知时保留该项及未执行余项的 `COMMIT_OUTCOME_UNKNOWN`，不会重放命令。
 
 批量写入在选择路由时创建每请求的 `BatchStopSignal`，把同一信号交给命令和 HTTP 取消回调。断连、响应超时或停机触发取消时，HTTP 请求停止后续目标，并通过任务句柄尝试取消尚未开始的首项。已经运行的事务可以完成。dispatcher 负责在所属 loop 交付整批的唯一完成回调，HTTP 仅在交换仍活动时序列化结果。shutdown 仍需等待执行器退休和清理通知。
 
@@ -150,15 +161,15 @@ PATCH 对当前可见片段申请最多一块的额度，只复制获准的前�
 
 ## 分享下载
 
-[分享入口](internal/Sharing.cc) 先将访问令牌、可选账户凭据、节点和 metadataOnly 转为自有值。每次 GET 或 HEAD 都通过 [ShareExecutor](../../runtime/ShareExecutor.h) 提交 OpenSharedDownload。取得 OpenedDownload 后复用[下载状态机](DownloadStream.cc)，条件求值、短写、等待可写和释放读取流的规则与普通下载一致。
+[分享入口](internal/Sharing.cc) 先将访问令牌、可选账户凭据、节点、读取用途和 metadataOnly 转为自有值。每次 GET 或 HEAD 都通过 [ShareExecutor](../../runtime/ShareExecutor.h) 提交 OpenSharedDownload。取得 OpenedDownload 后复用[下载状态机](DownloadStream.cc)，条件求值、短写、等待可写和释放读取流的规则与普通下载一致。
 
-所有分享和普通下载共用实例下载总池。匿名访客跨链接共享匿名并发和速率预算，已登录访客与本人其他设备共享账户预算。两种访问都不占用分享者的个人额度，除非访问者就是分享者。实例满优先返回 503，匿名池或访问者账户满返回 429 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。HEAD 不占正文名额。GET 即使最后没有正文，也要释放打开时取得的名额。
+附件和预览（包括各次 Range GET）共用下载名额。默认实例总上限为 8，每账户 4，匿名合计 3。匿名访客跨链接共享匿名并发和速率预算，已登录访客与本人其他设备共享账户预算。两种访问都不占用分享者的个人额度，除非访问者就是分享者。实例满优先返回 503，匿名池或访问者账户满返回 429 `DOWNLOAD_CONCURRENCY_LIMIT_REACHED`。两种拒绝都不保证返回 Retry-After。HEAD 不占正文名额。GET 即使最后没有正文，也要释放打开时取得的名额。
 
 撤销、到期、移出范围或删除会阻止后续打开。已获准的单次读取可继续，断连、停机和内容读取失败仍按通常路径取消。超时后迟到的打开结果也要关闭额度、取消读取流，不再写响应。
 
 | 参考统计 | 通知时机 |
 | --- | --- |
-| access_count | [分享执行器](../../runtime/ShareExecutor.cc)收到成功的访问兑换结果。查询根、翻页不会再次通知 |
-| download_count | writer 首次实际接受非零文件正文时，HTTP 调用一次 downloadStarted。短写后继续发送不重复通知。HEAD、空文件、304、412、416、错误正文和正文前失败均不计 |
+| access_count | [分享执行器](../../runtime/ShareExecutor.cc)取得兑换结果中的 `ShareGrant`。密码挑战、查询根、翻页和保存均不通知 |
+| download_count | 仅计分享附件。writer 首次实际接受非零文件正文时，HTTP 调用一次 `downloadStarted`。短写后继续发送不重复通知。HEAD、空文件、304、412、416、错误正文和正文前失败均不计 |
 
-每次新的 Range GET 都可能计一次。执行器只在没有待处理元数据任务、没有在途计数且未停机时尝试提交。通知丢失后不重试，也不占用清理槽。统计不能证明客户端收到了完整文件，迟到通知不能恢复已删除记录。
+分享附件每次新的 Range GET 都可能计一次。预览和保存不触发下载计数。执行器只在没有待处理元数据任务、没有在途计数且未停机时尝试提交。通知丢失后不重试，也不占用清理槽。统计不能证明客户端收到了完整文件，迟到通知不能恢复已删除记录。

@@ -1,12 +1,13 @@
 #include <anof/runtime/ShareExecutor.h>
 namespace anof::runtime {
-TaskSubmission ShareExecutor::submit(VisitorContext ctx, OpenShare cmd, Completion<ShareGrant> cb) {
+TaskSubmission ShareExecutor::submit(VisitorContext ctx, OpenShare cmd, Completion<ShareExchange> cb) {
+    if (stopping_) return SubmitError::Stopping;
     if (!cb) return SubmitError::InternalError;
     try {
         auto id = cmd.id;
-        return identity_.submit(ctx, std::move(cmd), [this, id, cb = std::move(cb)](TaskCompletion<ShareGrant> done) {
-            auto* value = std::get_if<Result<ShareGrant>>(&done.outcome);
-            if (value && *value) observe(id, ShareObservation::Visit);
+        return identity_.submit(ctx, std::move(cmd), [this, id, cb = std::move(cb)](TaskCompletion<ShareExchange> done) {
+            auto* value = std::get_if<Result<ShareExchange>>(&done.outcome);
+            if (value && *value && std::holds_alternative<ShareGrant>(value->value())) observe(id, ShareObservation::Visit);
             cb(std::move(done));
         });
     } catch (const std::bad_alloc&) {

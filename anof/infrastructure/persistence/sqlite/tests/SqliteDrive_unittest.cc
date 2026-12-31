@@ -369,6 +369,38 @@ BOOST_AUTO_TEST_CASE(search_literal_binary_seek_budgets_and_handler_cleanup) {
         BOOST_REQUIRE(tx->nodes().find(id<NodeId>(1)));
     }
 }
+// 宽目录仅余一个名额时，不能先枚举全部兄弟再判断超限。
+BOOST_AUTO_TEST_CASE(active_tree_remaining_budget_is_distinct_from_query_limits) {
+    auto s = seed();
+    directory(s, 2, 1, "tree");
+    directory(s, 3, 1, "outside");
+    for (unsigned i = 4; i < 1004; ++i) directory(s, i, 2, "n" + std::to_string(i));
+    Fixture f(s);
+    QueryBudget budget;
+    budget.activeTreeLimit = 1;
+    budget.instructions = 4000;
+    auto leaf = f.read()->tree().activeSubtree(id<NodeId>(4), budget);
+    BOOST_REQUIRE(leaf);
+    BOOST_CHECK_EQUAL(leaf.value().members.size(), 1U);
+    auto reject = [&](ErrorCode reason) {
+        auto tx = f.write();
+        auto tree = tx->tree().activeSubtree(id<NodeId>(2), budget);
+        BOOST_REQUIRE(!tree);
+        BOOST_CHECK(tree.error().code == reason);
+        BOOST_CHECK(!tx->commit());
+    };
+    reject(ErrorCode::TreeLimitExceeded);
+    budget.instructions = 1;
+    reject(ErrorCode::QueryLimitExceeded);
+    budget = {};
+    budget.activeTreeLimit = 1000;
+    budget.candidates = 2;
+    reject(ErrorCode::QueryLimitExceeded);
+    budget.activeTreeLimit = 0;
+    reject(ErrorCode::InvalidArgument);
+    budget.activeTreeLimit = 1001;
+    reject(ErrorCode::InvalidArgument);
+}
 // 单棵树恰好千项与超出一项的结果不同，仍受节点总量约束。
 BOOST_AUTO_TEST_CASE(tree_1000_1001_and_node_limit_are_bounded) {
     for (unsigned size : { 1000u, 1001u }) {
@@ -376,6 +408,16 @@ BOOST_AUTO_TEST_CASE(tree_1000_1001_and_node_limit_are_bounded) {
         directory(s, 2, 1, "tree");
         for (unsigned n = 3; n < size + 2; ++n) directory(s, n, 2, "n" + std::to_string(n));
         Fixture f(s);
+        QueryBudget budget;
+        budget.activeTreeLimit = 1000;
+        auto bounded = f.read()->tree().activeSubtree(id<NodeId>(2), budget);
+        if (size == 1000) {
+            BOOST_REQUIRE(bounded);
+            BOOST_CHECK_EQUAL(bounded.value().members.size(), size);
+        } else {
+            BOOST_REQUIRE(!bounded);
+            BOOST_CHECK(bounded.error().code == ErrorCode::TreeLimitExceeded);
+        }
         auto tx = f.write();
         auto tree = tx->tree().activeSubtree(id<NodeId>(2), {});
         BOOST_REQUIRE(tree);

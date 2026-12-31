@@ -1,4 +1,5 @@
 #include <anof/application/batch/BatchSession.h>
+#include <anof/application/drive/CopyNode.h>
 #include <anof/application/drive/DriveService.h>
 #include <anof/application/drive/PurgeTree.h>
 #include <anof/application/ports/BrowseMetadataStore.h>
@@ -131,20 +132,37 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
     if (!valid) return valid.error();
     valid = condition(c.condition, source.value());
     if (!valid) return valid.error();
+    std::optional<TreeSnapshot> tree;
     if (std::holds_alternative<DirectoryContent>(source.value().content)) {
         if (!source.value().metadata.parentId) return ErrorCode::Forbidden;
+        auto read = tx.tree().activeSubtree(c.id, {});
+        if (!read) return read.error();
+        tree.emplace(std::move(read).value());
+    }
+    std::vector<NodeId> created;
+    auto copied = copyAuthorizedNode(tx, ctx, actor.value(), c, space.value(), path.value(), std::move(tree), nodes_, clock_, created);
+    if (!copied) return copied.error();
+    valid = finish(tx, ctx, actor.value(), clock_);
+    if (!valid) return valid.error();
+    return copied;
+}
+
+Result<NodeDetails> copyAuthorizedNode(DriveTransaction& tx, const RequestContext& ctx, const Principal& actor,
+                                       const CopyNodeCommand& c, const Space& space, const DirectoryPath& path,
+                                       std::optional<TreeSnapshot> tree, NodeIdGenerator& nodes, Clock& clock,
+                                       std::vector<NodeId>& created) {
+    Result<void> valid;
+    if (tree) {
         auto* copies = dynamic_cast<DirectoryCopyRepository*>(&tx);
         if (!copies) return ErrorCode::InternalError;
-        auto tree = tx.tree().activeSubtree(c.id, {});
-        if (!tree) return tree.error();
-        auto summary = summarizeTree(tree.value());
+        auto summary = summarizeTree(*tree);
         if (!summary) return summary.error();
-        for (const auto& ancestor : path.value())
+        for (const auto& ancestor : path)
             if (ancestor.id == c.id) return ErrorCode::DirectoryCycle;
-        if (path.value().size() + summary.value().height > kMaxDirectoryDepth)
+        if (path.size() + summary.value().height > kMaxDirectoryDepth)
             return ErrorCode::DepthLimitExceeded;
         std::multimap<NodeId, NodeId> children;
-        for (const auto& member : tree.value().members) {
+        for (const auto& member : tree->members) {
             const auto& meta = member.node.metadata;
             if (meta.id != c.id) children.emplace(*meta.parentId, meta.id);
         }
@@ -153,13 +171,14 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
         std::vector<CopyNodeMapping> mapping;
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto current = order[n];
-            auto fresh = nodes_.next();
+            auto fresh = nodes.next();
             if (!fresh) return fresh.error();
+            created.push_back(fresh.value());
             mapping.push_back({ current, fresh.value() });
             auto range = children.equal_range(current);
             for (auto it = range.first; it != range.second; ++it) order.push_back(it->second);
         }
-        auto scopes = directoryQuotaScopes(actor.value(), space.value());
+        auto scopes = directoryQuotaScopes(actor, space);
         if (!scopes) return scopes.error();
         for (const auto& scope : scopes.value()) {
             valid = tx.quotas().chargeUsed(scope, summary.value().total);
@@ -167,11 +186,9 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
         }
         valid = tx.nodeAccounting().chargeUsed(summary.value().total.nodes);
         if (!valid) return valid.error();
-        DirectoryCopyPlan plan{ std::move(tree).value(), std::get<NodeCondition>(c.condition), c.space, { c.parent, path.value().back().revision }, c.name, actor.value().userId, clock_.now(), std::move(mapping) };
+        DirectoryCopyPlan plan{ std::move(*tree), std::get<NodeCondition>(c.condition), c.space, { c.parent, path.back().revision }, c.name, actor.userId, clock.now(), std::move(mapping) };
         auto copied = copies->copyDirectory(plan, ctx.requestId);
         if (!copied) return copied.error();
-        valid = finish(tx, ctx, actor.value(), clock_);
-        if (!valid) return valid.error();
         return copied;
     }
     auto content = tx.blobs().findByNode(c.id);
@@ -182,9 +199,9 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
     if (!blob.value()) return ErrorCode::IntegrityError;
     if (blob.value()->state == BlobState::Unavailable) return ErrorCode::IntegrityError;
     if (blob.value()->state != BlobState::Available) return ErrorCode::Retryable;
-    auto id = nodes_.next();
+    auto id = nodes.next();
     if (!id) return id.error();
-    auto scopes = directoryQuotaScopes(actor.value(), space.value());
+    auto scopes = directoryQuotaScopes(actor, space);
     if (!scopes) return scopes.error();
     const QuotaDelta delta{ ByteCount::from(content.value()->size.value()).value(), NodeCount::from(1).value() };
     for (const auto& scope : scopes.value()) {
@@ -193,15 +210,14 @@ Result<NodeDetails> DriveService::execute(const RequestContext& ctx, const CopyN
     }
     valid = tx.nodeAccounting().chargeUsed(delta.nodes);
     if (!valid) return valid.error();
-    const auto at = std::max(clock_.now(), blob.value()->createdAt);
-    auto result = tx.nodes().insertFile({ { id.value(), c.space, c.parent, c.name, actor.value().userId, at }, content.value()->id });
+    const auto at = std::max(clock.now(), blob.value()->createdAt);
+    auto result = tx.nodes().insertFile({ { id.value(), c.space, c.parent, c.name, actor.userId, at }, content.value()->id });
     if (!result) return result.error();
-    auto rev = tx.nodes().advanceRevision(c.parent, path.value().back().revision, at);
+    auto rev = tx.nodes().advanceRevision(c.parent, path.back().revision, at);
     if (!rev) return rev.error();
-    valid = event(tx, ctx, actor.value(), clock_, FileCopied{ c.id, id.value() });
+    valid = event(tx, ctx, actor, clock, FileCopied{ c.id, id.value() });
     if (!valid) return valid.error();
-    valid = finish(tx, ctx, actor.value(), clock_);
-    if (!valid) return valid.error();
+    created.push_back(id.value());
     return std::move(result).value();
 }
 Result<TrashView> DriveService::execute(const RequestContext& ctx, const TrashNodeCommand& c, const Principal* batchActor) {

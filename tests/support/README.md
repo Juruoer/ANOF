@@ -2,7 +2,7 @@
 
 [ContentFixture.h](ContentFixture.h) 和 [Content_unittest.cc](Content_unittest.cc) 用于构造和检查内容描述、检查点与计量结果。管理员资源请求的调度夹具见 [AdminResourceDispatcherFixture.h](AdminResourceDispatcherFixture.h)，默认额度和实例限制的约束见 [AdminResource_unittest.cc](AdminResource_unittest.cc)。
 
-[SharingFixture.h](SharingFixture.h) 提供可重建的 ID 和可回拨的时钟。[ShareDispatcherFixture.h](ShareDispatcherFixture.h) 允许测试控制任务接纳、取消和完成顺序。只需检查期限、状态和名额边界时，可直接参考[分享值测试](Sharing_unittest.cc)。
+[SharingFixture.h](SharingFixture.h) 提供可重建的 ID 和可回拨的时钟。[ShareDispatcherFixture.h](ShareDispatcherFixture.h) 允许测试控制任务接纳、取消和完成顺序。核对分享者名称脱敏、兑换结果、批次大小和预览前缀长度时，见[共享契约测试](Sharing_unittest.cc)。需要真实事务的场景见[访客集成测试](../integration/Visitor_unittest.cc)。
 
 ## 事件循环等待
 

@@ -11,6 +11,7 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 | 将 HTTP 接到服务中 | 下方装配示例、[HttpApi.h](HttpApi.h)、[runtime](../../runtime/README.md) |
 | 查找请求字段、路由、条件和响应 | [HTTP 协议](WIRE.md) |
 | 排查分享链接、访客授权和原生下载 | [分享接口](WIRE.md#分享管理和访客访问)、[两类凭据](SECURITY.md#分享访客凭据)、[下载与统计](STREAMS.md#分享下载) |
+| 将分享保存到本人空间或在线预览文件 | [保存副本](WIRE.md#保存分享副本)、[保存凭据](SECURITY.md#保存时如何组合凭据)、[在线预览](WIRE.md#在线预览) |
 | 核对上传历史删除后的查询和容量 | [上传表示与续传](WIRE.md#上传表示与续传)、[登记容量](WIRE.md#上传登记容量) |
 | 调整新成员的默认配额或查看实例传输限制 | [管理员资源](WIRE.md#管理员资源)、[权限与条件](SECURITY.md#管理员资源的授权顺序) |
 | 核对加密实例的续传、Range 和存储用量 | [内容加密与传输](STREAMS.md#内容加密与传输)、[上传与存储](WIRE.md#上传与存储) |
@@ -32,7 +33,7 @@ HttpApi api(codec, requestIdentity, ready, handler.stream(),
             identityDispatcher, inviteHistoryDispatcher, accountDeletionDispatcher, transferDispatcher, driveDispatcher,
             browseDispatcher, managementBatchDispatcher, driveBatchDispatcher,
             transferPolicyDispatcher, transferCapacityDispatcher, adminResourceDispatcher,
-            shareDispatcher, historyDeletionDispatcher, overviewDispatcher,
+            shareDispatcher, shareActionDispatcher, historyDeletionDispatcher, overviewDispatcher,
             cursorAuthenticator, instanceConfiguration, httpObservation);
 api.configure(server);
 ```
@@ -51,7 +52,9 @@ api.configure(server);
 
 邀请回看只走 [InviteHistoryDispatcher](../../application/ports/InviteHistoryDispatcher.h)。单项邀请撤销由身份端口处理，批量撤销交给管理批次端口。删除邀请和上传历史共用 [HistoryDeletionDispatcher](../../application/ports/HistoryDeletionDispatcher.h)。删除后如何核对结果见[登录与邀请](WIRE.md#登录与邀请)和[上传表示与续传](WIRE.md#上传表示与续传)。
 
-[分享入口](internal/Sharing.cc) 区分所有者管理和访客访问。生产环境中，[ShareExecutor](../../runtime/ShareExecutor.h) 实现 [ShareDispatcher](../../application/ports/ShareDispatcher.h)。访客兑换成功后，浏览器可以直接请求同源文件地址。每次 GET 或 HEAD 都会重新授权，再复用普通下载状态机。见[分享管理和访客访问](WIRE.md#分享管理和访客访问)。
+[分享入口](internal/Sharing.cc) 使用[两个分享端口](../../application/ports/ShareDispatcher.h)。生产环境将同一个 [ShareExecutor](../../runtime/ShareExecutor.h) 分别作为 `ShareDispatcher` 和 `ShareActionDispatcher` 注入。前者负责所有者管理、访客浏览和文件打开，后者负责兑换和[批量保存](internal/BatchHandler.cc)。
+
+例如，匿名访客兑换受密码保护的链接时，可以先从[密码挑战](WIRE.md#分享来源提示)看到脱敏提示。兑换成功后即可在同源页面预览或下载。登录后，只要访问资格仍有效，就能把所选文件或目录保存到自己的私人空间。
 
 [管理员概况](WIRE.md#管理员概况与实时刷新)和实时占用由 [OverviewDispatcher](../../application/ports/OverviewDispatcher.h) 提供。只刷新并发数时调用 runtimeUsage，避免再次获取磁盘空间。
 

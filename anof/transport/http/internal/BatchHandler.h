@@ -13,6 +13,8 @@ namespace anof::http::internal {
 Result<ListDeletions> parseDeletionList(std::string_view query, const CursorAuthenticator&);
 /// 为应用返回的注销任务位置生成有界签名游标。
 Result<std::string> encodeDeletionCursor(const DeletionListCursor&, const CursorAuthenticator&);
+/// 收齐保存请求，校验规范目标和来源集合。账户与短期分享凭据已由访客入口分别提取。
+muduox::net::HttpRequestDecision saveDecision(ShareActionDispatcher&, RequestContext, ShareAccess, const std::function<bool()>& ready);
 /// 为批量写入及注销列表建立异步交换，未匹配时交还外层选择器。
 std::optional<muduox::net::HttpRequestDecision> batchDecision(const muduox::net::HttpRequest&, std::string_view pattern,
                                                               RequestContext, AuthenticationSource,

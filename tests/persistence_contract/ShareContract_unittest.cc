@@ -1,5 +1,8 @@
 // 用真实凭据检查分享的事务、目录边界、所有者状态和失效处理。
 #define BOOST_TEST_MODULE AnofShareContract
+#include <anof/application/ports/DirectoryCopyRepository.h>
+#include <anof/application/ports/DriveMetadataStore.h>
+#include <anof/application/sharing/ShareSaveBudget.h>
 #include <tests/persistence_contract/TestShareBackend.h>
 #include <tests/support/SharingFixture.h>
 
@@ -40,6 +43,20 @@ BOOST_AUTO_TEST_CASE(share_scope_and_lifecycle) {
         BOOST_CHECK(outside.error().code == ErrorCode::NotFound);
     };
     check(true, true);
+    {
+        // 保存不能用另一个连接的授权结果写入。即使事务能看到空间根，分享也只覆盖子目录。
+        auto tx = dynamic_cast<DriveMetadataStore&>(*store).beginDriveWrite().value();
+        auto& view = dynamic_cast<ShareReader&>(*tx);
+        BOOST_REQUIRE(dynamic_cast<DirectoryCopyRepository*>(tx.get()));
+        BOOST_REQUIRE(tx->users().find(row.owner).value());
+        BOOST_REQUIRE(tx->spaces().findPrivate(row.owner).value());
+        BOOST_REQUIRE(view.resolve(row.id, row.node, clock.now()));
+        BOOST_CHECK(view.resolve(row.id, root, clock.now()).error().code == ErrorCode::NotFound);
+        ShareSaveBudget budget;
+        BOOST_REQUIRE(budget.charge(999));
+        BOOST_CHECK_EQUAL(budget.read(tx->tree(), row.node).value().members.size(), 1U);
+        BOOST_CHECK(budget.read(tx->tree(), root).error().code == ErrorCode::TreeLimitExceeded);
+    }
     BOOST_REQUIRE(backend->setOwnerEnabled(false));
     check(false, true);
     BOOST_REQUIRE(backend->setOwnerEnabled(true));

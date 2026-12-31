@@ -46,11 +46,13 @@ public:
     /// 确认长期令牌和可见范围，再决定是否需要密码。
     Result<VisitPreparation> prepare(const VisitorContext&, const OpenShare&);
     /// 重读有效性、身份和密码版本，只有签发成功才占用会话名额。
-    Result<ShareGrant> grant(const VisitorContext&, const OpenShare&, const VisitPreparation&, bool verified);
+    Result<ShareExchange> grant(const VisitorContext&, const OpenShare&, const VisitPreparation&, bool verified);
     /// 读取当前根信息，不延长访问期限。
     Result<ShareVisit> execute(const VisitorContext&, const ShareAccess&);
     /// 每页重新检查父节点是否仍处于授权范围。
     Result<Page<SharedNode, ChildPosition>> execute(const VisitorContext&, const ListSharedChildren&);
+    /// 核对当前连接的实例绑定与短期凭据。调用者仍须通过同一快照的 resolve 验证根和所选节点。
+    Result<UtcTime> validateAccess(SettingsReader&, ShareReader&, const ShareAccess&, UtcTime) const;
     /// 下载在同一快照内继续调用 resolve 和核对 Blob，禁止跨事务沿用此结果。
     Result<Viewer> authenticate(MetadataReadSnapshot&, const VisitorContext&, const ShareAccess&, UtcTime);
 

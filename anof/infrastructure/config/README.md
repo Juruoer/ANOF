@@ -24,7 +24,7 @@ audit_retention_days = 90
 audit_batch_size = 200
 max_concurrent_uploads_total = 5
 default_concurrent_uploads = 2
-default_concurrent_downloads = 2
+default_concurrent_downloads = 4
 default_upload_rate_kib_s = 0
 default_download_rate_kib_s = 0
 max_active_uploads_per_user = 128
@@ -36,7 +36,7 @@ upload_max_lifetime_days = 30
 upload_history_retention_days = 7
 upload_scan_batch_size = 64
 upload_history_prune_batch_size = 100
-max_concurrent_downloads_total = 5
+max_concurrent_downloads_total = 8
 max_upload_rate_kib_s_total = 0
 max_download_rate_kib_s_total = 0
 
@@ -47,7 +47,7 @@ max_active_shares_per_user = 1000
 max_active_shares_total = 10000
 share_history_retention_days = 30
 access_session_lifetime_minutes = 120
-max_concurrent_anonymous_downloads = 2
+max_concurrent_anonymous_downloads = 3
 max_anonymous_download_rate_kib_s = 1024
 
 [content]
@@ -76,13 +76,25 @@ mode = "plain"
 | `disk_safety_min_bytes`、`disk_safety_percent` | 分别为整数 0～INT64_MAX、0～100 |
 | `audit_retention_days`、`audit_batch_size` | 分别为整数 7～3650 天、1～1000 条 |
 
+HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
+
 默认每账户可登记 128 条活动上传，实例活动数和两级记录总数均不限。登记成功后，空闲期和绝对截止时间随记录保存。进入终态时按当时的保留期确定最早清理时间。修改配置不会重算已经写入的期限。[上传配置](../../domain/transfer/UploadSettings.h) · [登记与清理](../persistence/sqlite/CONTRACTS.md#上传与物理计量)
 
-上传和下载分别接纳，默认全实例可同时处理 5 条 PATCH 和 5 条下载正文流。账户每个方向默认并发 2，在线覆盖和默认值均受对应方向的实例上限约束。账户速率按账户覆盖、实例在线默认、TOML 默认依次取值。每个方向还要满足 TOML 的实例总速率，账户不限速时仍受实例限速约束。[策略解析](../../domain/transfer/TransferPolicySettings.h) · [在线策略](../persistence/sqlite/CONTRACTS.md#传输策略与目录复制)
+### 传输并发与速率
+
+上传 PATCH 和下载正文分别接纳。[预览](../storage/local/CONTRACTS.md#预览与范围读取)和附件下载共用下载方向的名额与带宽。初始化写出下列默认值。管理员显式配置的值在重启后保留，例如实例、账户和匿名池分别设为 5、2、2 时仍按这三个值加载。
+
+| 作用范围 | 上传 PATCH | 下载及预览正文 |
+|---|---:|---:|
+| 全实例 | 5 | 8 |
+| 每个登录账户 | 2 | 4 |
+| 全部匿名分享访客共用 | 不适用 | 3 |
+
+登录访客跨设备使用本人的账户额度。匿名访客跨分享链接共用一个池，默认合计 1024 KiB/s。两类请求都计入实例用量，不向分享者另扣名额。匿名池不预留实例名额。每个活动 GET 正文流各占一个名额，HEAD 只执行有界任务，不占正文名额。切换范围时，尚未清理的旧请求仍可能占位。
+
+账户并发优先使用对应方向的在线覆盖，未设置时继承 TOML 默认值，实际并发受实例同方向上限约束。账户速率按账户覆盖、实例在线默认、TOML 默认依次取值。每个方向还要满足 TOML 的实例总速率，账户不限速时仍受实例限速约束。[策略解析](../../domain/transfer/TransferPolicySettings.h) · [在线策略](../persistence/sqlite/CONTRACTS.md#传输策略与目录复制)
 
 管理员查询实例传输限制时，读取的是[服务启动时](../../runtime/InstanceServer.cc)从配置生成的[只读快照](../../domain/transfer/InstanceTransferLimits.h)。快照包含实例总速率和并发上限、账户默认并发、上传登记与记录上限及期限。账户默认并发保留配置原值，即使它高于实例上限。快照不包含账户速率、在线覆盖、实时计数或巡检参数。
-
-HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
 ### 分享设置
 
@@ -97,7 +109,7 @@ HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可�
 | `max_concurrent_anonymous_downloads` | 所有匿名下载共用 1～16 条正文流 |
 | `max_anonymous_download_rate_kib_s` | 匿名下载合计 1～1048576 KiB/s，不能用 0 关闭限速 |
 
-匿名下载还受实例总并发和总速率约束。收紧分享名额只影响新建，修改有效期不会改写已经签发的链接。实际计数见[分享仓储](../persistence/sqlite/CONTRACTS.md#分享范围与生命周期)。
+匿名下载与实例限制的关系见[传输并发与速率](#传输并发与速率)。收紧分享名额只影响新建，修改有效期不会改写已经签发的链接。实际计数见[分享仓储](../persistence/sqlite/CONTRACTS.md#分享范围与生命周期)。
 
 [解析器](internal/ConfigurationText.cc)按配置来源决定能否补默认值。所有来源都要验证键名、类型、范围和字段组合。
 
@@ -145,4 +157,4 @@ toml++ 负责语法、UTF-8、重复定义与整数溢出检查。适配器按�
 
 ## 修改时检查什么
 
-[配置测试](tests/InstanceConfiguration_unittest.cc) 对比不同来源的分享缺项规则，覆盖字段、精确类型、模式组合、大小边界、短读/增长/EINTR/EIO、危险文件、描述符清理和锁寿命。配置完整序列化与初始化重开还由[初始化文件测试](../system/tests/InstanceInitializer_unittest.cc)覆盖；启动短路顺序见[准备流程测试](../persistence/sqlite/tests/InstancePreparation_unittest.cc)。测试注册入口是 [CMakeLists.txt](tests/CMakeLists.txt)，统一运行方法见 [BUILDING](../../../BUILDING.md#测试)。
+[配置测试](tests/InstanceConfiguration_unittest.cc) 对比不同来源的分享缺项规则，覆盖字段、精确类型、模式组合、大小边界、短读/增长/EINTR/EIO、危险文件、描述符清理和锁寿命。[内容测试](../persistence/sqlite/tests/SqliteContent_unittest.cc)核对生成的 TOML、初始化续作和重新取锁后的下载并发配置。配置完整序列化与初始化重开还由[初始化文件测试](../system/tests/InstanceInitializer_unittest.cc)覆盖；启动短路顺序见[准备流程测试](../persistence/sqlite/tests/InstancePreparation_unittest.cc)。测试注册入口是 [CMakeLists.txt](tests/CMakeLists.txt)，统一运行方法见 [BUILDING](../../../BUILDING.md#测试)。

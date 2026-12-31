@@ -15,12 +15,37 @@ BOOST_AUTO_TEST_CASE(configuration_bounds_and_effective_upload_concurrency) {
     const auto& policy = configuration.transferPolicy;
     BOOST_CHECK_EQUAL(policy.instanceMax.value(), 5);
     BOOST_CHECK_EQUAL(policy.defaultUploads.value(), 2);
-    BOOST_CHECK_EQUAL(policy.downloadsPerUser.value(), 2);
+    BOOST_CHECK_EQUAL(policy.downloadsPerUser.value(), 4);
     BOOST_CHECK(!TransferCount::from(0));
     BOOST_CHECK(TransferCount::from(16));
     BOOST_CHECK(!TransferCount::from(17));
     auto requested = TransferCount::from(10).value();
     BOOST_CHECK_EQUAL(resolveAdmission(policy, requested, {}, {}).uploads.value(), 5);
+}
+
+// 新实例按 8/4/3 启动，显式设置仍独立生效，账户覆盖受实例下载上限约束。
+BOOST_AUTO_TEST_CASE(download_defaults_and_explicit_configuration) {
+    InstanceConfiguration config;
+    auto& policy = config.transferPolicy;
+    auto& sharing = config.sharing;
+    BOOST_CHECK_EQUAL(policy.instanceDownloads.value(), 8);
+    BOOST_CHECK_EQUAL(resolveAdmission(policy, {}, {}, {}).downloads.value(), 4);
+    BOOST_CHECK_EQUAL(sharing.maxConcurrentAnonymousDownloads.value(), 3);
+    BOOST_CHECK_EQUAL(sharing.maxAnonymousDownloadRateKibS.value(), 1024);
+    BOOST_CHECK_EQUAL(policy.defaultRates.download.value(), 0);
+    BOOST_CHECK_EQUAL(policy.totalRates.download.value(), 0);
+
+    policy.instanceDownloads = TransferCount::from(5).value();
+    policy.downloadsPerUser = TransferCount::from(2).value();
+    sharing.maxConcurrentAnonymousDownloads = TransferCount::from(2).value();
+    auto effective = [&](int count) {
+        return resolveAdmission(policy, {}, {}, {}, TransferCount::from(count).value()).downloads.value();
+    };
+    BOOST_CHECK_EQUAL(resolveAdmission(policy, {}, {}, {}).downloads.value(), 2);
+    BOOST_CHECK_EQUAL(effective(1), 1);
+    BOOST_CHECK_EQUAL(effective(3), 3);
+    BOOST_CHECK_EQUAL(effective(16), 5);
+    BOOST_CHECK_EQUAL(sharing.maxConcurrentAnonymousDownloads.value(), 2);
 }
 
 // 两个方向分别继承速率，显式零值不等于未设置。

@@ -1,6 +1,7 @@
 add_library(anof_domain STATIC
         instance/QuotaDefaults.cc
         sharing/Share.cc
+        sharing/MaskedSharerName.cc
         browse/Listing.cc
         drive/SpacePath.cc
         maintenance/MaintenanceValues.cc
@@ -10,6 +11,7 @@ add_library(anof_domain STATIC
         identity/IdentityValues.cc
         identity/AccountDeletion.cc
         transfer/Content.cc
+        transfer/PreviewProbe.cc
         transfer/TransferValues.cc
         transfer/TransferPolicy.cc
         transfer/Storage.cc

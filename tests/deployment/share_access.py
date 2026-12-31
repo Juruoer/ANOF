@@ -34,7 +34,8 @@ def check_configuration(exe, root):
                 "share_history_retention_days": 30, "access_session_lifetime_minutes": 120,
             }, "effective sharing limits")
             limits = overview["transfer_limits"]
-            require(limits["max_concurrent_anonymous_downloads"] == 2 and
+            require(limits["max_concurrent_downloads_total"] == 8 and limits["default_concurrent_downloads"] == 4 and
+                    limits["max_concurrent_anonymous_downloads"] == 3 and
                     limits["max_anonymous_download_rate_kib_s"] == rate, "effective anonymous limits")
         require(path.read_text() == base + fields, "configuration rewritten")
     for invalid in ("unknown = 1", "default_expiration_days = 0",
@@ -72,13 +73,14 @@ def exercise(api):
     directory = api.call("POST", "/nodes", 201, admin,
                          {"parent_id": root, "space_id": space["id"], "name": "shared"})
     folder = directory["id"]
-    data = bytes(range(256)) * 256
+    data = b"abcdefgh01234567" * 4096
     path = "/uploads/" + api.upload(admin, space, "payload", len(data))
     api.call("PATCH", path, 204, admin, data, PATCH)
     api.call("POST", path + "/complete", 202, admin, {})
     file = api.wait(path, admin, "COMPLETED")["result_node_id"]
     node = "/nodes/" + file
     content = node + "/content"
+    preview = node + "/preview"
 
     def move(parent):
         current = api.call("GET", node, auth=admin)
@@ -115,19 +117,29 @@ def exercise(api):
             conn = stack.enter_context(closing(http.client.HTTPConnection("127.0.0.1", api.port, timeout=8)))
             conn.request("GET", "/api/v1" + resource, headers=headers)
             response = stack.enter_context(conn.getresponse())
-            require(response.status == 200 and response.read(1) == data[:1], "missing first byte")
+            expected = 206 if "Range" in headers else 200
+            require(response.status == expected, f"download admission expected {expected}, got {response.status}")
+            require(response.read(1) == data[:1], "missing or incorrect first byte")
             return response
 
         # 两个匿名流、同账户两个设备和另一账户共用实例的五个名额。
         started = time.monotonic()
         pending = hold(a + content, one)
-        hold(b + content, two)
+        # 模拟已有 Range 未退出时拖动，后续请求不能抢占已有下载。
+        hold(b + preview, dict(two, Range="bytes=0-"))
+        api.call("GET", b + preview, 429, headers=dict(two, Range="bytes=16000-"))
+        api.call("GET", a + preview, 429, headers=one)
         api.call("GET", a + content, 429, headers=one)
         hold(content, {"Authorization": "Bearer " + admin})
-        hold(b + content, {**two, "Authorization": "Bearer " + api.login()})
+        hold(b + preview, {**two, "Authorization": "Bearer " + api.login()})
+        api.call("GET", preview, 429, admin)
         api.call("GET", b + content, 429, admin, headers=two)
         hold(b + content, {**two, "Authorization": "Bearer " + member})
         api.call("GET", a + content, 503, headers=one)
+        api.call("GET", preview, 503, admin)
+        api.call("GET", a + preview, 503, headers=one)
+        api.call("GET", b + preview, 503, headers=dict(two, Range="bytes=32000-"))
+        api.call("HEAD", b + preview, 200, headers=two)
         api.call("HEAD", b + content, 200, headers=two)
         current = usage()
         require(current["concurrent_downloads"] == 5 and current["anonymous_downloads"] == 2, "pool usage")
@@ -135,6 +147,10 @@ def exercise(api):
         move(root)
         api.call("GET", a + content, 404, headers={**one, "Range": "bytes=1-"})
         api.call("GET", b + content, 404, headers=two)
+        # 曾在列表出现的文件已经移出，保存必须重查当前范围。
+        api.call("POST", b + "/save", 404, member,
+                 {"parent_id": private(api, member)["root_node_id"], "items": [{"node_id": file}]}, two)
+        api.call("GET", a + preview, 404, headers={**one, "Range": "bytes=1-"})
         require(pending.read() == data[1:], "revocation interrupted authorized bytes")
         require(time.monotonic() - started >= 1.95, "anonymous rate exceeded")
 
@@ -143,6 +159,8 @@ def exercise(api):
         require(time.monotonic() < deadline, "leaked download slots")
         time.sleep(.01)
     move(folder)
+    require(api.call("GET", b + preview, 206, headers={**two, "Range": "bytes=10-24"}) == data[10:25],
+            "preview not readmitted")
     api.call("HEAD", b + content, 200, headers=two)
     folder_path = "/nodes/" + folder
     tag = api.call("GET", folder_path, auth=admin)["etag"]
@@ -200,7 +218,9 @@ if __name__ == "__main__":
         initialize(sys.argv[1], root)
         configure(root, port=0)
         check_configuration(sys.argv[1], root)
-        configure(root, default_download_rate_kib_s=4, max_anonymous_download_rate_kib_s=32)
+        # 显式缩小三个池，验证旧的自定义值仍参与实际准入。
+        configure(root, max_concurrent_downloads_total=5, default_concurrent_downloads=2,
+                  max_concurrent_anonymous_downloads=2, default_download_rate_kib_s=4, max_anonymous_download_rate_kib_s=32)
         with serving(sys.argv[1], root) as (api, _):
             owner = exercise(api)
         with serving(sys.argv[1], root) as (api, _):

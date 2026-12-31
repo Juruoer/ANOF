@@ -5,6 +5,7 @@
 #include <anof/application/transfer/PolicyService.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/application/transfer/UploadService.h>
+#include <anof/domain/transfer/PreviewProbe.h>
 #include <anof/runtime/TransferRateBucket.h>
 #include <anof/runtime/UploadExecutor.h>
 #include <muduox/net/EventLoop.h>
@@ -136,7 +137,7 @@ struct UploadExecutor::Impl : std::enable_shared_from_this<Impl> {
 
     using Authorize = std::function<Result<DownloadGrant>(MetadataWorkerResources&)>;
     /// 持有 Blob 读资格后再次调用同一授权函数，之后才向磁盘投递打开操作。
-    TaskSubmission open(bool metadataOnly, Authorize, Completion<OpenedDownload>);
+    TaskSubmission open(bool metadataOnly, ContentPurpose purpose, Authorize, Completion<OpenedDownload>);
     RuntimeUsage usage() const {
         loop.assertInLoopThread();
         return { patches.size(), readSlots, userReads({}), std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now()) };
@@ -1665,6 +1666,7 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     std::shared_ptr<Impl> owner;
     std::shared_ptr<RateStream> rate;
     DownloadGrant grant;
+    ContentPresentation presentation{ Attachment{} };
     std::uint64_t id;
     bool slot, inFlight = true, cancelled = false, retired = false, closing = false;
     std::size_t pendingBytes = 0;
@@ -1674,6 +1676,22 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     std::chrono::steady_clock::time_point progress = std::chrono::steady_clock::now();
     Read(std::shared_ptr<Impl> o, DownloadGrant g, std::uint64_t n, bool stream)
         : owner(std::move(o)), grant(std::move(g)), id(n), slot(stream) {}
+    /// 仅在磁盘线程执行。定位读取不会改变后续 Range 的起点，探测字节不交给写端。
+    Result<void> probe(TransferFileStore& fs) {
+        static_assert(kPreviewProbeBytes <= kTransferBlockBytes);
+        auto size = grant.descriptor.blob.size;
+        auto count = PreviewProbe::required(size);
+        TransferBlock sample;
+        if (count) {
+            auto result = status(fs.read(*file, UploadOffset{}, count, sample));
+            if (!result) return result.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError } : result.error();
+            if (sample.size != count) return ErrorCode::IntegrityError;
+        }
+        auto prefix = PreviewProbe::from(size, { reinterpret_cast<const char*>(sample.bytes.data()), count });
+        if (!prefix) return prefix.error();
+        presentation = prefix.value().identify();
+        return {};
+    }
     void close(std::function<void()> cb = {}) {
         if (closing || retired || inFlight) return;
         closing = true;
@@ -1878,7 +1896,7 @@ TaskSubmission UploadExecutor::submit(RequestContext context, OpenDownloadComman
             if (!store) return ErrorCode::InternalError;
             return prepareDownload(*store, *r.clock, context, command.id, cfg);
         };
-        return impl_->open(command.metadataOnly, std::move(authorize), std::move(cb));
+        return impl_->open(command.metadataOnly, command.purpose, std::move(authorize), std::move(cb));
     } catch (const std::bad_alloc&) {
         return SubmitError::InternalError;
     }
@@ -1893,21 +1911,21 @@ TaskSubmission UploadExecutor::submit(VisitorContext ctx, OpenSharedDownload cmd
             VisitorService visitors(*store, *r.clock, *r.identity->shares, r.identity->visits, r.identity->sharing);
             return prepareSharedDownload(*store, *r.clock, visitors, ctx, *request, cfg, r.identity->sharing);
         };
-        return impl_->open(request->metadataOnly, std::move(authorize), std::move(cb));
+        return impl_->open(request->metadataOnly, request->purpose, std::move(authorize), std::move(cb));
     } catch (const std::bad_alloc&) {
         return SubmitError::InternalError;
     }
 }
-TaskSubmission UploadExecutor::Impl::open(bool metadataOnly, Authorize authorize, Completion<OpenedDownload> cb) {
+TaskSubmission UploadExecutor::Impl::open(bool metadataOnly, ContentPurpose purpose, Authorize authorize, Completion<OpenedDownload> cb) {
     auto s = shared_from_this();
-    return s->command<OpenedDownload>(std::move(cb), [s, authorize, metadataOnly](auto done) {
+    return s->command<OpenedDownload>(std::move(cb), [s, authorize, metadataOnly, purpose](auto done) {
         auto grant = std::make_shared<Result<DownloadGrant>>(ErrorCode::InternalError);
         s->meta(
             [grant, authorize](auto& r) -> Result<void> {
                 *grant = authorize(r);
                 return {};
             },
-            [s, grant, authorize, metadataOnly, done](auto result) {
+            [s, grant, authorize, metadataOnly, purpose, done](auto result) {
                 if (!result) {
                     done(result.error());
                     return;
@@ -1949,14 +1967,14 @@ TaskSubmission UploadExecutor::Impl::open(bool metadataOnly, Authorize authorize
                     return {};
                 };
                 s->meta(std::move(revalidate),
-                        [s, read, metadataOnly, done](auto checked) {
+                        [s, read, metadataOnly, purpose, done](auto checked) {
                             if (!checked || read->cancelled || s->stopping) {
                                 read->inFlight = false;
                                 read->close([done, checked] { done(checked ? Error{ ErrorCode::Retryable } : checked.error()); });
                                 return;
                             }
                             s->io(
-                                [read](auto& fs) -> Result<void> {
+                                [read, purpose](auto& fs) -> Result<void> {
                                     auto opened = unwrap(fs.open(ObjectFile{ read->grant.descriptor.blob.id }, false));
                                     if (!opened)
                                         return opened.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError }
@@ -1966,6 +1984,7 @@ TaskSubmission UploadExecutor::Impl::open(bool metadataOnly, Authorize authorize
                                     if (!stat) return stat.error();
                                     if (stat.value().size.value() != read->grant.descriptor.blob.size.value())
                                         return ErrorCode::IntegrityError;
+                                    if (purpose == ContentPurpose::Preview) return read->probe(fs);
                                     return {};
                                 },
                                 [read, metadataOnly, done](auto opened) {
@@ -1976,16 +1995,16 @@ TaskSubmission UploadExecutor::Impl::open(bool metadataOnly, Authorize authorize
                                             [done, opened] { done(opened ? Error{ ErrorCode::Retryable } : opened.error()); });
                                         return;
                                     }
-                                    if (metadataOnly) {
+                                    if (metadataOnly || std::holds_alternative<PreviewUnsupported>(read->presentation)) {
                                         read->close([read, done] {
-                                            done(OpenedDownload{ read->grant.descriptor, {} });
+                                            done(OpenedDownload{ read->grant.descriptor, {}, {}, read->presentation });
                                         });
                                         return;
                                     }
                                     auto weak = std::weak_ptr<Impl::Read>(read);
                                     watchProgress<Impl::Read>(read->owner->loop, weak, [weak] {
                             if (auto r = weak.lock()) r->cancel(); }, [](const auto& r) { return r.rate->waiting(); });
-                                    done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read), std::make_unique<RateAllowance>(read->rate) });
+                                    done(OpenedDownload{ read->grant.descriptor, std::make_unique<ReadStream<Impl::Read>>(read), std::make_unique<RateAllowance>(read->rate), read->presentation });
                                 });
                         });
             });

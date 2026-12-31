@@ -160,12 +160,20 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
             BOOST_REQUIRE(*info);
             auto blob = info->value().descriptor.blob.id;
             auto& executor = dynamic_cast<UploadExecutor&>(f.server->transferDispatcher());
-            {
+            // 复用同一个已发布对象，先验证附件。正常账户再用预览走反压、恢复和断连。
+            enum class ReadCase { Attachment,
+                                  Preview,
+                                  ResetPreview };
+            for (auto pass : { ReadCase::Attachment, ReadCase::Preview, ReadCase::ResetPreview }) {
+                const bool preview = pass != ReadCase::Attachment;
+                if (cancel && preview) break;
+                const bool reset = pass == ReadCase::ResetPreview;
+                const auto purpose = preview ? ContentPurpose::Preview : ContentPurpose::Attachment;
                 HttpServer server(&f.loop, InetAddress(0, true), "real-disk-download");
                 std::weak_ptr<State> state;
                 server.setHttpStreamCallback([&](const auto& input, const auto& writer) {
                     auto value = std::make_shared<State>(
-                        f.server->transferDispatcher(), context(token), OpenDownloadCommand{ node(upload), false },
+                        f.server->transferDispatcher(), context(token), OpenDownloadCommand{ node(upload), false, purpose },
                         input.headers(), [] { return true; }, writer);
                     state = value;
                     return value->callbacks();
@@ -185,7 +193,7 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
                 } stop{ server, f };
                 Client client(server.listenAddress().port());
                 client.limit = length + 65536;
-                client.send(request("GET", "/content"));
+                client.send(request("GET", preview ? "/preview" : "/content"));
                 std::size_t observedPending = 0;
                 // quit不会撤销同批回调；在同一次观察中保存背压及剩余量，不能在loop返回后重读瞬态状态。
                 BOOST_REQUIRE(drive(f.loop, [&] {
@@ -196,6 +204,23 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
                 }));
                 BOOST_CHECK(observedPending <= 65536);
                 BOOST_CHECK(executor.blobPinned(blob));
+                BOOST_CHECK_EQUAL(executor.usage().concurrentDownloads, 1U);
+                if (reset) {
+                    // 只在写端确实受阻时复位。关闭后等待磁盘句柄、读保护和实例名额一并归还。
+                    linger immediate{ 1, 0 };
+                    BOOST_REQUIRE_EQUAL(::setsockopt(client.fd, SOL_SOCKET, SO_LINGER, &immediate, sizeof(immediate)), 0);
+                    BOOST_REQUIRE_EQUAL(::close(client.fd), 0);
+                    client.fd = -1;
+                    BOOST_REQUIRE(drive(f.loop, [&] {
+                        return !executor.blobPinned(blob) && !executor.usage().concurrentDownloads;
+                    }));
+                    const auto route = "/api/v1/nodes/" + node(upload).toString() + "/preview";
+                    auto wire = f.exchange(request("GET", route, nullptr, token, "Range: bytes=32767-32769\r\n"));
+                    BOOST_CHECK(wire.find("HTTP/1.1 206 ") == 0);
+                    BOOST_CHECK_EQUAL(body(wire), "xxx");
+                    BOOST_REQUIRE(drive(f.loop, [&] { return !executor.blobPinned(blob); }));
+                    continue;
+                }
                 if (cancel) {
                     const auto tag = "If-Match: \"user-" + user["id"].get<std::string>() + "-" + user["revision"].get<std::string>() + "\"\r\n";
                     const auto target = "/api/v1/admin/users/" + user["id"].get<std::string>();
@@ -206,6 +231,7 @@ BOOST_AUTO_TEST_CASE(real_disk_writer_backpressure_recovery_and_disable_cleanup)
                 }
                 BOOST_REQUIRE(drive(f.loop, [&] { client.read(); return client.eof && !executor.blobPinned(blob); }));
                 BOOST_REQUIRE(client.bytes.find("HTTP/1.1 200 ") == 0);
+                if (preview) BOOST_CHECK_EQUAL(header(client.bytes, "content-disposition"), "inline");
                 if (cancel)
                     BOOST_CHECK(body(client.bytes).size() < length);
                 else

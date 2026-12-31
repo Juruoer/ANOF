@@ -8,6 +8,12 @@
 
 [SharingSettings](SharingSettings.h) 分别限制每个账户和实例的活动链接数。账户临时禁用时，访问暂停，仍在有效期内的链接继续占用名额。撤销、删除和到期都会释放名额。创建时固定有效期，历史清理则按当前保留策略计算。
 
+## 访客看到的分享者名称
+
+[MaskedSharerName](MaskedSharerName.cc) 从当前显示名取第一个 Unicode 码点，后面加三个星号。例如 `测试` 变成 `测***`，`X` 变成 `X***`。它不截断 UTF-8 字节，也不把组合字符或一组 Emoji 当作一个码点。首字符为空白、组合标记或其他不宜单独显示的字符时，结果为 `****`，不会继续寻找下一个可见字符。
+
+[区间表](HiddenInitials.inc)由[生成脚本](../../../scripts/generate_hidden_initials.py)按 Unicode 15.0.0 生成。掩码只用于提示来源，可能重名，也可能与原名相同。认证和授权始终使用凭据与账户 ID。
+
 ## 链接和访问凭据
 
 [ShareToken 与 VisitToken](ShareSecrets.h) 是不同用途的秘密值。访客用前者兑换后者。短期凭据的截止时间取访问期限与分享截止时间中较早的一个。已签发凭据不能证明节点仍可访问，范围检查见[访客读取](../../application/sharing/README.md#访客读取)。

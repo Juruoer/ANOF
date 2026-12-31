@@ -16,6 +16,7 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 | 邀请回看、删除与注册消费 | [邀请历史与审计](CONTRACTS.md#邀请历史与审计) · [维护校验](internal/InviteEvidence.cc) |
 | 账户传输策略的版本与审计、整树复制的计费与提交 | [传输策略与目录复制](CONTRACTS.md#传输策略与目录复制) · [SQLite 共享契约工厂及故障测试](tests/SqliteTestTransferPolicyBackend.cc) |
 | 默认配额、过时标签和审计 | [默认配额与设置版本](CONTRACTS.md#默认配额与设置版本) · [管理资源测试](tests/SqliteTestAdminResourceBackend.cc) |
+| 分享保存的逐项提交、子树预算与副本存续 | [保存分享内容](CONTRACTS.md#保存分享内容) · [活动树读取预算](CONTRACTS.md#活动树读取预算) · [跨账户测试](tests/SqliteContent_unittest.cc) |
 | 分享范围、失效、名额与回看 | [分享范围与生命周期](CONTRACTS.md#分享范围与生命周期) · [分享测试](tests/SqliteShare_unittest.cc) |
 | 上传删除、残行与原键复用 | [删除上传历史](CONTRACTS.md#删除上传历史) · [删除测试](tests/SqliteHistoryDeletion_unittest.cc) |
 | 上传名称、登记容量、到期与历史清理 | [上传与物理计量](CONTRACTS.md#上传与物理计量) · [上传仓储](SqliteUploadRepository.cc) |

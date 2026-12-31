@@ -2,6 +2,7 @@
 #include <anof/transport/http/IdentityResponse.h>
 #include <anof/transport/http/IdentityStream.h>
 #include <anof/transport/http/RequestCredentials.h>
+#include <anof/transport/http/internal/BatchHandler.h>
 #include <anof/transport/http/internal/DownloadState.h>
 #include <anof/transport/http/internal/FlatJson.h>
 #include <anof/transport/http/internal/JsonOutput.h>
@@ -157,7 +158,8 @@ Result<Json> visitJson(const ShareVisit& visit) {
     auto root = nodeJson(visit.root);
     auto expires = formatUtcTimestamp(visit.expiresAt);
     if (!root || !expires) return ErrorCode::InternalError;
-    return Json{ { "viewer", visit.member ? "member" : "anonymous" },
+    return Json{ { "sharer_masked_name", visit.sharerMaskedName.value() },
+                 { "viewer", visit.member ? "member" : "anonymous" },
                  { "root", root.value() },
                  { "expires_at", expires.value() } };
 }
@@ -265,13 +267,16 @@ Decision ownerDecision(const HttpRequest& r, std::string_view path, std::optiona
 Decision visitorDecision(const HttpRequest& r, std::string_view path, std::optional<std::string_view> raw,
                          std::optional<std::string_view> node, RequestId id, const BrowserRequest& browser,
                          const BrowserSecurity& security, const SessionTokenCodec& codec, ShareDispatcher& d,
-                         const CursorAuthenticator& auth, const std::function<bool()>& ready) {
+                         ShareActionDispatcher& actions, const CursorAuthenticator& auth,
+                         const std::function<bool()>& ready) {
+    const bool save = path == "/api/v1/shared/:share_id/save";
     const bool exchange = path == "/api/v1/shared/:share_id/access";
     const bool list = path == "/api/v1/shared/:share_id/nodes/:node_id/children";
     const auto& h = r.headers();
     if (!list)
         if (auto e = validateNoQuery(r.query())) return reject(*e, id);
-    if (auto e = exchange ? validateJsonContentHeaders(h) : validateBodylessHeaders(h)) return reject(*e, id);
+    if (save && h.contains("If-Match")) return reject(ProtocolError::InvalidArgument, id);
+    if (auto e = (save || exchange) ? validateJsonContentHeaders(h) : validateBodylessHeaders(h)) return reject(*e, id);
     auto key = canonical<ShareId>(raw.value_or(""));
     if (!key) return reject(ProtocolError::InvalidArgument, id);
     const auto share = key.value();
@@ -283,9 +288,14 @@ Decision visitorDecision(const HttpRequest& r, std::string_view path, std::optio
     if (header.status == Status::Multiple ||
         (header.status != Status::Missing && (cookie || exchange || header.value.find(',') != std::string_view::npos)))
         return reject(ProtocolError::InvalidArgument, id);
+    // 账户使用 Bearer 时，浏览器仍会自动发送分享 Cookie，保存也必须通过写保护。
+    if (save && cookie) {
+        if (!security.shareCookiesEnabled()) return reject(ProtocolError::CookieModeDisabled, id);
+        if (!browser.sameOrigin) return reject(ProtocolError::RequestOriginRejected, id);
+    }
     VisitorContext ctx{ id, {} };
     // 只有未提供账户凭据时才允许匿名，凭据解析失败不得降级。
-    if (browser.session || h.contains("Authorization")) {
+    if (save || browser.session || h.contains("Authorization")) {
         auto account = readRequestCredentials(h, codec);
         if (auto e = std::get_if<ProtocolError>(&account)) return reject(*e, id);
         auto cred = std::get<RequestCredentials>(account);
@@ -295,8 +305,8 @@ Decision visitorDecision(const HttpRequest& r, std::string_view path, std::optio
     if (exchange) {
         // 收体和响应共享模式，不将已有分享 Cookie 当成兑换依据。
         auto mode = std::make_shared<VisitMode>(VisitMode::Token);
-        return Decision::streaming(makeIdentityStream<OpenShare, ShareGrant>(
-            d, ctx, RequestBody::Json,
+        return Decision::streaming(makeIdentityStream<OpenShare, ShareExchange>(
+            actions, ctx, RequestBody::Json,
             [share, source = browser.source, same = browser.sameOrigin, enabled, mode](auto body) -> Parsed<OpenShare> {
                 FlatJson j{ { "token" }, { "mode" }, { "password", FieldType::Text, false } };
                 if (auto e = j.parse(body)) return *e;
@@ -312,13 +322,18 @@ Decision visitorDecision(const HttpRequest& r, std::string_view path, std::optio
                 if (!password(j[2], cmd.password)) return ProtocolError::InvalidArgument;
                 return cmd;
             },
-            [share, mode](const ShareGrant& v, RequestId req) { return grant(v, req, share, *mode); }, ready,
-            shareError));
+            [share, mode](const ShareExchange& v, RequestId req) -> Result<JsonResponse> {
+                if (auto challenge = std::get_if<SharePasswordChallenge>(&v))
+                    return shareChallengeResponse(challenge->sharerMaskedName, req);
+                return grant(std::get<ShareGrant>(v), req, share, *mode);
+            },
+            ready, shareError));
     }
     if (cookie && !enabled) return reject(ProtocolError::CookieModeDisabled, id);
     auto token = VisitToken::parse(cookie.value_or(header.value));
     if (!token) return reject(ProtocolError::NotFound, id);
     ShareAccess access{ share, std::move(token).value() };
+    if (save) return saveDecision(actions, RequestContext{ *ctx.account, id }, std::move(access), ready);
     if (!node)
         return Decision::streaming(makeIdentityStream<ShareAccess, ShareVisit>(
             d, ctx, RequestBody::None, take(std::move(access)),
@@ -343,16 +358,20 @@ Decision visitorDecision(const HttpRequest& r, std::string_view path, std::optio
     }
     auto conditions = copyDownloadConditions(h);
     if (auto e = std::get_if<ProtocolError>(&conditions)) return reject(*e, id);
-    OpenDownloadCommand file{ target.value(), r.method() == HttpRequest::kHead };
-    auto cmd =
-        std::make_shared<OpenSharedDownload>(OpenSharedDownload{ std::move(access), file.id, file.metadataOnly });
+    const bool preview = path == "/api/v1/shared/:share_id/nodes/:node_id/preview";
+    OpenDownloadCommand file{ target.value(), r.method() == HttpRequest::kHead,
+                              preview ? ContentPurpose::Preview : ContentPurpose::Attachment };
+    auto cmd = std::make_shared<OpenSharedDownload>(
+        OpenSharedDownload{ std::move(access), file.id, file.metadataOnly, file.purpose });
     return Decision::streaming([&d, ctx, cmd, share, file, headers = std::get<HttpHeaders>(std::move(conditions)),
                                 ready](const HttpRequest&, const auto& writer) {
+        std::function<void()> started;
+        if (file.purpose == ContentPurpose::Attachment) started = [&d, share] { d.downloadStarted(share); };
         return std::make_shared<DownloadState>(
                    [&d, ctx, cmd](Completion<OpenedDownload> done) {
                        return d.submit(ctx, std::move(*cmd), std::move(done));
                    },
-                   ctx.request, file, headers, ready, writer, [&d, share] { d.downloadStarted(share); })
+                   ctx.request, file, headers, ready, writer, std::move(started))
             ->callbacks();
     });
 }

@@ -105,7 +105,8 @@ BOOST_AUTO_TEST_CASE(config_uses_existing_safe_configuration_and_lock) {
     BOOST_CHECK_EQUAL(config.at("audit_retention_days"), 90);
     BOOST_CHECK_EQUAL(config.at("max_active_uploads_per_user"), 128);
     BOOST_CHECK_EQUAL(config.at("max_upload_records_total"), 0);
-    BOOST_CHECK_EQUAL(config.at("max_concurrent_downloads_total"), 5);
+    BOOST_CHECK_EQUAL(config.at("default_concurrent_downloads"), 4);
+    BOOST_CHECK_EQUAL(config.at("max_concurrent_downloads_total"), 8);
     BOOST_CHECK_EQUAL(config.at("max_concurrent_uploads_total"), 5);
     auto valid = f.run({ "config", "validate" });
     BOOST_CHECK(valid.at("valid").get<bool>());

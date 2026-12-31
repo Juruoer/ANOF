@@ -17,5 +17,6 @@ struct DownloadResponse {
 };
 /// 根据已授权的内容描述和请求条件生成下载响应，确定状态、范围和是否读取正文。
 /// 调度器完成授权和文件核对后才可调用。HEAD 保留表示头，不启动读取。
-Result<DownloadResponse> downloadResponse(const DownloadDescriptor&, const muduox::net::HttpHeaders&, bool head, RequestId);
+/// preview 只能取自本次打开的探测结果，缺省时返回附件。
+Result<DownloadResponse> downloadResponse(const DownloadDescriptor&, const muduox::net::HttpHeaders&, bool head, RequestId, std::optional<PreviewType> preview = {});
 }  // namespace anof::http

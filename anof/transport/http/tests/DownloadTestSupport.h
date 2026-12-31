@@ -135,7 +135,7 @@ public:
                   return {};
               },
               identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy,
-              policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview, cursors,
+              policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview, cursors,
               developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
@@ -146,7 +146,9 @@ public:
                     dispatcher,
                     RequestContext{ { SessionDigest(SessionDigest::Bytes{}), CredentialMode::Bearer },
                                     identity.forExchange(1, 1) },
-                    OpenDownloadCommand{ uploadParent, request.method() == HttpRequest::kHead }, request.headers(),
+                    OpenDownloadCommand{ uploadParent, request.method() == HttpRequest::kHead,
+                                         request.path().find("/preview") != std::string_view::npos ? ContentPurpose::Preview : ContentPurpose::Attachment },
+                    request.headers(),
                     [this] { return ready; }, writer);
                 state = value;
                 return value->callbacks();
@@ -188,7 +190,8 @@ public:
         work->running = true;
         work->result.emplace(OpenedDownload{
             std::move(value), work->command.metadataOnly ? nullptr : std::make_unique<GateDownload>(gate),
-            work->command.metadataOnly ? nullptr : std::make_unique<GateAllowance>(credit) });
+            work->command.metadataOnly ? nullptr : std::make_unique<GateAllowance>(credit),
+            work->command.purpose == ContentPurpose::Preview ? ContentPresentation{ PreviewType::PlainText } : ContentPresentation{ Attachment{} } });
         dispatcher.release(work);
         return gate;
     }

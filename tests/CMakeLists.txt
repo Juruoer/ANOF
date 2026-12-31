@@ -3,6 +3,17 @@ add_subdirectory(support)
 
 # 每个公共头文件单独编译，防止依赖其他头文件的偶然 include 顺序。
 set(public_headers
+        anof/application/sharing/ShareCommands.h
+        anof/application/sharing/ShareSaveBudget.h
+        anof/application/sharing/SaveSharedBatch.h
+        anof/application/drive/CopyNode.h
+        anof/application/ports/ShareDispatcher.h
+        anof/domain/sharing/MaskedSharerName.h
+        anof/domain/sharing/SharingSettings.h
+        tests/support/SharingFixture.h
+        tests/support/ShareDispatcherFixture.h
+        anof/domain/transfer/Preview.h
+        anof/domain/transfer/PreviewProbe.h
         anof/application/ports/ContentStore.h
         anof/application/transfer/ContentTransfer.h
         anof/application/ports/ContentPatchCleanup.h

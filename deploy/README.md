@@ -122,16 +122,16 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 
 只想刷新正在传输的数量时，用 `GET /api/v1/admin/runtime`。其中 `concurrent_downloads` 已经包括 `anonymous_downloads`，不要再把两项相加。
 
-默认可以同时上传 5 个文件、下载 5 个文件。即使上传名额已满，仍能下载。一个成员在几台设备上登录，同方向的名额和带宽都要一起算。
+上传和下载分开计数。同一账户在多台设备上的下载和预览一起算。例如，一名成员正在下载三个文件，又打开一个视频。按默认设置，视频读取期间就用满了这个账户的四个下载名额。
 
-| 限制 | 上传 | 下载 | 默认值 |
+| 限制 | 上传 | 下载和预览 | 默认值（上传 / 下载） |
 | --- | --- | --- | --- |
-| 实例并发数 | `max_concurrent_uploads_total` | `max_concurrent_downloads_total` | 各 5 |
-| 每个账户的并发数 | `default_concurrent_uploads` | `default_concurrent_downloads` | 各 2 |
+| 实例并发数 | `max_concurrent_uploads_total` | `max_concurrent_downloads_total` | 5 / 8 |
+| 每个账户的并发数 | `default_concurrent_uploads` | `default_concurrent_downloads` | 2 / 4 |
 | 实例总速率 | `max_upload_rate_kib_s_total` | `max_download_rate_kib_s_total` | 各 0 |
 | 每个账户的速率 | `default_upload_rate_kib_s` | `default_download_rate_kib_s` | 各 0 |
 
-并发数可设为 1～16，速率为 0～1048576 KiB/s，0 表示这一层不限速。例如，想给家庭网络留出带宽，可把 `max_download_rate_kib_s_total` 设为 2048。所有成员从服务器下载文件时，合起来最多持续使用 2 MiB/s。
+并发数可设为 1～16，速率为 0～1048576 KiB/s，0 表示这一层不限速。例如，想给家庭网络留出带宽，可把 `max_download_rate_kib_s_total` 设为 2048。所有成员和匿名访客下载或预览文件时，合起来最多持续使用 2 MiB/s。限速约束的是总量，不保证每条连接均分带宽。
 
 管理员可通过 [HTTP API](../api/openapi.yaml) 在线调整成员的并发数、速率和全体成员的默认速率。清除成员设置后恢复继承，清除在线默认速率后使用启动配置。实例上限始终生效。调低并发数后，正在传输的文件可以继续，新请求要等名额空出。
 
@@ -157,12 +157,12 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 | 实例最多同时生效的链接数 `max_active_shares_total` | 10000 | 1～1000000 |
 | 失效历史保留天数 `share_history_retention_days` | 30 | 1～3650 |
 | 访客凭据的有效分钟数 `access_session_lifetime_minutes` | 120 | 1～10080 |
-| 匿名下载总并发数 `max_concurrent_anonymous_downloads` | 2 | 1～16 |
+| 匿名下载总并发数 `max_concurrent_anonymous_downloads` | 3 | 1～16 |
 | 匿名下载总速率 `max_anonymous_download_rate_kib_s` | 1024 | 1～1048576 KiB/s |
 
 默认有效期不能超过最长期限。修改期限不改变已创建链接的到期时间，调低名额也不会自动撤销已有链接。历史保留期按当前设置从链接失效时算起。
 
-所有匿名访客共用一组下载名额和带宽。按默认值，即使访问不同链接，匿名访客也只能同时下载两个文件，合计速率为 1 MiB/s。已登录的访客使用自己的下载额度。两种访问都受实例总上限约束。其他人下载你分享的文件不会占用你的个人下载额度。
+默认情况下，所有匿名访客跨链接共用 3 个下载名额和 1 MiB/s 带宽，预览也算在内。已登录的访客使用自己的额度。两种访问都算入实例总量，其他人访问你的分享不会占用你的个人下载名额。
 
 ### 修改账户数量上限
 
@@ -179,7 +179,7 @@ sudo -u anof /usr/local/bin/anof users limit set --root /var/lib/anof/instance -
 
 以 [nginx/anof.conf](nginx/anof.conf) 为模板，替换服务域名、证书和私钥路径。若监听端口有调整，同步修改 `proxy_pass`。
 
-这份文件放在 nginx 的 `http {}` 中加载一次。Ubuntu 通常可以使用 `/etc/nginx/conf.d/`，安装前请确认主配置包含该目录：
+在 nginx 的 `http {}` 中加载整份文件一次。更新已有配置时，请同时引入 `server` 外的 `map`，它负责保留下载和预览响应的 `private, no-store` 缓存指令。Ubuntu 通常可以使用 `/etc/nginx/conf.d/`，安装前请确认主配置包含该目录：
 
 ```sh
 sudo install -d -o www-data -g adm -m 0750 /var/log/anof/nginx
@@ -187,7 +187,7 @@ sudo install -m 0644 /path/to/anof.conf /etc/nginx/conf.d/anof.conf
 sudo nginx -t
 ```
 
-模板中已经包含上传、下载、Cookie 和来源检查所需的代理设置，修改时保留这些配置，尤其要转发 `Cookie` 和 `X-ANOF-Share`。不要记录请求头或分享凭据。使用 Cookie 写入时，Origin 须匹配配置的 HTTPS 地址。
+保留模板里的请求头转发设置。分享需要 `Cookie` 或 `X-ANOF-Share`，分段读取需要 `Range`、`If-Range` 和条件头。使用 Cookie 写入时还要转发 `Origin` 和 `X-ANOF-Request`。不要把请求头或分享凭据写进日志。
 
 模板开启 HSTS，浏览器访问后会记住使用 HTTPS。启用前应确保域名和证书可持续使用。它只监听 443，没有配置 HTTP 跳转或证书验证站点。
 
@@ -342,11 +342,42 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 
 省略 `expiration_days` 时采用[默认期限](#分享设置)。需要密码时再添加 `password` 字段。服务返回分享 ID 和令牌。只有分享者能回看令牌，密码无法回看。忘记密码或需要改期限时，请创建新分享并撤销旧链接。不要将令牌放入请求路径、查询参数或日志。访客如何换取临时访问凭据，见 [OpenAPI](../api/openapi.yaml) 中的 `openShare`。
 
+访客打开有效链接时能看到分享者的脱敏名称，例如 `测试` 显示为 `测***`。如果设置了密码，访客在输入密码前就能看到这条提示。单字名称会露出这个字，不同账户也可能显示相同的提示。
+
 目录分享会反映目录当前的内容。后来移入的文件也能访问，移出的文件不再可见。将分享目标或其祖先移入回收站会使链接失效，从回收站恢复不会重新开放访问。
 
-想立即停止访问但保留历史，用 `POST /api/v1/shares/{share_id}/revoke`。不需要保留记录时，用 `DELETE /api/v1/shares/{share_id}/history`。这两个请求都不带正文。两者都会释放活动分享名额。已经开始的下载可继续，新的请求和断点续传会被拒绝。访问次数和下载次数仅供参考，不能据此确认对方已收完整个文件。
+想立即停止访问但保留历史，用 `POST /api/v1/shares/{share_id}/revoke`。不需要保留记录时，用 `DELETE /api/v1/shares/{share_id}/history`。这两个请求都不带正文。两者都会释放活动分享名额。已经获准的读取可继续，新的请求会被拒绝，包括断点续传和播放器请求下一段内容。访问次数和下载次数仅供参考，预览和保存副本都不增加下载次数。
 
 正常重启后，尚未失效的链接仍能使用，访客需要重新兑换访问凭据。从备份恢复时则需要重新分享。
+
+### 保存分享副本
+
+访客登录后可以把分享中的文件或整个目录保存到自己的私有空间。副本占用接收者的容量和节点额度。以后即使分享者改名、删除原件或撤销链接，副本仍可独立使用。
+
+调用 `POST /api/v1/shared/{share_id}/save` 时要同时带上账户凭据和这条分享的短期凭据。下面的 `parent_id` 是接收者的目标目录，`node_id` 来自分享根或分享目录列表。
+
+```json
+{
+  "parent_id": "00000000-0000-4000-8000-000000000001",
+  "items": [
+    { "node_id": "00000000-0000-4000-8000-000000000002" }
+  ]
+}
+```
+
+一次可选 1～100 项，展开后合计最多 1,000 个节点。不要同时选择一个目录和它的子项，否则整批请求都会被拒绝。目标里有同名文件时不会覆盖，其他项仍可能成功。收到 200 后要逐项检查 `outcome`，成功项的 `result_node_id` 是副本 ID。连接中断或结果为 `UNKNOWN` 时，先检查目标目录，不要自动重发整批请求。
+
+## 在线预览
+
+普通文件使用 `/api/v1/nodes/{node_id}/preview`，分享文件使用 `/api/v1/shared/{share_id}/nodes/{node_id}/preview`，凭据和下载时相同。先用 HEAD 查看类型和长度，再用 GET 读取原文。服务器根据文件开头识别格式，不依赖扩展名。如果无法预览，例如 PDF 或压缩包，服务器会返回 415，用户仍可选择下载原文件。
+
+预览不会自动缩小图片、转码视频或截断长文本。如果只想看文本开头的 256 KiB，可在 GET 请求中带上 `Range: bytes=0-262143`。继续读取时，把首次响应的强 ETag 放入 `If-Match`。若收到 412，说明内容已变化，请重新获取文件信息。
+
+预览和下载共用[并发名额与带宽](#控制并发和带宽)。HEAD 不占正文名额。分段读取时，每次 GET 单独申请名额，上一段读完并完成清理后，等待下一段期间不占名额。播放器暂停时，已经发出的请求可能还在缓冲。
+
+拖动视频进度条时，旧请求可能尚未结束。账户或匿名名额用满时，新请求会收到 429，实例名额用满或服务繁忙时可能收到 503。服务器不会为预览中断已有下载。等名额释放后再试。
+
+如果同源页面设置了内容安全策略，请确认 `media-src` 允许 `'self'`。保留预览响应自身的安全头，避免把用户上传的文本当成网页执行。
 
 ## 永久注销账户
 

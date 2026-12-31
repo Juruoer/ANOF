@@ -70,6 +70,8 @@ public:
     /// 借用处理注册、登录、会话和账户管理请求的调度器。
     IdentityDispatcher& identityDispatcher();
     /// 分享管理与身份操作共用密码预算，管理员也只能管理本人的分享。
+    /// 以带来源的兑换结果和独立的保存命令访问同一个有界分享执行器。
+    ShareActionDispatcher& shareActionDispatcher() { return shares_; }
     ShareDispatcher& shareDispatcher() { return shares_; }
     /// 为管理首页提供完整概况和独立的轻量刷新。
     OverviewDispatcher& overviewDispatcher() { return adminResources_; }

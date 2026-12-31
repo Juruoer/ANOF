@@ -1,6 +1,7 @@
 #include <anof/application/batch/BatchProgress.h>
 #include <anof/application/identity/AccountService.h>
 #include <anof/application/identity/IdentityService.h>
+#include <anof/application/sharing/SaveSharedBatch.h>
 #include <anof/application/sharing/ShareService.h>
 #include <anof/runtime/AuthenticationLimiter.h>
 #include <anof/runtime/CompletionPump.h>
@@ -63,7 +64,7 @@ struct Job {
     virtual bool continueAfterItem(const std::function<void(UserId, bool)>&) { return false; }
     virtual bool guardUncertainWrite() const noexcept { return false; }
     virtual bool uncertainWrite() const noexcept { return false; }
-    virtual void metadata(IdentityService&, AccountService&, ShareService*, VisitorService*) = 0;
+    virtual void metadata(IdentityService&, AccountService&, ShareService*, VisitorService*, MetadataWorkerResources&) = 0;
     virtual bool admitPassword(AuthenticationLimiter&) { return true; }
     virtual bool cleanupBeforeFinal() const noexcept { return passwordRequest; }
     virtual void password(PasswordWorkerResources&) {}
@@ -111,7 +112,7 @@ struct SimpleJob final : TypedJob<T> {
                                 std::is_same_v<C, UpdateDisplayNameCommand> || std::is_same_v<C, SetUserEnabledCommand> || std::is_same_v<C, SetQuotaLimitCommand>;
         return writes ? ErrorCode::CommitOutcomeUnknown : ErrorCode::InternalError;
     }
-    void metadata(IdentityService& service, AccountService& accounts, ShareService*, VisitorService*) override {
+    void metadata(IdentityService& service, AccountService& accounts, ShareService*, VisitorService*, MetadataWorkerResources&) override {
         if constexpr (Account)
             this->result = accounts.execute(context, std::move(command));
         else
@@ -126,7 +127,7 @@ struct LoginJob final : TypedJob<LoginResult> {
     bool verified = false;
     LoginJob(std::shared_ptr<Control> c, RequestId id, LoginCommand cmd, Completion<LoginResult> cb)
         : TypedJob(std::move(c), Phase::Read, true, std::move(cb)), request(id), command(std::move(cmd)) {}
-    void metadata(IdentityService& service, AccountService&, ShareService*, VisitorService*) override {
+    void metadata(IdentityService& service, AccountService&, ShareService*, VisitorService*, MetadataWorkerResources&) override {
         if (phase == Phase::Read) {
             auto read = service.prepareLogin(command.login);
             if (!read)
@@ -151,7 +152,7 @@ struct RegisterJob final : TypedJob<UserProfile> {
     std::optional<EncodedPasswordHash> hash;
     RegisterJob(std::shared_ptr<Control> c, RequestId id, RegisterCommand cmd, Completion<UserProfile> cb)
         : TypedJob(std::move(c), Phase::Password, true, std::move(cb)), request(id), command(std::move(cmd)) {}
-    void metadata(IdentityService& service, AccountService&, ShareService*, VisitorService*) override { result = service.registerUser(request, command, std::move(*hash)); }
+    void metadata(IdentityService& service, AccountService&, ShareService*, VisitorService*, MetadataWorkerResources&) override { result = service.registerUser(request, command, std::move(*hash)); }
     void password(PasswordWorkerResources& resources) override {
         auto generated = resources.hasher->hash(command.password);
         if (!generated)
@@ -174,7 +175,7 @@ struct ChangePasswordJob final : TypedJob<void> {
     bool admitPassword(AuthenticationLimiter& limiter) override {
         return limiter.allow(source, prepared->login, std::chrono::steady_clock::now());
     }
-    void metadata(IdentityService&, AccountService& service, ShareService*, VisitorService*) override {
+    void metadata(IdentityService&, AccountService& service, ShareService*, VisitorService*, MetadataWorkerResources&) override {
         if (phase == Phase::Read) {
             auto value = service.preparePasswordChange(context, expected);
             if (!value)
@@ -215,7 +216,7 @@ struct DeletionJob final : TypedJob<AccountDeletionStatus> {
     bool admitPassword(AuthenticationLimiter& limiter) override {
         return limiter.allow(command.source, prepared->login, std::chrono::steady_clock::now());
     }
-    void metadata(IdentityService&, AccountService& accounts, ShareService*, VisitorService*) override {
+    void metadata(IdentityService&, AccountService& accounts, ShareService*, VisitorService*, MetadataWorkerResources&) override {
         if (phase == Phase::Final) {
             result = accounts.completeDeletion(context, command, *prepared, verified);
             return;
@@ -277,7 +278,7 @@ struct ManagementJob : TypedJob<BatchReply<Id, Success>> {
         startedItem = false;
     }
 
-    void metadata(IdentityService& identity, AccountService& accounts, ShareService* sharing, VisitorService*) override {
+    void metadata(IdentityService& identity, AccountService& accounts, ShareService* sharing, VisitorService*, MetadataWorkerResources&) override {
         if (this->phase == Phase::Read) {
             auto prepared = prepare(accounts, sharing);
             if (!prepared) this->fail(prepared.error().code);
@@ -312,17 +313,51 @@ struct ManagementJob : TypedJob<BatchReply<Id, Success>> {
         return false;
     }
 };
+/// 预检和每个写事务分别排队。只有当前项真正进入执行时，异常才可能意味着提交未知。
+struct SaveJob final : TypedJob<SaveSharedNodesReply> {
+    SaveSharedBatch batch;
+    bool started = false;
+    bool unknown = false;
+
+    SaveJob(std::shared_ptr<Control> c, RequestContext ctx, SaveSharedNodes cmd, Completion<SaveSharedNodesReply> cb)
+        : TypedJob(std::move(c), Phase::Read, false, std::move(cb)), batch(ctx, std::move(cmd)) {}
+
+    void requestStop() noexcept override { batch.requestStop(); }
+    bool uncertainWrite() const noexcept override { return unknown; }
+    void metadata(IdentityService&, AccountService&, ShareService*, VisitorService* visits, MetadataWorkerResources& r) override {
+        auto* store = dynamic_cast<DriveMetadataStore*>(r.metadata.get());
+        if (!store || !visits || !r.nodeIds) return fail(ErrorCode::InternalError);
+        if (phase == Phase::Read) {
+            auto check = batch.prepare(*store, *visits, *r.clock);
+            if (!check) fail(check.error().code);
+            return;
+        }
+        started = true;
+        unknown = batch.step(*store, *visits, *r.clock, *r.nodeIds);
+        started = false;
+    }
+    void fail(ErrorCode code) noexcept override {
+        if (phase == Phase::Read) return TypedJob::fail(code);
+        batch.failedDispatch(started);
+    }
+    bool continueAfterItem(const std::function<void(UserId, bool)>&) override {
+        if (!batch.complete()) return true;
+        result = batch.take();
+        return false;
+    }
+};
+
 /// 验密前只读取自有材料，密码错误也在复验当前授权后再交付。
-struct OpenShareJob final : TypedJob<ShareGrant> {
+struct OpenShareJob final : TypedJob<ShareExchange> {
     VisitorContext context;
     OpenShare command;
     std::optional<VisitPreparation> prior;
     bool verified = false;
-    OpenShareJob(std::shared_ptr<Control> c, VisitorContext ctx, OpenShare cmd, Completion<ShareGrant> cb)
+    OpenShareJob(std::shared_ptr<Control> c, VisitorContext ctx, OpenShare cmd, Completion<ShareExchange> cb)
         : TypedJob(std::move(c), Phase::Read, bool(cmd.password), std::move(cb)), context(ctx), command(std::move(cmd)) {}
     bool cleanupBeforeFinal() const noexcept override { return false; }
     ErrorCode exceptionCode() const noexcept override { return ErrorCode::InternalError; }
-    void metadata(IdentityService&, AccountService&, ShareService*, VisitorService* visits) override {
+    void metadata(IdentityService&, AccountService&, ShareService*, VisitorService* visits, MetadataWorkerResources&) override {
         if (!visits) return fail(ErrorCode::InternalError);
         if (phase == Phase::Read) {
             auto value = visits->prepare(context, command);
@@ -347,7 +382,7 @@ struct VisitJob final : TypedJob<T> {
     VisitJob(std::shared_ptr<Control> c, VisitorContext ctx, C cmd, Completion<T> cb)
         : TypedJob<T>(std::move(c), Phase::Final, false, std::move(cb)), context(ctx), command(std::move(cmd)) {}
     ErrorCode exceptionCode() const noexcept override { return ErrorCode::InternalError; }
-    void metadata(IdentityService&, AccountService&, ShareService*, VisitorService* visits) override {
+    void metadata(IdentityService&, AccountService&, ShareService*, VisitorService* visits, MetadataWorkerResources&) override {
         if (!visits) return this->fail(ErrorCode::InternalError);
         this->result = visits->execute(context, command);
     }
@@ -361,7 +396,7 @@ struct CreateShareJob final : TypedJob<ShareLink> {
     CreateShareJob(std::shared_ptr<Control> c, RequestContext ctx, CreateShare cmd, Completion<ShareLink> cb)
         : TypedJob(std::move(c), Phase::Read, bool(cmd.password), std::move(cb)), context(std::move(ctx)), command(std::move(cmd)) {}
     bool cleanupBeforeFinal() const noexcept override { return false; }
-    void metadata(IdentityService&, AccountService&, ShareService* shares, VisitorService*) override {
+    void metadata(IdentityService&, AccountService&, ShareService* shares, VisitorService*, MetadataWorkerResources&) override {
         if (!shares) return fail(ErrorCode::InternalError);
         if (phase == Phase::Read) {
             auto p = shares->prepare(context, command);
@@ -387,7 +422,7 @@ struct ShareJob final : TypedJob<T> {
     ErrorCode exceptionCode() const noexcept override {
         return std::is_same_v<C, GetShare> || std::is_same_v<C, ListShares> ? ErrorCode::InternalError : ErrorCode::CommitOutcomeUnknown;
     }
-    void metadata(IdentityService&, AccountService&, ShareService* shares, VisitorService*) override {
+    void metadata(IdentityService&, AccountService&, ShareService* shares, VisitorService*, MetadataWorkerResources&) override {
         if (!shares) return this->fail(ErrorCode::InternalError);
         this->result = shares->execute(context, std::move(command));
     }
@@ -598,11 +633,14 @@ struct IdentityExecutor::Impl {
                 AccountService accounts(*resources.metadata, *resources.clock);
                 if (job->guardUncertainWrite()) resources.needsFreshConnection = true;
                 std::optional<ShareService> sharing;
-                if(resources.identity->shares)
-                    sharing.emplace(*resources.metadata,*resources.clock,*resources.identity->shares,resources.identity->sharing,&resources.identity->visits);
+                if (resources.identity->shares)
+                    sharing.emplace(*resources.metadata, *resources.clock, *resources.identity->shares,
+                                    resources.identity->sharing, &resources.identity->visits);
                 std::optional<VisitorService> visits;
-                if(sharing)visits.emplace(*resources.metadata,*resources.clock,*resources.identity->shares,resources.identity->visits,resources.identity->sharing);
-                job->metadata(service, accounts, sharing ? &*sharing : nullptr,visits?&*visits:nullptr);
+                if (sharing)
+                    visits.emplace(*resources.metadata, *resources.clock, *resources.identity->shares,
+                                   resources.identity->visits, resources.identity->sharing);
+                job->metadata(service, accounts, sharing ? &*sharing : nullptr, visits ? &*visits : nullptr, resources);
                 if (job->guardUncertainWrite()) resources.needsFreshConnection = job->uncertainWrite();
                 return {}; }, [this, job](TaskCompletion<void> completion) {
                 if (auto result = std::get_if<Result<void>>(&completion.outcome)) {
@@ -859,7 +897,10 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, SetUserEnabledCo
 }
 ANOF_ACCOUNT_SUBMIT(GetQuotaCommand, ManagedQuota)
 ANOF_ACCOUNT_SUBMIT(SetQuotaLimitCommand, ManagedQuota)
-TaskSubmission IdentityExecutor::submit(VisitorContext ctx, OpenShare cmd, Completion<ShareGrant> cb) {
+TaskSubmission IdentityExecutor::submit(RequestContext ctx, SaveSharedNodes cmd, Completion<SaveSharedNodesReply> cb) {
+    return impl_->submit<SaveJob>(ctx, std::move(cmd), std::move(cb));
+}
+TaskSubmission IdentityExecutor::submit(VisitorContext ctx, OpenShare cmd, Completion<ShareExchange> cb) {
     return impl_->submit<OpenShareJob>(ctx, std::move(cmd), std::move(cb));
 }
 TaskSubmission IdentityExecutor::submit(VisitorContext ctx, ShareAccess cmd, Completion<ShareVisit> cb) {

@@ -22,7 +22,7 @@ struct SharingSettings {
     InstanceShareLimit maxActiveSharesTotal = InstanceShareLimit::from(10000).value();
     ShareDays shareHistoryRetentionDays = ShareDays::from(30).value();
     VisitMinutes accessSessionLifetimeMinutes = VisitMinutes::from(120).value();
-    TransferCount maxConcurrentAnonymousDownloads = TransferCount::from(2).value();
+    TransferCount maxConcurrentAnonymousDownloads = TransferCount::from(3).value();
     AnonymousDownloadRate maxAnonymousDownloadRateKibS = AnonymousDownloadRate::from(1024).value();
 
     /// 个人名额和匿名池可以高于实例上限，准入时取交集。

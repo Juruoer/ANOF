@@ -16,6 +16,7 @@ std::string body(const std::string& wire) {
     auto p = wire.find("\r\n\r\n");
     return p == std::string::npos ? std::string{} : wire.substr(p + 4);
 }
+const std::string previewPath = "/api/v1/nodes/" + uploadParent.toString() + "/preview";
 const std::string etag = "\"sha256-" + std::string(64, 'a') + "\"";
 /// 发出内容请求并等待打开任务入队，不提前交付文件描述。
 void submitted(DownloadFixture& f, Client& c, std::string input = contentRequest()) {
@@ -263,48 +264,49 @@ BOOST_AUTO_TEST_CASE(acceptedOpenCompletesDuringGraceAndKeepAliveDoesNotReuseCon
 }
 // 真实 writer 受阻时保留未写块尾，恢复和取消都不重复读取。
 BOOST_AUTO_TEST_CASE(realWriterWouldBlockRecoveryAndCancellationHoldReturnedBlock) {
-    for (bool cancel : { false, true }) {
-        DownloadFixture f({}, true);
-        Client c(f.server.listenAddress(), 8 * 1024 * 1024 + 65536);
-        submitted(f, c);
-        constexpr std::size_t length = 8 * 1024 * 1024;
-        auto credit = std::make_shared<CreditGate>();
-        auto g = f.open(descriptor(length), 0, true, credit);
-        std::size_t sent = 0, pending = 0, pulls = 0;
-        // quit不撤销同批回调，内核也可能继续接收；在同一观察点核对所有状态并触发取消。
-        f.until([&] {
-            auto s = f.state.lock();
-            if (!s || !internal::DownloadStateTestAccess::writeBlocked(*s)) return false;
-            pending = internal::DownloadStateTestAccess::pending(*s);
-            if (!pending) return false;
-            sent = internal::DownloadStateTestAccess::sent(*s);
-            pulls = g->pulls;
-            BOOST_CHECK(sent > 0 && sent < length);
-            BOOST_CHECK(pending <= 65536);
-            BOOST_CHECK_EQUAL(sent, g->consumedBytes);
-            BOOST_CHECK_EQUAL(sent, credit->charged);
-            BOOST_CHECK_EQUAL(pending, g->unconsumed);
-            BOOST_CHECK(!g->callback && !g->buffer);
-            // GateDownload::pull逐次检查unconsumed==0；不能把跨loop迭代计数不变当作无预读证据。
-            if (cancel) g->cancelFromRuntime();
-            return true;
-        });
-        std::cout << "real download WouldBlock: accepted=" << sent << " lastAccepted=" << (65536 - pending)
-                  << " pending=" << pending << " pulls=" << pulls << " cancel=" << cancel << '\n';
-        f.until([&] {c.read();return c.eof; });
-        status(c.bytes, 200);
-        if (cancel) {
-            BOOST_CHECK_EQUAL(g->consumedBytes, sent);
-            BOOST_CHECK_EQUAL(g->pulls, pulls);
-            BOOST_CHECK(body(c.bytes).size() < length);
-        } else {
-            BOOST_CHECK_EQUAL(body(c.bytes).size(), length);
-            BOOST_CHECK_EQUAL(g->consumedBytes, length);
-            BOOST_CHECK_EQUAL(g->pulls, length / 65536);
+    for (auto path : { contentPath, previewPath })
+        for (bool cancel : { false, true }) {
+            DownloadFixture f({}, true);
+            Client c(f.server.listenAddress(), 8 * 1024 * 1024 + 65536);
+            submitted(f, c, uploadRequest("GET", path));
+            constexpr std::size_t length = 8 * 1024 * 1024;
+            auto credit = std::make_shared<CreditGate>();
+            auto g = f.open(descriptor(length), 0, true, credit);
+            std::size_t sent = 0, pending = 0, pulls = 0;
+            // quit不撤销同批回调，内核也可能继续接收；在同一观察点核对所有状态并触发取消。
+            f.until([&] {
+                auto s = f.state.lock();
+                if (!s || !internal::DownloadStateTestAccess::writeBlocked(*s)) return false;
+                pending = internal::DownloadStateTestAccess::pending(*s);
+                if (!pending) return false;
+                sent = internal::DownloadStateTestAccess::sent(*s);
+                pulls = g->pulls;
+                BOOST_CHECK(sent > 0 && sent < length);
+                BOOST_CHECK(pending <= 65536);
+                BOOST_CHECK_EQUAL(sent, g->consumedBytes);
+                BOOST_CHECK_EQUAL(sent, credit->charged);
+                BOOST_CHECK_EQUAL(pending, g->unconsumed);
+                BOOST_CHECK(!g->callback && !g->buffer);
+                // GateDownload::pull逐次检查unconsumed==0；不能把跨loop迭代计数不变当作无预读证据。
+                if (cancel) g->cancelFromRuntime();
+                return true;
+            });
+            std::cout << "real download WouldBlock: accepted=" << sent << " lastAccepted=" << (65536 - pending)
+                      << " pending=" << pending << " pulls=" << pulls << " cancel=" << cancel << '\n';
+            f.until([&] {c.read();return c.eof; });
+            status(c.bytes, 200);
+            if (cancel) {
+                BOOST_CHECK_EQUAL(g->consumedBytes, sent);
+                BOOST_CHECK_EQUAL(g->pulls, pulls);
+                BOOST_CHECK(body(c.bytes).size() < length);
+            } else {
+                BOOST_CHECK_EQUAL(body(c.bytes).size(), length);
+                BOOST_CHECK_EQUAL(g->consumedBytes, length);
+                BOOST_CHECK_EQUAL(g->pulls, length / 65536);
+            }
+            BOOST_CHECK(g->destroyed && g->cancelled);
+            BOOST_CHECK(!g->cancellation);
         }
-        BOOST_CHECK(g->destroyed && g->cancelled);
-        BOOST_CHECK(!g->cancellation);
-    }
 }
 // 内容响应使用独立期限，超时后可重新获得准入名额。
 BOOST_AUTO_TEST_CASE(contentDeadlineIsIndependentOfJsonAndAdmissionSlotReturns) {
@@ -432,10 +434,11 @@ std::string sharedRequest(std::string headers = {}, bool head = false) {
 }
 /// 设置单次打开任务，测试显式选择任务完成与客户端断开的顺序。
 void prepareShared(DownloadFixture& f, anof::testing::PendingCompletion<OpenedDownload>& pending, bool head = false,
-                   bool member = false) {
-    f.policy.shares.download = [&pending, head, member](VisitorContext ctx, OpenSharedDownload cmd,
-                                                        Completion<OpenedDownload> cb) {
+                   bool member = false, ContentPurpose purpose = ContentPurpose::Attachment) {
+    f.policy.shares.download = [&pending, head, member, purpose](VisitorContext ctx, OpenSharedDownload cmd,
+                                                                 Completion<OpenedDownload> cb) {
         BOOST_CHECK(bool(ctx.account) == member);
+        BOOST_CHECK(cmd.purpose == purpose);
         BOOST_CHECK(cmd.access.id == shareKey && cmd.node == uploadParent && cmd.metadataOnly == head);
         return pending.accept(std::move(cb));
     };
@@ -523,4 +526,201 @@ BOOST_AUTO_TEST_CASE(sharedOpenAfterShutdownReleasesWithoutCounting) {
     BOOST_REQUIRE(pending.finish(
         OpenedDownload{ descriptor(), std::make_unique<GateDownload>(gate), std::make_unique<GateAllowance>(credit) }));
     BOOST_CHECK(f.policy.shares.downloads.empty() && gate->cancelled && credit->cancelled);
+}
+
+// 每次条件请求均提交预览用途，打开后才选择范围或释放未用额度。
+BOOST_AUTO_TEST_CASE(previewConditionalRangeAndEmpty) {
+    DownloadFixture f;
+    for (auto [headers, expected] : { std::pair{ "", 200 }, { "Range: bytes=2-4\r\n", 206 }, { "If-Match: \"other\"\r\n", 412 }, { "Range: bytes=30-\r\n", 416 }, { "Range: bytes=0-1,3-4\r\n", 200 }, { "Range: bytes=30-\r\nIf-Range: \"other\"\r\n", 200 }, { "Range: bytes=1-\r\n", 0 } }) {
+        auto i = f.dispatcher.jobs.size();
+        Client c(f.server.listenAddress());
+        submitted(f, c, uploadRequest("GET", previewPath, {}, headers));
+        BOOST_CHECK(f.job(i)->command.purpose == ContentPurpose::Preview);
+        auto credit = std::make_shared<CreditGate>();
+        auto gate = f.open(descriptor(expected ? 10 : 0), i, true, credit);
+        f.until([&] {c.read();return c.eof; });
+        status(c.bytes, expected ? expected : 200);
+        BOOST_CHECK(c.bytes.find("filename") == std::string::npos);
+        if (expected == 200 || expected == 206)
+            BOOST_CHECK(c.bytes.find("cache-control: private, no-store") != std::string::npos);
+        if (expected == 206) BOOST_CHECK_EQUAL(body(c.bytes), "cde");
+        if (expected == 200) BOOST_CHECK_EQUAL(body(c.bytes), "abcdefghij");
+        if (expected == 416) BOOST_CHECK(c.bytes.find("content-range: bytes */10") != std::string::npos);
+        BOOST_CHECK_EQUAL(credit->charged, expected == 206 ? 3u : expected == 200 ? 10u
+                                                                                  : 0u);
+        BOOST_CHECK(credit->cancelled && gate->cancelled);
+    }
+    auto i = f.dispatcher.jobs.size();
+    Client c(f.server.listenAddress());
+    submitted(f, c, uploadRequest("GET", previewPath, {}, "If-None-Match: " + etag + "\r\n"));
+    auto gate = f.open(descriptor(), i);
+    f.until([&] {c.read();return c.eof; });
+    status(c.bytes, 304);
+    BOOST_CHECK(!gate->pulls && gate->cancelled && body(c.bytes).empty());
+    BOOST_CHECK(c.bytes.find("etag: " + etag) != std::string::npos);
+    BOOST_CHECK(c.bytes.find("cache-control: private, no-store") != std::string::npos);
+    status(f.exchange(uploadRequest("GET", previewPath + "?token=secret")), 400);
+    status(f.exchange(uploadRequest("GET", previewPath, "x")), 413);
+    BOOST_CHECK_EQUAL(f.dispatcher.jobs.size(), i + 1);
+}
+// 授权和探测错误优先于条件及范围。HEAD 的错误只发对应的表示头。
+BOOST_AUTO_TEST_CASE(previewErrorsDoNotExposeFileHeaders) {
+    DownloadFixture f;
+    struct Failure {
+        std::optional<ErrorCode> error;
+        int status;
+        const char* code;
+    };
+    const Failure cases[] = {
+        { ErrorCode::Unauthenticated, 401, "UNAUTHENTICATED" },
+        { ErrorCode::Forbidden, 403, "FORBIDDEN" },
+        { ErrorCode::NotFound, 404, "NOT_FOUND" },
+        { ErrorCode::NotAFile, 409, "NOT_A_FILE" },
+        { {}, 415, "PREVIEW_UNSUPPORTED" },
+        { ErrorCode::DownloadConcurrencyLimitReached, 429, "DOWNLOAD_CONCURRENCY_LIMIT_REACHED" },
+        { ErrorCode::IntegrityError, 500, "INTEGRITY_ERROR" },
+        { ErrorCode::Retryable, 503, "TEMPORARILY_UNAVAILABLE" }
+    };
+    for (bool head : { false, true }) {
+        for (const auto& failure : cases) {
+            auto i = f.dispatcher.jobs.size();
+            Client c(f.server.listenAddress());
+            const auto conditions = "If-None-Match: " + etag + "\r\nRange: bytes=1-2\r\n";
+            submitted(f, c, uploadRequest(head ? "HEAD" : "GET", previewPath, {}, conditions));
+            auto job = f.job(i);
+            BOOST_CHECK(job->command.metadataOnly == head && job->command.purpose == ContentPurpose::Preview);
+            if (failure.error)
+                job->result.emplace(*failure.error);
+            else
+                job->result.emplace(OpenedDownload{ descriptor(), nullptr, nullptr, PreviewUnsupported{} });
+            f.dispatcher.release(job);
+            f.until([&] { c.read(); return c.eof; });
+            status(c.bytes, failure.status);
+            for (auto key : { "etag:", "content-disposition:", "content-range:", "accept-ranges:",
+                              "Content-Length: 100000", "retry-after:" })
+                BOOST_CHECK(c.bytes.find(key) == std::string::npos);
+            if (head)
+                BOOST_CHECK(body(c.bytes).empty());
+            else
+                BOOST_CHECK(nlohmann::json::parse(body(c.bytes))["error"]["code"] == failure.code);
+        }
+    }
+}
+// 打开返回的用途不匹配或拒绝预览却携带资源时，不发送文件并立即清理。
+BOOST_AUTO_TEST_CASE(previewInvalidOpenResultsCancelBothResources) {
+    DownloadFixture f;
+    for (auto path : { contentPath, previewPath }) {
+        for (bool unsupported : { false, true }) {
+            auto i = f.dispatcher.jobs.size();
+            Client c(f.server.listenAddress());
+            submitted(f, c, uploadRequest("GET", path));
+            auto job = f.job(i);
+            auto gate = std::make_shared<ReadGate>(f.loop);
+            auto credit = std::make_shared<CreditGate>();
+            OpenedDownload opened{ descriptor(), std::make_unique<GateDownload>(gate),
+                                   std::make_unique<GateAllowance>(credit) };
+            if (unsupported)
+                opened.presentation = PreviewUnsupported{};
+            else if (path == contentPath)
+                opened.presentation = PreviewType::Jpeg;
+            job->result.emplace(std::move(opened));
+            f.dispatcher.release(job);
+            f.until([&] { c.read(); return c.eof; });
+            status(c.bytes, 500);
+            BOOST_CHECK(gate->cancelled && credit->cancelled && !gate->pulls);
+            BOOST_CHECK(c.bytes.find("content-disposition:") == std::string::npos);
+        }
+    }
+}
+namespace {
+std::string sharedPreview(bool head = false) {
+    auto input = sharedRequest("Range: bytes=7-10\r\n", head);
+    input.replace(input.find("/content"), 8, "/preview");
+    return input;
+}
+}  // namespace
+// 等待额度后分享预览按原文偏移发送，HEAD 忽略范围，均不计附件下载。
+BOOST_AUTO_TEST_CASE(sharedPreviewDoesNotCountAttachmentBytes) {
+    DownloadFixture f;
+    for (bool head : { true, false }) {
+        anof::testing::PendingCompletion<OpenedDownload> pending;
+        prepareShared(f, pending, head, false, ContentPurpose::Preview);
+        Client c(f.server.listenAddress());
+        c.send(sharedPreview(head));
+        f.until([&] { return pending.start(); });
+        auto gate = std::make_shared<ReadGate>(f.loop);
+        gate->autoRead = true;
+        auto credit = std::make_shared<CreditGate>();
+        credit->available = 0;
+        BOOST_REQUIRE(pending.finish(OpenedDownload{ descriptor(30), head ? nullptr : std::make_unique<GateDownload>(gate),
+                                                     head ? nullptr : std::make_unique<GateAllowance>(credit), PreviewType::Mp4Video }));
+        if (!head) {
+            f.until([&] { return bool(credit->wake); });
+            credit->resume(2);
+        }
+        f.until([&] {c.read();return c.eof; });
+        status(c.bytes, head ? 200 : 206);
+        BOOST_CHECK(c.bytes.find("content-type: video/mp4") != std::string::npos);
+        BOOST_CHECK(c.bytes.find(head ? "Content-Length: 30" : "content-range: bytes 7-10/30") != std::string::npos);
+        BOOST_CHECK_EQUAL(body(c.bytes), head ? "" : "hijk");
+        BOOST_CHECK_EQUAL(credit->charged, head ? 0u : 4u);
+        BOOST_CHECK(f.policy.shares.downloads.empty());
+    }
+}
+// 断连或停机先于打开回调，迟到流和额度都须释放且不会重新完成交换。
+BOOST_AUTO_TEST_CASE(sharedPreviewRetiresAfterStopOrDisconnect) {
+    for (bool stop : { false, true }) {
+        // 等待打开时没有网络写事件，读事件也可能暂停。以独立的内容响应期限触发清理。
+        HttpApiOptions options;
+        if (!stop) options.contentResponseSeconds = 0.12;
+        DownloadFixture f(options);
+        anof::testing::PendingCompletion<OpenedDownload> pending;
+        prepareShared(f, pending, false, false, ContentPurpose::Preview);
+        Client c(f.server.listenAddress());
+        c.send(sharedPreview());
+        f.until([&] { return pending.start(); });
+        if (stop)
+            f.server.stop(0, [&] { f.stopped = true; });
+        else {
+            // FIN 仍允许服务器继续发送，使用 RST 模拟连接丢失。
+            linger reset{ 1, 0 };
+            BOOST_REQUIRE_EQUAL(::setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+            ::close(c.fd);
+            c.fd = -1;
+        }
+        f.until([&] { return f.finished == 1 && (!stop || f.stopped); });
+        auto gate = std::make_shared<ReadGate>(f.loop);
+        auto credit = std::make_shared<CreditGate>();
+        BOOST_REQUIRE(pending.finish(OpenedDownload{ descriptor(), std::make_unique<GateDownload>(gate),
+                                                     std::make_unique<GateAllowance>(credit), PreviewType::Png }));
+        BOOST_CHECK(gate->cancelled && credit->cancelled && !gate->pulls && f.policy.shares.downloads.empty());
+        BOOST_CHECK_EQUAL(f.finished, 1u);
+    }
+}
+
+// 第一块已到客户端后复位连接，第二块触发实际写失败，不依赖缩短响应期限。
+BOOST_AUTO_TEST_CASE(previewDisconnectDuringBodyReleasesStreamAndAllowance) {
+    DownloadFixture f;
+    Client c(f.server.listenAddress());
+    submitted(f, c, uploadRequest("GET", previewPath));
+    auto credit = std::make_shared<CreditGate>();
+    constexpr std::size_t length = 16 * kTransferBlockBytes;
+    auto gate = f.open(descriptor(length), 0, false, credit);
+    f.until([&] { return bool(gate->callback); });
+    gate->deliver();
+    f.until([&] {
+        c.read();
+        return gate->pulls == 2 && bool(gate->callback) && body(c.bytes).size() == kTransferBlockBytes;
+    });
+    status(c.bytes, 200);
+    linger reset{ 1, 0 };
+    BOOST_REQUIRE_EQUAL(::setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+    ::close(c.fd);
+    c.fd = -1;
+    gate->autoRead = true;
+    gate->deliver();
+    f.until([&] { return f.finished == 1 && gate->destroyed && gate->task->delivered; });
+    BOOST_CHECK(gate->cancelled && credit->cancelled);
+    BOOST_CHECK(gate->consumedBytes >= kTransferBlockBytes && gate->consumedBytes < length);
+    BOOST_CHECK_EQUAL(credit->charged, gate->consumedBytes);
 }

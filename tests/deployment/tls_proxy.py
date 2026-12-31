@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """有界真实 nginx/TLS + ANOF 进程验收；不安装服务，不修改系统信任库。"""
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import argparse
 import fcntl
@@ -23,6 +24,43 @@ import uuid
 import transfer_policy
 
 PASSWORD = "isolated-TLS-fixture-password"
+
+
+def wait_for_share_time(created):
+    """回拨时先等 UTC 恢复，再验证会话、撤销及恢复。不得用尚未生效的链接证明撤销成功。"""
+    now = time.time()
+    if now >= created:
+        return
+    print(f'UTC behind share creation by {created - now:.3f}s', file=sys.stderr)
+    deadline = time.monotonic() + 12
+    # 短暂向前跳变也可能马上回拨。只在已观察到回拨时检查连续有效的时间窗口。
+    valid_since = None
+    while time.monotonic() < deadline:
+        if time.time() < created:
+            valid_since = None
+        elif valid_since is None:
+            valid_since = time.monotonic()
+        elif time.monotonic() - valid_since >= 0.5:
+            return
+        time.sleep(0.05)
+    raise RuntimeError('UTC did not recover after share creation')
+
+
+@contextmanager
+def share_exchange_time(link):
+    """只在请求前检查分享已生效。请求期间发生回拨时保留失败，不自动重发。"""
+    created = datetime.fromisoformat(link["share"]["created_at"].replace("Z", "+00:00")).timestamp()
+    wait_for_share_time(created)
+    before = time.time()
+    started = time.monotonic()
+    try:
+        yield
+    except Exception:
+        after = time.time()
+        elapsed = time.monotonic() - started
+        print(f"share age before/after exchange: {before-created:.3f}/{after-created:.3f}s, "
+              f"monotonic elapsed: {elapsed:.3f}s", file=sys.stderr)
+        raise
 
 
 def localhost_certificate(base, openssl):
@@ -124,6 +162,21 @@ def stop(proc, sig=signal.SIGTERM, check=True):
     return out or b""
 
 
+def proxy_config(deploy, base, tls_port, backend, cert, key):
+    # 修改部署示例的环境值；代理/安全策略本身不另写一套。
+    template = (deploy / 'nginx/anof.conf').read_text()
+    for old, new in [('listen 443 ssl;', f'listen 127.0.0.1:{tls_port} ssl;'),
+                     ('cloud.example.test', f'localhost:{tls_port}'),
+                     ('/etc/anof/tls/fullchain.pem', str(cert)), ('/etc/anof/tls/privkey.pem', str(key)),
+                     ('/var/log/anof/nginx/access.log', str(base / 'access.log')),
+                     ('127.0.0.1:8080', f'127.0.0.1:{backend}')]:
+        template = template.replace(old, new)
+    template = template.replace(f'server_name localhost:{tls_port};', 'server_name localhost;')
+    paths = '\n'.join(f'{n}_temp_path {base}/{n};' for n in ['client_body', 'proxy', 'fastcgi', 'uwsgi', 'scgi'])
+    text = f'daemon off; master_process off; pid {base}/nginx.pid; error_log {base}/startup.log crit; events {{ worker_connections 32; }} http {{ {paths}\n{template}\n}}'
+    return text
+
+
 def run(args):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="anof-tls-") as directory:
@@ -137,7 +190,8 @@ def run(args):
         origin = f"https://localhost:{port}"
         config = root / ".anof/config.toml"
         text = config.read_text()
-        for name, value in {"port": "0",
+        # 双向传输用例显式对齐两组限额，验证两个方向各自饱和时互不占位。
+        for name, value in {"port": "0", "max_concurrent_downloads_total": "5", "default_concurrent_downloads": "2",
                             "development_http": "false", "web_enabled": "true",
                             "public_origin": json.dumps(origin), "trusted_proxies": '["127.0.0.1"]'}.items():
             text, count = re.subn(rf"^{name}\s*=.*$", f"{name} = {value}", text, flags=re.MULTILINE)
@@ -151,57 +205,17 @@ def run(args):
                 server = subprocess.Popen([args.anof, "serve", "--root", str(root)], stdout=subprocess.PIPE,
                                           stderr=server_err)
                 backend, startup = ready(server)
-                passed_headers = ["Authorization", "Cookie", "Origin", "X-ANOF-Request", "X-ANOF-Share", "Content-Type",
-                                  "Content-Length",
-                                  "If-Match", "If-None-Match", "Range", "If-Range", "Upload-Offset"]
-                forwards = "\n".join(
-                    f"proxy_set_header {h} $http_{h.lower().replace('-', '_')};" for h in passed_headers)
-                nginx = f'''
- daemon off;
- master_process off;
- pid {base}/nginx.pid;
- error_log {base}/nginx-error.log warn;
- events {{ worker_connections 32; }}
- http {{
-   access_log off;
-   client_body_temp_path {base}/body;
-   proxy_temp_path {base}/proxy;
-   fastcgi_temp_path {base}/fastcgi;
-   uwsgi_temp_path {base}/uwsgi;
-   scgi_temp_path {base}/scgi;
-   server {{
-     listen 127.0.0.1:{port} ssl;
-     server_name localhost;
-     ssl_certificate {cert};
-     ssl_certificate_key {key};
-     if ($host != localhost) {{ return 421; }}
-     location / {{
-       proxy_pass http://127.0.0.1:{backend};
-       proxy_http_version 1.1;
-       proxy_pass_request_headers off;
-       proxy_request_buffering off;
-       proxy_buffering off;
-       proxy_connect_timeout 3s;
-       proxy_read_timeout 10s;
-       proxy_send_timeout 10s;
-       proxy_set_header Host localhost:{port};
-       proxy_set_header Connection close;
-       proxy_set_header X-Forwarded-For $remote_addr;
-       proxy_set_header X-Forwarded-Proto https;
-       {forwards}
-     }}
-   }}
- }}
-'''
+                deploy = Path(__file__).resolve().parents[2] / "deploy"
+                nginx = proxy_config(deploy, base, port, backend, cert, key)
                 conf = base / "nginx.conf"
                 conf.write_text(nginx)
                 checked = subprocess.run(
-                    [args.nginx, "-t", "-e", str(base / "nginx-error.log"), "-p", str(base) + "/", "-c", str(conf)],
+                    [args.nginx, "-t", "-e", str(base / "startup.log"), "-p", str(base) + "/", "-c", str(conf)],
                     capture_output=True, timeout=5)
                 require(checked.returncode == 0,
                         "private nginx config: " + checked.stderr.decode(errors="replace")[:2048])
                 proxy = subprocess.Popen(
-                    [args.nginx, "-e", str(base / "nginx-error.log"), "-p", str(base) + "/", "-c", str(conf)],
+                    [args.nginx, "-e", str(base / "startup.log"), "-p", str(base) + "/", "-c", str(conf)],
                     stdout=subprocess.PIPE, stderr=proxy_err)
                 deadline = time.monotonic() + 5
                 while True:
@@ -230,6 +244,13 @@ def run(args):
                         require(len(content) <= 524288, "response limit")
                         require(response.status == expected,
                                 f"{method} expected {expected}, received {response.status}")
+                        if not direct:
+                            cache = response.headers.get_all("Cache-Control", [])
+                            private = path.endswith(("/preview", "/content")) and expected in (200, 206, 304, 416)
+                            require(cache == (["private, no-store"] if private else ["no-store"]),
+                                    f"unexpected proxy cache policy for {method} {expected}: {cache}")
+                            require(response.headers.get_all("X-Content-Type-Options") == ["nosniff"],
+                                    "missing or duplicate nosniff")
                         fields = {k.lower(): v for k, v in response.getheaders()}
                         value = json.loads(content) if content and fields.get("content-type", "").startswith(
                             "application/json") else content
@@ -276,7 +297,7 @@ def run(args):
                 call("GET", "/api/v1/users/me", 200, headers=spoof)
                 _, spaces = call("GET", "/api/v1/spaces", 200, headers=read)
                 space = next(s for s in spaces["items"] if s["kind"] == "private")
-                payload = bytes(range(256)) * 128
+                payload = b"0123456789abcdef" * 2048
                 _, upload = call("POST", "/api/v1/uploads", 201,
                                  {"client_upload_id": str(uuid.uuid4()), "space_id": space["id"],
                                   "parent_id": space["root_node_id"], "name": "content.txt",
@@ -307,9 +328,13 @@ def run(args):
                 guest = "/api/v1/shared/" + share_id
                 shared_file = guest + content_path.removeprefix("/api/v1")
                 body = {"mode": "cookie", "token": link["token"]}
-                call("POST", guest + "/access", 403, body, same)
+                with share_exchange_time(link):
+                    fields, challenge = call("POST", guest + "/access", 403, body, same)
+                require("set-cookie" not in fields and challenge["error"]["details"] == {"sharer_masked_name": "A***"},
+                        "password prompt must not issue credentials")
                 body["password"] = PASSWORD
-                fields, grant = call("POST", guest + "/access", 200, body, same)
+                with share_exchange_time(link):
+                    fields, grant = call("POST", guest + "/access", 200, body, same)
                 issued = fields["set-cookie"]
                 require(grant["access_token"] is None and grant["viewer"] == "anonymous" and
                         all(x in issued.split("; ") for x in ("Secure", "HttpOnly", "SameSite=Strict", "Path=" + guest)),
@@ -318,16 +343,47 @@ def run(args):
                 anonymous = {"Cookie": share_cookie}
                 dual = {"Cookie": share_cookie + "; " + cookie}
                 require(call("GET", guest, 200, headers=dual)[1]["viewer"] == "member", "account not recognized")
+                # 同源原生请求只带 Cookie。经代理仍须保留判型、安全头、条件与字节边界。
+                require(grant["sharer_masked_name"] == "A***", "share origin")
+                for route, creds in ((content_path, read), (shared_file, anonymous), (shared_file, dual)):
+                    resource = route.removesuffix("content") + "preview"
+                    fields, empty = call("HEAD", resource, 200, headers=dict(creds, Range="bytes=0-1"))
+                    tag = fields["etag"]
+                    require(not empty and fields["content-length"] == str(len(payload)) and
+                            fields["content-disposition"] == "inline", "proxy preview HEAD")
+                    fields, sample = call("GET", resource, 206,
+                                          headers={**creds, "If-Range": tag, "Range": "bytes=7-99"})
+                    require(sample == payload[7:100] and fields["content-range"] == f"bytes 7-99/{len(payload)}"
+                            and fields["content-type"] == "text/plain" and fields["etag"] == tag
+                            and fields["content-disposition"] == "inline"
+                            and fields["x-content-type-options"] == "nosniff"
+                            and fields["content-security-policy"] == "sandbox; default-src 'none'; frame-ancestors 'none'"
+                            and fields["cache-control"].replace(" ", "") == "private,no-store", "proxy preview headers")
+                    call("GET", resource, 304, headers={**creds, "If-None-Match": tag})
+                    call("GET", resource, 412, headers={**creds, "If-Match": '"stale"'})
+                    call("GET", resource, 416, headers=dict(creds, Range=f"bytes={len(payload)}-"))
+                # 保存要求账户与分享 Cookie 同时有效，且必须携带写保护头。
+                _, dest = call("POST", "/api/v1/nodes", 201, {
+                    "name": "saved", "space_id": space["id"], "parent_id": space["root_node_id"]}, write)
+                save = {"parent_id": dest["id"], "items": [{"node_id": upload["result_node_id"]}]}
+                call("POST", guest + "/save", 403, save, dual)
+                _, saved = call("POST", guest + "/save", 200, save, {**dual, **same})
+                saved_id = saved["items"][0]["result_node_id"]
+                require(saved_id != upload["result_node_id"], "save reused node")
                 call("HEAD", shared_file, 200, headers=anonymous)
                 _, part = call("GET", shared_file, 206, headers=dict(dual, Range="bytes=1-5"))
                 require(part == payload[1:6], "shared range")
-                _, token_grant = call("POST", guest + "/access", 200, dict(body, mode="token"), same)
+                with share_exchange_time(link):
+                    _, token_grant = call("POST", guest + "/access", 200, dict(body, mode="token"), same)
                 token_headers = {"X-ANOF-Share": token_grant["access_token"]}
                 require(call("GET", shared_file, 200, headers=token_headers)[1] == payload, "shared token download")
                 call("GET", shared_file, 400, headers={**anonymous, **token_headers})
                 call("POST", "/api/v1/shares/" + share_id + "/revoke", 204, headers=write)
                 call("GET", shared_file, 404, headers=dict(dual, Range="bytes=1-5"))
                 call("GET", shared_file, 404, headers=token_headers)
+                call("GET", shared_file.removesuffix("content") + "preview", 404, headers=dict(dual, Range="bytes=7-99"))
+                require(call("GET", "/api/v1/nodes/" + saved_id + "/preview", 200, headers=read)[1] == payload,
+                        "revocation affected saved copy")
                 _, invite = call("POST", "/api/v1/admin/invites", 201, {}, auth)
                 member = {"login": "member", "password": PASSWORD, "credential_mode": "bearer"}
                 call("POST", "/api/v1/auth/register", 201, {**member, "display_name": "Member", "invite_token": invite["token"]})
@@ -345,7 +401,8 @@ def run(args):
                 proxy = None
                 logs = startup + stop(server)
                 server = None
-                logs += (base / "server.err").read_bytes() + (base / "nginx-error.log").read_bytes()
+                logs += (base / "access.log").read_bytes()
+                logs += (base / "server.err").read_bytes() + (base / "startup.log").read_bytes()
                 for secret in (PASSWORD, cookie, bearer["access_token"], link["token"],
                                share_cookie.split("=", 1)[1], token_grant["access_token"]):
                     require(secret.encode() not in logs, "secret found in process logs")

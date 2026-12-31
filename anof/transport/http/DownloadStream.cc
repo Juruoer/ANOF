@@ -136,9 +136,19 @@ void DownloadState::open(TaskCompletion<OpenedDownload> completed) {
         auto opened = std::move(*result).value();
         stream_ = std::move(opened.stream);
         allowance_ = std::move(opened.allowance);
-        // HEAD 只允许描述，正文 GET 还必须取得相互配套的流和额度。
-        if (command_.metadataOnly == static_cast<bool>(allowance_) || opened.descriptor.nodeId != command_.id ||
-            command_.metadataOnly == static_cast<bool>(stream_)) {
+        // 不支持的预览已经完成清理，即使 GET 也没有流。禁止将目的不符的回执降级成附件。
+        const bool preview = command_.purpose == ContentPurpose::Preview;
+        const auto* type = std::get_if<PreviewType>(&opened.presentation);
+        const bool attachment = std::holds_alternative<Attachment>(opened.presentation);
+        if (opened.descriptor.nodeId != command_.id || (preview ? attachment : !attachment)) {
+            fail(ProtocolError::InternalError);
+            return;
+        }
+        if (std::holds_alternative<PreviewUnsupported>(opened.presentation)) {
+            fail(stream_ || allowance_ ? ProtocolError::InternalError : ProtocolError::PreviewUnsupported);
+            return;
+        }
+        if (command_.metadataOnly == static_cast<bool>(allowance_) || command_.metadataOnly == static_cast<bool>(stream_)) {
             fail(ProtocolError::InternalError);
             return;
         }
@@ -149,7 +159,7 @@ void DownloadState::open(TaskCompletion<OpenedDownload> completed) {
             });
             if (terminal_) return;
         }
-        auto plan = downloadResponse(opened.descriptor, conditions_, command_.metadataOnly, request_);
+        auto plan = downloadResponse(opened.descriptor, conditions_, command_.metadataOnly, request_, type ? std::optional{ *type } : std::nullopt);
         conditions_.clear();
         if (!plan) {
             fail(transferError(plan.error().code));

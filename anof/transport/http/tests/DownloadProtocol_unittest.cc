@@ -120,3 +120,37 @@ BOOST_AUTO_TEST_CASE(conditionCopyOwnsOnlyBoundedNeededHeaders) {
     h.append("If-Match", std::string(65537, 'x'));
     BOOST_CHECK(std::holds_alternative<ProtocolError>(copyDownloadConditions(h)));
 }
+
+// 预览只返回探测类别的固定媒体类型，不输出名称或可执行文档类型。
+BOOST_AUTO_TEST_CASE(previewTypeWhitelistAndIsolationHeaders) {
+    using namespace muduox::net;
+    for (auto [type, mime] : { std::pair{ PreviewType::PlainText, "text/plain" },
+                               { PreviewType::Jpeg, "image/jpeg" },
+                               { PreviewType::Png, "image/png" },
+                               { PreviewType::Gif, "image/gif" },
+                               { PreviewType::WebP, "image/webp" },
+                               { PreviewType::Mp3, "audio/mpeg" },
+                               { PreviewType::Wav, "audio/wav" },
+                               { PreviewType::Flac, "audio/flac" },
+                               { PreviewType::OggAudio, "audio/ogg" },
+                               { PreviewType::Mp4Audio, "audio/mp4" },
+                               { PreviewType::Mp4Video, "video/mp4" },
+                               { PreviewType::WebMVideo, "video/webm" } }) {
+        for (bool head : { true, false }) {
+            auto plan = downloadResponse(descriptor(), headers("Range", "bytes=5-9"), head, rid, type);
+            BOOST_REQUIRE_EQUAL(code(plan), head ? 200 : 206);
+            auto& value = plan.value();
+            Buffer b;
+            BOOST_REQUIRE(value.headers.appendStreamHeaders(&b, HttpRequest::kHttp11,
+                                                            head ? HttpRequest::kHead : HttpRequest::kGet, value.length));
+            auto wire = b.retrieveAllAsString();
+            BOOST_CHECK(wire.find(std::string("content-type: ") + mime + "\r\n") != std::string::npos);
+            for (auto field : { "content-disposition: inline\r\n", "accept-ranges: bytes\r\n",
+                                "cache-control: private, no-store\r\n", "x-content-type-options: nosniff\r\n",
+                                "content-security-policy: sandbox; default-src 'none'; frame-ancestors 'none'\r\n" })
+                BOOST_CHECK(wire.find(field) != std::string::npos);
+            BOOST_CHECK(wire.find("filename") == std::string::npos && wire.find("家庭") == std::string::npos);
+            BOOST_CHECK(wire.find("etag: " + etag) != std::string::npos);
+        }
+    }
+}

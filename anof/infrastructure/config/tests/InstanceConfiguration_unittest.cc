@@ -351,7 +351,11 @@ BOOST_AUTO_TEST_CASE(transfer_policy_configuration_roundtrip_and_ranges) {
     const auto defaults = initial.value().transferPolicy;
     BOOST_CHECK_EQUAL(defaults.instanceMax.value(), 5);
     BOOST_CHECK_EQUAL(defaults.defaultUploads.value(), 2);
-    BOOST_CHECK_EQUAL(defaults.downloadsPerUser.value(), 2);
+    BOOST_CHECK_EQUAL(defaults.downloadsPerUser.value(), 4);
+    BOOST_CHECK_EQUAL(defaults.instanceDownloads.value(), 8);
+    BOOST_CHECK_EQUAL(initial.value().sharing.maxConcurrentAnonymousDownloads.value(), 3);
+    BOOST_CHECK_EQUAL(initial.value().sharing.maxAnonymousDownloadRateKibS.value(), 1024);
+    BOOST_CHECK_EQUAL(defaults.totalRates.download.value(), 0);
     BOOST_CHECK_EQUAL(defaults.defaultRates.upload.value(), 0);
     BOOST_CHECK_EQUAL(defaults.defaultRates.download.value(), 0);
     for (int n : { 1, 10, 16 }) {
@@ -436,7 +440,7 @@ BOOST_AUTO_TEST_CASE(sharing_settings_exact_limits_and_roundtrip) {
         int initial;
         int maximum;
     };
-    for (auto field : { Field{ "default_expiration_days", 7, 3650 }, Field{ "max_expiration_days", 365, 3650 }, Field{ "max_active_shares_per_user", 1000, 100000 }, Field{ "max_active_shares_total", 10000, 1000000 }, Field{ "share_history_retention_days", 30, 3650 }, Field{ "access_session_lifetime_minutes", 120, 10080 }, Field{ "max_concurrent_anonymous_downloads", 2, 16 }, Field{ "max_anonymous_download_rate_kib_s", 1024, 1048576 } }) {
+    for (auto field : { Field{ "default_expiration_days", 7, 3650 }, Field{ "max_expiration_days", 365, 3650 }, Field{ "max_active_shares_per_user", 1000, 100000 }, Field{ "max_active_shares_total", 10000, 1000000 }, Field{ "share_history_retention_days", 30, 3650 }, Field{ "access_session_lifetime_minutes", 120, 10080 }, Field{ "max_concurrent_anonymous_downloads", 3, 16 }, Field{ "max_anonymous_download_rate_kib_s", 1024, 1048576 } }) {
         auto name = std::string(field.key) + " = ";
         BOOST_CHECK(text.value().find(name + std::to_string(field.initial) + "\n") != std::string::npos);
         for (auto bad : { std::string("0"), std::to_string(field.maximum + 1), std::string("true"), std::string("1.0"), std::string("\"1\"") }) BOOST_CHECK(!config::detail::parseConfiguration(prefix + name + bad));

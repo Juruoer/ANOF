@@ -5,6 +5,7 @@
 #include <anof/application/ports/ContentMaintenance.h>
 #include <anof/application/ports/ContentPatchCleanup.h>
 #include <anof/application/transfer/ContentTransfer.h>
+#include <anof/domain/transfer/PreviewProbe.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteAuditRetention.h>
@@ -22,6 +23,7 @@
 #include <anof/infrastructure/system/LinuxInstanceInitializer.h>
 #include <anof/infrastructure/system/LinuxInstanceLock.h>
 #include <anof/infrastructure/system/LinuxOfflineInstanceAccess.h>
+#include <anof/infrastructure/system/LinuxShareKeyStore.h>
 #include <anof/infrastructure/system/internal/InitializationFiles.h>
 #include <sodium.h>
 #include <sqlite3.h>
@@ -83,7 +85,7 @@ struct Fixture {
         sodium_memzero(data.data(), data.size());
         return path;
     }
-    explicit Fixture(bool encrypted = true) {
+    explicit Fixture(bool encrypted = true, InstanceConfiguration settings = {}) : cfg(std::move(settings)) {
         cfg.developmentHttp = true;
         seed.quotas.privateSpace.bytes = ByteCount::from(50000000).value();
         if (encrypted) cfg.content = { ContentFormat::XChaCha20Poly1305V1, key("key") };
@@ -227,6 +229,38 @@ std::string readFile(fs::path path) {
     BOOST_REQUIRE(file);
     return { std::istreambuf_iterator<char>(file), {} };
 }
+// 完整初始化、续作和重启都保留显式配置，缺省下载值独立于上传。
+BOOST_AUTO_TEST_CASE(download_limits_survive_initialization_and_restart) {
+    for (bool custom : { false, true }) {
+        InstanceConfiguration settings;
+        if (custom) {
+            settings.transferPolicy.instanceDownloads = take(TransferCount::from(5));
+            settings.transferPolicy.downloadsPerUser = take(TransferCount::from(2));
+            settings.sharing.maxConcurrentAnonymousDownloads = take(TransferCount::from(2));
+        }
+        Fixture f(false, settings);
+        auto path = f.root / ".anof/config.toml";
+        auto text = readFile(path);
+        for (auto line : { custom ? "max_concurrent_downloads_total = 5" : "max_concurrent_downloads_total = 8",
+                           custom ? "default_concurrent_downloads = 2" : "default_concurrent_downloads = 4",
+                           custom ? "max_concurrent_anonymous_downloads = 2" : "max_concurrent_anonymous_downloads = 3" })
+            BOOST_CHECK(text.find(std::string(line) + "\n") != std::string::npos);
+        f.files.reset();
+        f.db.reset();
+        f.owner.reset();
+        auto lock = take(take(system::makeLinuxInstanceLockProvider())->acquire(f.root));
+        auto cfg = take(take(config::makeTomlContentConfigurationLoader())->load(*lock));
+        BOOST_CHECK_EQUAL(cfg.transferPolicy.instanceDownloads.value(), custom ? 5 : 8);
+        BOOST_CHECK_EQUAL(cfg.transferPolicy.downloadsPerUser.value(), custom ? 2 : 4);
+        BOOST_CHECK_EQUAL(cfg.sharing.maxConcurrentAnonymousDownloads.value(), custom ? 2 : 3);
+        BOOST_CHECK_EQUAL(cfg.sharing.maxAnonymousDownloadRateKibS.value(), 1024);
+        BOOST_CHECK_EQUAL(cfg.transferPolicy.instanceMax.value(), 5);
+        BOOST_CHECK_EQUAL(cfg.transferPolicy.defaultUploads.value(), 2);
+        f.owner = std::make_unique<ProtectedInstance>(take(protectInstance(std::move(lock), cfg, *f.bindings, *f.keys)));
+        f.reopen();
+        BOOST_CHECK(readFile(path) == text);
+    }
+}
 /// 组合单个上传的文件、数据库和原文样本，让测试能在各确认边界中断。
 struct Pipeline : Fixture {
     UtcTime now = seed.createdAt;
@@ -257,7 +291,33 @@ struct Pipeline : Fixture {
     QuotaScope scope = SpaceQuota{ seed.privateSpaceId };
     std::string data;
     VersionWindow empty{ desc.id, 0, {} };
-    Pipeline(bool encrypted, std::int64_t size, std::optional<Sha256> expected = {})
+    // 分享源由普通成员持有，以便在副本提交后通过注销事务清除原件。
+    void prepareMember(DriveTransaction& tx) {
+        const auto member = bootstrapId<UserId>(8);
+        const auto space = bootstrapId<SpaceId>(9);
+        const auto memberRoot = bootstrapId<NodeId>(7);
+        const auto folder = bootstrapId<NodeId>(8);
+        BOOST_REQUIRE(tx.users().insert({ { member, take(LoginName::parse("owner")), take(DisplayName::parse("Owner")), UserRole::Member, true, {}, {}, now, now },
+                                          bootstrapSeed().encodedPassword,
+                                          {} }));
+        BOOST_REQUIRE(tx.spaces().insert({ space, SpaceKind::Private, member, memberRoot }));
+        BOOST_REQUIRE(tx.nodes().insertRoot({ memberRoot, space, member, now }));
+        take(tx.nodes().insertDirectory({ folder, space, memberRoot, "folder", member, now }));
+        take(tx.nodes().insertDirectory({ bootstrapId<NodeId>(9), space, folder, "empty", member, now }));
+        scope = SpaceQuota{ space };
+        auto limit = seed.quotas.privateSpace;
+        auto nodes = take(NodeCount::from(3));
+        BOOST_REQUIRE(tx.quotas().insert(scope, { { limit, { {}, nodes }, {} }, {} }));
+        BOOST_REQUIRE(tx.quotas().insert(PublicContributionQuota{ seed.publicSpaceId, member }, { { limit, {}, {} }, {} }));
+        BOOST_REQUIRE(tx.nodeAccounting().chargeUsed(nodes));
+        u.userId = member;
+        u.original.spaceId = space;
+        u.original.target.parentId = u.target.parentId = folder;
+    }
+
+    enum class Source { Administrator,
+                        Member };
+    Pipeline(bool encrypted, std::int64_t size, std::optional<Sha256> expected = {}, Source source = Source::Administrator)
         : Fixture(encrypted),
           desc{ take(take(crypto::makeSodiumContentIdGenerator())->contentId()), cfg.content.format,
                 FileLength::from(size).value() },
@@ -267,6 +327,7 @@ struct Pipeline : Fixture {
         u.original.expectedSha256 = expected;
         u.deadline = makeUploadDeadline(now, {}).value();
         auto tx = take(db->beginDriveWrite());
+        if (source == Source::Member) prepareMember(*tx);
         BOOST_REQUIRE(tx->uploads().insert(u));
         BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).registerContent(id, desc));
         BOOST_REQUIRE(tx->storage().reserve(charge.reservation));
@@ -393,8 +454,8 @@ struct Pipeline : Fixture {
         BOOST_REQUIRE(publishContentReservation(tx->storage(), desc));
         BOOST_REQUIRE(tx->nodeAccounting().commitReservation(quota.nodes));
         BOOST_REQUIRE(tx->quotas().commitReservation(scope, quota));
-        BOOST_REQUIRE(tx->nodes().insertFile({ { node, seed.privateSpaceId, seed.privateRootId, "test", u.userId, now }, blob }));
-        BOOST_REQUIRE(tx->nodes().advanceRevision(seed.privateRootId, Revision{}, now));
+        BOOST_REQUIRE(tx->nodes().insertFile({ { node, u.original.spaceId, u.target.parentId, u.target.name, u.userId, now }, blob }));
+        BOOST_REQUIRE(tx->nodes().advanceRevision(u.target.parentId, Revision{}, now));
         BOOST_REQUIRE(tx->transferAudit().append({ TransferEventKind::Publish, seed.requestId, u.userId, id, now, {} }));
         auto next = u;
         next.state = UploadState::Completed;
@@ -411,6 +472,238 @@ struct Pipeline : Fixture {
         return b;
     }
 };
+/// 从真实发布对象创建成员分享。目标为另一账户的个人根目录。
+struct SharedSource : Pipeline {
+    NodeId folder = u.target.parentId;
+    NodeId copy = bootstrapId<NodeId>(11);
+    NodeId emptyCopy = bootstrapId<NodeId>(12);
+    NodeId nestedCopy = bootstrapId<NodeId>(13);
+    NodeId fileCopy = bootstrapId<NodeId>(14);
+    ShareId share;
+    explicit SharedSource(bool encrypted)
+        : Pipeline(encrypted, 65543, {}, Source::Member), share(createLink()) {}
+
+    ShareId createLink() {
+        confirm(patch(desc.length.value()));
+        publish();
+        auto store = take(system::makeLinuxShareKeyStore());
+        auto key = take(store->load(*owner->lease, seed.identity.instanceId));
+        auto issued = take(key->issue());
+        ShareInfo info{ issued.id, u.userId, bootstrapId<OperationId>(15), folder, "folder", NodeKind::Directory,
+                        now, now + std::chrono::hours(24), false };
+        auto tx = take(db->beginDriveWrite());
+        BOOST_REQUIRE(dynamic_cast<ShareRepository&>(*tx).createShare(
+            info, { issued.digest, std::move(issued.sealed), {} }, {}, seed.requestId));
+        BOOST_REQUIRE(tx->commit());
+        return info.id;
+    }
+
+    /// 每笔保存都从当前事务重新取得范围、账户、目标及源树版本。
+    DirectoryCopyPlan plan(DriveTransaction& tx) {
+        auto& shares = dynamic_cast<ShareReader&>(tx);
+        auto row = take(shares.findShare(share));
+        BOOST_REQUIRE(row && row->owner == u.userId);
+        BOOST_REQUIRE(take(tx.users().find(row->owner)).value().enabled);
+        BOOST_REQUIRE(take(tx.users().find(seed.adminUserId)).value().enabled);
+        auto source = take(shares.resolve(share, folder, now));
+        auto space = take(tx.spaces().findPrivate(seed.adminUserId)).value();
+        auto path = take(tx.nodes().findActiveDirectoryPath(space.id, space.rootNodeId));
+        BOOST_REQUIRE_EQUAL(path.size(), 1U);
+        QueryBudget budget;
+        budget.activeTreeLimit = 3;
+        auto tree = take(tx.tree().activeSubtree(folder, budget));
+        auto current = take(tx.nodes().find(folder)).value();
+        return { std::move(tree), { folder, current.metadata.revision }, space.id, { space.rootNodeId, path.back().revision }, source.name, seed.adminUserId, now, { { folder, copy }, { bootstrapId<NodeId>(9), emptyCopy }, { node, nestedCopy } } };
+    }
+
+    Result<NodeDetails> save(DriveTransaction& tx) {
+        auto p = plan(tx);
+        auto total = take(validateDirectoryCopyPlan(p)).total;
+        BOOST_REQUIRE(tx.quotas().chargeUsed(SpaceQuota{ p.destinationSpace }, total));
+        BOOST_REQUIRE(tx.nodeAccounting().chargeUsed(total.nodes));
+        return dynamic_cast<DirectoryCopyRepository&>(tx).copyDirectory(p, seed.requestId);
+    }
+
+    /// 独立连接同时检查名额、对象引用和复制审计，不能只按目标名称认定成功。
+    void verifyCopies(int directories, int singleFiles) {
+        reopen();
+        auto read = take(db->beginDriveRead());
+        auto usage = take(read->quotas().get(SpaceQuota{ seed.privateSpaceId })).state.used;
+        BOOST_CHECK_EQUAL(usage.nodes.value(), 1 + directories * 3 + singleFiles);
+        BOOST_CHECK_EQUAL(usage.bytes.value(), (directories + singleFiles) * desc.length.value());
+        BOOST_CHECK_EQUAL(take(read->nodeAccounting().get()).used.value(), 6 + directories * 3 + singleFiles);
+        BOOST_CHECK_EQUAL(take(read->nodes().find(seed.privateRootId)).value().metadata.revision.value(), 1 + directories + singleFiles);
+        BOOST_CHECK(take(read->storage().get()).retained == charge.retained);
+        BOOST_CHECK(!take(read->storage().get()).reserved.value());
+        auto info = take(dynamic_cast<ShareReader&>(*read).findShare(share)).value();
+        BOOST_CHECK(!info.downloadCount.value() && !info.accessCount.value());
+        auto connection = take(openSqliteDatabase(root / ".anof/metadata.sqlite3"));
+        auto scalar = [&](const std::string& sql) {
+            auto statement = take(SqliteStatement::prepare(*connection, sql));
+            BOOST_REQUIRE(take(statement->step()));
+            return take(statement->integer(0));
+        };
+        BOOST_CHECK_EQUAL(scalar("SELECT count(*) FROM shares"), 1);
+        BOOST_CHECK_EQUAL(scalar("SELECT count(*) FROM nodes WHERE blob_id='" + blob.toString() + "'"), 1 + directories + singleFiles);
+        BOOST_CHECK_EQUAL(scalar("SELECT count(*) FROM drive_audit_events"), directories + singleFiles);
+        auto events = "SELECT count(*) FROM drive_audit_events WHERE actor_id='" + seed.adminUserId.toString() +
+                      "' AND request_id='" + seed.requestId.toString() + "' AND ";
+        BOOST_CHECK_EQUAL(scalar(events + "kind=8 AND first_id='" + folder.toString() + "' AND second_id='" + copy.toString() + "'"), directories);
+        BOOST_CHECK_EQUAL(scalar(events + "kind=2 AND first_id='" + node.toString() + "' AND second_id='" + fileCopy.toString() + "'"), singleFiles);
+    }
+};
+
+// 审计拒绝时全部回滚。丢失提交回执后，独立连接应只看到一次完整目录复制。
+BOOST_AUTO_TEST_CASE(private_share_copy_atomicity_and_unknown_commit) {
+    SharedSource f(true);
+    for (bool lost : { false, true }) {
+        auto connection = take(openSqliteDatabase(f.root / ".anof/metadata.sqlite3"));
+        if (lost) {
+            sqlite3_wal_hook(connection->handle(), [](void*, sqlite3*, const char*, int) { return SQLITE_IOERR; }, nullptr);
+        } else {
+            BOOST_REQUIRE(connection->execute(
+                "CREATE TEMP TRIGGER reject_copy BEFORE INSERT ON main.drive_audit_events "
+                "BEGIN SELECT raise(ABORT,'audit'); END"));
+        }
+        bool active = false;
+        SqliteMetadataTransaction tx(*connection, active, bootstrapBudget);
+        BOOST_REQUIRE(tx.begin());
+        auto result = f.save(tx);
+        BOOST_REQUIRE_EQUAL(bool(result), lost);
+        auto committed = tx.commit();
+        BOOST_REQUIRE(!committed);
+        if (lost) BOOST_CHECK(committed.error().code == ErrorCode::CommitOutcomeUnknown);
+        f.verifyCopies(lost ? 1 : 0, 0);
+    }
+    auto tx = take(f.db->beginDriveWrite());
+    auto duplicate = f.save(*tx);
+    BOOST_REQUIRE(!duplicate);
+    BOOST_CHECK(duplicate.error().code == ErrorCode::NameConflict);
+    BOOST_CHECK(!tx->commit());
+    tx.reset();
+    f.verifyCopies(1, 0);
+}
+
+// 预检不保留额度。另一连接收紧上限后，当前项即使先写入节点和审计也必须整体回滚。
+BOOST_AUTO_TEST_CASE(private_share_copy_rechecks_destination_quota) {
+    SharedSource f(false);
+    auto scope = SpaceQuota{ f.seed.privateSpaceId };
+    auto before = take(f.db->beginDriveRead());
+    auto quota = take(before->quotas().get(scope));
+    auto tree = take(before->tree().activeSubtree(f.folder, {}));
+    auto total = take(summarizeTree(tree)).total;
+    BOOST_REQUIRE(chargeUsed(quota.state, total));
+    auto other = take(openSqliteContentStore(*f.owner->lease, *f.owner->protection, { bootstrapBudget, {} }));
+    auto change = take(other->beginDriveWrite());
+    take(change->quotas().setLimit(scope, quota.revision, quota.state.used));
+    BOOST_REQUIRE(change->commit());
+    BOOST_CHECK(take(before->quotas().get(scope)).revision == quota.revision);
+    before.reset();
+
+    auto tx = take(f.db->beginDriveWrite());
+    auto plan = f.plan(*tx);
+    BOOST_REQUIRE(dynamic_cast<DirectoryCopyRepository&>(*tx).copyDirectory(plan, f.seed.requestId));
+    auto current = take(validateDirectoryCopyPlan(plan)).total;
+    BOOST_REQUIRE(tx->nodeAccounting().chargeUsed(current.nodes));
+    auto charged = tx->quotas().chargeUsed(scope, current);
+    BOOST_REQUIRE(!charged);
+    BOOST_CHECK(charged.error().code == ErrorCode::QuotaExceeded);
+    BOOST_CHECK(!tx->commit());
+    tx.reset();
+    f.verifyCopies(0, 0);
+}
+// 预检快照仍能读到旧状态，后续写事务必须看到另一连接提交的改名与撤销。
+BOOST_AUTO_TEST_CASE(private_share_snapshot_does_not_authorize_after_revocation) {
+    SharedSource f(false);
+    auto old = take(f.db->beginDriveRead());
+    auto& before = dynamic_cast<ShareReader&>(*old);
+    BOOST_REQUIRE(before.resolve(f.share, f.node, f.now));
+    auto other = take(openSqliteContentStore(*f.owner->lease, *f.owner->protection, { bootstrapBudget, {} }));
+    auto change = take(other->beginDriveWrite());
+    take(change->users().setDisplayName(f.u.userId, {}, take(DisplayName::parse("Changed")), f.now));
+    BOOST_REQUIRE(take(dynamic_cast<ShareRepository&>(*change).revokeShare(f.u.userId, f.share, f.seed.requestId, f.now)));
+    BOOST_REQUIRE(change->commit());
+    BOOST_CHECK_EQUAL(take(old->users().find(f.u.userId)).value().displayName.value(), "Owner");
+    BOOST_REQUIRE(before.resolve(f.share, f.node, f.now));
+    old.reset();
+    auto tx = take(f.db->beginDriveWrite());
+    BOOST_CHECK_EQUAL(take(tx->users().find(f.u.userId)).value().displayName.value(), "Changed");
+    auto result = dynamic_cast<ShareReader&>(*tx).resolve(f.share, f.node, f.now);
+    BOOST_REQUIRE(!result);
+    BOOST_CHECK(result.error().code == ErrorCode::NotFound);
+    tx.reset();
+    f.verifyCopies(0, 0);
+}
+// 分项复制后清除源账户，两个副本仍须能独立定位同一份原文和版本索引。
+BOOST_AUTO_TEST_CASE(private_share_copies_survive_source_deletion_and_gc_scan) {
+    for (bool encrypted : { false, true }) {
+        SharedSource f(encrypted);
+        {
+            auto tx = take(f.db->beginDriveWrite());
+            BOOST_REQUIRE(f.save(*tx));
+            BOOST_REQUIRE(tx->commit());
+        }
+        {
+            auto tx = take(f.db->beginDriveWrite());
+            auto source = take(dynamic_cast<ShareReader&>(*tx).resolve(f.share, f.node, f.now));
+            auto object = take(tx->blobs().findByNode(source.id)).value();
+            auto space = take(tx->spaces().findPrivate(f.seed.adminUserId)).value();
+            auto parent = take(tx->nodes().find(space.rootNodeId)).value().metadata;
+            BOOST_REQUIRE(tx->quotas().chargeUsed(SpaceQuota{ space.id }, f.quota));
+            BOOST_REQUIRE(tx->nodeAccounting().chargeUsed(f.quota.nodes));
+            BOOST_REQUIRE(tx->nodes().insertFile({ { f.fileCopy, space.id, parent.id, source.name, f.seed.adminUserId, f.now },
+                                                   object.id }));
+            BOOST_REQUIRE(tx->nodes().advanceRevision(parent.id, parent.revision, f.now));
+            BOOST_REQUIRE(tx->driveAudit().append({ f.seed.requestId, f.now, f.seed.adminUserId,
+                                                    FileCopied{ source.id, f.fileCopy } }));
+            BOOST_REQUIRE(tx->commit());
+        }
+        f.verifyCopies(1, 1);
+        {
+            auto tx = take(f.db->beginDeletionWrite());
+            auto& tasks = tx->deletions();
+            auto user = f.u.userId;
+            auto task = take(tasks.accept({ user, {}, f.seed.adminUserId, f.seed.requestId, f.now }));
+            task = take(tasks.finishTransfers({ user, task.revision }, f.now));
+            task = take(tasks.purgePrivateBatch({ user, task.revision }, f.now));
+            take(tasks.finalize({ user, task.revision }, f.now));
+            BOOST_REQUIRE(tx->commit());
+        }
+        f.reopen();
+        auto read = take(f.db->beginDriveRead());
+        BOOST_CHECK(!take(read->nodes().find(f.node)));
+        BOOST_CHECK(!take(read->spaces().findPrivate(f.u.userId)));
+        auto share = take(dynamic_cast<ShareReader&>(*read).findShare(f.share)).value();
+        BOOST_CHECK(share.state(f.now) == ShareState::Revoked);
+        auto tree = take(read->tree().activeSubtree(f.copy, {}));
+        BOOST_REQUIRE_EQUAL(tree.members.size(), 3U);
+        for (auto id : { f.copy, f.emptyCopy, f.nestedCopy, f.fileCopy }) {
+            auto node = take(read->nodes().find(id)).value().metadata;
+            BOOST_CHECK(node.createdBy == f.seed.adminUserId && node.spaceId == f.seed.privateSpaceId);
+            BOOST_CHECK(node.parentId == (id == f.copy || id == f.fileCopy ? f.seed.privateRootId : f.copy));
+            BOOST_CHECK_EQUAL(node.name, id == f.copy ? "folder" : id == f.emptyCopy ? "empty"
+                                                                                     : "test");
+        }
+        auto later = f.now + std::chrono::hours(48);
+        BOOST_CHECK(take(read->blobLifecycle().gcCandidates(later, take(PageSize::from(16)), {})).items.empty());
+        BOOST_CHECK(!take(read->blobLifecycle().record(f.blob)).value().unreferencedAt);
+        BOOST_CHECK(take(read->storage().get()).retained == f.charge.retained);
+        for (auto id : { f.nestedCopy, f.fileCopy }) {
+            auto object = take(read->blobs().findByNode(id)).value();
+            BOOST_REQUIRE(object.id == f.blob && object.contentId == f.desc.id);
+        }
+        read.reset();
+        {
+            auto tx = take(f.db->beginDriveWrite());
+            BOOST_CHECK(!tx->blobs().markUnreferenced(f.blob, {}, later));
+            BOOST_CHECK(!tx->commit());
+        }
+        auto index = take(openSqliteContentIndex(*f.owner->lease, *f.owner->protection));
+        auto point = take(index->checkpoint(ObjectFile{ f.blob }));
+        auto handle = take(f.files->openContent(ObjectFile{ f.blob }, point, ContentAccess::Read, f.empty));
+        f.read(*handle, point);
+    }
+}
 // 在线连接遇到版本标记矛盾时拒绝打开并保留原值。
 BOOST_AUTO_TEST_CASE(online_connections_reject_inconsistent_schema_markers_without_repair) {
     Fixture f;
@@ -865,10 +1158,14 @@ struct Faults : storage::detail::FileOperations {
         ++removals;
         return FileOperations::remove(fd, name);
     }
-    int writes = 0, reads = 0;
+    int writes = 0, reads = 0, lastReadFd = -1;
+    off_t readEnd = 0;
     ssize_t read(int fd, void* data, std::size_t n, off_t at) override {
         ++reads;
-        return FileOperations::read(fd, data, std::min<std::size_t>(n, 29), at);
+        lastReadFd = fd;
+        auto size = FileOperations::read(fd, data, std::min<std::size_t>(n, 29), at);
+        if (size > 0) readEnd = std::max(readEnd, at + size);
+        return size;
     }
     ssize_t write(int fd, const void* data, std::size_t n, off_t at) override {
         if (noSpace && writes) {
@@ -887,6 +1184,58 @@ struct Faults : storage::detail::FileOperations {
         return FileOperations::sync(fd, data);
     }
 };
+// 通过下载使用的文件端口读取受限前缀。每次底层最多返回 29 字节，探测不得读取第二块。
+BOOST_AUTO_TEST_CASE(preview_prefix_random_ranges_and_handle_lifetime) {
+    for (bool encrypted : { false, true }) {
+        Pipeline f(encrypted, 65543);
+        f.confirm(f.patch(f.desc.length.value()));
+        auto blob = f.publish();
+        auto ops = std::make_shared<Faults>();
+        auto& lease = *f.owner->lease;
+        auto& keys = *f.owner->protection;
+        auto factory = take(storage::detail::makeContentFactory(ops));
+        ContentTransfer transfer(take(factory->open(lease, keys)), take(openSqliteContentIndex(lease, keys)),
+                                 take(storage::openLocalTransferUtilities(lease, keys)));
+        TransferFileStore& reader = transfer;
+        auto file = std::get<OwnedTransferFile>(reader.open(ObjectFile{ blob.id }, false));
+        TransferBlock out;
+        auto check = [&](std::int64_t start, std::size_t size) {
+            BOOST_REQUIRE(!reader.read(*file, offset(start), size, out).index());
+            BOOST_REQUIRE_EQUAL(out.size, size);
+            BOOST_CHECK(std::equal(out.bytes.data(), out.bytes.data() + size, f.data.data() + start));
+        };
+        ops->reads = 0;
+        ops->readEnd = 0;
+        check(0, PreviewProbe::required(blob.size));
+        BOOST_CHECK_EQUAL(out.size, 32768U);
+        BOOST_CHECK_GT(ops->reads, 1);
+        BOOST_CHECK_EQUAL(ops->readEnd, encrypted ? kContentHeaderBytes + kContentBlockBytes + kContentRecordOverhead : kContentBlockBytes);
+        BOOST_REQUIRE(PreviewProbe::from(blob.size, { reinterpret_cast<const char*>(out.bytes.data()), out.size }));
+        check(65535, 8);
+        check(32767, 17);
+        check(4099, 59);
+        auto fd = ops->lastReadFd;
+        BOOST_REQUIRE(::fcntl(fd, F_GETFD) >= 0);
+        file.reset();
+        BOOST_CHECK(::fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+
+        auto path = f.root / ".anof" / blob.storageKey();
+        if (encrypted) {
+            auto bytes = readFile(path);
+            bytes[kContentHeaderBytes + kContentBlockBytes + kContentRecordOverhead + kContentVersionBytes] ^= 1;
+            std::ofstream(path, std::ios::binary) << bytes;
+            file = std::get<OwnedTransferFile>(reader.open(ObjectFile{ blob.id }, false));
+            check(0, PreviewProbe::required(blob.size));
+            auto failed = reader.read(*file, offset(32767), 2, out);
+            BOOST_CHECK(std::get<TransferFileError>(failed) == TransferFileError::Integrity);
+            BOOST_CHECK_EQUAL(out.size, 0U);
+            file.reset();
+        }
+        fs::resize_file(path, 13);
+        auto result = reader.open(ObjectFile{ blob.id }, false);
+        BOOST_CHECK(std::get<TransferFileError>(result) == TransferFileError::Integrity);
+    }
+}
 /// 保持追加句柄跨越提交，以操作计数区分原地清理和全量恢复。
 struct AppendPipeline : Pipeline {
     std::shared_ptr<Faults> ops = std::make_shared<Faults>();

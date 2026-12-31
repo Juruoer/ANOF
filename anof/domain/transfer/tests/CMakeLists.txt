@@ -1,2 +1,5 @@
 anof_add_unit_test(anof_transfer_values_unittest TransferValues_unittest.cc)
 set_tests_properties(anof_transfer_values_unittest PROPERTIES TIMEOUT 30 LABELS "unit;domain;transfer")
+
+anof_add_unit_test(anof_preview_probe_unittest PreviewProbe_unittest.cc)
+set_tests_properties(anof_preview_probe_unittest PROPERTIES TIMEOUT 30 LABELS "unit;domain;transfer;security")

@@ -34,9 +34,9 @@ inline TransferRates resolveRates(TransferRates defaults, const TransferRateOver
 struct TransferPolicySettings {
     TransferCount instanceMax = TransferCount::from(5).value();
     TransferCount defaultUploads = TransferCount::from(2).value();
-    TransferCount downloadsPerUser = TransferCount::from(2).value();
+    TransferCount downloadsPerUser = TransferCount::from(4).value();
     TransferRates defaultRates{};
-    TransferCount instanceDownloads = TransferCount::from(5).value();
+    TransferCount instanceDownloads = TransferCount::from(8).value();
     TransferRates totalRates{};
 };
 
@@ -45,7 +45,7 @@ struct TransferAdmissionPolicy {
     TransferCount uploads = TransferCount::from(2).value();
     TransferRates rates;
     TransferRateOverrides userRates{};
-    TransferCount downloads = TransferCount::from(2).value();
+    TransferCount downloads = TransferCount::from(4).value();
 };
 
 /// 并发数逐方向受实例上限约束，速率按用户、在线默认、配置默认的顺序取值。

@@ -29,7 +29,9 @@ struct IdentityExecutorOptions {
 class IdentityExecutor final : public IdentityDispatcher, public AccountDeletionDispatcher, public ManagementBatchDispatcher, public InviteHistoryDispatcher, public ShareManagementDispatcher {
 public:
     /// 访客兑换和只读请求独立验证账户，不能借用普通节点授权。
-    TaskSubmission submit(VisitorContext, OpenShare, Completion<ShareGrant>);
+    TaskSubmission submit(VisitorContext, OpenShare, Completion<ShareExchange>);
+    /// 预检与每个目标分开派发，共用一个身份任务名额。
+    TaskSubmission submit(RequestContext, SaveSharedNodes, Completion<SaveSharedNodesReply>);
     TaskSubmission submit(VisitorContext, ShareAccess, Completion<ShareVisit>);
     TaskSubmission submit(VisitorContext, ListSharedChildren, Completion<Page<SharedNode, ChildPosition>>);
 

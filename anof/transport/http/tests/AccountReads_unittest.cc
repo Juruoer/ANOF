@@ -81,7 +81,7 @@ public:
                   return {};
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
-              batches, policy, policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview,
+              batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
               cursors, developmentConfiguration(),
               { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);

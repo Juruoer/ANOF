@@ -23,8 +23,10 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/shares/:share_id/revoke",
         "/api/v1/shared/:share_id",
         "/api/v1/shared/:share_id/access",
+        "/api/v1/shared/:share_id/save",
         "/api/v1/shared/:share_id/nodes/:node_id/children",
         "/api/v1/shared/:share_id/nodes/:node_id/content",
+        "/api/v1/shared/:share_id/nodes/:node_id/preview",
         "/api/v1/users/me/upload-capacity",
         "/api/v1/users/me/download-concurrency",
         "/api/v1/admin/users/:user_id/download-concurrency",
@@ -59,6 +61,7 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/nodes/:node_id",
         "/api/v1/nodes/:node_id/children",
         "/api/v1/nodes/:node_id/content",
+        "/api/v1/nodes/:node_id/preview",
         "/api/v1/nodes/:node_id/copy",
         "/api/v1/search",
         "/api/v1/spaces",
@@ -127,8 +130,9 @@ RequestId RequestTrace::requestId(muduox::net::HttpExchangeId exchange) const {
 muduox::net::HttpResponseHeaderPolicy RequestTrace::headerPolicy() const {
     return [trace = *this](const auto& request, auto, auto, auto& headers) {
         headers.set("X-Request-ID", trace.requestId(request.exchange).toString());
-        // 下载表示要求 private；其余响应仍强制 no-store。
-        if (headers.view().getSingle("Cache-Control").value != "private,no-store")
+        // 附件和预览保留各自的 private 指令，其余响应仍强制 no-store。
+        const auto cache = headers.view().getSingle("Cache-Control").value;
+        if (cache != "private,no-store" && cache != "private, no-store")
             headers.set("Cache-Control", "no-store");
     };
 }

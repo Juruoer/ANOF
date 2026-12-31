@@ -89,7 +89,21 @@
 
 [TransferFileStore.h](TransferFileStore.h) 使用类型化 Upload/Blob key 和独占不透明句柄；无 fd 或任意输入路径。磁盘错误区分无空间、暂时故障、完整性和结果未知。单次读写/哈希至多 64 KiB，短写和 EINTR 由适配器处理；提前 EOF 为完整性错误。发布不覆盖且同步目录；删除不存在文件也须同步父目录。目录枚举有界，未知项不转为可操作 key。接口调用本身同步，必须在 disk worker 执行，不能在 loop 或持有事务期间调用。
 
-[TransferDispatcher.h](TransferDispatcher.h) 定义创建、查询、完成、取消、PATCH、下载和预算命令，DTO 位于 [TransferCommands.h](../transfer/TransferCommands.h)。PATCH 偏移冲突有独立类型，只在授权后返回当前 offset。feed/pull 接纳后转移唯一缓冲并恰一次延后回调，拒绝时缓冲仍归调用者；finish 成功代表数据同步及元数据确认完成。流取消/析构不等于磁盘或事务结束，协调器必须保留资格直至工作退休。下载流返回前须取得 Blob 读取资格并完成文件检查。`UploadDispatcher` 单独提供上传与 storage 能力，`TransferDispatcher` 继承它并增加下载操作；不要求上传实现提供下载占位方法。[UploadExecutor](../../runtime/UploadExecutor.h) 已实现完整传输端口和监听前恢复。OpenDownloadCommand.metadataOnly 用于 HEAD，完成文件检查及关闭后返回空 stream；GET 返回可 pull 的流。下载块须通过 consumed 报告 writer 实际接纳字节，再读取下一块；setCancellationCallback 用于传播禁用/无进展/停止取消。本地文件适配提供基础操作及 syncPublication。
+[TransferDispatcher.h](TransferDispatcher.h) 的 `UploadDispatcher` 提供上传和存储预算操作，`TransferDispatcher` 在此基础上增加下载。命令见 [TransferCommands.h](../transfer/TransferCommands.h)。PATCH 偏移冲突只在授权后返回当前偏移。`feed` 和 `pull` 接纳后移交缓冲区，稍后回调一次。拒绝时缓冲区仍归调用者。`finish` 成功表示数据已同步且元数据已确认。
+
+### 下载和预览的返回值
+
+普通和分享读取都返回 `OpenedDownload`。先核对节点和 `presentation` 是否符合请求目的，再检查 `stream` 和 `allowance`。仅凭流为空无法判断请求失败。
+
+| 读取结果 | 正文流和带宽额度 |
+| --- | --- |
+| 附件 `Attachment` 或可预览的 `PreviewType` | HEAD 已关闭文件，两者均空。GET 同时交付两者，包括空文件 |
+| 不支持预览 `PreviewUnsupported` | HEAD 和 GET 都已完成清理，两者均空。不得改成附件 |
+| 授权失败、短读或认证失败 | 返回错误，不交付打开结果 |
+
+通过 `consumed` 报告 writer 实际接纳的字节数，整块消费完才能继续读取。`setCancellationCallback` 用于传播账户禁用、无进展或停机取消。流析构只发起清理，读取资格保留到文件关闭和在途工作结束。
+
+### 初始化与发布
 
 [TransferInitialization.h](../maintenance/TransferInitialization.h) 定义初始化与引导的必填预算包装值。初始化用例/runtime 接纳 TransferInitOptions，数据库 createCurrent 接纳 TransferBootstrapSeed；磁盘余量统一由 InstanceConfiguration.diskSafety 传递。节点账本由 initialNodeAccounting 校验种子并计算根节点数，要求与身份、额度、预算同事务引导。不提供旧实例升级。
 
@@ -151,6 +165,10 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 
 ## 分享授权
 
-[ShareDispatcher](ShareDispatcher.h) 区分所有者命令和访客请求。所有者必须有账户会话。访客每次读取都要出示短期凭据，附带账户凭据时也必须验证该账户。服务不能把失效的登录态改作匿名访问。
+[ShareDispatcher.h](ShareDispatcher.h) 中的 `ShareDispatcher` 负责管理命令、分享根查询、目录列表及内容读取。访客读取要出示短期凭据，附带的账户凭据也必须有效，不能把失效登录降级为匿名。
+
+`ShareActionDispatcher` 接收两类命令。兑换结果 `ShareExchange` 可能是密码挑战或正式授权，只有后者可交付令牌。保存命令携带短期访问凭据，调用上下文必须另带接收者的账户会话。调用方保留 `BatchStopSignal`，断开时请求停止。已开始的事务仍可能提交。详见[保存用例](../sharing/README.md#保存到个人空间)。
+
+[TreeReader](TreeRepository.h) 通过 `QueryBudget::activeTreeLimit` 接收本次还能展开的节点数。树过大返回 `TreeLimitExceeded`，查询资源耗尽返回 `QueryLimitExceeded`。不能把截断的结果当作完整目录复制。
 
 [ShareRepository](ShareRepository.h) 在元数据快照或写事务内提供分享及节点范围查询。[ShareProtection](ShareProtection.h) 负责签发、回看和校验凭据，密码计算在事务外完成。授权与签发之间需要重新检查的条件见[分享用例](../sharing/README.md)。[ShareMaintenance](ShareMaintenance.h) 约定维护时的密钥核对和历史转换，恢复不能重新签发旧链接。

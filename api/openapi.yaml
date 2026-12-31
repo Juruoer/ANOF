@@ -5,10 +5,10 @@ info:
   license:
     name: BSD 3-Clause License
     identifier: BSD-3-Clause
-  version: 0.3.1
+  version: 0.3.2
   x-anof-implementation-status: implemented
   description: |-
-    使用邀请码注册，登录后从空间列表获取根目录 ID，即可浏览、上传和下载文件。浏览器请通过同源 HTTPS 入口访问服务。
+    使用邀请码注册，登录后从空间列表获取根目录 ID，即可浏览、上传、预览和下载文件。浏览器请通过同源 HTTPS 入口访问服务。
 
     **会话**　访问受保护的接口时只使用一种凭据，选择 `Authorization: Bearer <token>` 或 `__Host-anof_session` Cookie。混用凭据或重复提交身份字段会返回 400。Cookie 写请求需要同源 `Origin` 和 `X-ANOF-Request: 1`。
 
@@ -42,8 +42,8 @@ tags:
     x-displayName: 文件上传
     description: 先登记上传，再从服务端确认的偏移量分段写入，最后提交校验和发布请求。保留上传 ID，便于断线后继续。
   - name: Downloads
-    x-displayName: 文件下载
-    description: 下载和续传使用内容 ETag。节点信息中的 ETag 用于元数据操作，两者不能互换。
+    x-displayName: 文件下载与预览
+    description: 预览和下载共用并发、带宽及内容 ETag。节点信息中的 ETag 用于元数据操作，两者不能互换。
   - name: TransferPolicies
     x-displayName: 传输策略
     description: 上传和下载分别计数，同一账户的所有会话共享名额和带宽。普通用户可查看自己的策略，管理员还可以调整默认速率和指定账户的设置。
@@ -67,7 +67,7 @@ tags:
     description: 分享者管理本人的私有文件和目录链接，撤销保留历史，删除不可恢复。
   - name: SharedAccess
     x-displayName: 访问分享
-    description: 先兑换短期访问资格，再浏览或下载。账户会话可选，提供时仍须有效。
+    description: 先兑换短期访问资格，再浏览、预览或下载。保存到个人空间还需要有效账户会话。
   - name: Overview
     x-displayName: 实例概况
     description: 管理员读取实例配置和占用情况，实时刷新可单独查询传输名额。
@@ -508,7 +508,7 @@ paths:
       tags:
       - SharedAccess
       summary: 取得短期分享访问资格
-      description: '仅从正文读取长期令牌。cookie 模式须同源 Origin 和 X-ANOF-Request: 1，响应 access_token 为 null。token 模式返回 X-ANOF-Share 所需值。账户凭据可省略，提交时必须有效。'
+      description: '仅从正文读取长期令牌。cookie 模式须同源 Origin 和 X-ANOF-Request: 1，响应 access_token 为 null。token 模式返回 X-ANOF-Share 所需值。账户凭据可省略，提交时必须有效。成功时返回分享来源。仅有效链接缺少密码时，403 SHARE_PASSWORD_REQUIRED 在 error.details.sharer_masked_name 中提供来源，不签发凭据或披露文件信息。'
       parameters:
       - name: share_id
         in: path
@@ -583,7 +583,7 @@ paths:
       tags:
       - SharedAccess
       summary: 读取分享根节点
-      description: 重验账户、访问资格及当前目标。viewer 表示本次请求使用的身份，expires_at 为访问截止时间。
+      description: 重验账户、访问资格及当前目标。viewer 表示本次请求使用的身份，sharer_masked_name 取自分享者当前显示名称，expires_at 为访问截止时间。
       parameters:
       - name: share_id
         in: path
@@ -626,6 +626,134 @@ paths:
           $ref: '#/components/responses/Share500'
         '503':
           $ref: '#/components/responses/Share503'
+        default:
+          $ref: '#/components/responses/M2ProtocolError'
+  /api/v1/shared/{share_id}/save:
+    post:
+      operationId: saveSharedNodes
+      tags:
+      - SharedAccess
+      summary: 保存到我的云盘
+      description: |-
+        登录后将分享中的文件或完整目录复制到本人个人空间。匿名取得的短期凭据仍有效时可继续使用。账户、分享各选一种凭据，任一 Cookie 参与时须同源 Origin 和 X-ANOF-Request: 1。不接受查询参数或 If-Match，请求和回执各限 64 KiB。
+
+        一次选择 1～100 项，累计含目录自身最多 1,000 个节点，结果深度最多 128。不得同时选择祖先和后代，目录不得保存到自身或后代。整批预检失败不写入。随后逐项重新核验并独立提交，按执行时的名称和内容复制。同名不覆盖。扣接收者逻辑容量和节点额度，不计下载。副本在分享撤销后仍可使用。
+
+        200 也可能部分失败。独立失败可继续，授权或目标失效、预算耗尽、服务故障及提交未知时停止后续项。预检和逐项执行共用 5 秒调度预算，超时后不再启动新项。UNKNOWN 或断连后先查询目标，不自动重试，同名不能证明成功。
+      parameters:
+      - name: share_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M3Id'
+      - $ref: '#/components/parameters/M5Origin'
+      - $ref: '#/components/parameters/M5BrowserRequest'
+      security:
+      - ShareHeader: []
+        BearerSession: []
+      - ShareHeader: []
+        CookieSession: []
+      - ShareCookie: []
+        BearerSession: []
+      - ShareCookie: []
+        CookieSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveSharedNodesRequest'
+            example:
+              parent_id: 00000000-0000-4000-8000-000000000001
+              items:
+              - node_id: 00000000-0000-4000-8000-000000000002
+              - node_id: 00000000-0000-4000-8000-000000000003
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+      responses:
+        '200':
+          description: 按源节点返回逐项结果
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SaveSharedNodesReply'
+              example:
+                items:
+                - id: 00000000-0000-4000-8000-000000000002
+                  outcome: SUCCEEDED
+                  result_node_id: 00000000-0000-4000-8000-000000000004
+                - id: 00000000-0000-4000-8000-000000000003
+                  outcome: REJECTED
+                  code: NAME_CONFLICT
+        '400':
+          $ref: '#/components/responses/Share400'
+        '401':
+          $ref: '#/components/responses/Share401'
+        '403':
+          $ref: '#/components/responses/Share403'
+        '404':
+          $ref: '#/components/responses/Share404'
+        '409':
+          description: PARENT_NOT_DIRECTORY DIRECTORY_CYCLE TREE_LIMIT_EXCEEDED
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/M2RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/M2NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - code
+                    - message
+                    - request_id
+                    - details
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                        - PARENT_NOT_DIRECTORY
+                        - DIRECTORY_CYCLE
+                        - TREE_LIMIT_EXCEEDED
+                      message:
+                        type: string
+                        minLength: 1
+                      request_id:
+                        $ref: '#/components/schemas/M2OutputId'
+                      details:
+                        type: object
+                        additionalProperties: false
+          x-anof-error-codes:
+          - PARENT_NOT_DIRECTORY
+          - DIRECTORY_CYCLE
+          - TREE_LIMIT_EXCEEDED
+        '413':
+          $ref: '#/components/responses/Share413'
+        '415':
+          $ref: '#/components/responses/Share415'
+        '500':
+          $ref: '#/components/responses/Share500'
+        '503':
+          $ref: '#/components/responses/Share503'
+        '507':
+          $ref: '#/components/responses/Share507'
         default:
           $ref: '#/components/responses/M2ProtocolError'
   /api/v1/shared/{share_id}/nodes/{node_id}/children:
@@ -795,6 +923,149 @@ paths:
           description: 框架/解析器/代理可能返回非JSON或空错误，关联头也可能缺失；已开始内容响应后的错误只能断连。不能据此重发写请求。
         '403':
           $ref: '#/components/responses/DownloadHead403'
+      parameters:
+      - name: share_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M3Id'
+      - $ref: '#/components/parameters/M3NodeId'
+      - $ref: '#/components/parameters/M3ContentIfMatch'
+      - $ref: '#/components/parameters/M3ContentIfNoneMatch'
+      - $ref: '#/components/parameters/M3ContentIfModifiedSince'
+      - $ref: '#/components/parameters/M3ContentIfUnmodifiedSince'
+      - $ref: '#/components/parameters/M3ContentRange'
+      - $ref: '#/components/parameters/M3ContentIfRange'
+      - $ref: '#/components/parameters/M5Origin'
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+      security:
+      - ShareHeader: []
+      - ShareHeader: []
+        BearerSession: []
+      - ShareHeader: []
+        CookieSession: []
+      - ShareCookie: []
+      - ShareCookie: []
+        BearerSession: []
+      - ShareCookie: []
+        CookieSession: []
+  /api/v1/shared/{share_id}/nodes/{node_id}/preview:
+    get:
+      operationId: getSharedPreview
+      tags:
+      - SharedAccess
+      summary: 读取分享文件预览内容
+      description: |-
+        每次请求都需对应分享的有效短期凭据。匿名访客跨链接共享额度，登录访客使用本人额度。失效账户返回 401，不降级。越界或分享不可用返回 404。预览不增加分享下载次数。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
+
+        按前 32 KiB 原文判定类型，允许纯文本、图片、音频和视频。空文件按空文本处理。只读原始字节，不转码。无法安全预览返回 415，客户端可提示用户下载。用 If-Match 防止跨版本拼接。先判断普通条件，再处理单段 Range。与附件共用强 ETag，无 Last-Modified，日期条件忽略。
+
+        每条活动正文流与下载共用并发和带宽，不抢占旧请求。账户或匿名名额满返回 429，实例满或服务繁忙返回 503，不保证 Retry-After。响应开始后读取失败只能断连。
+      responses:
+        '200':
+          $ref: '#/components/responses/PreviewGet200'
+        '206':
+          $ref: '#/components/responses/PreviewGet206'
+        '304':
+          $ref: '#/components/responses/DownloadGet304'
+        '400':
+          $ref: '#/components/responses/DownloadGet400'
+        '401':
+          $ref: '#/components/responses/DownloadGet401'
+        '403':
+          $ref: '#/components/responses/PreviewGet403'
+        '404':
+          $ref: '#/components/responses/DownloadGet404'
+        '409':
+          $ref: '#/components/responses/DownloadGet409'
+        '412':
+          $ref: '#/components/responses/DownloadGet412'
+        '415':
+          $ref: '#/components/responses/PreviewGet415'
+        '416':
+          $ref: '#/components/responses/DownloadGet416'
+        '429':
+          $ref: '#/components/responses/DownloadGet429'
+        '500':
+          $ref: '#/components/responses/PreviewGet500'
+        '503':
+          $ref: '#/components/responses/DownloadGet503'
+        default:
+          description: 框架/解析器/代理可能返回非JSON或空错误，关联头也可能缺失；已开始内容响应后的错误只能断连。不能据此重发写请求。
+          content:
+            '*/*':
+              schema:
+                type: string
+      parameters:
+      - name: share_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/M3Id'
+      - $ref: '#/components/parameters/M3NodeId'
+      - $ref: '#/components/parameters/M3ContentIfMatch'
+      - $ref: '#/components/parameters/M3ContentIfNoneMatch'
+      - $ref: '#/components/parameters/M3ContentIfModifiedSince'
+      - $ref: '#/components/parameters/M3ContentIfUnmodifiedSince'
+      - $ref: '#/components/parameters/M3ContentRange'
+      - $ref: '#/components/parameters/M3ContentIfRange'
+      - $ref: '#/components/parameters/M5Origin'
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+      security:
+      - ShareHeader: []
+      - ShareHeader: []
+        BearerSession: []
+      - ShareHeader: []
+        CookieSession: []
+      - ShareCookie: []
+      - ShareCookie: []
+        BearerSession: []
+      - ShareCookie: []
+        CookieSession: []
+    head:
+      operationId: headSharedPreview
+      tags:
+      - SharedAccess
+      summary: 查询分享文件预览信息
+      description: |-
+        每次请求都需对应分享的有效短期凭据。匿名访客跨链接共享额度，登录访客使用本人额度。失效账户返回 401，不降级。越界或分享不可用返回 404。预览不增加分享下载次数。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
+
+        授权后最多探测前 32 KiB 原文。成功时返回文件类型、完整长度和内容强 ETag，不占下载正文并发。忽略 Range，所有状态均无正文。415 表示不支持预览。
+      responses:
+        '200':
+          $ref: '#/components/responses/PreviewHead200'
+        '304':
+          $ref: '#/components/responses/DownloadHead304'
+        '400':
+          $ref: '#/components/responses/DownloadHead400'
+        '401':
+          $ref: '#/components/responses/DownloadHead401'
+        '403':
+          $ref: '#/components/responses/PreviewHead403'
+        '404':
+          $ref: '#/components/responses/DownloadHead404'
+        '409':
+          $ref: '#/components/responses/DownloadHead409'
+        '412':
+          $ref: '#/components/responses/DownloadHead412'
+        '415':
+          $ref: '#/components/responses/PreviewHead415'
+        '500':
+          $ref: '#/components/responses/PreviewHead500'
+        '503':
+          $ref: '#/components/responses/DownloadHead503'
+        default:
+          description: 框架/解析器/代理可能返回非JSON或空错误，关联头也可能缺失；已开始内容响应后的错误只能断连。不能据此重发写请求。
       parameters:
       - name: share_id
         in: path
@@ -6370,6 +6641,117 @@ paths:
         unsafe-requires-origin-and-request-header: true
         safe-origin-if-present-must-match: true
         forwarded-source: trusted-single-loopback-proxy-only
+  /api/v1/nodes/{node_id}/preview:
+    get:
+      operationId: getPreview
+      tags:
+      - Downloads
+      summary: 读取文件预览内容
+      description: |-
+        按个人或公共空间的文件读取权限授权。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
+
+        按前 32 KiB 原文判定类型，允许纯文本、图片、音频和视频。空文件按空文本处理。只读原始字节，不转码。无法安全预览返回 415，客户端可提示用户下载。用 If-Match 防止跨版本拼接。先判断普通条件，再处理单段 Range。与附件共用强 ETag，无 Last-Modified，日期条件忽略。
+
+        每条活动正文流与下载共用并发和带宽，不抢占旧请求。账户或匿名名额满返回 429，实例满或服务繁忙返回 503，不保证 Retry-After。响应开始后读取失败只能断连。
+      responses:
+        '200':
+          $ref: '#/components/responses/PreviewGet200'
+        '206':
+          $ref: '#/components/responses/PreviewGet206'
+        '304':
+          $ref: '#/components/responses/DownloadGet304'
+        '400':
+          $ref: '#/components/responses/DownloadGet400'
+        '401':
+          $ref: '#/components/responses/DownloadGet401'
+        '403':
+          $ref: '#/components/responses/PreviewGet403'
+        '404':
+          $ref: '#/components/responses/DownloadGet404'
+        '409':
+          $ref: '#/components/responses/DownloadGet409'
+        '412':
+          $ref: '#/components/responses/DownloadGet412'
+        '415':
+          $ref: '#/components/responses/PreviewGet415'
+        '416':
+          $ref: '#/components/responses/DownloadGet416'
+        '429':
+          $ref: '#/components/responses/DownloadGet429'
+        '500':
+          $ref: '#/components/responses/PreviewGet500'
+        '503':
+          $ref: '#/components/responses/DownloadGet503'
+        default:
+          description: 框架/解析器/代理可能返回非JSON或空错误，关联头也可能缺失；已开始内容响应后的错误只能断连。不能据此重发写请求。
+          content:
+            '*/*':
+              schema:
+                type: string
+      parameters:
+      - $ref: '#/components/parameters/M3NodeId'
+      - $ref: '#/components/parameters/M3ContentIfMatch'
+      - $ref: '#/components/parameters/M3ContentIfNoneMatch'
+      - $ref: '#/components/parameters/M3ContentIfModifiedSince'
+      - $ref: '#/components/parameters/M3ContentIfUnmodifiedSince'
+      - $ref: '#/components/parameters/M3ContentRange'
+      - $ref: '#/components/parameters/M3ContentIfRange'
+      - $ref: '#/components/parameters/M5Origin'
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
+    head:
+      operationId: headPreview
+      tags:
+      - Downloads
+      summary: 查询文件预览信息
+      description: |-
+        按个人或公共空间的文件读取权限授权。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
+
+        授权后最多探测前 32 KiB 原文。成功时返回文件类型、完整长度和内容强 ETag，不占下载正文并发。忽略 Range，所有状态均无正文。415 表示不支持预览。
+      responses:
+        '200':
+          $ref: '#/components/responses/PreviewHead200'
+        '304':
+          $ref: '#/components/responses/DownloadHead304'
+        '400':
+          $ref: '#/components/responses/DownloadHead400'
+        '401':
+          $ref: '#/components/responses/DownloadHead401'
+        '403':
+          $ref: '#/components/responses/PreviewHead403'
+        '404':
+          $ref: '#/components/responses/DownloadHead404'
+        '409':
+          $ref: '#/components/responses/DownloadHead409'
+        '412':
+          $ref: '#/components/responses/DownloadHead412'
+        '415':
+          $ref: '#/components/responses/PreviewHead415'
+        '500':
+          $ref: '#/components/responses/PreviewHead500'
+        '503':
+          $ref: '#/components/responses/DownloadHead503'
+        default:
+          description: 框架/解析器/代理可能返回非JSON或空错误，关联头也可能缺失；已开始内容响应后的错误只能断连。不能据此重发写请求。
+      parameters:
+      - $ref: '#/components/parameters/M3NodeId'
+      - $ref: '#/components/parameters/M3ContentIfMatch'
+      - $ref: '#/components/parameters/M3ContentIfNoneMatch'
+      - $ref: '#/components/parameters/M3ContentIfModifiedSince'
+      - $ref: '#/components/parameters/M3ContentIfUnmodifiedSince'
+      - $ref: '#/components/parameters/M3ContentRange'
+      - $ref: '#/components/parameters/M3ContentIfRange'
+      - $ref: '#/components/parameters/M5Origin'
+      x-anof-browser-security:
+        mixed-credentials: reject-400
+        cookie-enabled-required: true
+        unsafe-requires-origin-and-request-header: true
+        safe-origin-if-present-must-match: true
+        forwarded-source: trusted-single-loopback-proxy-only
   /api/v1/admin/storage:
     get:
       operationId: getStorage
@@ -8584,6 +8966,133 @@ components:
       schema:
         type: string
   schemas:
+    MaskedSharerName:
+      type: string
+      minLength: 4
+      maxLength: 4
+      pattern: ^.\*{3}$
+      description: 当前显示名称的首个 Unicode 码点加三个星号，首字符不适合展示时为 ****。最多 7 个 UTF-8 字节，不能据此认证身份。
+      examples:
+      - 测***
+      - X***
+      - '****'
+    SharePasswordChallenge:
+      type: object
+      additionalProperties: false
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required:
+          - code
+          - message
+          - request_id
+          - details
+          properties:
+            code:
+              type: string
+              enum:
+              - SHARE_PASSWORD_REQUIRED
+            message:
+              type: string
+              minLength: 1
+            request_id:
+              $ref: '#/components/schemas/M2OutputId'
+            details:
+              type: object
+              additionalProperties: false
+              required:
+              - sharer_masked_name
+              properties:
+                sharer_masked_name:
+                  $ref: '#/components/schemas/MaskedSharerName'
+    SaveSharedNodesRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - parent_id
+      - items
+      properties:
+        parent_id:
+          $ref: '#/components/schemas/M3Id'
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - node_id
+            properties:
+              node_id:
+                $ref: '#/components/schemas/M3Id'
+      description: parent_id 只能指向本人个人空间的活动目录。每项选择分享根或可见后代，不可重复或同时选择祖先和后代。
+    SaveSharedNodesReply:
+      type: object
+      additionalProperties: false
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              - result_node_id
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: SUCCEEDED
+                result_node_id:
+                  $ref: '#/components/schemas/M2OutputId'
+            - type: object
+              additionalProperties: false
+              required:
+              - id
+              - outcome
+              - code
+              properties:
+                id:
+                  $ref: '#/components/schemas/M2OutputId'
+                outcome:
+                  const: REJECTED
+                code:
+                  type: string
+                  enum:
+                  - UNAUTHENTICATED
+                  - FORBIDDEN
+                  - NOT_FOUND
+                  - PARENT_NOT_DIRECTORY
+                  - DIRECTORY_CYCLE
+                  - DEPTH_LIMIT_EXCEEDED
+                  - TREE_LIMIT_EXCEEDED
+                  - CONCURRENT_MODIFICATION
+                  - NAME_CONFLICT
+                  - QUOTA_EXCEEDED
+                  - NODE_LIMIT_REACHED
+                  - STORAGE_FULL
+                  - TEMPORARILY_UNAVAILABLE
+                  - QUERY_LIMIT_EXCEEDED
+                  - INTERNAL_ERROR
+                  - INTEGRITY_ERROR
+            - $ref: '#/components/schemas/BatchUnknownResult'
+            - $ref: '#/components/schemas/BatchUnexecutedResult'
+      description: 与请求同序、等长。id 是源节点，成功项的 result_node_id 是新节点。目录只返回新根。
+    PreviewBytes:
+      type: string
+      format: binary
+      description: 原始文件字节或对应范围，不转码。
     UploadConcurrencyTag:
       type: string
       description: 实例、用户、策略 revision、启动默认、实例上传上限。
@@ -8803,9 +9312,12 @@ components:
       additionalProperties: false
       required:
       - viewer
+      - sharer_masked_name
       - root
       - expires_at
       properties:
+        sharer_masked_name:
+          $ref: '#/components/schemas/MaskedSharerName'
         viewer:
           type: string
           enum:
@@ -8820,10 +9332,13 @@ components:
       additionalProperties: false
       required:
       - viewer
+      - sharer_masked_name
       - root
       - expires_at
       - access_token
       properties:
+        sharer_masked_name:
+          $ref: '#/components/schemas/MaskedSharerName'
         viewer:
           type: string
           enum:
@@ -8893,7 +9408,6 @@ components:
               - REQUEST_ORIGIN_REJECTED
               - CSRF_REQUIRED
               - COOKIE_MODE_DISABLED
-              - SHARE_PASSWORD_REQUIRED
               - SHARE_PASSWORD_INVALID
               - NOT_FOUND
               - SHARE_KEY_CONFLICT
@@ -8985,9 +9499,10 @@ components:
           description: 实例同时接收的上传正文数上限。
         max_concurrent_downloads_total:
           type: integer
+          default: 8
           minimum: 1
           maximum: 16
-          description: 实例同时发送的下载正文数上限。
+          description: 实例下载与预览共用的正文并发上限。
         default_concurrent_uploads:
           type: integer
           minimum: 1
@@ -8995,9 +9510,10 @@ components:
           description: 账户默认上传并发数，未套用账户覆盖值或实例上限。
         default_concurrent_downloads:
           type: integer
+          default: 4
           minimum: 1
           maximum: 16
-          description: 账户默认下载并发数，未套用账户覆盖值或实例上限。
+          description: 账户默认下载及预览并发数，未套用账户覆盖值或实例上限。
         max_active_uploads_per_user:
           type: integer
           minimum: 1
@@ -9035,10 +9551,13 @@ components:
           description: 终态上传历史保留期限，单位为天。
         max_concurrent_anonymous_downloads:
           type: integer
+          default: 3
           minimum: 1
           maximum: 16
+          description: 所有链接的匿名下载与预览共用，计入实例总量。
         max_anonymous_download_rate_kib_s:
           type: integer
+          default: 1024
           minimum: 1
           maximum: 1048576
           description: 全部匿名访客共享，单位 KiB/s，仍受实例上限约束。
@@ -11690,20 +12209,46 @@ components:
           schema:
             $ref: '#/components/schemas/ShareError'
     Share403Access:
-      description: SHARE_PASSWORD_REQUIRED / SHARE_PASSWORD_INVALID / FORBIDDEN / REQUEST_ORIGIN_REJECTED / CSRF_REQUIRED / COOKIE_MODE_DISABLED
+      description: 仅凭有效长期令牌请求受密码保护的分享且未提交密码时返回来源。其他 403 不含来源。
       headers:
         X-Request-ID:
           $ref: '#/components/headers/M2RequestId'
         Cache-Control:
           $ref: '#/components/headers/M2NoStore'
-        Set-Cookie:
-          description: 仅 cookie 模式。__Secure-anof_share，Secure、HttpOnly、SameSite=Strict，Path 限定为 /api/v1/shared/<share_id>。
-          schema:
-            type: string
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ShareError'
+            oneOf:
+            - $ref: '#/components/schemas/SharePasswordChallenge'
+            - allOf:
+              - $ref: '#/components/schemas/ShareError'
+              - properties:
+                  error:
+                    properties:
+                      code:
+                        type: string
+                        enum:
+                        - SHARE_PASSWORD_INVALID
+                        - FORBIDDEN
+                        - REQUEST_ORIGIN_REJECTED
+                        - CSRF_REQUIRED
+                        - COOKIE_MODE_DISABLED
+          examples:
+            passwordRequired:
+              value:
+                error:
+                  code: SHARE_PASSWORD_REQUIRED
+                  message: SHARE_PASSWORD_REQUIRED
+                  request_id: 00000000-0000-4000-8000-000000000001
+                  details:
+                    sharer_masked_name: 测***
+            wrongPassword:
+              value:
+                error:
+                  code: SHARE_PASSWORD_INVALID
+                  message: SHARE_PASSWORD_INVALID
+                  request_id: 00000000-0000-4000-8000-000000000001
+                  details: {}
     Share429Access:
       description: SESSION_LIMIT_REACHED / RATE_LIMITED
       headers:
@@ -11734,6 +12279,356 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ShareError'
+    PreviewGet200:
+      description: 完整原文。非法或多范围、空文件、If-Range 不匹配时也返回完整表示。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M3RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M3ContentCache'
+        ETag:
+          $ref: '#/components/headers/M3ContentTag'
+        Accept-Ranges:
+          schema:
+            type: string
+            const: bytes
+        X-Content-Type-Options:
+          schema:
+            type: string
+            const: nosniff
+        Content-Length:
+          $ref: '#/components/headers/M3ContentLength'
+        Content-Disposition:
+          schema:
+            type: string
+            const: inline
+        Content-Security-Policy:
+          schema:
+            type: string
+            const: sandbox; default-src 'none'; frame-ancestors 'none'
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/jpeg:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/png:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/gif:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/webp:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/mpeg:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/wav:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/flac:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/ogg:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/mp4:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        video/mp4:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        video/webm:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+    PreviewGet206:
+      description: 单段原文件字节，Content-Length 为本段长度。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M3RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M3ContentCache'
+        ETag:
+          $ref: '#/components/headers/M3ContentTag'
+        Accept-Ranges:
+          schema:
+            type: string
+            const: bytes
+        X-Content-Type-Options:
+          schema:
+            type: string
+            const: nosniff
+        Content-Length:
+          $ref: '#/components/headers/M3ContentLength'
+        Content-Disposition:
+          schema:
+            type: string
+            const: inline
+        Content-Range:
+          $ref: '#/components/headers/M3Range'
+        Content-Security-Policy:
+          schema:
+            type: string
+            const: sandbox; default-src 'none'; frame-ancestors 'none'
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/jpeg:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/png:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/gif:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        image/webp:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/mpeg:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/wav:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/flac:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/ogg:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        audio/mp4:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        video/mp4:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        video/webm:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+    PreviewGet403:
+      description: FORBIDDEN REQUEST_ORIGIN_REJECTED COOKIE_MODE_DISABLED CSRF_REQUIRED
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M2RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M2NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+            - error
+            properties:
+              error:
+                type: object
+                additionalProperties: false
+                required:
+                - code
+                - message
+                - request_id
+                - details
+                properties:
+                  code:
+                    type: string
+                    enum:
+                    - FORBIDDEN
+                    - REQUEST_ORIGIN_REJECTED
+                    - COOKIE_MODE_DISABLED
+                    - CSRF_REQUIRED
+                  message:
+                    type: string
+                    minLength: 1
+                  request_id:
+                    $ref: '#/components/schemas/M2OutputId'
+                  details:
+                    type: object
+                    additionalProperties: false
+      x-anof-error-codes:
+      - FORBIDDEN
+      - REQUEST_ORIGIN_REJECTED
+      - COOKIE_MODE_DISABLED
+      - CSRF_REQUIRED
+    PreviewGet415:
+      description: PREVIEW_UNSUPPORTED，无法可靠识别为支持的预览类型。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M2RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M2NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+            - error
+            properties:
+              error:
+                type: object
+                additionalProperties: false
+                required:
+                - code
+                - message
+                - request_id
+                - details
+                properties:
+                  code:
+                    type: string
+                    enum:
+                    - PREVIEW_UNSUPPORTED
+                  message:
+                    type: string
+                    minLength: 1
+                  request_id:
+                    $ref: '#/components/schemas/M2OutputId'
+                  details:
+                    type: object
+                    additionalProperties: false
+          example:
+            error:
+              code: PREVIEW_UNSUPPORTED
+              message: PREVIEW_UNSUPPORTED
+              request_id: 00000000-0000-4000-8000-000000000001
+              details: {}
+      x-anof-error-codes:
+      - PREVIEW_UNSUPPORTED
+    PreviewGet500:
+      description: INTEGRITY_ERROR INTERNAL_ERROR
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M2RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M2NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+            - error
+            properties:
+              error:
+                type: object
+                additionalProperties: false
+                required:
+                - code
+                - message
+                - request_id
+                - details
+                properties:
+                  code:
+                    type: string
+                    enum:
+                    - INTEGRITY_ERROR
+                    - INTERNAL_ERROR
+                  message:
+                    type: string
+                    minLength: 1
+                  request_id:
+                    $ref: '#/components/schemas/M2OutputId'
+                  details:
+                    type: object
+                    additionalProperties: false
+      x-anof-error-codes:
+      - INTEGRITY_ERROR
+      - INTERNAL_ERROR
+    PreviewHead200:
+      description: 完整表示的响应头，忽略 Range，无正文。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M3RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M3ContentCache'
+        ETag:
+          $ref: '#/components/headers/M3ContentTag'
+        Accept-Ranges:
+          schema:
+            type: string
+            const: bytes
+        X-Content-Type-Options:
+          schema:
+            type: string
+            const: nosniff
+        Content-Length:
+          $ref: '#/components/headers/M3ContentLength'
+        Content-Disposition:
+          schema:
+            type: string
+            const: inline
+        Content-Type:
+          schema:
+            type: string
+            enum:
+            - text/plain
+            - image/jpeg
+            - image/png
+            - image/gif
+            - image/webp
+            - audio/mpeg
+            - audio/wav
+            - audio/flac
+            - audio/ogg
+            - audio/mp4
+            - video/mp4
+            - video/webm
+        Content-Security-Policy:
+          schema:
+            type: string
+            const: sandbox; default-src 'none'; frame-ancestors 'none'
+    PreviewHead403:
+      description: FORBIDDEN REQUEST_ORIGIN_REJECTED COOKIE_MODE_DISABLED CSRF_REQUIRED HEAD 无正文。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M3RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M3NoStore'
+        Content-Length:
+          $ref: '#/components/headers/M3ContentLength'
+        Content-Type:
+          schema:
+            type: string
+            const: application/json
+      x-anof-error-codes:
+      - FORBIDDEN
+      - REQUEST_ORIGIN_REJECTED
+      - COOKIE_MODE_DISABLED
+      - CSRF_REQUIRED
+    PreviewHead415:
+      description: PREVIEW_UNSUPPORTED，无法可靠识别为支持的预览类型。 HEAD 无正文。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M3RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M3NoStore'
+        Content-Length:
+          $ref: '#/components/headers/M3ContentLength'
+        Content-Type:
+          schema:
+            type: string
+            const: application/json
+      x-anof-error-codes:
+      - PREVIEW_UNSUPPORTED
+    PreviewHead500:
+      description: INTEGRITY_ERROR INTERNAL_ERROR HEAD 无正文。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M3RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M3NoStore'
+        Content-Length:
+          $ref: '#/components/headers/M3ContentLength'
+        Content-Type:
+          schema:
+            type: string
+            const: application/json
+      x-anof-error-codes:
+      - INTEGRITY_ERROR
+      - INTERNAL_ERROR
     DownloadGet200:
       description: 完整表示；非法/多范围/空文件Range或If-Range不匹配回退完整响应。
       headers:

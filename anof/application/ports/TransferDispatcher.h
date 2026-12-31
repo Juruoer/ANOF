@@ -83,6 +83,8 @@ struct OpenedDownload {
     DownloadDescriptor descriptor;
     std::unique_ptr<DownloadStream> stream;
     std::unique_ptr<TransferByteAllowance> allowance{};
+    // HEAD 和不支持的预览均不得携带流或额度。即使迟到，调用方也须取消已交付的流。
+    ContentPresentation presentation{ Attachment{} };
 };
 
 /// 异步登记、查询和推进上传，提交成功仅表示已接纳。
@@ -117,7 +119,7 @@ class TransferDispatcher : public UploadDispatcher {
 public:
     using UploadDispatcher::submit;
 
-    /// 异步准备下载，metadataOnly 只查询描述，不拉取正文。
+    /// 异步准备下载，metadataOnly 可探测预览类型，但不向调用者交付正文。
     virtual TaskSubmission submit(RequestContext, OpenDownloadCommand, Completion<OpenedDownload>) = 0;
 };
 }  // namespace anof

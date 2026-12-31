@@ -4,6 +4,8 @@
 #include <anof/application/batch/BatchCommands.h>
 #include <anof/application/ports/ShareRepository.h>
 #include <anof/domain/identity/AuthenticationSource.h>
+#include <anof/domain/sharing/MaskedSharerName.h>
+#include <anof/domain/transfer/Preview.h>
 
 namespace anof {
 /// 新建独立链接。clientShareId 标识本次创建，不能用节点 ID 去重。
@@ -81,12 +83,34 @@ struct ShareVisit {
     bool member;
     SharedNode root;
     UtcTime expiresAt;
+    MaskedSharerName sharerMaskedName{};
 };
 /// 仅兑换成功时交付临时令牌，浏览器模式只写入受限 Cookie。
 struct ShareGrant {
     ShareVisit visit;
     VisitToken token;
 };
+/// 仅在链接令牌和来源均有效、尚未提供密码时交付，不含访问凭据和节点。
+struct SharePasswordChallenge {
+    MaskedSharerName sharerMaskedName;
+};
+/// 只有 ShareGrant 代表成功兑换，挑战不能计访问或签发 Cookie。
+using ShareExchange = std::variant<ShareGrant, SharePasswordChallenge>;
+
+/// 保存按提交时的可见内容执行，访客不需要私有节点的版本。
+struct SharedNodeTarget {
+    NodeId id;
+};
+/// 短期凭据只用于授权源。接收者和写入权限来自独立的 RequestContext。
+struct SaveSharedNodes {
+    ShareAccess access;
+    NodeId parent;
+    BatchItems<SharedNodeTarget> targets;
+    BatchStopSignal stop;
+};
+/// 每项以源 ID 标识，成功分支只返回新根 ID，失败与未执行沿用批量语义。
+using SaveSharedNodesReply = BatchReply<NodeId, NodeId>;
+
 /// 认证游标解码后仍须匹配分享、父目录和页大小。
 struct ListSharedChildren {
     ShareAccess access;
@@ -99,5 +123,6 @@ struct OpenSharedDownload {
     ShareAccess access;
     NodeId node;
     bool metadataOnly;
+    ContentPurpose purpose = ContentPurpose::Attachment;
 };
 }  // namespace anof

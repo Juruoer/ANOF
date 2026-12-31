@@ -52,7 +52,7 @@ public:
             BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch,
             DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher,
             TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources, ShareDispatcher& shares,
-            HistoryDeletionDispatcher& deletion, OverviewDispatcher& overview,
+            ShareActionDispatcher& actions, HistoryDeletionDispatcher& deletion, OverviewDispatcher& overview,
             const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
             HttpObservation observation = {}, HttpApiOptions options = {});
     HttpApi(const HttpApi&) = delete;

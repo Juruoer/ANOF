@@ -128,6 +128,8 @@ Result<NodeAccounting> releaseReservedNodes(NodeAccounting n, NodeCount count) {
     return changeNodes(n, n.used, NodeCount::from(n.reserved.value() - count.value()).value());
 }
 Result<void> validateQueryBudget(const QueryBudget& b) {
+    if (b.activeTreeLimit && (*b.activeTreeLimit == 0 || *b.activeTreeLimit > kTreeOperationLimit))
+        return ErrorCode::InvalidArgument;
     if (b.elapsed.count() <= 0 || b.elapsed > std::chrono::milliseconds{ 100 } || b.instructions == 0 ||
         b.instructions > 10000000 || b.candidates == 0 || b.candidates > kSearchCandidateLimit)
         return ErrorCode::InvalidArgument;

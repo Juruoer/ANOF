@@ -57,9 +57,9 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                  BrowseDispatcher& browseDispatcher, ManagementBatchDispatcher& managementBatch,
                  DriveBatchDispatcher& driveBatch, TransferPolicyDispatcher& policyDispatcher,
                  TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources,
-                 ShareDispatcher& shares, HistoryDeletionDispatcher& deletion, OverviewDispatcher& overview,
-                 const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
-                 HttpObservation observation, HttpApiOptions options)
+                 ShareDispatcher& shares, ShareActionDispatcher& actions, HistoryDeletionDispatcher& deletion,
+                 OverviewDispatcher& overview, const CursorAuthenticator& cursorAuthenticator,
+                 const InstanceConfiguration& configuration, HttpObservation observation, HttpApiOptions options)
     : identityDispatcher_(identityDispatcher),
       transferDispatcher_(transferDispatcher),
       driveDispatcher_(driveDispatcher),
@@ -123,9 +123,10 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
          { "/api/v1/auth/register", "/api/v1/auth/sessions", "/api/v1/admin/user-deletions/batch",
            "/api/v1/admin/users/batch/disable", "/api/v1/admin/invites/batch/revoke",
            "/api/v1/admin/invites/batch/delete", "/api/v1/shares", "/api/v1/shares/:share_id/reveal",
-           "/api/v1/shared/:share_id/access", "/api/v1/shares/batch/revoke", "/api/v1/shares/batch/delete",
-           "/api/v1/admin/invites/:invite_id/reveal", "/api/v1/nodes/batch/move", "/api/v1/nodes/batch/trash",
-           "/api/v1/trash/batch/restore", "/api/v1/trash/batch/purge", "/api/v1/admin/invites" }) {
+           "/api/v1/shared/:share_id/access", "/api/v1/shared/:share_id/save", "/api/v1/shares/batch/revoke",
+           "/api/v1/shares/batch/delete", "/api/v1/admin/invites/:invite_id/reveal", "/api/v1/nodes/batch/move",
+           "/api/v1/nodes/batch/trash", "/api/v1/trash/batch/restore", "/api/v1/trash/batch/purge",
+           "/api/v1/admin/invites" }) {
         registered(router->addStreamRoute(
             HttpRequest::kPost, path,
             [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
@@ -197,7 +198,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             },
             limit));
     }
-    for (auto path : { "/api/v1/nodes/:node_id/content", "/api/v1/shared/:share_id/nodes/:node_id/content" })
+    for (auto path : { "/api/v1/nodes/:node_id/content", "/api/v1/shared/:share_id/nodes/:node_id/content",
+                       "/api/v1/nodes/:node_id/preview", "/api/v1/shared/:share_id/nodes/:node_id/preview" })
         for (const auto method : { HttpRequest::kGet, HttpRequest::kHead }) {
             registered(router->addStreamRoute(
                 method, path,
@@ -230,7 +232,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, &inviteHistory,
                      &accountDeletionDispatcher, uploads = &transferDispatcher_, drive = &driveDispatcher_,
                      &browseDispatcher, &managementBatch, &driveBatch, &policyDispatcher, &capacityDispatcher,
-                     &resources, &shares, &deletion, &overview, &cursorAuthenticator, security,
+                     &resources, &shares, &actions, &deletion, &overview, &cursorAuthenticator, security,
                      ready = std::move(ready), stream = std::move(stream),
                      options](const HttpRequest& request, const HttpRequestMetadata& metadata,
                               const BrowserRequest& browser) {
@@ -289,10 +291,10 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             ready));
                     }
                     if (pattern.find("/api/v1/shared/") == 0)
-                        return internal::visitorDecision(head, pattern,
-                                                         Router::findParam(selection->match.params, "share_id"),
-                                                         Router::findParam(selection->match.params, "node_id"), id,
-                                                         browser, security, codec, shares, cursorAuthenticator, ready);
+                        return internal::visitorDecision(
+                            head, pattern, Router::findParam(selection->match.params, "share_id"),
+                            Router::findParam(selection->match.params, "node_id"), id, browser, security, codec, shares,
+                            actions, cursorAuthenticator, ready);
                     const auto credential = readRequestCredentials(head.headers(), codec);
                     if (const auto* error = std::get_if<ProtocolError>(&credential)) return reject(*error, id);
                     const auto credentials = std::get<RequestCredentials>(credential);
@@ -345,7 +347,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                             driveDecision(head, pattern, Router::findParam(selection->match.params, "node_id"), context,
                                           *drive, ready))
                         return std::move(*selectedDrive);
-                    if (pattern == "/api/v1/nodes/:node_id/content") {
+                    if (pattern == "/api/v1/nodes/:node_id/content" || pattern == "/api/v1/nodes/:node_id/preview") {
                         if (auto error = validateNoQuery(head.query())) return reject(*error, id);
                         if (auto error = validateBodylessHeaders(head.headers())) return reject(*error, id);
                         const auto raw = Router::findParam(selection->match.params, "node_id");
@@ -354,9 +356,12 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                         if (!node || node.value().toString() != *raw) return reject(ProtocolError::InvalidArgument, id);
                         auto headers = copyDownloadConditions(head.headers());
                         if (auto* error = std::get_if<ProtocolError>(&headers)) return reject(*error, id);
-                        return HttpRequestDecision::streaming(
-                            makeDownloadStream(*uploads, context, { node.value(), head.method() == HttpRequest::kHead },
-                                               std::get<HttpHeaders>(std::move(headers)), ready));
+                        return HttpRequestDecision::streaming(makeDownloadStream(
+                            *uploads, context,
+                            { node.value(), head.method() == HttpRequest::kHead,
+                              pattern == "/api/v1/nodes/:node_id/preview" ? ContentPurpose::Preview
+                                                                          : ContentPurpose::Attachment },
+                            std::get<HttpHeaders>(std::move(headers)), ready));
                     }
                     if (pattern == "/api/v1/uploads" || pattern == "/api/v1/uploads/:upload_id" ||
                         pattern == "/api/v1/uploads/:upload_id/complete" || pattern == "/api/v1/admin/storage") {
@@ -571,6 +576,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     const bool patch = head.method() == HttpRequest::kPatch &&
                                        selection->match.endpoint->pattern == "/api/v1/uploads/:upload_id";
                     const bool content =
+                        selection->match.endpoint->pattern == "/api/v1/nodes/:node_id/preview" ||
+                        selection->match.endpoint->pattern == "/api/v1/shared/:share_id/nodes/:node_id/preview" ||
                         selection->match.endpoint->pattern == "/api/v1/nodes/:node_id/content" ||
                         selection->match.endpoint->pattern == "/api/v1/shared/:share_id/nodes/:node_id/content";
                     selected.attributes()

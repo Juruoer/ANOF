@@ -118,7 +118,7 @@ public:
                   return {};
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
-              batches, policy, policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview,
+              batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
               cursors, formalConfiguration(),
               { [this](auto record) { committed.push_back(std::move(record)); },
                 [this](auto record) { finished.push_back(std::move(record)); } },
@@ -149,7 +149,8 @@ public:
         policy.shares.revoke = accept;
         policy.shares.erase = accept;
         policy.shares.batch = accept;
-        policy.shares.open = accept;
+        policy.actions.exchange = accept;
+        policy.actions.save = accept;
         policy.shares.visit = accept;
         policy.shares.children = accept;
         policy.shares.download = accept;
@@ -542,6 +543,11 @@ BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
         const char* pattern;
     };
     const Route routes[] = {
+        { "HEAD", "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/shared/:share_id/nodes/:node_id/preview" },
+        { "GET", "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/shared/:share_id/nodes/:node_id/preview" },
+        { "HEAD", "/api/v1/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/nodes/:node_id/preview" },
+        { "GET", "/api/v1/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/nodes/:node_id/preview" },
+        { "POST", "/api/v1/shared/40000000-0000-4000-8000-000000000001/save", "/api/v1/shared/:share_id/save" },
         { "DELETE", "/api/v1/admin/invites/40000000-0000-4000-8000-000000000001/history",
           "/api/v1/admin/invites/:invite_id/history" },
         { "DELETE", "/api/v1/auth/session", "/api/v1/auth/session" },
@@ -653,7 +659,7 @@ BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
         { "PUT", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/upload-concurrency",
           "/api/v1/admin/users/:user_id/upload-concurrency" },
     };
-    BOOST_REQUIRE_EQUAL(std::size(routes), 85u);
+    BOOST_REQUIRE_EQUAL(std::size(routes), 90u);
     for (const auto& route : routes) {
         auto wire = f.exchange(request(route.method, route.path, "Origin: https://evil.example\r\n"));
         status(wire, "403 Forbidden");
@@ -1704,6 +1710,16 @@ std::string overviewRequest(Fixture& f, const std::string& headers, Result<Admin
     });
     return c.bytes;
 }
+// 直接使用领域默认值时，概况应分别返回实例、账户与匿名下载上限。
+BOOST_AUTO_TEST_CASE(adminOverviewDownloadDefaults) {
+    Fixture f;
+    auto wire = overviewRequest(f, auth, anof::testing::OverviewDispatcherFixture::sample());
+    status(wire, "200 OK");
+    const auto limits = body(wire)["transfer_limits"];
+    BOOST_CHECK(limits["max_concurrent_downloads_total"] == 8);
+    BOOST_CHECK(limits["default_concurrent_downloads"] == 4);
+    BOOST_CHECK(limits["max_concurrent_anonymous_downloads"] == 3);
+}
 // 概况保留十三项原有整数和两项匿名限制。
 BOOST_AUTO_TEST_CASE(adminOverviewPreservesTransferLimits) {
     TransferPolicySettings config;
@@ -1730,7 +1746,7 @@ BOOST_AUTO_TEST_CASE(adminOverviewPreservesTransferLimits) {
                             { "upload_idle_timeout_days", 3 },
                             { "upload_max_lifetime_days", 3650 },
                             { "upload_history_retention_days", 9 },
-                            { "max_concurrent_anonymous_downloads", 2 },
+                            { "max_concurrent_anonymous_downloads", 3 },
                             { "max_anonymous_download_rate_kib_s", 1024 } };
     for (const auto& headers : { auth, cookie }) {
         Fixture sample;
@@ -1890,7 +1906,7 @@ BOOST_AUTO_TEST_CASE(adminQuotaLateCommitRetiresOnce) {
 namespace {
 using ShareCreateJob = Fake::TypedJob<CreateShare, ShareLink>;
 using ShareListJob = Fake::TypedJob<ListShares, Page<ShareInfo, SharePosition>>;
-using GrantJob = Fake::TypedJob<OpenShare, ShareGrant, VisitorContext>;
+using GrantJob = Fake::TypedJob<OpenShare, ShareExchange, VisitorContext>;
 using VisitJob = Fake::TypedJob<ShareAccess, ShareVisit, VisitorContext>;
 using ChildJob = Fake::TypedJob<ListSharedChildren, Page<SharedNode, ChildPosition>, VisitorContext>;
 using ChangeShares = Fake::TypedJob<ShareBatch, BatchReply<ShareId>>;
@@ -1994,8 +2010,9 @@ BOOST_AUTO_TEST_CASE(shareBatchesRejectDuplicatesAndPreserveUnknown) {
 BOOST_AUTO_TEST_CASE(shareAccessSeparatesCredentialsAndProtectsCookies) {
     Fixture f;
     auto input = request("POST", accessPath, same, grantBody.dump());
-    auto wire = f.success<GrantJob>(input, granted());
+    auto wire = f.success<GrantJob>(input, ShareExchange{ granted() });
     status(wire, "200 OK");
+    BOOST_CHECK(body(wire)["sharer_masked_name"] == "****");
     BOOST_CHECK(body(wire)["access_token"].is_null());
     BOOST_CHECK(wire.find("cache-control: no-store\r\n") != std::string::npos);
     BOOST_CHECK(wire.find("set-cookie: __Secure-anof_share=" + temporary +
@@ -2004,7 +2021,7 @@ BOOST_AUTO_TEST_CASE(shareAccessSeparatesCredentialsAndProtectsCookies) {
     auto data = grantBody;
     data["mode"] = "token";
     data["password"] = "secret.pass";
-    wire = f.success<GrantJob>(request("POST", accessPath, visitCookie, data.dump()), granted());
+    wire = f.success<GrantJob>(request("POST", accessPath, visitCookie, data.dump()), ShareExchange{ granted() });
     BOOST_CHECK(body(wire)["access_token"] == temporary);
     cleared(wire, false);
     for (auto [headers, member] :
@@ -2015,6 +2032,7 @@ BOOST_AUTO_TEST_CASE(shareAccessSeparatesCredentialsAndProtectsCookies) {
         auto index = f.dispatcher.jobs.size();
         wire = f.success<VisitJob>(request("GET", rootPath, headers), visit(member));
         BOOST_CHECK(bool(f.job<VisitJob>(index)->context.account) == member);
+        BOOST_CHECK(body(wire)["sharer_masked_name"] == "****");
         BOOST_CHECK(body(wire)["viewer"] == (member ? "member" : "anonymous"));
         BOOST_CHECK(body(wire)["root"]["size"].is_null());
         BOOST_CHECK(wire.find(temporary) == std::string::npos);
@@ -2064,8 +2082,14 @@ BOOST_AUTO_TEST_CASE(nativeDownloadForwardsBothCookiesOnEveryOpen) {
 BOOST_AUTO_TEST_CASE(shareAccessFailureDoesNotIssueCookieOrRetry) {
     Fixture f;
     auto input = request("POST", accessPath, cookie + same, grantBody.dump());
-    for (auto [e, s, c] : { std::tuple{ ErrorCode::SharePasswordRequired, "403 Forbidden", "SHARE_PASSWORD_REQUIRED" },
-                            { ErrorCode::SharePasswordInvalid, "403 Forbidden", "SHARE_PASSWORD_INVALID" },
+    auto challenge = f.success<GrantJob>(input, ShareExchange{ SharePasswordChallenge{ MaskedSharerName{ DisplayName::parse("测姓名").value() } } });
+    status(challenge, "403 Forbidden");
+    cleared(challenge, false);
+    auto error = body(challenge)["error"];
+    BOOST_CHECK(error["code"] == "SHARE_PASSWORD_REQUIRED");
+    BOOST_CHECK(error["details"] == Json({ { "sharer_masked_name", "测***" } }));
+    BOOST_CHECK(challenge.find("姓名") == std::string::npos && challenge.find("access_token") == std::string::npos && challenge.find("root") == std::string::npos);
+    for (auto [e, s, c] : { std::tuple{ ErrorCode::SharePasswordInvalid, "403 Forbidden", "SHARE_PASSWORD_INVALID" },
                             { ErrorCode::SessionLimitReached, "429 Too Many Requests", "SESSION_LIMIT_REACHED" },
                             { ErrorCode::NotFound, "404 Not Found", "NOT_FOUND" },
                             { ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" } }) {
@@ -2073,6 +2097,7 @@ BOOST_AUTO_TEST_CASE(shareAccessFailureDoesNotIssueCookieOrRetry) {
         status(wire, s);
         cleared(wire, false);
         BOOST_CHECK(body(wire)["error"]["code"] == c);
+        BOOST_CHECK(wire.find("sharer_masked_name") == std::string::npos);
         BOOST_CHECK(wire.find(token) == std::string::npos);
     }
     f.dispatcher.rejection = SubmitError::RateLimited;
@@ -2127,4 +2152,210 @@ BOOST_AUTO_TEST_CASE(retiredRoutesAndBodylessBoundaries) {
     for (auto headers : { "Trailer: X-Test\r\n", "Transfer-Encoding: chunked\r\nTrailer: X-Test\r\n" })
         status(f.exchange(request("DELETE", historyPath, auth + headers)), "400 Bad Request");
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+namespace {
+using SaveJob = Fake::TypedJob<SaveSharedNodes, SaveSharedNodesReply>;
+const std::string savePath = rootPath + "/save";
+const std::string dualCookies = "Cookie: __Host-anof_session=" + token +
+                                "; __Secure-anof_share=" + temporary + "\r\n";
+Json saveBody(unsigned count) {
+    Json rows = Json::array();
+    for (unsigned n = 1; n <= count; ++n)
+        rows.push_back({ { "node_id", targetId(n) } });
+    return Json{ { "parent_id", targetId(500) }, { "items", rows } };
+}
+NodeId savedNode(unsigned n) { return NodeId::parse(targetId(n)).value(); }
+}  // namespace
+
+// 每次访问使用当前快照的来源，只有明确的密码挑战能在错误中携带提示。
+BOOST_AUTO_TEST_CASE(shareSourceIsReadFromEachAuthorizedResult) {
+    Fixture f;
+    auto grant = granted();
+    grant.visit.sharerMaskedName =
+        MaskedSharerName(DisplayName::parse("😀姓名").value());
+    auto wire =
+        f.success<GrantJob>(request("POST", accessPath, same, grantBody.dump()),
+                            ShareExchange{ std::move(grant) });
+    BOOST_CHECK(body(wire)["sharer_masked_name"] == "😀***");
+    BOOST_CHECK(wire.find("姓名") == std::string::npos);
+    auto current = visit(true);
+    current.sharerMaskedName =
+        MaskedSharerName(DisplayName::parse("新名称").value());
+    wire = f.success<VisitJob>(request("GET", rootPath, dualCookies), current);
+    BOOST_CHECK(body(wire)["sharer_masked_name"] == "新***");
+    BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos &&
+                wire.find("名称") == std::string::npos);
+    wire = f.success<VisitJob>(request("GET", rootPath, dualCookies),
+                               ErrorCode::NotFound);
+    status(wire, "404 Not Found");
+    BOOST_CHECK(wire.find("sharer_masked_name") == std::string::npos);
+}
+
+// 保存始终携带两份独立凭据，逐项回执不把源 ID 当作副本 ID。
+BOOST_AUTO_TEST_CASE(saveCredentialPairsAndOrderedReceipts) {
+    Fixture f;
+    SaveSharedNodesReply reply{
+        { savedNode(1), savedNode(501) },
+        { savedNode(2), BatchRejected{ ErrorCode::NameConflict } },
+        { savedNode(3), BatchCommitUnknown{} },
+        { savedNode(4), BatchUnexecuted{ BatchStop::CommitUnknown } }
+    };
+    for (auto [headers, mode] :
+         { std::pair{ auth + visitHeader, CredentialMode::Bearer },
+           { auth + visitCookie + same, CredentialMode::Bearer },
+           { cookie + visitHeader + same, CredentialMode::Cookie },
+           { dualCookies + same, CredentialMode::Cookie } }) {
+        auto index = f.dispatcher.jobs.size();
+        auto wire = f.success<SaveJob>(
+            request("POST", savePath, headers, saveBody(4).dump()), reply);
+        status(wire, "200 OK");
+        cleared(wire, false);
+        BOOST_CHECK(f.job<SaveJob>(index)->context.credential.mode == mode);
+        auto rows = body(wire)["items"];
+        BOOST_REQUIRE_EQUAL(rows.size(), 4u);
+        for (unsigned n = 0; n < 4; ++n)
+            BOOST_CHECK(rows[n]["id"] == targetId(n + 1));
+        BOOST_CHECK(rows[0]["result_node_id"] == targetId(501) &&
+                    rows[0]["outcome"] == "SUCCEEDED" &&
+                    !rows[0].contains("node_id"));
+        BOOST_CHECK(rows[1]["code"] == "NAME_CONFLICT" &&
+                    rows[1]["outcome"] == "REJECTED" &&
+                    !rows[1].contains("result_node_id"));
+        BOOST_CHECK(rows[2]["outcome"] == "UNKNOWN" &&
+                    rows[2]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+        BOOST_CHECK(rows[3]["outcome"] == "NOT_EXECUTED" &&
+                    rows[3]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+        BOOST_CHECK(wire.find(temporary) == std::string::npos &&
+                    wire.find("sharer_masked_name") == std::string::npos);
+        BOOST_CHECK(f.finished.back().route == "/api/v1/shared/:share_id/save");
+    }
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 4u);
+    auto input =
+        request("POST", savePath, auth + visitHeader, saveBody(4).dump());
+    std::swap(reply[0], reply[1]);
+    status(f.success<SaveJob>(input, reply), "500 Internal Server Error");
+    reply.pop_back();
+    status(f.success<SaveJob>(input, reply), "500 Internal Server Error");
+}
+
+// 账户为 Bearer 时分享 Cookie 仍受保护。格式错误或凭据不全不能启动整批预检。
+BOOST_AUTO_TEST_CASE(saveRejectsUnsafeOrInvalidRequestsBeforeDispatch) {
+    Fixture f;
+    auto valid = saveBody(1);
+    auto reject = [&](std::string headers, std::string data, std::string expected,
+                      std::string query = "") {
+        auto wire = f.exchange(request("POST", savePath + query, headers, data));
+        status(wire, expected.c_str());
+        cleared(wire, false);
+        BOOST_CHECK(wire.find(temporary) == std::string::npos);
+    };
+    auto pair = auth + visitHeader;
+    for (auto headers :
+         { auth + visitCookie, cookie + visitHeader, dualCookies,
+           auth + visitCookie + "Origin: https://drive.example\r\n" })
+        reject(headers, valid.dump(), "403 Forbidden");
+    for (auto headers : { pair + visitCookie + same, pair + cookie + same,
+                          pair + visitHeader, pair + userCondition })
+        reject(headers, valid.dump(), "400 Bad Request");
+    reject(visitHeader, valid.dump(), "401 Unauthorized");
+    reject(auth, valid.dump(), "404 Not Found");
+    reject(auth + "X-ANOF-Share: bad\r\n", valid.dump(), "404 Not Found");
+    reject(pair, valid.dump(), "400 Bad Request", "?token=bad");
+    reject(pair, std::string(kMaxJsonBytes + 1, 'x'), "413 Content Too Large");
+    auto duplicate = saveBody(2);
+    duplicate["items"][1] = duplicate["items"][0];
+    auto extra = valid;
+    extra["items"][0]["if_match"] = "*";
+    auto upper = valid;
+    upper["items"][0]["node_id"] = "A0000000-0000-4000-8000-000000000001";
+    auto nil = valid;
+    nil["parent_id"] = "00000000-0000-0000-0000-000000000000";
+    auto secret = valid;
+    secret["password"] = "bad-input";
+    for (auto data :
+         { saveBody(0), saveBody(101), duplicate, extra, upper, nil, secret })
+        reject(pair, data.dump(), "400 Bad Request");
+    reject(pair, "{\"items\":[]," + valid.dump().substr(1), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+// 预检错误不产生逐项结果，不泄露来源或令牌。
+BOOST_AUTO_TEST_CASE(savePreflightFailureCodes) {
+    Fixture f;
+    for (auto [err, expected, code] :
+         { std::tuple{ ErrorCode::NotFound, "404 Not Found", "NOT_FOUND" },
+           { ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" },
+           { ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
+           { ErrorCode::TreeLimitExceeded, "409 Conflict", "TREE_LIMIT_EXCEEDED" },
+           { ErrorCode::DirectoryCycle, "409 Conflict", "DIRECTORY_CYCLE" },
+           { ErrorCode::ParentNotDirectory, "409 Conflict", "PARENT_NOT_DIRECTORY" },
+           { ErrorCode::IntegrityError, "500 Internal Server Error",
+             "INTEGRITY_ERROR" },
+           { ErrorCode::StorageFull, "507 Insufficient Storage", "STORAGE_FULL" },
+           { ErrorCode::Retryable, "503 Service Unavailable",
+             "TEMPORARILY_UNAVAILABLE" } }) {
+        auto wire = f.success<SaveJob>(
+            request("POST", savePath, dualCookies + same, saveBody(1).dump()), err);
+        status(wire, expected);
+        cleared(wire, false);
+        auto j = body(wire);
+        BOOST_CHECK(!j.contains("items") && j["error"]["code"] == code &&
+                    j["error"]["details"].empty());
+    }
+}
+
+// 100 项只投递一次，断连后停止新项，迟到完成不重放。
+BOOST_AUTO_TEST_CASE(saveBoundedBatchRetiresAfterDisconnect) {
+    // 收体结束后框架暂停读事件，静默等待任务时由响应期限保证停止信号最终送达。
+    Fixture f({ 1, 1, 0.12 });
+    Client c(f.server.listenAddress());
+    c.send(request("POST", savePath, auth + visitHeader, saveBody(100).dump()));
+    f.until([&] { return !f.dispatcher.jobs.empty(); });
+    auto job = f.job<SaveJob>();
+    BOOST_REQUIRE(f.dispatcher.startFinal(job));
+    auto& cmd = *job->command;
+    BOOST_CHECK(cmd.access.id == sampleShare.id &&
+                cmd.access.token.view() == temporary);
+    BOOST_CHECK(cmd.parent == savedNode(500));
+    BOOST_REQUIRE_EQUAL(cmd.targets.items().size(), 100u);
+    BOOST_CHECK(cmd.targets.items().back().id == savedNode(100));
+    auto stop = cmd.stop;
+    linger reset{ 1, 0 };
+    BOOST_REQUIRE_EQUAL(::setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+    ::close(c.fd);
+    c.fd = -1;
+    f.until([&] { return stop.requested() && f.finished.size() == 1; });
+    job->result.emplace(ErrorCode::Retryable);
+    f.dispatcher.release(job);
+    f.until([&] { return f.dispatcher.deliveries == 1; });
+    BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+}
+
+// 原生媒体请求无需自定义头，拒绝后不披露类型、摘要和长度。
+BOOST_AUTO_TEST_CASE(nativePreviewUsesCookieOnlyAndKeepsScope) {
+    Fixture f;
+    using Open =
+        Fake::TypedJob<OpenSharedDownload, OpenedDownload, VisitorContext>;
+    auto path = rootPath + "/nodes/" + uploadParent.toString() + "/preview";
+    for (bool head : { true, false }) {
+        auto index = f.dispatcher.jobs.size();
+        auto wire = f.success<Open>(
+            request(head ? "HEAD" : "GET", path, head ? visitCookie : dualCookies),
+            ErrorCode::NotFound);
+        status(wire, "404 Not Found");
+        cleared(wire, false);
+        BOOST_CHECK(bool(f.job<Open>(index)->context.account) == !head);
+        for (auto field : { "etag:", "content-range:", "content-disposition:",
+                            "accept-ranges:", "video/" })
+            BOOST_CHECK(wire.find(field) == std::string::npos);
+    }
+    status(f.exchange(request("GET", path, visitHeader + visitCookie)),
+           "400 Bad Request");
+    status(f.exchange(request("GET", path + "?token=bad", visitHeader)),
+           "400 Bad Request");
+    status(f.exchange(request("GET", path, "")), "404 Not Found");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 2u);
+    BOOST_CHECK(f.policy.shares.downloads.empty());
 }

@@ -1,7 +1,7 @@
 // 在传输测试中注入提交和后续读取故障。
 
 #pragma once
-#include <anof/application/ports/BrowseMetadataStore.h>
+#include <anof/application/ports/AccountDeletionStore.h>
 #include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/DirectoryCopyRepository.h>
 #include <anof/application/ports/ShareRepository.h>
@@ -19,7 +19,7 @@ struct CommitFault {
 };
 
 /// 包装真实连接，让读取和提交故障可独立控制。
-class TransferFaultStore final : public BrowseMetadataStore {
+class TransferFaultStore final : public AccountDeletionStore {
     /// 所有仓储共用底层事务，故障只改变指定阶段的可观察结果。
     struct Transaction final : BrowseTransaction, ContentRepository, TransferPolicyRepository, DownloadConcurrencyRepository, DirectoryCopyRepository, ShareRepository {
         std::unique_ptr<BrowseTransaction> tx;
@@ -125,6 +125,17 @@ class TransferFaultStore final : public BrowseMetadataStore {
 public:
     TransferFaultStore(std::unique_ptr<TransferMetadataStore> store, CommitFault& fault)
         : store_(std::move(store)), fault_(fault) {}
+    // 后台注销巡检共用这条连接。直接转发，避免巡检误触为前台提交准备的故障。
+    Result<std::unique_ptr<AccountDeletionReadSnapshot>> beginDeletionRead() override {
+        auto* store = dynamic_cast<AccountDeletionStore*>(store_.get());
+        if (!store) return ErrorCode::InternalError;
+        return store->beginDeletionRead();
+    }
+    Result<std::unique_ptr<AccountDeletionTransaction>> beginDeletionWrite() override {
+        auto* store = dynamic_cast<AccountDeletionStore*>(store_.get());
+        if (!store) return ErrorCode::InternalError;
+        return store->beginDeletionWrite();
+    }
     Result<std::unique_ptr<TransferReadSnapshot>> beginTransferRead() override { return store_->beginTransferRead(); }
     Result<std::unique_ptr<DriveReadSnapshot>> beginDriveRead() override {
         auto* drive = dynamic_cast<DriveMetadataStore*>(store_.get());

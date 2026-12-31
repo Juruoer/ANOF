@@ -69,6 +69,8 @@ ErrorDescription describe(ProtocolError error) {
         return { 409, "Conflict", "CONCURRENT_MODIFICATION", "Concurrent modification" };
     case ProtocolError::RequestTooLarge:
         return { 413, "Content Too Large", "REQUEST_TOO_LARGE", "Request body too large" };
+    case ProtocolError::PreviewUnsupported:
+        return { 415, "Unsupported Media Type", "PREVIEW_UNSUPPORTED", "Preview unavailable for this format" };
     case ProtocolError::UnsupportedMediaType:
         return { 415, "Unsupported Media Type", "UNSUPPORTED_MEDIA_TYPE", "Unsupported content type or encoding" };
     case ProtocolError::ShareKeyConflict:
@@ -249,8 +251,6 @@ ProtocolError protocolError(ErrorCode code) {
         return ProtocolError::ShareKeyConflict;
     case ErrorCode::ShareLimitReached:
         return ProtocolError::ShareLimitReached;
-    case ErrorCode::SharePasswordRequired:
-        return ProtocolError::SharePasswordRequired;
     case ErrorCode::SharePasswordInvalid:
         return ProtocolError::SharePasswordInvalid;
     case ErrorCode::RateLimited:
@@ -310,9 +310,11 @@ muduox::net::HttpResponse JsonResponse::buffered(bool close) const {
     return result;
 }
 
-JsonResponse errorResponse(ProtocolError error, RequestId requestId) {
+namespace {
+JsonResponse buildError(ProtocolError error, RequestId requestId, const MaskedSharerName* name) {
     const auto description = describe(error);
     auto details = nlohmann::json::object();
+    if (name) details["sharer_masked_name"] = name->value();
     if (description.limitReason) details["reason"] = description.limitReason;
     auto result = jsonResponse(description.status, description.reason, requestId,
                                { { "error",
@@ -324,6 +326,13 @@ JsonResponse errorResponse(ProtocolError error, RequestId requestId) {
     return result;
 }
 
+}  // namespace
+JsonResponse errorResponse(ProtocolError error, RequestId requestId) {
+    return buildError(error, requestId, nullptr);
+}
+JsonResponse shareChallengeResponse(const MaskedSharerName& name, RequestId id) {
+    return buildError(ProtocolError::SharePasswordRequired, id, &name);
+}
 Result<std::string> formatUtcTimestamp(UtcTime time) {
     const auto micros = time.time_since_epoch().count();
     auto seconds = micros / 1000000;

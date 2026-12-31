@@ -221,6 +221,7 @@ private:
 /// 将各策略命令分派给用例设置的回调，另持有容量和管理员资源替身。
 struct PolicyFixture final : TransferPolicyDispatcher {
     anof::testing::ShareDispatcherFixture shares;
+    anof::testing::ShareActionDispatcherFixture actions;
     anof::testing::HistoryDeletionDispatcherFixture deletion;
     anof::testing::OverviewDispatcherFixture overview;
     anof::testing::TransferCapacityDispatcherFixture capacity;

@@ -9,6 +9,7 @@
 | 入口 | 负责的交互 |
 |---|---|
 | [makeLocalContentFileFactory](LocalContentFileStore.h) | `open(lease, keys)` 返回明文或加密内容仓储，负责分块读写、封口、发布与恢复 |
+| [ContentTransfer](../../../application/transfer/ContentTransfer.cc) | 组合文件仓储与只读索引，供附件下载和[预览探测及范围读取](CONTRACTS.md#预览与范围读取)共用 |
 | [openSqliteContentIndex](../../persistence/sqlite/SqliteContent.h) | 按文件身份和范围取得已提交的确认点、块版本 |
 | [openLocalTransferUtilities](LocalContentFileStore.h) | 查询实例卷容量及计算流式 SHA-256，不提供原始文件访问 |
 | [LocalMaintenanceFileStore](LocalMaintenanceFileStore.h) | 离线观察与动作取证、隔离、原始保全、备份验证和恢复发布 |
@@ -19,6 +20,6 @@
 
 ## 修改时检查什么
 
-[内容专项](../../persistence/sqlite/tests/SqliteContent_unittest.cc)组合真实 SQLite 与文件，覆盖尾槽、提交未知、随机读取、损坏拒绝、密钥和恢复。[底层文件测试](tests/TransferFiles_unittest.cc)覆盖短 I/O、EINTR、同步故障、不覆盖发布、危险条目、目录替换、哈希和描述符寿命。[维护专项](../../persistence/sqlite/tests/SqliteMaintenance_unittest.cc)检查取消、隔离证据及恢复同步。
+[内容专项](../../persistence/sqlite/tests/SqliteContent_unittest.cc)组合真实 SQLite 与文件，覆盖尾槽、提交未知、预览前缀、跨块随机读取、句柄释放、损坏拒绝、密钥和恢复。[底层文件测试](tests/TransferFiles_unittest.cc)覆盖短 I/O、EINTR、同步故障、不覆盖发布、危险条目、目录替换、哈希和描述符寿命。[维护专项](../../persistence/sqlite/tests/SqliteMaintenance_unittest.cc)检查取消、隔离证据及恢复同步。
 
 构建运行方式见 [BUILDING](../../../../BUILDING.md#测试)。小文件与系统调用故障测试不证明大文件吞吐或硬件掉电耐久性。

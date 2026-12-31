@@ -155,12 +155,24 @@ Result<TreeSnapshot> SqliteTreeRepository::activeSubtree(NodeId id, QueryBudget 
     auto root = nodes.find(id);
     if (!root) return context_.fail(guard.error(root.error()));
     if (!root.value()) return context_.fail(ErrorCode::NotFound);
+    const auto limit = std::min(budget.candidates, budget.activeTreeLimit.value_or(kTreeOperationLimit));
+    // 递归项一次只取首个孩子和下一个兄弟，避免宽目录在 LIMIT 生效前就把全部孩子入队。
+    // 起点不带父 ID，不能沿兄弟关系走出所选子树。两次定位均使用 (parent_id,id)。
     auto q = detail::query(
         context_,
-        "WITH RECURSIVE tree(id) AS (SELECT id FROM nodes WHERE id=?1 AND trashed=0 UNION SELECT n.id FROM nodes n JOIN tree t ON n.parent_id=t.id WHERE n.trashed=0 LIMIT ?2) SELECT " +
+        R"sql(WITH RECURSIVE tree(id,parent) AS (
+            SELECT id,NULL FROM nodes WHERE id=?1 AND trashed=0
+            UNION
+            SELECT n.id,t.id FROM tree t JOIN nodes n ON n.id=(
+                SELECT id FROM nodes WHERE parent_id=t.id AND trashed=0 ORDER BY id LIMIT 1)
+            UNION
+            SELECT n.id,t.parent FROM tree t JOIN nodes n ON n.id=(
+                SELECT id FROM nodes WHERE parent_id=t.parent AND id>t.id AND trashed=0 ORDER BY id LIMIT 1)
+            LIMIT ?2
+        ) SELECT )sql" +
             std::string(columns) +
             " FROM tree t JOIN nodes n ON n.id=t.id LEFT JOIN blobs b ON b.id=n.blob_id ORDER BY n.id",
-        { id.toString(), std::int64_t(std::min(kTreeReadLimit, budget.candidates + 1)) });
+        { id.toString(), std::int64_t(limit + 1) });
     if (!q) return context_.fail(guard.error(q.error()));
     TreeSnapshot out{ id, {} };
     for (;;) {
@@ -172,6 +184,8 @@ Result<TreeSnapshot> SqliteTreeRepository::activeSubtree(NodeId id, QueryBudget 
         out.members.push_back(m.value());
     }
     if (guard.exceeded() || out.members.size() > budget.candidates) return context_.fail(ErrorCode::QueryLimitExceeded);
+    if (budget.activeTreeLimit && out.members.size() > *budget.activeTreeLimit)
+        return context_.fail(ErrorCode::TreeLimitExceeded);
     return out;
 }
 Result<TreeSnapshot> SqliteTreeRepository::trashSubtree(TrashId id, QueryBudget budget) {

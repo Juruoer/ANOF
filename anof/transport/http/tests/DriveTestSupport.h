@@ -108,7 +108,7 @@ public:
                   return {};
               },
               identities, invitesDispatcher, identities, transfers, dispatcher, dispatcher, batches, batches, policy,
-              policy.capacity, policy.resources, policy.shares, policy.deletion, policy.overview, cursors,
+              policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview, cursors,
               developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
         api.configure(server);
         server.start();

@@ -163,13 +163,13 @@ def exercise(call, connect, root, space, read, write, auth, other, other_space, 
     set_policy(defaults, {"upload_kib_s": 1, "download_kib_s": 1})
     effective = call("GET", api + "/users/me/transfer-rates", 200, headers=other)[1]["effective"]
     assert effective == {"upload_kib_s": 1, "download_kib_s": 1}
-    # 两个凭据共同传送 4 KiB；即使从满桶开始也至少要 3 秒。
+    # 两个凭据以附件和预览共同传送 4 KiB；即使从满桶开始也至少要 3 秒。
     start = time.monotonic()
     with ExitStack() as stack:
         pending = []
-        for headers in (read, auth):
+        for headers, resource in ((read, content), (auth, content.removesuffix("content") + "preview")):
             conn = stack.enter_context(closing(connect()))
-            conn.request("GET", content, headers={**headers, "Range": "bytes=0-2047"})
+            conn.request("GET", resource, headers={**headers, "Range": "bytes=0-2047"})
             pending.append(conn)
         for conn in pending:
             response = conn.getresponse()

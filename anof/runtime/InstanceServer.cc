@@ -138,8 +138,8 @@ void InstanceServer::listen() {
             *crypto_.tokens, *crypto_.requests, [this] { return ready(); }, handler.stream(), identityDispatcher(),
             inviteHistoryDispatcher(), accountDeletionDispatcher(), transferDispatcher(), driveDispatcher(),
             browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(),
-            transferCapacityDispatcher(), adminResourceDispatcher(), shareDispatcher(), historyDeletionDispatcher(),
-            overviewDispatcher(), cursorAuthenticator(), prepared_.configuration,
+            transferCapacityDispatcher(), adminResourceDispatcher(), shareDispatcher(), shareActionDispatcher(),
+            historyDeletionDispatcher(), overviewDispatcher(), cursorAuthenticator(), prepared_.configuration,
             httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(
             muduox::net::HttpServer::DeferredListen{}, &loop_,

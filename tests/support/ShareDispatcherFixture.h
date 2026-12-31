@@ -50,11 +50,6 @@ struct ShareDispatcherFixture final : ShareDispatcher {
         if (!batch) return SubmitError::QueueFull;
         return batch(ctx, std::move(cmd), std::move(cb));
     }
-    Handler<VisitorContext, OpenShare, ShareGrant> open;
-    TaskSubmission submit(VisitorContext ctx, OpenShare cmd, Completion<ShareGrant> cb) override {
-        if (!open) return SubmitError::QueueFull;
-        return open(ctx, std::move(cmd), std::move(cb));
-    }
     Handler<VisitorContext, ShareAccess, ShareVisit> visit;
     TaskSubmission submit(VisitorContext ctx, ShareAccess cmd, Completion<ShareVisit> cb) override {
         if (!visit) return SubmitError::QueueFull;
@@ -71,6 +66,21 @@ struct ShareDispatcherFixture final : ShareDispatcher {
         return download(ctx, std::move(cmd), std::move(cb));
     }
 };
+/// 访客兑换与接收者保存可独立挂起，方便在两者之间模拟会话变化。
+struct ShareActionDispatcherFixture final : ShareActionDispatcher {
+    ShareDispatcherFixture::Handler<VisitorContext, OpenShare, ShareExchange> exchange;
+    ShareDispatcherFixture::Handler<RequestContext, SaveSharedNodes, SaveSharedNodesReply> save;
+
+    TaskSubmission submit(VisitorContext ctx, OpenShare cmd, Completion<ShareExchange> cb) override {
+        if (!exchange) return SubmitError::QueueFull;
+        return exchange(ctx, std::move(cmd), std::move(cb));
+    }
+    TaskSubmission submit(RequestContext ctx, SaveSharedNodes cmd, Completion<SaveSharedNodesReply> cb) override {
+        if (!save) return SubmitError::QueueFull;
+        return save(ctx, std::move(cmd), std::move(cb));
+    }
+};
+
 /// 分开注入邀请批量删除、单条删除和上传历史删除的回执。
 struct HistoryDeletionDispatcherFixture final : HistoryDeletionDispatcher {
     template <class Ctx, class Cmd, class T>

@@ -5,6 +5,8 @@
 #include <anof/application/ports/HistoryDeletionDispatcher.h>
 #include <anof/application/ports/OverviewDispatcher.h>
 #include <anof/application/ports/ShareMaintenance.h>
+#include <anof/application/sharing/ShareSaveBudget.h>
+#include <anof/domain/transfer/PreviewProbe.h>
 #include <tests/support/ShareDispatcherFixture.h>
 #include <tests/support/SharingFixture.h>
 
@@ -138,13 +140,14 @@ BOOST_AUTO_TEST_CASE(deletion_evidence_survives_clock_rollback) {
 // 协议夹具可分别模拟密码错误、成功的概况以及无处理器的同步拒绝。
 BOOST_AUTO_TEST_CASE(share_and_overview_dispatcher_fixtures) {
     ShareDispatcherFixture shares;
-    PendingCompletion<ShareGrant> exchange;
-    shares.open = [&](VisitorContext, OpenShare, Completion<ShareGrant> done) { return exchange.accept(std::move(done)); };
+    ShareActionDispatcherFixture actions;
+    PendingCompletion<ShareExchange> exchange;
+    actions.exchange = [&](VisitorContext, OpenShare, Completion<ShareExchange> done) { return exchange.accept(std::move(done)); };
     bool notified = false;
     auto link = SharingClock{}.sample();
-    auto submit = shares.submit(VisitorContext{ sharingId<RequestId>('1'), {} },
-                                OpenShare{ link.id, ShareToken::parse(std::string(43, 'A')).value(), VisitMode::Token, {}, AuthenticationSource::ipv4({ 1, 2, 3, 4 }) },
-                                [&](TaskCompletion<ShareGrant> c) { notified = std::get<Result<ShareGrant>>(c.outcome).error().code == ErrorCode::SharePasswordInvalid; });
+    auto submit = actions.submit(VisitorContext{ sharingId<RequestId>('1'), {} },
+                                 OpenShare{ link.id, ShareToken::parse(std::string(43, 'A')).value(), VisitMode::Token, {}, AuthenticationSource::ipv4({ 1, 2, 3, 4 }) },
+                                 [&](TaskCompletion<ShareExchange> c) { notified = std::get<Result<ShareExchange>>(c.outcome).error().code == ErrorCode::SharePasswordInvalid; });
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submit));
     BOOST_REQUIRE(exchange.start() && exchange.finish(ErrorCode::SharePasswordInvalid) && notified);
     shares.downloadStarted(link.id);
@@ -155,4 +158,174 @@ BOOST_AUTO_TEST_CASE(share_and_overview_dispatcher_fixtures) {
     auto request = RequestContext{ { SessionDigest{ SessionDigest::Bytes{} }, CredentialMode::Bearer }, sharingId<RequestId>('1') };
     auto rejected = deletion.submit(request, DeleteInviteCommand{ sharingId<InviteId>('3') }, [](auto) { BOOST_FAIL("unexpected completion"); });
     BOOST_CHECK(std::get<SubmitError>(rejected) == SubmitError::QueueFull);
+}
+
+// 仅取首码点，包括四字节字符。首字符不可见时不继续寻找后面的可见姓名。
+BOOST_AUTO_TEST_CASE(masked_sharer_initial) {
+    auto mask = [](const char* text) { return MaskedSharerName(DisplayName::parse(text).value()).value(); };
+    BOOST_CHECK_EQUAL(mask("X"), "X***");
+    BOOST_CHECK_EQUAL(mask("A******"), "A***");
+    BOOST_CHECK_EQUAL(mask("测试"), "测***");
+    BOOST_CHECK_EQUAL(mask("éclair"), "é***");
+    BOOST_CHECK_EQUAL(mask("e\u0301"), "e***");
+    BOOST_CHECK_EQUAL(mask("🐱家"), "🐱***");
+    for (auto text : { "*姓名", " A", "\u200dA", "\u0301A", "\u2800A", "\u3164A", "\ue000A" })
+        BOOST_CHECK_EQUAL(mask(text), "****");
+}
+
+// 请求数和展开节点数分别计量，失败项不能消耗剩余预算。
+BOOST_AUTO_TEST_CASE(save_share_limits) {
+    using Targets = BatchItems<SharedNodeTarget>;
+    BOOST_CHECK(!Targets::from({}));
+    BOOST_CHECK(Targets::from(sharedTargets(100)));
+    BOOST_CHECK(!Targets::from(sharedTargets(101)));
+    auto repeated = sharedTargets(2);
+    repeated[1] = repeated[0];
+    BOOST_CHECK(!Targets::from(repeated));
+    BOOST_CHECK(summarizeTree(sharedTree(1000)));
+    BOOST_CHECK(summarizeTree(sharedTree(1001)).error().code == ErrorCode::TreeLimitExceeded);
+    QueryBudget query;
+    for (auto limit : { 0U, 1U, 1000U, 1001U }) {
+        query.activeTreeLimit = limit;
+        BOOST_CHECK(validateQueryBudget(query).hasValue() == (limit == 1 || limit == 1000));
+    }
+    ShareSaveBudget budget;
+    BOOST_CHECK(!budget.charge(0));
+    BOOST_REQUIRE(budget.charge(600));
+    BOOST_CHECK(budget.charge(401).error().code == ErrorCode::TreeLimitExceeded);
+    BOOST_CHECK_EQUAL(budget.remaining(), 400U);
+    BOOST_REQUIRE(budget.charge(400));
+    BOOST_CHECK(!budget.charge(1));
+    BOOST_CHECK_EQUAL(budget.remaining(), 0U);
+}
+
+// 需要密码时只传来源提示。保存结果按源 ID 关联，未知提交与后续未执行项分开。
+BOOST_AUTO_TEST_CASE(share_exchange_and_save_results) {
+    ShareActionDispatcherFixture actions;
+    PendingCompletion<ShareExchange> exchange;
+    actions.exchange = [&](VisitorContext, OpenShare, Completion<ShareExchange> done) {
+        return exchange.accept(std::move(done));
+    };
+    auto link = SharingClock{}.sample();
+    auto request = sharingId<RequestId>('1');
+    bool challenged = false;
+    auto opened = actions.submit(VisitorContext{ request, {} },
+                                 OpenShare{ link.id, ShareToken::parse(std::string(43, 'A')).value(), VisitMode::Token, {}, AuthenticationSource::ipv4({ 1, 2, 3, 4 }) },
+                                 [&](TaskCompletion<ShareExchange> c) {
+                                     auto& result = std::get<Result<ShareExchange>>(c.outcome).value();
+                                     challenged = std::get<SharePasswordChallenge>(result).sharerMaskedName.value() == "陈***";
+                                 });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(opened));
+    BOOST_REQUIRE(exchange.start());
+    BOOST_REQUIRE(exchange.finish(ShareExchange{ SharePasswordChallenge{ MaskedSharerName(DisplayName::parse("陈").value()) } }));
+    BOOST_CHECK(challenged);
+
+    PendingCompletion<SaveSharedNodesReply> save;
+    actions.save = [&](RequestContext, SaveSharedNodes cmd, Completion<SaveSharedNodesReply> done) {
+        BOOST_CHECK(cmd.access.id == link.id && cmd.targets.items().size() == 4);
+        return save.accept(std::move(done));
+    };
+    SaveSharedNodesReply reply;
+    auto accepted = actions.submit(RequestContext{ { SessionDigest{ SessionDigest::Bytes{} }, CredentialMode::Bearer }, request },
+                                   SaveSharedNodes{ { link.id, VisitToken::parse(std::string(43, 'A')).value() },
+                                                    sharedNodeId(5),
+                                                    BatchItems<SharedNodeTarget>::from(sharedTargets(4)).value(),
+                                                    {} },
+                                   [&](TaskCompletion<SaveSharedNodesReply> c) {
+                                       reply = std::get<Result<SaveSharedNodesReply>>(c.outcome).value();
+                                   });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(accepted));
+    BOOST_REQUIRE(save.start());
+    BOOST_REQUIRE(save.finish(SaveSharedNodesReply{
+        { sharedNodeId(0), sharedNodeId(6) },
+        { sharedNodeId(1), BatchRejected{ ErrorCode::NameConflict } },
+        { sharedNodeId(2), BatchCommitUnknown{} },
+        { sharedNodeId(3), BatchUnexecuted{ BatchStop::CommitUnknown } } }));
+    BOOST_REQUIRE_EQUAL(reply.size(), 4U);
+    for (std::size_t i = 0; i < reply.size(); ++i) BOOST_CHECK(reply[i].id == sharedNodeId(i));
+    BOOST_CHECK(std::get<NodeId>(reply[0].outcome) == sharedNodeId(6));
+    BOOST_CHECK(std::get<BatchRejected>(reply[1].outcome).code == ErrorCode::NameConflict);
+    BOOST_CHECK(std::holds_alternative<BatchCommitUnknown>(reply[2].outcome));
+    BOOST_CHECK(std::get<BatchUnexecuted>(reply[3].outcome).reason == BatchStop::CommitUnknown);
+}
+
+// HEAD 和 GET 都可请求预览。探测窗口不能替代文件总长度，也不能把不支持的内容变成附件。
+BOOST_AUTO_TEST_CASE(preview_dispatch_metadata) {
+    BOOST_CHECK_EQUAL(kPreviewProbeBytes, 32768U);
+    for (bool head : { false, true }) {
+        OpenDownloadCommand ordinary{ sharedNodeId(0), head };
+        BOOST_CHECK(ordinary.purpose == ContentPurpose::Attachment);
+        ordinary.purpose = ContentPurpose::Preview;
+        ShareDispatcherFixture fixture;
+        PendingCompletion<OpenedDownload> pending;
+        fixture.download = [&](VisitorContext, OpenSharedDownload cmd, Completion<OpenedDownload> cb) {
+            BOOST_CHECK(cmd.purpose == ordinary.purpose && cmd.metadataOnly == ordinary.metadataOnly);
+            return pending.accept(std::move(cb));
+        };
+        bool delivered = false;
+        auto accepted = fixture.submit(VisitorContext{ sharingId<RequestId>('1'), {} },
+                                       OpenSharedDownload{ { sharingId<ShareId>('1'), VisitToken::parse(std::string(43, 'A')).value() },
+                                                           ordinary.id,
+                                                           head,
+                                                           ContentPurpose::Preview },
+                                       [&](TaskCompletion<OpenedDownload> c) {
+                                           auto& value = std::get<Result<OpenedDownload>>(c.outcome).value();
+                                           BOOST_CHECK(!value.stream && !value.allowance);
+                                           BOOST_CHECK_EQUAL(value.descriptor.blob.size.value(), 32769U);
+                                           if (head)
+                                               BOOST_CHECK(std::get<PreviewType>(value.presentation) == PreviewType::PlainText);
+                                           else
+                                               BOOST_CHECK(std::holds_alternative<PreviewUnsupported>(value.presentation));
+                                           delivered = true;
+                                       });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(accepted));
+        BOOST_REQUIRE(pending.start());
+        ContentPresentation result = PreviewUnsupported{};
+        if (head) result = PreviewType::PlainText;
+        BOOST_REQUIRE(pending.finish(previewMetadata(kPreviewProbeBytes + 1, result)));
+        BOOST_CHECK(delivered);
+    }
+}
+
+// 剩余预算要传给仓储。查询资源耗尽不能误报业务超限，预算用完不再访问仓储。
+BOOST_AUTO_TEST_CASE(save_reads_only_remaining_nodes) {
+    struct Reader final : TreeReader {
+        unsigned calls = 0;
+        Result<TreeSnapshot> activeSubtree(NodeId, QueryBudget budget) override {
+            ++calls;
+            BOOST_CHECK(budget.activeTreeLimit == 1U);
+            BOOST_CHECK_EQUAL(budget.candidates, kSearchCandidateLimit);
+            if (calls == 1) return ErrorCode::QueryLimitExceeded;
+            return sharedTree(1);
+        }
+        Result<TreeSnapshot> trashSubtree(TrashId, QueryBudget) override {
+            BOOST_FAIL("unexpected trash read");
+            return ErrorCode::InternalError;
+        }
+    } reader;
+    ShareSaveBudget budget;
+    BOOST_REQUIRE(budget.charge(999));
+    BOOST_CHECK(budget.read(reader, sharedNodeId(0)).error().code == ErrorCode::QueryLimitExceeded);
+    auto last = budget.read(reader, sharedNodeId(0));
+    BOOST_REQUIRE(last);
+    BOOST_REQUIRE(budget.charge(last.value().members.size()));
+    BOOST_CHECK(budget.read(reader, sharedNodeId(0)).error().code == ErrorCode::TreeLimitExceeded);
+    BOOST_CHECK_EQUAL(reader.calls, 2U);
+}
+
+// 样本恰好覆盖原文或首个窗口。声明 1 TiB 的对象也只需一个窗口，不分配整份文件。
+BOOST_AUTO_TEST_CASE(preview_probe_requires_exact_prefix) {
+    std::string sample(32769, 'a');
+    for (auto bytes : { 0, 1, 32767, 32768, 32769 }) {
+        auto size = FileLength::from(bytes).value();
+        auto count = bytes > 32768 ? 32768U : static_cast<unsigned>(bytes);
+        auto prefix = std::string_view(sample).substr(0, count);
+        auto probe = PreviewProbe::from(size, prefix);
+        BOOST_REQUIRE(probe);
+        BOOST_CHECK_EQUAL(probe.value().fileSize().value(), bytes);
+        BOOST_CHECK_EQUAL(probe.value().prefix().size(), count);
+        if (count) BOOST_CHECK(PreviewProbe::from(size, prefix.substr(0, count - 1)).error().code == ErrorCode::IntegrityError);
+        BOOST_CHECK(PreviewProbe::from(size, std::string_view(sample).substr(0, count + 1)).error().code == ErrorCode::InvalidArgument);
+    }
+    BOOST_CHECK_EQUAL(PreviewProbe::required(FileLength::from(kMaxFileBytes).value()), 32768U);
 }

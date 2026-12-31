@@ -18,10 +18,10 @@ Result<std::string> childCursor(ShareId, NodeId, PageSize, const ChildPosition&,
 muduox::net::HttpRequestDecision ownerDecision(const muduox::net::HttpRequest&, std::string_view,
                                                std::optional<std::string_view>, RequestContext, ShareDispatcher&,
                                                const CursorAuthenticator&, const std::function<bool()>&);
-/// 校验独立的分享与账户凭据，选择兑换、访客读取或下载回调。端口须活过所有异步操作。
+/// 校验独立的分享与账户凭据，选择兑换、保存、访客读取或预览下载回调。端口须活过所有异步操作。
 muduox::net::HttpRequestDecision visitorDecision(const muduox::net::HttpRequest&, std::string_view,
                                                  std::optional<std::string_view>, std::optional<std::string_view>,
                                                  RequestId, const BrowserRequest&, const BrowserSecurity&,
-                                                 const SessionTokenCodec&, ShareDispatcher&, const CursorAuthenticator&,
+                                                 const SessionTokenCodec&, ShareDispatcher&, ShareActionDispatcher&, const CursorAuthenticator&,
                                                  const std::function<bool()>&);
 }  // namespace anof::http::internal

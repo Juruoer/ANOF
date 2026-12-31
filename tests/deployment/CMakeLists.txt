@@ -12,6 +12,9 @@ set_tests_properties(anof_content_user_limit_process_test PROPERTIES TIMEOUT 30 
 add_test(NAME anof_share_access_process_test COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/share_access.py" "$<TARGET_FILE:anof>")
 set_tests_properties(anof_share_access_process_test PROPERTIES TIMEOUT 60 LABELS "integration;http;sqlite;process;sharing;transfer")
+add_test(NAME anof_shared_preview_process_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shared_preview.py" "$<TARGET_FILE:anof>")
+set_tests_properties(anof_shared_preview_process_test PROPERTIES TIMEOUT 90 LABELS "integration;http;sqlite;process;sharing;transfer;maintenance")
 add_test(NAME anof_upload_window_process_test COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/upload_window.py" "$<TARGET_FILE:anof>")
 set_tests_properties(anof_upload_window_process_test PROPERTIES TIMEOUT 90 LABELS "integration;http;sqlite;process;transfer")

@@ -39,6 +39,8 @@
 
 ## 下载准备
 
+附件和预览都从这里取得读取资格。预览类型由文件内容决定，不能根据文件名提前返回类型或绕过授权。
+
 [DownloadService](DownloadService.h) 的 `prepareDownload` 在一个只读快照内检查身份、空间、活动父路径和文件权限，再核对节点与内容记录，返回用户和内容描述。目录返回 `NotAFile`，不可见资源返回 `NotFound`，已授权但内容不可用返回 `IntegrityError`。
 
 `prepareSharedDownload` 通过[访客服务](../sharing/VisitorService.h)复核访问凭据和节点范围。登录用户使用自己的传输策略，匿名访客使用实例的匿名下载限制。两种下载复用后续的文件读取流程。
@@ -46,6 +48,8 @@
 runtime 取得内容读取资格后再次调用准备过程，确认权限和关联没有变化，再打开文件检查类型和长度。文件关闭并处理完完成结果后才释放读取资格，避免清理任务同时删除正在读取的内容。HTTP 条件请求和 Range 解释在 transport 中完成。
 
 GET 和 HEAD 的长度、范围与摘要都以原文为准。加密文件的物理偏移、版本索引和分块认证由[内容适配层](ContentTransfer.h)处理，调用方无需换算 Range。
+
+[读取命令](TransferCommands.h)中的 `purpose` 决定是否探测类型，`metadataOnly` 决定是否需要正文。即使预览只取文件中间的一段，也要先在[同一个句柄上识别文件开头](../../runtime/DESIGN.md#下载的读取资格)。调用方应先检查[打开结果](../ports/CONTRACTS.md#下载和预览的返回值)，再决定是否拉取内容。
 
 ## 用量与时间
 

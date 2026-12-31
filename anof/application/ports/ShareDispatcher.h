@@ -25,12 +25,20 @@ public:
     virtual TaskSubmission submit(RequestContext, ShareBatch, Completion<BatchReply<ShareId>>) = 0;
 };
 
+/// 访客须先用长期令牌兑换资格。保存还需要独立的账户会话，不接受匿名写入。
+class ShareActionDispatcher {
+public:
+    virtual ~ShareActionDispatcher() = default;
+    /// 仅返回经核验的挑战或正式授权，错误不得附带来源。
+    virtual TaskSubmission submit(VisitorContext, OpenShare, Completion<ShareExchange>) = 0;
+    /// 预检不写入，逐项独立提交。取消仅阻止新项，未知提交不得重放。
+    virtual TaskSubmission submit(RequestContext, SaveSharedNodes, Completion<SaveSharedNodesReply>) = 0;
+};
+
 /// 同一入口组合分享管理与访客操作，访客凭据不能用于管理。
 class ShareDispatcher : public ShareManagementDispatcher {
 public:
     using ShareManagementDispatcher::submit;
-    /// 兑换短期访问资格，按需在口令线程验密。
-    virtual TaskSubmission submit(VisitorContext, OpenShare, Completion<ShareGrant>) = 0;
     /// 重新核对当前分享及登录身份。
     virtual TaskSubmission submit(VisitorContext, ShareAccess, Completion<ShareVisit>) = 0;
     /// 只列出授权目录的直接子项。

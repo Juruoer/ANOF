@@ -989,9 +989,12 @@ BOOST_AUTO_TEST_CASE(download_policy_is_independent_conditional_and_reconciled_a
     auto wrong = put(upload.value().tag, {});
     BOOST_REQUIRE(!wrong);
     BOOST_CHECK(wrong.error().code == ErrorCode::PreconditionFailed);
-    auto changed = put(initial.value().tag, TransferCount::from(8).value());
+    // 请求超过实例下载上限，保留账户覆盖值，但实际只允许实例上限。
+    auto changed = put(initial.value().tag, TransferCount::from(9).value());
     BOOST_REQUIRE(changed);
-    BOOST_CHECK_EQUAL(changed.value().effective.value(), 5);
+    BOOST_REQUIRE(changed.value().overrideValue);
+    BOOST_CHECK_EQUAL(changed.value().overrideValue->value(), 9);
+    BOOST_CHECK_EQUAL(changed.value().effective.value(), 8);
     BOOST_CHECK_EQUAL(changed.value().tag.revision.value(), 2);
     auto stale = put(initial.value().tag, changed.value().overrideValue);
     BOOST_REQUIRE(!stale);
@@ -1003,7 +1006,7 @@ BOOST_AUTO_TEST_CASE(download_policy_is_independent_conditional_and_reconciled_a
     auto current = f.run<DownloadConcurrencyView>(GetDownloadConcurrency{ id });
     BOOST_REQUIRE(current);
     BOOST_CHECK_EQUAL(current.value().tag.revision.value(), 3);
-    BOOST_CHECK_EQUAL(current.value().effective.value(), 2);
+    BOOST_CHECK_EQUAL(current.value().effective.value(), 4);
     BOOST_CHECK(!current.value().overrideValue);
     BOOST_CHECK_EQUAL(fault.calls.load(), 1U);
     auto unchanged = f.run<UploadConcurrencyView>(GetUploadConcurrency{});

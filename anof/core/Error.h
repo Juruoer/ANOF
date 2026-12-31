@@ -54,7 +54,6 @@ enum class ErrorCode {
     AccountDisabled,
     ShareKeyConflict,
     ShareLimitReached,
-    SharePasswordRequired,
     SharePasswordInvalid
 };
 

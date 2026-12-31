@@ -15,32 +15,11 @@ import shutil
 import signal
 import socket
 import ssl
-import sys
 import subprocess
 import tempfile
 import time
 import uuid
-from tls_proxy import localhost_certificate, initialize, ready, stop, require, PASSWORD
-
-
-def wait_for_share_time(created):
-    """回拨时先等 UTC 恢复，再验证会话、撤销及恢复。不得用尚未生效的链接证明撤销成功。"""
-    now = time.time()
-    if now >= created:
-        return
-    print(f'UTC behind share creation by {created - now:.3f}s', file=sys.stderr)
-    deadline = time.monotonic() + 12
-    # 短暂向前跳变也可能马上回拨。只在已观察到回拨时检查连续有效的时间窗口。
-    valid_since = None
-    while time.monotonic() < deadline:
-        if time.time() < created:
-            valid_since = None
-        elif valid_since is None:
-            valid_since = time.monotonic()
-        elif time.monotonic() - valid_since >= 0.5:
-            return
-        time.sleep(0.05)
-    raise RuntimeError('UTC did not recover after share creation')
+from tls_proxy import proxy_config, wait_for_share_time, localhost_certificate, initialize, ready, stop, require, PASSWORD
 
 
 def command(args, expected=0):
@@ -152,17 +131,7 @@ def run(args, content_key=None):
             backend, startup = ready(server); logs += startup
             command([executable, '--json', 'config', 'validate', '--root', root], 3)
             def proxy_start(backend):
-                # 修改部署示例的环境值；代理/安全策略本身不另写一套。
-                template = (deploy / 'nginx/anof.conf').read_text()
-                for old, new in [('listen 443 ssl;', f'listen 127.0.0.1:{tls_port} ssl;'),
-                                 ('cloud.example.test', f'localhost:{tls_port}'),
-                                 ('/etc/anof/tls/fullchain.pem', str(cert)), ('/etc/anof/tls/privkey.pem', str(key)),
-                                 ('/var/log/anof/nginx/access.log', str(base / 'access.log')),
-                                 ('127.0.0.1:8080', f'127.0.0.1:{backend}')]:
-                    template = template.replace(old, new)
-                template = template.replace(f'server_name localhost:{tls_port};', 'server_name localhost;')
-                paths = '\n'.join(f'{n}_temp_path {base}/{n};' for n in ['client_body', 'proxy', 'fastcgi', 'uwsgi', 'scgi'])
-                text = f'daemon off; master_process off; pid {base}/nginx.pid; error_log {base}/startup.log crit; events {{ worker_connections 32; }} http {{ {paths}\n{template}\n}}'
+                text = proxy_config(deploy, base, tls_port, backend, cert, key)
                 conf = base / 'nginx.conf'; conf.write_text(text)
                 command([args.nginx, '-t', '-e', str(base/'startup.log'), '-p', str(base)+'/', '-c', conf])
                 proc = subprocess.Popen([args.nginx, '-e', str(base/'startup.log'), '-p', str(base)+'/', '-c', str(conf)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -254,7 +223,7 @@ def run(args, content_key=None):
                 if u['state']=='COMPLETED': break
                 require(time.monotonic()<deadline,'publication deadline');time.sleep(.02)
             content='/api/v1/nodes/'+u['result_node_id']+'/content'
-            h,b=call('GET',content,200,headers=read);require(b==payload and h['cache-control']=='no-store','content corrupted/cacheable')
+            h,b=call('GET',content,200,headers=read);require(b==payload and h['cache-control']=='private, no-store','content corrupted/cacheable')
             require(h['content-disposition'].startswith('attachment'),'attachment missing')
             call('HEAD',content,200,headers=read);_,b=call('GET',content,206,headers={**read,'Range':'bytes=1-3','If-Range':h['etag']});require(b==payload[1:4],'range changed')
             call('GET',content,304,headers={**read,'If-None-Match':h['etag']})
@@ -320,6 +289,10 @@ def run(args, content_key=None):
             _, response = call('GET', '/api/v1/admin/overview', 200, headers=read)
             limits = json.loads(response)['transfer_limits']
             require(len(limits) == 15 and limits['max_active_uploads_per_user'] == 128, 'transfer limits')
+            # 部署示例会覆盖初始化配置，核对安装后服务实际采用的三层下载上限。
+            require(limits['max_concurrent_downloads_total'] == 8 and
+                    limits['default_concurrent_downloads'] == 4 and
+                    limits['max_concurrent_anonymous_downloads'] == 3, 'deployed download limits')
             quota_path = '/api/v1/admin/quota-defaults'
             h, response = call('GET', quota_path, 200, headers=read)
             defaults = json.loads(response)
@@ -393,6 +366,7 @@ def run(args, content_key=None):
             effective = (restored / '.anof/config.toml').read_text()
             days = 3 if content_key else 7
             require(f'default_expiration_days = {days}\n' in effective and
+                    'max_concurrent_anonymous_downloads = 3\n' in effective and
                     'max_anonymous_download_rate_kib_s = 1024\n' in effective, 'restored sharing configuration')
             users = json.loads(command([*limit, 'show', '--root', restored]).stdout)
             require(users == {'max_users': 23, 'occupied_users': 1}, 'restored user limit')

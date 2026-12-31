@@ -4,6 +4,7 @@
 
 #include <anof/application/drive/CreateDirectory.h>
 #include <anof/application/ports/TaskDispatcher.h>
+#include <anof/domain/sharing/MaskedSharerName.h>
 #include <muduox/net/http/HttpResponse.h>
 
 #include <cstddef>
@@ -40,6 +41,7 @@ enum class ProtocolError {
     ConcurrentModification,
     RequestTooLarge,
     UnsupportedMediaType,
+    PreviewUnsupported,
     ShareKeyConflict,
     ShareLimitReached,
     SharePasswordRequired,
@@ -94,6 +96,8 @@ struct JsonResponse {
 
 /// 构造协议错误响应，只公开固定消息、关联 ID 和允许的错误详情。
 JsonResponse errorResponse(ProtocolError error, RequestId requestId);
+/// 仅为已授权的缺密码挑战编码来源，其他错误不得附加显示名。
+JsonResponse shareChallengeResponse(const MaskedSharerName&, RequestId);
 /// 核对创建结果后输出新目录的位置和初始标签。
 Result<JsonResponse> createdDirectoryResponse(const CreateDirectoryResult& result, RequestId requestId);
 /// 根据当前接纳状态生成就绪探针响应，暂停接纳时返回服务不可用。

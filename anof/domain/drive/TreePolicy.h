@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <map>
+#include <optional>
 namespace anof {
 inline constexpr std::size_t kTreeOperationLimit = 1000;
 // 多读一项才能区分恰好达到上限和结果被截断，后者不能用于整树写操作。
@@ -19,6 +20,8 @@ struct QueryBudget {
     std::chrono::milliseconds elapsed{ 100 };
     std::uint64_t instructions = 10000000;
     std::size_t candidates = kSearchCandidateLimit;
+    // 仅批量复制收紧活动树的业务上限。与查询资源耗尽分开，不能返回截短的成功结果。
+    std::optional<std::size_t> activeTreeLimit{};
 };
 
 /// 检查查询预算能否用于有界检索。
