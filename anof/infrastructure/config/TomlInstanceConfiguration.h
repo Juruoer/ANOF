@@ -10,7 +10,7 @@ namespace anof::infrastructure::config {
 
 /// 构造启动加载器，要求显式指定内容模式，其余可选项按默认值解析。
 Result<std::unique_ptr<InstanceConfigurationLoader>> makeTomlContentConfigurationLoader();
-/// 从受控路径加载含内容表的恢复配置，分享设置可选，不访问实例锁。
+/// 从受控路径加载含内容表的恢复配置，分享和会话设置可选，不访问实例锁。
 Result<InstanceConfiguration> loadExplicitContentConfiguration(const std::filesystem::path&);
 
 /// 从显式路径读取恢复配置，检查目录和文件权限，不写回默认值。

@@ -29,9 +29,9 @@ Cookie 解析先处理头部歧义，再提取会话值。只允许一个 Cookie
 | 唯一规范会话 Cookie，无 Authorization | 在 Cookie 模式启用且来源检查通过后，使用 Cookie 模式 |
 | Authorization 与会话 Cookie 同时存在 | 400 `INVALID_ARGUMENT`，即使其中一个值无效也不选择优先身份 |
 | 重复 Authorization 或 Cookie 语法歧义 | 400 `INVALID_ARGUMENT` |
-| 两者皆无 | 受保护路由返回 401；健康、注册、登录、分享兑换和访客读取不要求已有账户会话 |
+| 两者皆无 | 受保护路由返回 401；健康、服务器能力查询、注册、登录、分享兑换和访客读取不要求已有账户会话 |
 
-Bearer 方案名比较不区分 ASCII 大小写；分隔方案和 token 的位置要求空格，token 内不能含空白或逗号。两模式均通过 `SessionTokenCodec.digestBearer` 对裸 token 做规范解码和摘要。返回的 `RequestCredentials` 包含 digest 与独立的模式；业务请求把二者放入 `RequestContext`。真正的会话有效期、撤销、用户状态及 digest＋mode 匹配由应用和 repository 验证，不能因为 transport 解码成功就认为已授权。
+Bearer 方案名比较不区分 ASCII 大小写；分隔方案和 token 的位置要求空格，token 内不能含空白或逗号。需要账户认证时，两模式均通过 `SessionTokenCodec.digestBearer` 对裸 token 做规范解码和摘要。返回的 `RequestCredentials` 包含 digest 与独立的模式；业务请求把二者放入 `RequestContext`。真正的会话有效期、撤销、用户状态及 digest＋mode 匹配由应用和 repository 验证，不能因为 transport 解码成功就认为已授权。
 
 Cookie 解析器返回的视图仅供同步调用。选择器结束前把必要内容转换为自有类型，异步状态不借用原始头或正文。账户凭据只传摘要和模式，分享命令持有本次授权所需的令牌值。
 
@@ -46,6 +46,12 @@ Cookie 解析器返回的视图仅供同步调用。选择器结束前把必要�
 
 `BrowserSecurity` 先检查 Cookie／头部歧义和来源，再执行 Origin／CSRF 检查；通过后才进入 HTTP 容量、路由和业务凭据处理。来源或语法错误因此可能先于 401、404、405 或业务条件错误返回。安全预检不查询数据库，也不替代随后由应用执行的授权。
 
+## 公开查询的凭据检查
+
+[服务器能力](WIRE.md#服务器能力)可匿名读取。建议不发送凭据。若浏览器自动携带会话 Cookie，或客户端提供 Bearer，[validateOptionalCredentials](RequestCredentials.cc) 只验证唯一性和编码，不计算摘要，也不查询会话状态。即使该会话已经失效，成功响应也与匿名请求相同。客户端应通过受保护的接口确认登录状态。
+
+重复或混合账户凭据返回 400，单个凭据格式错误返回 401。Host、可信代理、Origin 与 Cookie 开关检查仍然生效。GET 可省略 Origin，提供时必须同源。未启用 Cookie 模式时使用账户 Cookie 返回 403，即使只查询公开能力。
+
 ## 登录与注册
 
 登录正文必须含 `credential_mode`，值为 `bearer` 或 `cookie`。注册同字段可省略，默认为 bearer；注册成功只返回用户资料，不签发 Session。两者都拒绝任何 Authorization。Bearer 匿名请求遇到会话 Cookie 返回 400，Cookie 登录／注册则必须先通过同源保护。
@@ -55,10 +61,12 @@ Cookie 模式可以携带旧会话，但仍检查 token 编码。非规范旧值
 Bearer 登录成功 JSON 保留 `user`、`expires_at`、`token_type`、`access_token`。Cookie 登录成功 JSON 只有 `user`、`expires_at`、`credential_mode="cookie"`，秘密通过响应头交付：
 
 ```text
-Set-Cookie: __Host-anof_session=<新会话值>; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800
+Set-Cookie: __Host-anof_session=<新会话值>; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=172799
 ```
 
-这里是头部形状说明，`<新会话值>` 不是可用凭据。Cookie 没有 Domain；服务端到期时间仍以 `expires_at` 为准。登录、邀请创建和回看在转换时先序列化非秘密字段，再把秘密直接加入最终正文或头部，不进入通用 JSON DOM、日志、异常或 URL。响应缓冲的清理范围见[生命周期说明](STREAMS.md#收体与秘密缓冲)。
+示例假设签发期限为两天，生成响应时已过去半秒。`<新会话值>` 是占位符，Cookie 没有 Domain。[登录响应](IdentityResponse.cc) 使用 [LoginResult::remainingSeconds](../../application/identity/IdentityCommands.h) 计算从响应生成时刻到 `expires_at` 的剩余整秒，不足一秒或已到期取 0。服务端在到期时刻即拒绝凭据。后续请求不会续期，重启修改期限也不会重算已有登录。
+
+登录、邀请创建和回看在转换时先序列化非秘密字段，再把秘密直接加入最终正文或头部，不进入通用 JSON DOM、日志、异常或 URL。响应缓冲的清理范围见[生命周期说明](STREAMS.md#收体与秘密缓冲)。
 
 登录时，找不到账户仍执行占位验密，禁用账户也要验证密码。验密后，应用按原用户 ID 复核密码版本、认证 epoch、用户 revision 和启用状态。密码错误、账户已注销或任一复核项变化都返回 `INVALID_CREDENTIALS`。只有密码正确且两次读取的账户状态一致时，登录者才能通过 `ACCOUNT_DISABLED` 确认账户已禁用。判定顺序见[登录策略](../../domain/identity/LoginPolicy.h)。
 
@@ -66,13 +74,31 @@ Set-Cookie: __Host-anof_session=<新会话值>; Path=/; Secure; HttpOnly; SameSi
 
 管理员凭有效会话即可按 ID 回看一个未删除的邀请码，无需再次验密。回看会记录审计，Cookie 请求必须通过同源及 CSRF 检查。删除和批量删除使用相同保护。原码只出现在创建或回看成功的正文中，列表、错误和批量回执都不含原码。见[登录与邀请](WIRE.md#登录与邀请)。
 
+## 管理其他登录的写保护
+
+[会话列表与撤销](WIRE.md#管理本人登录)都需要唯一的账户凭据。分享 Cookie 或 `X-ANOF-Share` 不能替代它。GET 列表与 POST 登录虽共用路径，只有 POST 走匿名登录检查。
+
+用 Cookie 撤销指定登录或退出其他登录时，必须同时发送同源 Origin 和确认头。以下是浏览器保留本次登录的请求，成功返回 204，无正文和 Set-Cookie。
+
+```http
+POST /api/v1/auth/sessions/revoke-others HTTP/1.1
+Host: drive.example
+Origin: https://drive.example
+X-ANOF-Request: 1
+Cookie: __Host-anof_session=<当前会话值>
+Content-Length: 0
+```
+
+仅用 Bearer 可省略两项来源保护头。若发送任一项，仍须成对通过检查。撤销成功后，目标凭据用于新请求会收到 401。即使分享资格仍有效，也不能把失效的账户凭据静默降级为匿名访问。
+
 ## 哪些响应清除 Cookie
 
 账户 Cookie 的清除策略绑定到每次请求的响应头，使用同名空值及相同安全属性，另设 `Max-Age=0` 和 `Expires=Thu, 01 Jan 1970 00:00:00 GMT`。清除旧 Cookie 与事务是否成功是两个不同结果。
 
 | 情况 | 行为 |
 | --- | --- |
-| Cookie 退出登录／改密已通过安全检查且会话值格式合法 | 对可构造的最终响应清除，包括成功、401、业务拒绝、提交未知、过载、ready 拒绝和选择器后的框架超时／正文限制 |
+| 查询服务器能力、列出登录、指定撤销、退出其他登录 | 成功和失败均不设置或清除 Cookie |
+| Cookie 退出当前登录／改密已通过安全检查且会话值格式合法 | 对可构造的最终响应清除，包括成功、401、业务拒绝、提交未知、过载、ready 拒绝和选择器后的框架超时／正文限制 |
 | 无 Cookie、无 Authorization，但退出登录显式通过同源保护 | 可返回 401 并清除 |
 | Cookie 登录正文与模式检查通过 | 仅成功响应设置新 Cookie，业务失败、提交未知、过载和超时都保留旧 Cookie |
 | Cookie 语法、来源、Origin 或 CSRF 未通过 | 不因该请求清除 Cookie |

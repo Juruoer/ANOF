@@ -8,7 +8,14 @@
 #include <anof/domain/identity/Secrets.h>
 
 namespace anof {
-inline constexpr std::int64_t kMaxActiveSessions = 32;
+/// 仅向会话所有者展示，current 相对于本次请求使用的凭据计算。
+struct ActiveSession {
+    SessionId id;
+    CredentialMode mode;
+    UtcTime createdAt;
+    UtcTime expiresAt;
+    bool current;
+};
 
 /// 描述需要持久化的会话，凭据只保存摘要。
 struct NewSession {

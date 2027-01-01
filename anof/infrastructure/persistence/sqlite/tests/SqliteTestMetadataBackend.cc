@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include "PlainContentFixture.h"
+#include "SessionFixture.h"
 
 namespace anof::infrastructure::sqlite::testing {
 namespace {
@@ -51,8 +52,9 @@ Result<void> seedDatabase(SqliteConnection& connection, const anof::testing::Met
                                   s.bindInt64(4, user.principal.authEpoch.value()), s.bindText(5, "fixture_" + std::to_string(++userIndex)) });
         if (!result) return result.error();
     }
+    std::int64_t sessionNumber = 0;
     for (const auto& session : seed.sessions) {
-        auto p = SqliteStatement::prepare(connection, "INSERT INTO sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'bearer')");
+        auto p = SqliteStatement::prepare(connection, sessionInsert("?1, ?2, ?3, ?4, ?5, ?6, 'bearer'", ++sessionNumber));
         if (!p) return p.error();
         auto& s = *p.value();
         const auto expiry = session.expiresAt.time_since_epoch().count();

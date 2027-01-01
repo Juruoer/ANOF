@@ -302,7 +302,7 @@ public:
               },
               identities, invitesDispatcher, identities, dispatcher, drives, dispatcher, batches, batches, policy,
               policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview, cursors,
-              developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+              developmentConfiguration(), policy.sessions, {}, { {}, [this](auto) { ++finished; } }, options) {
         policy.deletion.upload = [this](auto ctx, auto cmd, auto cb) {
             return dispatcher.accept<DeleteUploadHistoryCommand, void>(ctx, cmd, std::move(cb));
         };

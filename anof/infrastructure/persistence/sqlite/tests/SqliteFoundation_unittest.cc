@@ -1,6 +1,7 @@
 // 验证建库与结构核验、严格列解码、锁竞争和失败连接处置。
 
 #include "PlainContentFixture.h"
+#include "SessionFixture.h"
 #define BOOST_TEST_MODULE AnofSqliteFoundation
 #include <anof/infrastructure/persistence/sqlite/SqliteSchema.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
@@ -432,7 +433,7 @@ BOOST_AUTO_TEST_CASE(schema_verification_detects_foreign_key_corruption) {
     Database database;
     auto connection = database.current();
     BOOST_REQUIRE(connection->execute("PRAGMA foreign_keys=OFF"));
-    BOOST_REQUIRE(connection->execute("INSERT INTO sessions VALUES (zeroblob(32), " + quoted(kUser) + ", 0, 1, 0, 0, 'bearer')"));
+    BOOST_REQUIRE(connection->execute(testing::sessionInsert("zeroblob(32), " + quoted(kUser) + ", 0, 1, 0, 0, 'bearer'")));
     BOOST_REQUIRE(connection->execute("PRAGMA foreign_keys=ON"));
     errorIs(verifySqliteSchema(*connection), ErrorCode::IntegrityError);
 }
@@ -481,7 +482,7 @@ BOOST_AUTO_TEST_CASE(schema5_sessions_enforce_modes_and_temporal_shape) {
     Database database;
     auto connection = database.current();
     seed(*connection);
-    const auto sql = "INSERT INTO sessions VALUES(zeroblob(32)," + quoted(kUser) + ",0,10,0,0,'bearer')";
+    const auto sql = testing::sessionInsert("zeroblob(32)," + quoted(kUser) + ",0,10,0,0,'bearer'");
     BOOST_REQUIRE(connection->execute(sql));
     for (const char* change : { "credential_mode='unknown'", "credential_mode=''", "created_at=10", "expires_at=-1",
                                 "revoked=2", "auth_epoch=-1", "token_hash=zeroblob(31)", "created_at=0.5" }) {

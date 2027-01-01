@@ -3,6 +3,7 @@
 #define BOOST_TEST_MODULE DownloadExecutorIntegration
 #include <tests/integration/ContentRuntimeFixture.h>
 #include <tests/integration/DownloadFixture.h>
+#include <tests/support/PreviewInputFixture.h>
 
 #include <fstream>
 namespace {
@@ -393,4 +394,112 @@ BOOST_AUTO_TEST_CASE(preview_shares_account_slots_across_devices) {
     BOOST_REQUIRE(drive(f.loop, [&] { return completed && !executor(f).usage().concurrentDownloads; }));
     BOOST_CHECK_EQUAL(completed, 1U);
     BOOST_REQUIRE(open(f, token, id));
+}
+
+// 已准入的预览持有唯一名额。撤销登录只阻止后续请求，原流可继续读取并正常归还名额。
+BOOST_AUTO_TEST_CASE(revoking_other_sessions_preserves_admitted_preview) {
+    TransferPolicySettings settings;
+    settings.downloadsPerUser = TransferCount::from(1).value();
+    Fixture f(1048576, false, "127.0.0.1", 32, settings);
+    f.start();
+    auto token = f.login(), device = f.login();
+    auto id = node(publish(f, token));
+    const auto path = "/api/v1/nodes/" + id.toString() + "/preview";
+    auto active = open(f, token, id, false, ContentPurpose::Preview);
+    BOOST_REQUIRE(active && active.value().stream);
+    f.call("POST", "/api/v1/auth/sessions/revoke-others", 204, nullptr, device);
+    f.call("GET", path, 401, nullptr, token);
+    auto denied = f.call("GET", path, 429, nullptr, device);
+    BOOST_CHECK_EQUAL(denied["error"]["code"], "DOWNLOAD_CONCURRENCY_LIMIT_REACHED");
+    auto block = std::make_unique<TransferBlock>();
+    auto read = pull(f, *active.value().stream, {}, 1, block);
+    BOOST_REQUIRE(read && read.value()->bytes[0] == 'a');
+    active.value().stream->consumed(1);
+    active.value().stream.reset();
+    BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).usage().concurrentDownloads; }));
+    BOOST_REQUIRE(open(f, device, id, false, ContentPurpose::Preview));
+}
+
+// 远端视频轨要在磁盘线程探测。HEAD 关闭句柄，后续 GET 从指定正文位置读取。
+BOOST_AUTO_TEST_CASE(remote_preview_preserves_range_and_releases_lease) {
+    for (bool encrypted : { false, true }) {
+        ContentFixture f(encrypted);
+        f.start();
+        auto info = f.server->serverInfo();
+        BOOST_CHECK(!info.cookieLogin);
+        BOOST_CHECK(info.sessionManagement && info.preview && info.previewQuickTime && info.previewUtf16 && info.shareSave && info.sharing);
+        auto token = f.login();
+        auto bytes = anof::testing::previewMovie(true, 64000);
+        auto id = node(publishBytes(f, token, bytes));
+        auto head = open(f, token, id, true, ContentPurpose::Preview);
+        BOOST_REQUIRE(head && !head.value().stream);
+        auto blob = head.value().descriptor.blob.id;
+        BOOST_CHECK(!executor(f).blobPinned(blob));
+        BOOST_CHECK(std::get<PreviewType>(head.value().presentation) == PreviewType::QuickTimeVideo);
+        auto get = open(f, token, id, false, ContentPurpose::Preview);
+        BOOST_REQUIRE(get && get.value().stream);
+        auto block = std::make_unique<TransferBlock>();
+        auto read = pull(f, *get.value().stream, UploadOffset::from(4).value(), 8, block);
+        BOOST_REQUIRE(read);
+        BOOST_CHECK_EQUAL(std::string(reinterpret_cast<char*>(read.value()->bytes.data()), read.value()->size), "ftypqt  ");
+        get.value().stream->consumed(8);
+        get.value().stream.reset();
+        BOOST_REQUIRE(drive(f.loop, [&] { return !executor(f).blobPinned(blob) && !executor(f).usage().concurrentDownloads; }));
+        if (!encrypted) continue;
+        // 只损坏远端轨道所在的最后一块。首块认证成功不能掩盖后续失败。
+        std::fstream file(f.root / ".anof" / head.value().descriptor.blob.storageKey(), std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(-1, std::ios::end);
+        int last = file.get();
+        BOOST_REQUIRE(last >= 0);
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(last ^ 1));
+        file.close();
+        BOOST_REQUIRE(file);
+        auto failed = open(f, token, id, false, ContentPurpose::Preview);
+        BOOST_CHECK(!failed && failed.error().code == ErrorCode::IntegrityError);
+        BOOST_CHECK(!executor(f).blobPinned(blob));
+        BOOST_CHECK_EQUAL(executor(f).usage().concurrentDownloads, 0U);
+    }
+}
+
+// 排队时可取消，启动后由接收方丢弃迟到结果。停机须等待无人接管的流完成清理。
+BOOST_AUTO_TEST_CASE(abandoned_preview_completes_once_before_shutdown) {
+    {
+        Fixture browser(1048576, true);
+        browser.start();
+        BOOST_CHECK(browser.server->serverInfo().cookieLogin);
+    }
+    Fixture f;
+    f.start();
+    auto token = f.login();
+    auto id = node(publishBytes(f, token, anof::testing::previewMp3(40000)));
+    auto blob = open(f, token, id, true).value().descriptor.blob.id;
+    unsigned cancelled = 0, completed = 0;
+    auto submit = [&] {
+        return f.server->transferDispatcher().submit(context(token), OpenDownloadCommand{ id, false, ContentPurpose::Preview },
+                                                     [&](TaskCompletion<OpenedDownload> result) {
+                                                         if (std::holds_alternative<CancelledBeforeStart>(result.outcome))
+                                                             ++cancelled;
+                                                         else {
+                                                             auto& value = std::get<Result<OpenedDownload>>(result.outcome);
+                                                             BOOST_CHECK(value && value.value().stream);
+                                                             ++completed;
+                                                         }
+                                                     });
+    };
+    auto first = submit();
+    BOOST_REQUIRE(std::get<AcceptedTask>(first).handle->cancelBeforeStart() == CancelBeforeStartResult::Cancelled);
+    auto late = submit();
+    bool running = false;
+    f.loop.queueInLoop([&] {
+        running = std::get<AcceptedTask>(late).handle->cancelBeforeStart() == CancelBeforeStartResult::AlreadyRunning;
+    });
+    BOOST_REQUIRE(drive(f.loop, [&] { return completed != 0; }));
+    BOOST_CHECK(running);
+    f.server->requestStop();
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.server->state() == RuntimeState::Stopped; }));
+    BOOST_CHECK_EQUAL(cancelled, 1U);
+    BOOST_CHECK_EQUAL(completed, 1U);
+    BOOST_CHECK(!executor(f).blobPinned(blob));
+    BOOST_CHECK_EQUAL(executor(f).usage().concurrentDownloads, 0U);
 }

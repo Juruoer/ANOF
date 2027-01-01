@@ -108,7 +108,7 @@ public:
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
               batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
-              cursors, developmentConfiguration(),
+              cursors, developmentConfiguration(), policy.sessions, {},
               { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
@@ -396,7 +396,9 @@ BOOST_AUTO_TEST_CASE(inviteCursorBindingIsCheckedByApplication) {
 BOOST_AUTO_TEST_CASE(methodPolicyHasNoAutomaticHeadOptionsOrCors) {
     Fixture f;
     for (const auto& route : { std::make_pair(registerPath, "POST"),
-                               { loginPath, "POST" },
+                               { loginPath, "GET, POST" },
+                               { "/api/v1/server/info", "GET" },
+                               { "/api/v1/auth/sessions/40000000-0000-4000-8000-000000000001", "DELETE" },
                                { logoutPath, "DELETE" },
                                { revokePath, "POST" },
                                { invitesPath, "GET, POST" } }) {

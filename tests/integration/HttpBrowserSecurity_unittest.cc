@@ -2,7 +2,11 @@
 
 #define BOOST_TEST_MODULE HttpBrowserSecurityIntegration
 #include <anof/application/ports/AccountDeletionStore.h>
+#include <anof/transport/http/JsonResponse.h>
 #include <tests/integration/HttpInstanceFixture.h>
+
+#include <algorithm>
+#include <chrono>
 namespace {
 const std::string same = "Origin: https://cloud.test\r\nX-ANOF-Request: 1\r\n";
 std::string header(const std::string& wire, const std::string& name) {
@@ -35,13 +39,25 @@ struct BrowserFixture : Fixture {
     std::string cookieLogin(std::string name = "administrator", std::string source = "203.0.113.1") {
         auto data = loginBody(name);
         data["credential_mode"] = "cookie";
+        const auto start = std::chrono::system_clock::now();
         auto wire = send("POST", "/api/v1/auth/sessions", data, same, {}, source);
+        const auto end = std::chrono::system_clock::now();
         status(wire, 201);
         const auto value = body(wire);
         BOOST_CHECK(!value.contains("access_token") && !value.contains("token_type"));
         BOOST_CHECK_EQUAL(value.at("credential_mode"), "cookie");
         const auto set = header(wire, "set-cookie");
-        for (auto flag : { "Secure", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800" }) BOOST_CHECK(set.find(flag) != std::string::npos);
+        for (auto flag : { "Secure", "HttpOnly", "SameSite=Strict", "Path=/" }) BOOST_CHECK(set.find(flag) != std::string::npos);
+        const auto age = set.find("Max-Age=");
+        BOOST_REQUIRE(age != std::string::npos);
+        const auto seconds = std::stol(set.substr(age + 8));
+        BOOST_CHECK_GT(seconds, 0);
+        // 签发可用夹具时钟，响应使用系统 UTC。用请求两端和向下取整的余量核对绝对期限。
+        const auto lower = std::chrono::time_point_cast<std::chrono::microseconds>(std::min(start, end));
+        const auto upper = std::chrono::time_point_cast<std::chrono::microseconds>(std::max(start, end));
+        const auto expires = value.at("expires_at").get<std::string>();
+        BOOST_CHECK_GE(expires, http::formatUtcTimestamp(lower + std::chrono::seconds(seconds)).value());
+        BOOST_CHECK_LT(expires, http::formatUtcTimestamp(upper + std::chrono::seconds(seconds + 1)).value());
         BOOST_CHECK(set.find("Domain=") == std::string::npos);
         return cookieHeader(wire);
     }

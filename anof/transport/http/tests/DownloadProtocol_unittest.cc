@@ -125,6 +125,8 @@ BOOST_AUTO_TEST_CASE(conditionCopyOwnsOnlyBoundedNeededHeaders) {
 BOOST_AUTO_TEST_CASE(previewTypeWhitelistAndIsolationHeaders) {
     using namespace muduox::net;
     for (auto [type, mime] : { std::pair{ PreviewType::PlainText, "text/plain" },
+                               { PreviewType::QuickTimeVideo, "video/quicktime" },
+                               { PreviewType::Utf16Text, "text/plain; charset=utf-16" },
                                { PreviewType::Jpeg, "image/jpeg" },
                                { PreviewType::Png, "image/png" },
                                { PreviewType::Gif, "image/gif" },

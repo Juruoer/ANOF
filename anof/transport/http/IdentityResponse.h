@@ -3,6 +3,8 @@
 #pragma once
 #include <anof/application/identity/IdentityCommands.h>
 #include <anof/application/ports/InviteHistoryDispatcher.h>
+#include <anof/application/ports/ServerInfo.h>
+#include <anof/application/ports/SessionManagementDispatcher.h>
 #include <anof/transport/http/JsonResponse.h>
 
 namespace anof::http {
@@ -14,8 +16,12 @@ Result<JsonResponse> registeredUserResponse(const UserProfile& user, RequestId r
 Result<JsonResponse> userProfileResponse(const UserProfile& user, RequestId requestId);
 /// 在本人档案中加入实例标识，版本仍取自用户。
 Result<JsonResponse> currentUserResponse(const CurrentUserView&, RequestId);
-/// 消费登录结果，只通过安全 Cookie 交付令牌，正文不含令牌。
-Result<JsonResponse> cookieLoginResponse(LoginResult, RequestId);
+/// 仅发布装配时提供的能力与 HTTP API 主版本，不含实例及身份信息。
+JsonResponse serverInfoResponse(ServerInfo, RequestId);
+/// 按授权快照顺序编码有效登录。列表不完整、顺序或当前标记异常时拒绝生成成功响应。
+Result<JsonResponse> sessionListResponse(const ActiveSessionList&, RequestId);
+/// 只通过安全 Cookie 交付令牌，按响应生成时刻 now 计算剩余整秒。
+Result<JsonResponse> cookieLoginResponse(LoginResult, RequestId, UtcTime now);
 /// 把登录结果编码为包含 Bearer 令牌的响应。调用方须在发送结束或取消时清理含明文的正文。
 Result<JsonResponse> loginResponse(LoginResult result, RequestId requestId);
 /// 生成含邀请码的创建回执，发送结束后须清理正文。

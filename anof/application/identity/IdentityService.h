@@ -9,6 +9,7 @@
 #include <anof/application/ports/InviteProtection.h>
 #include <anof/application/ports/InviteTokenCodec.h>
 #include <anof/application/ports/MetadataStore.h>
+#include <anof/application/ports/SessionManagementDispatcher.h>
 
 namespace anof {
 /// 处理注册、登录、会话和邀请管理，并查询当前用户可见的空间与节点。
@@ -17,8 +18,8 @@ namespace anof {
 class IdentityService {
 public:
     IdentityService(MetadataStore& store, Clock& clock, IdentityIdGenerator& ids, CredentialIssuer& issuer, InviteTokenCodec& invites,
-                    const InviteProtection* protection)
-        : store_(store), clock_(clock), ids_(ids), issuer_(issuer), invites_(invites), protection_(protection) {}
+                    const InviteProtection* protection, SessionSettings sessions = {})
+        : store_(store), clock_(clock), ids_(ids), issuer_(issuer), invites_(invites), protection_(protection), sessions_(sessions) {}
 
     /// 按登录名准备验密快照，未找到用户时返回空值。
     /// 只读取验密材料。快照返回后不再占用读事务，调用者在密码线程完成计算。
@@ -32,6 +33,13 @@ public:
 
     /// 单次最多清除一页失效会话，剩余记录由后续轮次处理。
     Result<void> cleanupSessions();
+
+    /// 列出本人有效登录，保留超过新签发上限的旧会话。
+    Result<ActiveSessionList> execute(const RequestContext&, ListSessionsCommand);
+    /// 撤销另一条有效登录，不允许指定当前会话。
+    Result<void> execute(const RequestContext&, RevokeSessionCommand);
+    /// 一次撤销其余有效登录，零变化仍成功。
+    Result<void> execute(const RequestContext&, RevokeOtherSessionsCommand);
 
     /// 撤销本次请求使用的会话。
     Result<void> execute(const RequestContext&, LogoutCommand);
@@ -58,11 +66,14 @@ public:
     Result<NodeDetails> execute(const RequestContext&, GetNodeCommand);
 
 private:
+    /// 在一个写事务中复验凭据、撤销目标并按实际变化写审计。空目标表示全部其他会话。
+    Result<void> revoke(const RequestContext&, std::optional<SessionId> target);
     MetadataStore& store_;
     Clock& clock_;
     IdentityIdGenerator& ids_;
     CredentialIssuer& issuer_;
     InviteTokenCodec& invites_;
     const InviteProtection* protection_;
+    SessionSettings sessions_;
 };
 }  // namespace anof

@@ -32,6 +32,10 @@ max_download_rate_kib_s_total = 0
 [content]
 mode = "plain"
 
+[sessions]
+lifetime_days = 7
+max_active_per_user = 32
+
 [sharing]
 default_expiration_days = 7
 max_expiration_days = 365

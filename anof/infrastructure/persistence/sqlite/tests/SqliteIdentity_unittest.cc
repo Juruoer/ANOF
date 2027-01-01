@@ -1,5 +1,6 @@
 // 在真实事务中核对账户、会话、邀请及身份审计的一致性。
 
+#include <anof/domain/identity/SessionSettings.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteListingReader.h>
 #define BOOST_TEST_MODULE SqliteIdentity
 #include <anof/infrastructure/persistence/sqlite/SqliteAuthorizationReader.h>
@@ -939,7 +940,7 @@ BOOST_AUTO_TEST_CASE(caller_count_and_insert_limits_are_serialized_by_same_write
         auto policy = b.settings.get();
         BOOST_REQUIRE(policy && policy.value());
         BOOST_CHECK(b.users.countUsers().value().value() >= policy.value()->maxUsers.value());
-        BOOST_CHECK(b.sessions.countActive(id<UserId>(2), time(1)).value().value() >= kMaxActiveSessions);
+        BOOST_CHECK(b.sessions.countActive(id<UserId>(2), time(1)).value().value() >= SessionSettings{}.maxActivePerUser.value());
         BOOST_REQUIRE(b.context.commit());
     }
     // 这里是调用方的检查流程；仓储不静默踢旧 Session 或自行执行注册编排。

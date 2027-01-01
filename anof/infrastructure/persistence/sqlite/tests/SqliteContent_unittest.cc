@@ -5,6 +5,7 @@
 #include <anof/application/ports/ContentMaintenance.h>
 #include <anof/application/ports/ContentPatchCleanup.h>
 #include <anof/application/transfer/ContentTransfer.h>
+#include <anof/domain/transfer/PreviewInput.h>
 #include <anof/domain/transfer/PreviewProbe.h>
 #include <anof/infrastructure/config/TomlInstanceConfiguration.h>
 #include <anof/infrastructure/crypto/SodiumContentKeyStore.h>
@@ -33,6 +34,7 @@
 
 #include <fstream>
 #include <thread>
+#include <vector>
 
 namespace anof::infrastructure::sqlite::testing {
 namespace {
@@ -1160,11 +1162,17 @@ struct Faults : storage::detail::FileOperations {
     }
     int writes = 0, reads = 0, lastReadFd = -1;
     off_t readEnd = 0;
+    std::int64_t bytesRead = 0;
+    bool prematureEnd = false;
     ssize_t read(int fd, void* data, std::size_t n, off_t at) override {
         ++reads;
         lastReadFd = fd;
+        if (prematureEnd) return 0;
         auto size = FileOperations::read(fd, data, std::min<std::size_t>(n, 29), at);
-        if (size > 0) readEnd = std::max(readEnd, at + size);
+        if (size > 0) {
+            readEnd = std::max(readEnd, at + size);
+            bytesRead += size;
+        }
         return size;
     }
     ssize_t write(int fd, const void* data, std::size_t n, off_t at) override {
@@ -1184,25 +1192,69 @@ struct Faults : storage::detail::FileOperations {
         return FileOperations::sync(fd, data);
     }
 };
+/// 记录实际交给 SQLite 的版本范围，原样转发读请求及结果。
+struct ProbeIndex final : ContentIndex {
+    std::unique_ptr<ContentIndex> db;
+    std::vector<VersionRange> windows;
+    explicit ProbeIndex(std::unique_ptr<ContentIndex> source) : db(std::move(source)) {}
+    Result<ContentCheckpoint> checkpoint(const TransferFileKey& key) override { return db->checkpoint(key); }
+    Result<VersionWindow> versions(ContentId id, VersionRange range) override {
+        windows.push_back(range);
+        return db->versions(id, range);
+    }
+};
+/// 用可控时钟单独检查读块预算，避免宿主调度延迟影响边界。
+struct ProbeFile final : PreviewInput {
+    TransferFileStore& reader;
+    TransferFileHandle& handle;
+    FileLength length;
+    TransferBlock block;
+    ProbeFile(TransferFileStore& store, TransferFileHandle& file, FileLength size) : reader(store), handle(file), length(size) {}
+    FileLength size() const noexcept override { return length; }
+    std::chrono::steady_clock::time_point now() const noexcept override { return {}; }
+    Result<std::string_view> read(PreviewRead part) override {
+        if (reader.read(handle, part.offset(), part.count(), block).index()) return ErrorCode::IntegrityError;
+        return std::string_view(reinterpret_cast<const char*>(block.bytes.data()), block.size);
+    }
+};
 // 通过下载使用的文件端口读取受限前缀。每次底层最多返回 29 字节，探测不得读取第二块。
 BOOST_AUTO_TEST_CASE(preview_prefix_random_ranges_and_handle_lifetime) {
     for (bool encrypted : { false, true }) {
-        Pipeline f(encrypted, 65543);
+        constexpr auto far = 128 * kContentBlockBytes;
+        Pipeline f(encrypted, far + kContentBlockBytes + 7);
         f.confirm(f.patch(f.desc.length.value()));
         auto blob = f.publish();
         auto ops = std::make_shared<Faults>();
         auto& lease = *f.owner->lease;
         auto& keys = *f.owner->protection;
         auto factory = take(storage::detail::makeContentFactory(ops));
-        ContentTransfer transfer(take(factory->open(lease, keys)), take(openSqliteContentIndex(lease, keys)),
+        auto index = std::make_unique<ProbeIndex>(take(openSqliteContentIndex(lease, keys)));
+        auto& windows = index->windows;
+        ContentTransfer transfer(take(factory->open(lease, keys)), std::move(index),
                                  take(storage::openLocalTransferUtilities(lease, keys)));
         TransferFileStore& reader = transfer;
         auto file = std::get<OwnedTransferFile>(reader.open(ObjectFile{ blob.id }, false));
         TransferBlock out;
+        BOOST_CHECK_EQUAL(ops->bytesRead, encrypted ? kContentHeaderBytes + kContentSealBytes : 0);
+        BOOST_CHECK(windows.empty());
         auto check = [&](std::int64_t start, std::size_t size) {
+            windows.clear();
+            ops->bytesRead = 0;
             BOOST_REQUIRE(!reader.read(*file, offset(start), size, out).index());
             BOOST_REQUIRE_EQUAL(out.size, size);
             BOOST_CHECK(std::equal(out.bytes.data(), out.bytes.data() + size, f.data.data() + start));
+            if (encrypted) {
+                const auto first = start / kContentBlockBytes;
+                const auto past = (start + static_cast<std::int64_t>(size) - 1) / kContentBlockBytes + 1;
+                BOOST_REQUIRE_EQUAL(windows.size(), 1U);
+                BOOST_CHECK_EQUAL(windows[0].first, first);
+                BOOST_CHECK_EQUAL(windows[0].count, static_cast<std::size_t>(past - first));
+                auto bytes = std::min(f.desc.length.value(), past * kContentBlockBytes) - first * kContentBlockBytes;
+                BOOST_CHECK_EQUAL(ops->bytesRead, bytes + (past - first) * kContentRecordOverhead);
+            } else {
+                BOOST_CHECK(windows.empty());
+                BOOST_CHECK_EQUAL(ops->bytesRead, static_cast<std::int64_t>(size));
+            }
         };
         ops->reads = 0;
         ops->readEnd = 0;
@@ -1211,9 +1263,27 @@ BOOST_AUTO_TEST_CASE(preview_prefix_random_ranges_and_handle_lifetime) {
         BOOST_CHECK_GT(ops->reads, 1);
         BOOST_CHECK_EQUAL(ops->readEnd, encrypted ? kContentHeaderBytes + kContentBlockBytes + kContentRecordOverhead : kContentBlockBytes);
         BOOST_REQUIRE(PreviewProbe::from(blob.size, { reinterpret_cast<const char*>(out.bytes.data()), out.size }));
+        check(far, kContentBlockBytes);
+        check(far + kContentBlockBytes, 7);
+        check(far - 2, 4);
+        check(far, kContentBlockBytes);
         check(65535, 8);
         check(32767, 17);
         check(4099, 59);
+        // 每次实际读取都重新计费。第 17 次请求应在进入索引和文件前被拒绝。
+        ProbeFile input(reader, *file, blob.size);
+        PreviewBudget budget(input);
+        windows.clear();
+        ops->bytesRead = 0;
+        for (std::size_t i = 0; i < PreviewLimits::blocks; ++i) {
+            auto sample = budget.sample(i % 2 ? far : 0);
+            BOOST_REQUIRE(sample && std::holds_alternative<std::string_view>(sample.value()));
+            BOOST_CHECK_EQUAL(std::get<std::string_view>(sample.value()).size(), kContentBlockBytes);
+        }
+        auto limit = budget.sample(0);
+        BOOST_REQUIRE(limit && std::holds_alternative<PreviewUnsupported>(limit.value()));
+        BOOST_CHECK_EQUAL(windows.size(), encrypted ? PreviewLimits::blocks : 0U);
+        BOOST_CHECK_EQUAL(ops->bytesRead, static_cast<std::int64_t>(PreviewLimits::blocks) * (kContentBlockBytes + (encrypted ? kContentRecordOverhead : 0)));
         auto fd = ops->lastReadFd;
         BOOST_REQUIRE(::fcntl(fd, F_GETFD) >= 0);
         file.reset();
@@ -1231,6 +1301,15 @@ BOOST_AUTO_TEST_CASE(preview_prefix_random_ranges_and_handle_lifetime) {
             BOOST_CHECK_EQUAL(out.size, 0U);
             file.reset();
         }
+        file = std::get<OwnedTransferFile>(reader.open(ObjectFile{ blob.id }, false));
+        ops->prematureEnd = true;
+        auto shortRead = reader.read(*file, offset(far), kContentBlockBytes, out);
+        BOOST_CHECK(std::get<TransferFileError>(shortRead) == TransferFileError::Integrity);
+        BOOST_CHECK_EQUAL(out.size, 0U);
+        fd = ops->lastReadFd;
+        file.reset();
+        BOOST_CHECK(::fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+        ops->prematureEnd = false;
         fs::resize_file(path, 13);
         auto result = reader.open(ObjectFile{ blob.id }, false);
         BOOST_CHECK(std::get<TransferFileError>(result) == TransferFileError::Integrity);

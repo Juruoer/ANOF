@@ -5,7 +5,7 @@
 #include <variant>
 
 namespace anof {
-/// 在文件原文的起点探测，即使调用者稍后只取中间的范围。
+/// 探测块的最大原文字节数。首块从零开始，不受正文 Range 影响。
 inline constexpr std::size_t kPreviewProbeBytes = 32 * 1024;
 
 /// 读取目的与是否需要正文相互独立，预览和附件共用传输资源。
@@ -24,7 +24,9 @@ enum class PreviewType { PlainText,
                          OggAudio,
                          Mp4Audio,
                          Mp4Video,
-                         WebMVideo };
+                         WebMVideo,
+                         QuickTimeVideo,
+                         Utf16Text };
 
 /// 已授权并成功读取样本，但没有可靠的预览类型。存储故障走普通错误通道。
 struct PreviewUnsupported {};

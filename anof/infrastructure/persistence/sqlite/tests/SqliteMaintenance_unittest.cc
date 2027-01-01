@@ -5,6 +5,7 @@
 
 #include "PlainContentFixture.h"
 #include "PlainProtection.h"
+#include "SessionFixture.h"
 #define BOOST_TEST_MODULE SqliteMaintenance
 #include <anof/infrastructure/config/internal/ConfigurationText.h>
 #include <anof/infrastructure/crypto/SodiumCredentialIssuer.h>
@@ -759,10 +760,8 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
             "');"
             "INSERT INTO trash_paths VALUES('" +
             trash +
-            "',json_array('trashed'));"
-            "INSERT INTO sessions VALUES(zeroblob(32),'" +
-            owner +
-            "',0,999999999,0,123,'cookie');"
+            "',json_array('trashed'));" + sessionInsert("zeroblob(32),'" + owner + "',0,999999999,0,123,'cookie'") +
+            ";"
             "INSERT INTO uploads(id,user_id,client_upload_id,space_id,original_parent_id,original_name,length,parent_id,name,durable_offset,state,generation,staging_location,created_at,last_progress_at,expires_at,cancel_requested,cleanup_pending,idle_days,absolute_deadline) VALUES('" +
             id<UploadId>(15).toString() + "','" + owner + "','" + id<OperationId>(15).toString() + "','" + space + "','" +
             parent + "','pending',4,'" + parent + "','pending',0,0,1,0,123,123,604800000123,0,0,7,2592000000123);" +
@@ -823,10 +822,18 @@ BOOST_AUTO_TEST_CASE(shared_and_trash_backup_preserves_source_credentials_and_re
     BOOST_REQUIRE(restored);
     BOOST_REQUIRE(f.files->copyBackup(f.call, *backup.value(), *restored.value()));
     BOOST_CHECK(!std::filesystem::exists(restored.value()->staging() / "config.toml"));
+    config.sessions.lifetimeDays = SessionLifetimeDays::from(23).value();
+    config.sessions.maxActivePerUser = ActiveSessionLimit::from(5).value();
     BOOST_REQUIRE(f.files->writeConfiguration(f.call, *restored.value(), config));
     BOOST_REQUIRE(snapshot.value()->prepareRestore(f.call, *restored.value(), seed.identity.instanceId));
     BOOST_REQUIRE(f.files->sealRestoredInstance(f.call, *restored.value(), seed.identity.instanceId));
     BOOST_REQUIRE(f.files->publish(f.call, *restored.value()));
+    std::ifstream restoredConfig(f.base / "restored/.anof/config.toml");
+    const std::string text{ std::istreambuf_iterator<char>(restoredConfig), std::istreambuf_iterator<char>() };
+    auto parsed = config::detail::parseConfiguration(text, true, true);
+    BOOST_REQUIRE(parsed);
+    BOOST_CHECK(config::detail::sameConfiguration(parsed.value(), config));
+    BOOST_CHECK_EQUAL(f.scalar("SELECT count(*) FROM sessions WHERE revoked=0"), 1);
     auto db = openSqliteDatabase(f.base / "restored/.anof/metadata.sqlite3");
     BOOST_REQUIRE(db);
     auto q = SqliteStatement::prepare(

@@ -7,7 +7,7 @@
 ## 端口分组
 
 - 元数据：只读快照、共享事务、账户/目录/传输仓储及审计。
-- 身份：密码哈希、令牌摘要、ID 生成和请求身份。
+- 身份：密码哈希、令牌摘要、ID 生成和请求身份。[会话管理](SessionManagementDispatcher.h)提供本人列表和退出其他登录的入口。
 - 调度：任务接纳、取消、完成回调及上传/下载流。管理和文件的[批量端口](BatchDispatcher.h)各接纳一个完整命令，完成时返回逐项目标的结果。
 - [分享端口](ShareDispatcher.h)提供两组入口。`ShareDispatcher` 负责管理和读取，`ShareActionDispatcher` 负责兑换和保存。具体调用条件见[分享授权](CONTRACTS.md#分享授权)。
 - [历史删除](HistoryDeletionDispatcher.h)分别接收上传和邀请删除请求。

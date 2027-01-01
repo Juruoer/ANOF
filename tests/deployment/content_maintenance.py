@@ -74,7 +74,9 @@ def exercise(exe, base, key, limits):
                 "user limit not persisted after restart")
         return
     command("config", "validate")
-    command("config", "show")
+    sessions = {"lifetime_days": 3, "max_active_per_user": 5}
+    configure(source, **sessions)
+    require(json.loads(command("config", "show"))["sessions"] == sessions, "session policy")
     with serving(exe, source) as (api, _):
         admin = api.login()
         invite = api.call("POST", "/admin/invites", 201, admin, {})["token"]
@@ -87,7 +89,7 @@ def exercise(exe, base, key, limits):
     untouched = fingerprint(source)
     command("fsck")
     header = json.loads(command("fsck", "--full").splitlines()[0])
-    require(header["format"] == 2 and header["schema"] == header["instance_format"] == 13
+    require(header["format"] == 2 and header["schema"] == header["instance_format"] == 14
             and bool(header["key_id"]) == bool(key), "report identity")
     require(untouched == fingerprint(source), "inspection changed source")
     part, = source.rglob("*.part")
@@ -154,6 +156,7 @@ def exercise(exe, base, key, limits):
     obj.write_bytes(original)
     command("restore", "--backup", backup, "--config", config, root=restored)
     command("fsck", "--full", root=restored)
+    require(json.loads(command("config", "show", root=restored))["sessions"] == sessions, "restored session policy")
     with serving(exe, restored) as (api, _):
         api.call("GET", ME, 401, admin)
         token = api.login()

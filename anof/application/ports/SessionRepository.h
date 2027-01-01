@@ -12,14 +12,14 @@ public:
     virtual ~SessionReader() = default;
 
     /// 仅计未撤销、未到期且 epoch 匹配的会话；调用方同事务检查上限并插入。
-    /// 两种凭据模式合计；不得分别给每种模式32个名额。
+    /// 两种凭据模式合计；共用一个账户上限。
     virtual Result<SessionCount> countActive(UserId, UtcTime) = 0;
 };
 
 /// 在当前事务内管理会话的签发、撤销和过期清理。
 class SessionRepository : public SessionReader {
 public:
-    /// 登记已签发会话，调用方负责同时检查会话名额。
+    /// 登记已签发会话，适配器分配独立的随机 SessionId，调用方在同一事务检查名额。
     virtual Result<void> insert(const NewSession&) = 0;
 
     /// 按凭据和账户撤销会话，返回是否实际改变记录。

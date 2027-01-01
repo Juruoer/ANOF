@@ -90,8 +90,8 @@ BOOST_AUTO_TEST_CASE(real_share_backup_and_recovery) {
             auto saved = maintenance.backup(call, { f.root, backup, work.path, false });
             BOOST_REQUIRE(saved);
             BOOST_CHECK_EQUAL(saved.value().manifest.backupFormat, 3);
-            BOOST_CHECK_EQUAL(saved.value().manifest.schemaVersion, 13);
-            BOOST_CHECK_EQUAL(saved.value().manifest.formatVersion, 13);
+            BOOST_CHECK_EQUAL(saved.value().manifest.schemaVersion, 14);
+            BOOST_CHECK_EQUAL(saved.value().manifest.formatVersion, 14);
             BOOST_CHECK(!std::filesystem::exists(backup / "share.key"));
             f.start();
             BOOST_REQUIRE(manage<void>(f, token, RevokeShare{ id }));

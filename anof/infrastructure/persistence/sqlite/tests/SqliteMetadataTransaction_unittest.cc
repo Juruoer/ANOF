@@ -1,6 +1,8 @@
 // 在多个真实连接上验证授权复核、事务独占和失败后的借用失效。
 
 #include <anof/infrastructure/persistence/sqlite/tests/SqliteTestStore.h>
+
+#include "SessionFixture.h"
 #define BOOST_TEST_MODULE AnofSqliteMetadataTransaction
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataStore.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteMetadataTransaction.h>
@@ -100,7 +102,7 @@ public:
             "', 1, 1, 0, 0)"));
         addSpace(*connection, kPrivate, kPrivateRoot, false);
         addSpace(*connection, kPublic, kPublicRoot, true);
-        auto statement = prepare(*connection, "INSERT INTO sessions VALUES (?1, ?2, 0, ?3, 0, -9223372036854775808, 'bearer')");
+        auto statement = prepare(*connection, testing::sessionInsert("?1, ?2, 0, ?3, 0, -9223372036854775808, 'bearer'"));
         BOOST_REQUIRE(statement->bindBlob(1, kDigest.bytes().data(), kDigest.bytes().size()));
         BOOST_REQUIRE(statement->bindText(2, kUser));
         BOOST_REQUIRE(statement->bindInt64(3, kExpires.time_since_epoch().count()));

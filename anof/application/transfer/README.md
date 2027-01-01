@@ -49,7 +49,7 @@ runtime 取得内容读取资格后再次调用准备过程，确认权限和关
 
 GET 和 HEAD 的长度、范围与摘要都以原文为准。加密文件的物理偏移、版本索引和分块认证由[内容适配层](ContentTransfer.h)处理，调用方无需换算 Range。
 
-[读取命令](TransferCommands.h)中的 `purpose` 决定是否探测类型，`metadataOnly` 决定是否需要正文。即使预览只取文件中间的一段，也要先在[同一个句柄上识别文件开头](../../runtime/DESIGN.md#下载的读取资格)。调用方应先检查[打开结果](../ports/CONTRACTS.md#下载和预览的返回值)，再决定是否拉取内容。
+[读取命令](TransferCommands.h)中的 `purpose` 决定是否探测类型，`metadataOnly` 决定是否需要正文。即使预览只取文件中间的一段，也要先在[同一个句柄上探测文件类型](../../runtime/DESIGN.md#下载的读取资格)。调用方应先检查[打开结果](../ports/CONTRACTS.md#下载和预览的返回值)，再决定是否拉取内容。
 
 ## 用量与时间
 

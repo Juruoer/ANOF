@@ -31,18 +31,20 @@ InstanceServer::InstanceServer(muduox::net::EventLoop& loop, PreparedInstance pr
       httpObservation_(std::move(httpObservation)),
       taskObservation_(std::move(taskObservation)),
       runtime_(loop, { prepared_.configuration.metadataQueue, 32 }),
-      identity_(loop, runtime_.metadataExecutor()),
+      identity_(loop, runtime_.metadataExecutor(), [&] {
+          IdentityExecutorOptions options;
+          options.sessions = prepared_.configuration.sessions;
+          return options;
+      }()),
       drive_(loop, runtime_.metadataExecutor()),
       browse_(loop, runtime_.metadataExecutor()),
       historyDeletion_(browse_, identity_),
       disk_(loop),
-      uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety,
-               prepared_.configuration.transferPolicy, prepared_.configuration.uploads),
+      uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety, prepared_.configuration.transferPolicy, prepared_.configuration.uploads),
       shares_(identity_, uploads_, runtime_.metadataExecutor()),
       adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration), &uploads_),
       maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()),
-      auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays,
-                      prepared_.configuration.auditBatchSize) {
+      auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
     loop_.assertInLoopThread();
     auto cursors = infrastructure::crypto::makeSodiumCursorAuthenticator();
     if (!cursors) throw std::runtime_error("Cursor authenticator initialization failed");
@@ -140,7 +142,7 @@ void InstanceServer::listen() {
             browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(),
             transferCapacityDispatcher(), adminResourceDispatcher(), shareDispatcher(), shareActionDispatcher(),
             historyDeletionDispatcher(), overviewDispatcher(), cursorAuthenticator(), prepared_.configuration,
-            httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+            sessionManagementDispatcher(), serverInfo(), httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(
             muduox::net::HttpServer::DeferredListen{}, &loop_,
             muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port,

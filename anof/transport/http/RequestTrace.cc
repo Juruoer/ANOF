@@ -57,6 +57,10 @@ std::string_view route(const std::optional<std::string>& target) {
         "/api/v1/auth/register",
         "/api/v1/auth/session",
         "/api/v1/auth/sessions",
+        // 路径匹配按声明顺序进行，固定动作须先于动态会话标识。
+        "/api/v1/auth/sessions/revoke-others",
+        "/api/v1/auth/sessions/:session_id",
+        "/api/v1/server/info",
         "/api/v1/nodes",
         "/api/v1/nodes/:node_id",
         "/api/v1/nodes/:node_id/children",

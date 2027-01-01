@@ -35,7 +35,7 @@ enum class Source { Instance,
                     RestoreInput,
                     Serialized };
 
-/// 手写恢复配置保留全部既有必填项，封存和初始化续作还必须证明分享设置已经完整写出。
+/// 手写恢复配置保留全部既有必填项，封存和初始化续作还必须证明分享和会话设置已经完整写出。
 Result<InstanceConfiguration> parse(std::string_view text, Source source, bool content) {
     try {
         if (text.size() > 65536) return ErrorCode::InvalidArgument;
@@ -44,13 +44,25 @@ Result<InstanceConfiguration> parse(std::string_view text, Source source, bool c
         if (source != Source::Instance) {
             constexpr std::size_t requiredFields = 31;
             const bool sharing = table.contains("sharing");
-            if (table.size() != requiredFields + sharing || (source == Source::Serialized && !sharing))
+            const bool sessions = table.contains("sessions");
+            if (table.size() != requiredFields + sharing + sessions || (source == Source::Serialized && (!sharing || !sessions)))
                 return ErrorCode::InvalidArgument;
         }
         InstanceConfiguration configuration;
         for (const auto& [key, node] : table) {
             const auto name = key.str();
-            if (name == "sharing") {
+            if (name == "sessions") {
+                auto* section = node.as_table();
+                if (!section || (source == Source::Serialized && section->size() != 2U)) return ErrorCode::InvalidArgument;
+                for (const auto& [field, value] : *section) {
+                    if (field.str() == "lifetime_days") {
+                        if (!quantity(value, configuration.sessions.lifetimeDays)) return ErrorCode::InvalidArgument;
+                    } else if (field.str() == "max_active_per_user") {
+                        if (!quantity(value, configuration.sessions.maxActivePerUser)) return ErrorCode::InvalidArgument;
+                    } else
+                        return ErrorCode::InvalidArgument;
+                }
+            } else if (name == "sharing") {
                 auto* section = node.as_table();
                 if (!section || (source == Source::Serialized && section->size() != 8U)) return ErrorCode::InvalidArgument;
                 for (const auto& [field, value] : *section) {
@@ -253,6 +265,9 @@ Result<std::string> serializeConfiguration(const InstanceConfiguration& configur
             else
                 text << "mode = \"xchacha20poly1305-v1\"\nkey_file = " << std::quoted(configuration.content.keyFile.native()) << '\n';
         }
+        text << "[sessions]\n";
+        text << "lifetime_days = " << configuration.sessions.lifetimeDays.value() << '\n';
+        text << "max_active_per_user = " << configuration.sessions.maxActivePerUser.value() << '\n';
         text << "[sharing]\n";
         text << "default_expiration_days = " << configuration.sharing.defaultExpirationDays.value() << '\n';
         text << "max_expiration_days = " << configuration.sharing.maxExpirationDays.value() << '\n';
@@ -282,6 +297,8 @@ bool sameConfiguration(const InstanceConfiguration& a, const InstanceConfigurati
            a.uploads.time.idle == b.uploads.time.idle && a.uploads.time.lifetime == b.uploads.time.lifetime &&
            a.uploads.time.retention == b.uploads.time.retention && a.uploads.scanBatch == b.uploads.scanBatch &&
            a.uploads.pruneBatch == b.uploads.pruneBatch &&
+           a.sessions.lifetimeDays == b.sessions.lifetimeDays &&
+           a.sessions.maxActivePerUser == b.sessions.maxActivePerUser &&
            a.sharing.defaultExpirationDays == b.sharing.defaultExpirationDays &&
            a.sharing.maxExpirationDays == b.sharing.maxExpirationDays &&
            a.sharing.maxActiveSharesPerUser == b.sharing.maxActiveSharesPerUser &&

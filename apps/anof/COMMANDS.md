@@ -64,7 +64,7 @@ READY。`stage=dependencies` 表示运行库检查失败，可按[构建说明](
 
 | 命令                              | 参数与结果                                                                                                                                        |
 |-----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
-| `config show` / `config validate` | `--root DIR`；沿用安全配置读取器，show 返回配置摘要和 `content_mode`，省略密钥路径。validate 核对配置与实例绑定，不代表服务已就绪                   |
+| `config show` / `config validate` | `--root DIR`；沿用安全配置读取器，show 返回配置摘要，包括 `sessions` 和 `content_mode`，省略密钥路径。validate 核对配置与实例绑定，不代表服务已就绪                   |
 | `users limit show` | `--root DIR`，输出上限 `max_users` 和在册人数 `occupied_users`，包括管理员与禁用账户 |
 | `users limit set` | `--root DIR --max-users N`，范围 1～10000，不得低于在册人数。结果另含 `changed`，同值不重复写审计 |
 | `admin reset-password`            | `--root DIR`；仅终端两次输入，更新唯一管理员密码、epoch、撤销全部 Session 并同事务记录本地维护审计；无密码参数或环境变量入口                      |
@@ -72,7 +72,7 @@ READY。`stage=dependencies` 表示运行库检查失败，可按[构建说明](
 | `fsck --repair`                   | 上述检查参数加 `--plan-out FILE`；只生成有界可审查计划，不执行修复                                                                                |
 | `fsck --apply-plan FILE`          | `--root DIR --confirm-repair --backup-dir NEW_DIR [--work-dir DIR] [--report FILE]`；不能混用 `--full`/`--repair`，先保全原始元数据，再执行并复查 |
 | `backup`                          | `--root DIR --output NEW_DIR [--exclude-quarantine] [--work-dir DIR]`；完整哈希检查，排除项明确列出；只在副本移除凭据、上传和不引用内容           |
-| `restore`                         | `--backup DIR --root NEW_DIR --config FILE [--work-dir DIR]`；目标目录必须不存在。恢复配置仅可省略 `[sharing]` 或其中的字段，详见[分享设置](../../deploy/README.md#分享设置)                          |
+| `restore`                         | `--backup DIR --root NEW_DIR --config FILE [--work-dir DIR]`；目标目录必须不存在。恢复配置可省略 `[sessions]` 和 `[sharing]` 或其中的字段，详见[数据格式](../../deploy/RELEASE.md#数据格式)                          |
 
 具体备份、恢复和修复示例见[部署说明](../../deploy/README.md)。报告、计划和备份目标使用新路径，避免覆盖已有证据。FSCK 的 JSON
 报告是逐行 JSON。首行 `header` 包含报告格式、实例及内容绑定，随后是零条或多条 `finding`，末行 `summary` 给出状态和计数。文本模式显示摘要与报告位置；未指定报告路径时，在外部工作目录生成随机名称。

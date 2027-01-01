@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 using namespace anof;
 using namespace anof::infrastructure;
@@ -459,8 +460,51 @@ BOOST_AUTO_TEST_CASE(sharing_settings_exact_limits_and_roundtrip) {
     for (auto bad : { "unknown=5", "default_expiration_days=2\nmax_expiration_days=1", "max_active_shares_total=1\nmax_active_shares_total=2" }) BOOST_CHECK(!config::detail::parseConfiguration(prefix + bad));
 }
 
+// 手写配置允许逐项省略，封存配置必须能完整重放两种登录共用的策略。
+BOOST_AUTO_TEST_CASE(session_policy_defaults_limits_and_restore) {
+    const std::string prefix = enabled + "[sessions]\n";
+    for (const auto& text : { std::string(enabled), prefix, prefix + "lifetime_days=7", prefix + "max_active_per_user=32" }) {
+        auto parsed = config::detail::parseConfiguration(text);
+        BOOST_REQUIRE(parsed);
+        BOOST_CHECK_EQUAL(parsed.value().sessions.lifetimeDays.value(), 7);
+        BOOST_CHECK_EQUAL(parsed.value().sessions.maxActivePerUser.value(), 32);
+    }
+    for (auto key : { "lifetime_days", "max_active_per_user" }) {
+        for (auto value : std::vector<std::string>{ "-1", "0", "1.0", "'1'", "false", "[]", "1\n" + std::string(key) + "=2" })
+            BOOST_CHECK(!config::detail::parseConfiguration(prefix + key + "=" + value));
+    }
+    for (auto invalid : { "lifetime_days=366", "max_active_per_user=129", "unknown=1" })
+        BOOST_CHECK(!config::detail::parseConfiguration(prefix + invalid));
+    BOOST_CHECK(!config::detail::parseConfiguration(enabled + "sessions=1\n"));
+    Fixture f;
+    for (auto fields : { "lifetime_days=1\nmax_active_per_user=1", "lifetime_days=365\nmax_active_per_user=128" }) {
+        auto parsed = config::detail::parseConfiguration(prefix + fields);
+        BOOST_REQUIRE(parsed);
+        auto full = config::detail::serializeConfiguration(parsed.value()).value();
+        auto roundtrip = config::detail::parseConfiguration(full, true, true);
+        BOOST_REQUIRE(roundtrip);
+        BOOST_CHECK(config::detail::sameConfiguration(parsed.value(), roundtrip.value()));
+        auto section = full.find("[sessions]");
+        BOOST_REQUIRE(section != full.npos);
+        auto base = full.substr(0, section) + full.substr(full.find("[sharing]"));
+        struct Partial {
+            const char* text;
+            int days;
+            int maximum;
+        };
+        for (auto [suffix, days, maximum] : { Partial{ "", 7, 32 }, Partial{ "[sessions]\nlifetime_days=9\n", 9, 32 }, Partial{ "[sessions]\nmax_active_per_user=4\n", 7, 4 } }) {
+            f.write(base + suffix);
+            auto restored = config::loadExplicitContentConfiguration(f.path());
+            BOOST_REQUIRE(restored);
+            BOOST_CHECK_EQUAL(restored.value().sessions.lifetimeDays.value(), days);
+            BOOST_CHECK_EQUAL(restored.value().sessions.maxActivePerUser.value(), maximum);
+            BOOST_CHECK(!config::detail::parseConfiguration(base + suffix, true, true));
+        }
+    }
+}
+
 // 恢复入参可省略分享项，封存副本和初始化续作则须拒绝同样的缺项。
-BOOST_AUTO_TEST_CASE(restore_accepts_optional_sharing_only) {
+BOOST_AUTO_TEST_CASE(restore_accepts_optional_sharing) {
     Fixture f;
     auto initial = config::detail::parseConfiguration(enabled);
     BOOST_REQUIRE(initial);

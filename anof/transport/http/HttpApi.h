@@ -13,6 +13,8 @@
 #include <anof/application/ports/InstancePreparation.h>
 #include <anof/application/ports/InviteHistoryDispatcher.h>
 #include <anof/application/ports/OverviewDispatcher.h>
+#include <anof/application/ports/ServerInfo.h>
+#include <anof/application/ports/SessionManagementDispatcher.h>
 #include <anof/application/ports/SessionTokenCodec.h>
 #include <anof/application/ports/ShareDispatcher.h>
 #include <anof/application/ports/TransferDispatcher.h>
@@ -44,6 +46,7 @@ struct HttpApiOptions {
 class HttpApi {
 public:
     /// 校验入口配置并为各路由绑定调度器。缺少 ready、目录回调或期限设置无效时抛出 invalid_argument。
+    /// 按值保存公开能力 capabilities，借用 sessions 处理本人登录会话。
     /// stream 接收自有身份上下文，只在调用期间借用请求。回调引用的资源须覆盖所有交换及其异步工作。
     HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity, std::function<bool()> ready,
             CreateDirectoryStream stream, IdentityDispatcher& identityDispatcher,
@@ -54,7 +57,7 @@ public:
             TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources, ShareDispatcher& shares,
             ShareActionDispatcher& actions, HistoryDeletionDispatcher& deletion, OverviewDispatcher& overview,
             const CursorAuthenticator& cursorAuthenticator, const InstanceConfiguration& configuration,
-            HttpObservation observation = {}, HttpApiOptions options = {});
+            SessionManagementDispatcher& sessions, ServerInfo capabilities, HttpObservation observation = {}, HttpApiOptions options = {});
     HttpApi(const HttpApi&) = delete;
     HttpApi& operator=(const HttpApi&) = delete;
     /// 为服务器设置单循环处理、输入输出限制、超时、观测和请求选择器。

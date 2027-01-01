@@ -119,7 +119,7 @@ public:
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
               batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
-              cursors, formalConfiguration(),
+              cursors, formalConfiguration(), policy.sessions, { true, true, true, false, true, true, true },
               { [this](auto record) { committed.push_back(std::move(record)); },
                 [this](auto record) { finished.push_back(std::move(record)); } },
               options) {
@@ -134,6 +134,9 @@ public:
         policy.setRateDefaults = accept;
         policy.getUserRates = accept;
         policy.setUserRates = accept;
+        policy.sessions.list = accept;
+        policy.sessions.revoke = accept;
+        policy.sessions.others = accept;
         batches.list = accept;
         batches.deleteUsers = accept;
         batches.disableUsers = accept;
@@ -332,7 +335,7 @@ BOOST_AUTO_TEST_CASE(cookieLoginAndRegistrationIgnoreOldIdentity) {
     auto wire = f.success<LoginJob>(request("POST", loginPath, old, cookieLogin), loggedIn());
     status(wire, "201 Created");
     BOOST_CHECK(wire.find("set-cookie: __Host-anof_session=" + token +
-                          "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800\r\n") != std::string::npos);
+                          "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0\r\n") != std::string::npos);
     BOOST_CHECK(wire.find("Domain=") == std::string::npos);
     auto json = body(wire);
     BOOST_CHECK_EQUAL(json.size(), 3);
@@ -543,6 +546,10 @@ BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
         const char* pattern;
     };
     const Route routes[] = {
+        { "GET", "/api/v1/server/info", "/api/v1/server/info" },
+        { "GET", "/api/v1/auth/sessions", "/api/v1/auth/sessions" },
+        { "DELETE", "/api/v1/auth/sessions/40000000-0000-4000-8000-000000000001", "/api/v1/auth/sessions/:session_id" },
+        { "POST", "/api/v1/auth/sessions/revoke-others", "/api/v1/auth/sessions/revoke-others" },
         { "HEAD", "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/shared/:share_id/nodes/:node_id/preview" },
         { "GET", "/api/v1/shared/40000000-0000-4000-8000-000000000001/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/shared/:share_id/nodes/:node_id/preview" },
         { "HEAD", "/api/v1/nodes/40000000-0000-4000-8000-000000000002/preview", "/api/v1/nodes/:node_id/preview" },
@@ -659,7 +666,7 @@ BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
         { "PUT", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/upload-concurrency",
           "/api/v1/admin/users/:user_id/upload-concurrency" },
     };
-    BOOST_REQUIRE_EQUAL(std::size(routes), 90u);
+    BOOST_REQUIRE_EQUAL(std::size(routes), 94u);
     for (const auto& route : routes) {
         auto wire = f.exchange(request(route.method, route.path, "Origin: https://evil.example\r\n"));
         status(wire, "403 Forbidden");
@@ -2358,4 +2365,174 @@ BOOST_AUTO_TEST_CASE(nativePreviewUsesCookieOnlyAndKeepsScope) {
     status(f.exchange(request("GET", path, "")), "404 Not Found");
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 2u);
     BOOST_CHECK(f.policy.shares.downloads.empty());
+}
+
+// 即使凭据格式正确但调度替身不认识，也只返回注入的能力，不进行摘要或数据库查询。
+BOOST_AUTO_TEST_CASE(serverInfoIsIndependentOfIdentity) {
+    Fixture f;
+    const std::string path = "/api/v1/server/info";
+    const std::string bearer = "Authorization: Bearer " + std::string(42, 'B') + "A\r\n";
+    const Json flags{ { "sharing", true },
+                      { "share_save", true },
+                      { "preview", true },
+                      { "preview_utf16", false },
+                      { "preview_quicktime", true },
+                      { "session_management", true },
+                      { "cookie_login", true } };
+    const Json expected{ { "api_version", "v1" }, { "capabilities", flags } };
+    for (const auto& headers : { std::string{}, cookie, bearer }) {
+        auto wire = f.exchange(request("GET", path, headers));
+        status(wire, "200 OK");
+        BOOST_CHECK(body(wire) == expected);
+        BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos);
+        BOOST_CHECK(wire.find("x-request-id: " + f.finished.back().requestId.toString()) != std::string::npos);
+        cleared(wire, false);
+    }
+    for (const auto& headers : { bearer + bearer, bearer + cookie, cookie + cookie })
+        status(f.exchange(request("GET", path, headers)), "400 Bad Request");
+    for (const auto& headers : { auth, std::string("Cookie: __Host-anof_session=bad\r\n") })
+        status(f.exchange(request("GET", path, headers)), "401 Unauthorized");
+    status(f.exchange(request("GET", path + "?user=1", "")), "400 Bad Request");
+    status(f.exchange(request("GET", path, "", "{}")), "413 Content Too Large");
+    f.ready = false;
+    status(f.exchange(request("GET", path, "")), "503 Service Unavailable");
+    BOOST_CHECK_EQUAL(f.codec.calls, 0);
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+namespace {
+using SessionsJob = Fake::TypedJob<ListSessionsCommand, ActiveSessionList>;
+using SingleSessionJob = Fake::TypedJob<RevokeSessionCommand, void>;
+using OthersJob = Fake::TypedJob<RevokeOtherSessionsCommand, void>;
+const std::string otherPath = loginPath + "/revoke-others";
+const std::string targetPath = loginPath + "/A0000000-0000-4000-8000-000000000001";
+}  // namespace
+
+// 同一路径的 GET 使用账户认证。调低上限后仍按快照顺序交付全部会话。
+BOOST_AUTO_TEST_CASE(listMixedLoginsKeepsCurrentMarker) {
+    Fixture f;
+    const auto first = SessionId::parse(uid.toString()).value();
+    const auto second = SessionId::parse(iid.toString()).value();
+    const auto end = UtcTime{} + std::chrono::hours(24);
+    for (bool browser : { false, true }) {
+        ActiveSessionList list{ { { first, CredentialMode::Bearer, UtcTime{}, end, !browser },
+                                  { second, CredentialMode::Cookie, UtcTime{}, end, browser } },
+                                ActiveSessionLimit::from(1).value() };
+        auto wire = f.success<SessionsJob>(request("GET", loginPath, browser ? cookie : auth), list);
+        status(wire, "200 OK");
+        cleared(wire, false);
+        BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos);
+        BOOST_CHECK(wire.find(token) == std::string::npos);
+        auto json = body(wire);
+        BOOST_CHECK_EQUAL(json.size(), 2u);
+        BOOST_CHECK(json["max_active_sessions"] == 1);
+        BOOST_REQUIRE_EQUAL(json["items"].size(), 2u);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const Json expected = { { "session_id", list.items[i].id.toString() },
+                                    { "credential_mode", i ? "cookie" : "bearer" },
+                                    { "created_at", "1970-01-01T00:00:00.000000Z" },
+                                    { "expires_at", "1970-01-02T00:00:00.000000Z" },
+                                    { "current", list.items[i].current } };
+            BOOST_CHECK(json["items"][i] == expected);
+        }
+        BOOST_CHECK(f.job<SessionsJob>(browser ? 1 : 0)->context.credential.mode ==
+                    (browser ? CredentialMode::Cookie : CredentialMode::Bearer));
+    }
+}
+
+// 目标归属和是否为当前登录由应用判断。不可见和重复撤销共用错误，未知提交不重放。
+BOOST_AUTO_TEST_CASE(revocationKeepsCurrentCookie) {
+    Fixture f;
+    const auto one = request("DELETE", targetPath, cookie + same);
+    const auto others = request("POST", otherPath, same + cookie + "Content-Length: 0\r\n");
+    Client client(f.server.listenAddress());
+    client.send(one);
+    f.until([&] { return f.dispatcher.jobs.size() == 1; });
+    auto job = f.job<SingleSessionJob>();
+    BOOST_CHECK_EQUAL(job->command->target.toString(), "a0000000-0000-4000-8000-000000000001");
+    job->result.emplace();
+    f.dispatcher.release(job);
+    f.until([&] { client.read(); return client.eof; });
+    auto wire = client.bytes;
+    status(wire, "204 No Content");
+    cleared(wire, false);
+    BOOST_CHECK_EQUAL(f.finished.back().route, "/api/v1/auth/sessions/:session_id");
+    for (auto [error, expected, code] : {
+             std::tuple{ ErrorCode::NotFound, "404 Not Found", "NOT_FOUND" },
+             { ErrorCode::InvalidArgument, "400 Bad Request", "INVALID_ARGUMENT" },
+             { ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" },
+             { ErrorCode::StorageFull, "507 Insufficient Storage", "STORAGE_FULL" },
+             { ErrorCode::CommitOutcomeUnknown, "500 Internal Server Error", "COMMIT_OUTCOME_UNKNOWN" } }) {
+        wire = f.success<SingleSessionJob>(one, error);
+        status(wire, expected);
+        BOOST_CHECK(body(wire)["error"]["code"] == code);
+        cleared(wire, false);
+    }
+    for (const auto& input : { others, request("POST", otherPath, auth) }) {
+        wire = f.success<OthersJob>(input, Result<void>{});
+        status(wire, "204 No Content");
+        BOOST_CHECK_EQUAL(wire.find("\r\n\r\n") + 4, wire.size());
+        BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos);
+        BOOST_CHECK_EQUAL(f.finished.back().route, otherPath);
+        cleared(wire, false);
+    }
+    wire = f.success<OthersJob>(others, ErrorCode::CommitOutcomeUnknown);
+    status(wire, "500 Internal Server Error");
+    BOOST_CHECK(body(wire)["error"]["code"] == "COMMIT_OUTCOME_UNKNOWN");
+    cleared(wire, false);
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 9u);
+    f.dispatcher.rejection = SubmitError::RateLimited;
+    wire = f.exchange(others);
+    status(wire, "429 Too Many Requests");
+    BOOST_CHECK(body(wire)["error"]["code"] == "RATE_LIMITED");
+    cleared(wire, false);
+    f.dispatcher.rejection = SubmitError::QueueFull;
+    for (const auto& input : { one, others, request("GET", loginPath, cookie) }) {
+        wire = f.exchange(input);
+        status(wire, "503 Service Unavailable");
+        cleared(wire, false);
+    }
+}
+
+// 验证错误来源、非空正文、查询和非法目标不会进入会话调度。
+BOOST_AUTO_TEST_CASE(sessionManagementRejectsBeforeSubmission) {
+    Fixture f;
+    for (const auto& [method, path] : { std::pair{ "GET", loginPath }, { "POST", otherPath }, { "DELETE", targetPath } }) {
+        status(f.exchange(request(method, path, "")), "401 Unauthorized");
+        status(f.exchange(request(method, path, auth + cookie)), "400 Bad Request");
+        status(f.exchange(request(method, path + "?x=1", auth)), "400 Bad Request");
+        status(f.exchange(request(method, path, auth, "{}")), "413 Content Too Large");
+        status(f.exchange(request(method, path, auth + "Trailer: Foo\r\n")), "400 Bad Request");
+        if (path == loginPath) continue;
+        for (const auto& headers : { cookie, cookie + "Origin: https://drive.example\r\n",
+                                     auth + "Origin: https://drive.example\r\n" }) {
+            auto wire = f.exchange(request(method, path, headers));
+            status(wire, "403 Forbidden");
+            cleared(wire, false);
+        }
+    }
+    for (auto id : { "invalid", "00000000-0000-0000-0000-000000000000" })
+        status(f.exchange(request("DELETE", loginPath + "/" + id, auth)), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+// HTTP 超时不能替代撤销事务结束。迟到的提交未知也只退休任务，不重试或另发响应。
+BOOST_AUTO_TEST_CASE(revokeOthersRetiresOnceAfterTimeout) {
+    Fixture f({ 1, 0.1, 0.1 });
+    Client client(f.server.listenAddress());
+    client.send(request("POST", otherPath, cookie + same));
+    f.until([&] { return f.dispatcher.jobs.size() == 1; });
+    auto job = f.job<OthersJob>();
+    BOOST_REQUIRE(f.dispatcher.startFinal(job));
+    f.until([&] { client.read(); return client.eof; });
+    BOOST_CHECK(!job->cancelled);
+    cleared(client.bytes, false);
+    auto before = client.bytes;
+    job->result.emplace(ErrorCode::CommitOutcomeUnknown);
+    f.dispatcher.release(job);
+    f.until([&] { return f.dispatcher.deliveries == 1; });
+    client.read();
+    BOOST_CHECK(client.bytes == before);
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+    BOOST_CHECK_EQUAL(f.finished.size(), 1u);
 }

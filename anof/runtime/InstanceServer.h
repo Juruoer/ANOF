@@ -4,6 +4,7 @@
 
 #include <anof/application/maintenance/PrepareInstance.h>
 #include <anof/application/ports/CursorAuthenticator.h>
+#include <anof/application/ports/ServerInfo.h>
 #include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/AnofRuntime.h>
 #include <anof/runtime/AuditRetentionExecutor.h>
@@ -69,6 +70,17 @@ public:
     // 以下调度器和游标认证器均由服务持有，借用者不得跨实例保存引用。
     /// 借用处理注册、登录、会话和账户管理请求的调度器。
     IdentityDispatcher& identityDispatcher();
+    /// 会话管理与登录共用执行器，签发和撤销由同一元数据队列串行处理。
+    SessionManagementDispatcher& sessionManagementDispatcher() { return identity_; }
+    /// 本构建固定装配分享、保存、预览和会话服务，Cookie 登录还依赖实例开启同源访问。
+    ServerInfo serverInfo() const {
+        ServerInfo info;
+        info.sharing = info.shareSave = true;
+        info.preview = info.previewUtf16 = info.previewQuickTime = true;
+        info.sessionManagement = true;
+        info.cookieLogin = prepared_.configuration.webEnabled;
+        return info;
+    }
     /// 分享管理与身份操作共用密码预算，管理员也只能管理本人的分享。
     /// 以带来源的兑换结果和独立的保存命令访问同一个有界分享执行器。
     ShareActionDispatcher& shareActionDispatcher() { return shares_; }

@@ -547,3 +547,46 @@ BOOST_AUTO_TEST_CASE(passwordPolicyAllBytesAndRegistrationBoundaries) {
         invalid(parseLoginJson(input.dump(), source()));
     }
 }
+
+// 从响应生成时刻向下取整，覆盖非默认期限、亚秒余量和过期交付。
+BOOST_AUTO_TEST_CASE(cookieLifetimeUsesRemainingWholeSeconds) {
+    const auto expires = timeValue() + std::chrono::hours(48);
+    for (auto [elapsed, seconds] : { std::pair{ 0, 172800 }, { 1, 172799 }, { 172800, 0 }, { 172801, 0 } }) {
+        const auto now = timeValue() + std::chrono::seconds(elapsed);
+        auto result = cookieLoginResponse({ SecretToken::session(token).value(), expires, user() }, requestId(), now);
+        BOOST_REQUIRE(result);
+        auto header = result.value().headers.headers().getSingle("Set-Cookie").value;
+        BOOST_CHECK(header.find("Max-Age=" + std::to_string(seconds)) != std::string_view::npos);
+    }
+    auto result = cookieLoginResponse({ SecretToken::session(token).value(), expires, user() }, requestId(),
+                                      expires - std::chrono::microseconds(999999));
+    BOOST_REQUIRE(result);
+    BOOST_CHECK(result.value().headers.headers().getSingle("Set-Cookie").value.find("Max-Age=0") != std::string_view::npos);
+}
+
+// 列表可超过调低后的签发上限，但不能截短、重复标识或丢失唯一的当前登录。
+BOOST_AUTO_TEST_CASE(sessionSnapshotChecksOrderAndBound) {
+    ActiveSessionList list{ {}, ActiveSessionLimit::from(1).value() };
+    for (int i = 0; i < 128; ++i) {
+        auto id = SessionId::parse("40000000-0000-4000-8000-000000000" + std::to_string(100 + i)).value();
+        list.items.push_back({ id, CredentialMode::Cookie, timeValue(), timeValue() + std::chrono::hours(24), i == 0 });
+    }
+    auto result = sessionListResponse(list, requestId());
+    BOOST_REQUIRE(result);
+    BOOST_CHECK_EQUAL(Json::parse(result.value().body)["items"].size(), 128u);
+    std::swap(list.items[0], list.items[1]);
+    BOOST_CHECK(!sessionListResponse(list, requestId()));
+    std::swap(list.items[0], list.items[1]);
+    list.items.back().current = true;
+    BOOST_CHECK(!sessionListResponse(list, requestId()));
+    list.items.back().current = false;
+    list.items.front().current = false;
+    BOOST_CHECK(!sessionListResponse(list, requestId()));
+    list.items.front().current = true;
+    list.items.push_back({ SessionId::parse(inviteId).value(), CredentialMode::Bearer, timeValue(),
+                           timeValue() + std::chrono::hours(24), false });
+    BOOST_CHECK(!sessionListResponse(list, requestId()));
+    list.items.pop_back();
+    list.items[1].id = list.items[0].id;
+    BOOST_CHECK(!sessionListResponse(list, requestId()));
+}

@@ -68,9 +68,9 @@ struct Fixture {
     std::unique_ptr<InstanceLease> lease;
     muduox::net::EventLoop loop;
     MetadataExecutor metadata{ loop, { 8, 32 } };
-    IdentityExecutor identity{ loop, metadata, { 4, 1 } };
+    IdentityExecutor identity;
     Gate gate;
-    Fixture() {
+    explicit Fixture(SessionSettings settings = {}, std::size_t passwordRequests = 1) : identity(loop, metadata, { 4, passwordRequests, settings }) {
         char pattern[] = "/tmp/anof-identity-executor-XXXXXX";
         auto* path = ::mkdtemp(pattern);
         BOOST_REQUIRE(path);
@@ -865,4 +865,111 @@ BOOST_AUTO_TEST_CASE(runtime_sampling_does_not_require_disk_workers) {
     executor.requestStop();
     auto rejected = executor.runtimeUsage(ctx, [](TaskCompletion<RuntimeUsage>) { BOOST_FAIL("rejected task delivered"); });
     BOOST_CHECK(std::get<SubmitError>(rejected) == SubmitError::Stopping);
+}
+
+// 两种模式共享最后一个登录名额。单撤和批撤都必须保留请求方，失效凭据不能再查列表。
+BOOST_AUTO_TEST_CASE(session_policy_and_revocation_share_identity_queue) {
+    Fixture f({ SessionLifetimeDays::from(3).value(), ActiveSessionLimit::from(2).value() });
+    f.start();
+    auto login = f.execute<LoginResult>(request(), command()).value();
+    auto ctx = accountContext(login);
+    auto cookie = command();
+    cookie.mode = CredentialMode::Cookie;
+    BOOST_REQUIRE(f.execute<LoginResult>(request(), std::move(cookie)));
+    auto list = f.execute<ActiveSessionList>(ctx, ListSessionsCommand{}).value();
+    BOOST_CHECK_EQUAL(list.maxActiveSessions.value(), 2);
+    BOOST_REQUIRE_EQUAL(list.items.size(), 2);
+    for (const auto& item : list.items) {
+        BOOST_CHECK(item.expiresAt - item.createdAt == std::chrono::hours(72));
+        BOOST_CHECK(item.current == (item.mode == CredentialMode::Bearer));
+        if (item.current) BOOST_CHECK(item.expiresAt == login.expiresAt);
+    }
+    auto full = f.execute<LoginResult>(request(), command());
+    BOOST_REQUIRE(!full && full.error().code == ErrorCode::SessionLimitReached);
+    const auto current = list.items[0].current ? 0U : 1U;
+    auto self = f.execute<void>(ctx, RevokeSessionCommand{ list.items[current].id });
+    BOOST_CHECK(!self && self.error().code == ErrorCode::InvalidArgument);
+    auto other = RevokeSessionCommand{ list.items[1 - current].id };
+    BOOST_REQUIRE(f.execute<void>(ctx, other));
+    auto again = f.execute<void>(ctx, other);
+    BOOST_CHECK(!again && again.error().code == ErrorCode::NotFound);
+    // 同一来源与登录名仅允许连续三次验密。下一台设备使用独立来源。
+    auto next = command();
+    next.source = AuthenticationSource::ipv4({ 127, 0, 0, 2 });
+    auto device = accountContext(f.execute<LoginResult>(request(), std::move(next)).value());
+    BOOST_REQUIRE(f.execute<void>(ctx, RevokeOtherSessionsCommand{}));
+    BOOST_REQUIRE(f.execute<void>(ctx, RevokeOtherSessionsCommand{}));
+    auto denied = f.execute<ActiveSessionList>(device, ListSessionsCommand{});
+    BOOST_CHECK(!denied && denied.error().code == ErrorCode::Unauthenticated);
+    BOOST_CHECK_EQUAL(f.execute<ActiveSessionList>(ctx, ListSessionsCommand{}).value().items.size(), 1);
+}
+
+// 批撤已经提交但回执丢失。换连接读取实际状态，随后新登录不受影响。
+BOOST_AUTO_TEST_CASE(session_unknown_commit_does_not_repeat_revocation) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    BOOST_REQUIRE(f.execute<LoginResult>(request(), command()));
+    bool ready = false;
+    auto job = f.metadata.submitOperation([](MetadataWorkerResources& resources) -> Result<void> {
+        resources.metadata = std::make_unique<testing::UnknownStore>(std::move(resources.metadata));
+        return {}; }, [&](auto done) { ready = bool(std::get<Result<void>>(done.outcome)); });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(job));
+    BOOST_REQUIRE(drive(f.loop, [&] { return ready; }));
+    auto result = f.execute<void>(ctx, RevokeOtherSessionsCommand{});
+    BOOST_CHECK(!result && result.error().code == ErrorCode::CommitOutcomeUnknown);
+    BOOST_CHECK_EQUAL(f.execute<ActiveSessionList>(ctx, ListSessionsCommand{}).value().items.size(), 1);
+    BOOST_REQUIRE(f.execute<LoginResult>(request(), command()));
+    BOOST_CHECK_EQUAL(f.execute<ActiveSessionList>(ctx, ListSessionsCommand{}).value().items.size(), 2);
+}
+
+// 一个登录仍在验密时退出其他会话。写事务之后签发的登录必须保留。
+BOOST_AUTO_TEST_CASE(revocation_during_verification_only_removes_committed_sessions) {
+    Fixture f({ SessionLifetimeDays::from(1).value(), ActiveSessionLimit::from(2).value() });
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    auto old = accountContext(f.execute<LoginResult>(request(), command()).value());
+    {
+        std::lock_guard<std::mutex> lock(f.gate.mutex);
+        f.gate.block = true;
+    }
+    std::optional<Result<LoginResult>> issued;
+    auto task = f.identity.submit(request(), command(), [&](TaskCompletion<LoginResult> result) {
+        issued.emplace(std::move(std::get<Result<LoginResult>>(result.outcome)));
+    });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.gate.calls.load() == 3; }));
+    BOOST_REQUIRE(f.execute<void>(ctx, RevokeOtherSessionsCommand{}));
+    f.gate.release();
+    BOOST_REQUIRE(drive(f.loop, [&] { return issued.has_value(); }));
+    BOOST_REQUIRE(*issued);
+    auto invalid = f.execute<ActiveSessionList>(old, ListSessionsCommand{});
+    BOOST_CHECK(!invalid && invalid.error().code == ErrorCode::Unauthenticated);
+    auto fresh = accountContext(issued->value());
+    BOOST_CHECK_EQUAL(f.execute<ActiveSessionList>(fresh, ListSessionsCommand{}).value().items.size(), 2);
+}
+
+// 两个登录都已接纳，只有最终写事务能决定最后一个名额归属。
+BOOST_AUTO_TEST_CASE(competing_logins_share_last_slot) {
+    Fixture f({ SessionLifetimeDays::from(3).value(), ActiveSessionLimit::from(1).value() }, 2);
+    f.gate.block = true;
+    f.start();
+    unsigned accepted = 0, full = 0, done = 0;
+    auto callback = [&](TaskCompletion<LoginResult> result) {
+        auto& value = std::get<Result<LoginResult>>(result.outcome);
+        if (value)
+            ++accepted;
+        else if (value.error().code == ErrorCode::SessionLimitReached)
+            ++full;
+        ++done;
+    };
+    auto cookie = command();
+    cookie.mode = CredentialMode::Cookie;
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(f.identity.submit(request(), command(), callback)));
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(f.identity.submit(request(), std::move(cookie), callback)));
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.gate.calls.load() == 1; }));
+    f.gate.release();
+    BOOST_REQUIRE(drive(f.loop, [&] { return done == 2; }));
+    BOOST_CHECK_EQUAL(accepted, 1U);
+    BOOST_CHECK_EQUAL(full, 1U);
 }

@@ -6,7 +6,7 @@
 
 ## 实例布局
 
-实例格式与 SQLite schema 均为 **13**。以下路径相对实例根目录。加密实例的内容主密钥由部署者单独保管，位于实例目录之外。
+实例格式与 SQLite schema 均为 **14**。以下路径相对实例根目录。加密实例的内容主密钥由部署者单独保管，位于实例目录之外。
 
 ```text
 <instance>/
@@ -27,7 +27,7 @@
 
 初始化、启动和离线检查使用同一组[格式常量](../domain/instance/InstanceFormat.h)。SQLite 同时核对 `user_version`、`schema_info` 和表、索引及触发器的实际定义。改动 DDL 时核对[建库与校验](persistence/sqlite/CONTRACTS.md#打开连接与校验结构)，不能只修改版本号。
 
-[产品备份清单](storage/local/internal/BackupEncoding.cc)记录 `backup_format=3`、`schema=13`、`format=13` 及内容绑定。[检查报告和修复计划](../domain/instance/InstanceFormat.h)仍用格式 2，记录实例和数据库版本 13。遇到不匹配的实例、初始化标记或备份时保留现场，不自动迁移。[恢复](storage/local/CONTRACTS.md#备份与恢复发布)保留内容密钥绑定，分别生成新的邀请密钥和分享密钥。
+[产品备份清单](storage/local/internal/BackupEncoding.cc)记录 `backup_format=3`、`schema=14`、`format=14` 及内容绑定。[检查报告和修复计划](../domain/instance/InstanceFormat.h)仍用格式 2，记录实例和数据库版本 14。遇到不匹配的实例、初始化标记或备份时保留现场，不自动迁移。[恢复](storage/local/CONTRACTS.md#备份与恢复发布)保留内容密钥绑定，分别生成新的邀请密钥和分享密钥。
 
 业务打开和普通启动不创建缺失数据库、不升级或静默重置数据。格式不支持时拒绝打开，不能删除标记或手工改版本号来绕过检查。
 
@@ -71,22 +71,22 @@
 
 [邀请密钥](system/LinuxInviteKeyStore.h)和[分享密钥](system/LinuxShareKeyStore.h)各自使用独立的 32 字节随机值，文件必须由服务账户持有、单链接且权限为 0600。初始化使用同目录临时文件，先同步文件，再以不覆盖方式发布并同步目录。发布结果未知时保留现场。重开 pending 只允许核验既有密钥，不能补钥。引导事务把实例相关的密钥标识分别存入 `invite_key` 和 `share_key`。收尾和普通启动都要核对绑定，即使没有邀请或分享也能识别换钥。
 
-schema 创建和业务引导是两个事务。引导失败保留文件和 pending，不自动重做。`verifyComplete` 用于核验同一初始化操作已经提交的精确初始状态，不重新哈希密码、不补记录、不重复计费。[初始状态检查](persistence/sqlite/SqliteInitializedState.cc)要求分享、上传删除证据、分享和 Browse 审计均为空，同时核对初始账户、空间、根节点和账本。传输策略、策略审计和用户数上限审计也应为空，此时从配置取得传输默认值。通过后仍需发布格式和清除 pending。不能用普通业务 Store 代替这个收尾验证。
+schema 创建和业务引导是两个事务。引导失败保留文件和 pending，不自动重做。`verifyComplete` 用于核验同一初始化操作已经提交的精确初始状态，不重新哈希密码、不补记录、不重复计费。[初始状态检查](persistence/sqlite/SqliteInitializedState.cc)要求登录会话、分享、上传删除证据、分享和 Browse 审计均为空，同时核对初始账户、空间、根节点和账本。传输策略、策略审计和用户数上限审计也应为空，此时从配置取得传输默认值。通过后仍需发布格式和清除 pending。不能用普通业务 Store 代替这个收尾验证。
 
 ### 文件表示
 
-初始化写出 0600、单链接文件。配置最多 65536 字节，完整字段及 `[content]` 的要求见[配置说明](config/README.md#文件内容和模式)。
+初始化写出 0600、单链接文件。配置最多 65536 字节，初始化写出完整的 `[content]`、`[sessions]` 和 `[sharing]` 表。续作时缺少字段会失败，普通启动和恢复输入的缺省规则见[配置来源](config/README.md#不同来源的配置要求)。
 
 `initialization.pending` 最多 4096 字节，精确包含七个字段。`version` 是初始化协议版本。下面是明文实例的示例。
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":13,"target_format":13,"content_format":0,"key_id":null}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":14,"target_format":14,"content_format":0,"key_id":null}
 ```
 
 `instance.json` 同样最多 4096 字节，精确包含四个字段。
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":13,"content_format":0,"key_id":null}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":14,"content_format":0,"key_id":null}
 ```
 
 两个标记中的 `content_format` 和 `key_id` 必须与数据库 `content_binding` 匹配。明文使用 0 和 null，加密使用 1 和 64 位小写十六进制[密钥标识](crypto/CONTRACTS.md#内容密钥与身份)。标记中没有密钥原文或路径。

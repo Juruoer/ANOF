@@ -25,6 +25,8 @@
 
 [CredentialIssuer](SodiumCredentialIssuer.cc) 的 `issueSession`、`issueInvite` 每次取得 32 个新鲜随机字节，返回自有 `SecretToken` 和强类型摘要。Session 明文是恰好 43 字符的无 padding base64url；邀请增加 `anof_invite_` 前缀，总长 55。摘要均是原始随机字节的 SHA-256，编码文本和邀请前缀不参与哈希。
 
+登录列表中的 `SessionId` 由 [SQLite 会话仓储](../persistence/sqlite/CONTRACTS.md#登录会话的查询与撤销)在登记时单独生成。它与令牌和摘要相互独立，只用于标识登录，不能用于认证。列表不返回令牌或摘要。
+
 SessionDigest 与 InviteDigest 是不同类型。相同原始字节的数学摘要可能相同，类型隔离不依赖另一段哈希前缀。适配器不持久化、不定义到期或撤销；应用只有在关联事务确认提交后才能交付明文，提交未知不能当作签发成功。
 
 [SessionTokenCodec](SodiumSessionTokenCodec.cc) 的 `digestBearer` 接收不含 HTTP scheme 的文本视图，仅接受 43 字符规范 base64url：字母表 `A-Z a-z 0-9 - _`，最后字符的低两位必须为零。空白、NUL、padding、额外数据或摘要文本均拒绝；输入不要求 NUL 结尾。

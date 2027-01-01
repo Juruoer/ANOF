@@ -40,6 +40,10 @@ max_concurrent_downloads_total = 8
 max_upload_rate_kib_s_total = 0
 max_download_rate_kib_s_total = 0
 
+[sessions]
+lifetime_days = 7
+max_active_per_user = 32
+
 [sharing]
 default_expiration_days = 7
 max_expiration_days = 365
@@ -54,7 +58,7 @@ max_anonymous_download_rate_kib_s = 1024
 mode = "plain"
 ```
 
-完整配置有 30 个顶层标量或数组和两个表。先写顶层字段，再写 `[sharing]` 和 `[content]`，避免把顶层字段误写进表内。默认值来自 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终校验见 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc)。
+完整配置有 30 个顶层标量或数组和三个表。先写顶层字段，再写 `[sessions]`、`[sharing]` 和 `[content]`，避免把顶层字段误写进表内。默认值来自 [InstanceConfiguration](../../application/ports/InstancePreparation.h)，最终校验见 [validateInstanceConfiguration](../../application/maintenance/PrepareInstance.cc)。
 
 | 字段 | 接纳条件 |
 |---|---|
@@ -79,6 +83,17 @@ mode = "plain"
 HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可信代理。origin 不含路径、用户信息、查询或片段，使用小写 DNS、规范 IP 和省略默认 443 端口的形式；规则由 [PublicOrigin](../../domain/identity/PublicOrigin.h) 定义。这里只校验配置，请求来源、Cookie 和 CSRF 由 HTTP 入口执行检查。
 
 默认每账户可登记 128 条活动上传，实例活动数和两级记录总数均不限。登记成功后，空闲期和绝对截止时间随记录保存。进入终态时按当时的保留期确定最早清理时间。修改配置不会重算已经写入的期限。[上传配置](../../domain/transfer/UploadSettings.h) · [登记与清理](../persistence/sqlite/CONTRACTS.md#上传与物理计量)
+
+### 登录会话
+
+`[sessions]` 控制账户登录。Cookie 与 Bearer 共用每账户名额。分享访问凭据的期限由[分享设置](#分享设置)控制，邀请期限也单独计算。
+
+| 字段 | 默认值 | 整数范围 | 生效方式 |
+|---|---:|---:|---|
+| `lifetime_days` | 7 | 1～365 | 签发时按 UTC 加上指定天数，每天 86400 秒。请求不会续期 |
+| `max_active_per_user` | 32 | 1～128 | 新登录时检查，已满返回 `SessionLimitReached`，保留已有登录 |
+
+[会话策略](../../domain/identity/SessionSettings.h)在启动时加载。[config show](../../../apps/anof/OfflineCommands.cc) 的 `sessions` 对象显示生效值。重启后已签发会话的到期时间不变。例如把上限从 32 调为 5 时，原有的 8 条有效登录仍会全部列出。只有[撤销或到期](../persistence/sqlite/CONTRACTS.md#登录会话的查询与撤销)使有效数降到 5 以下，才可再次登录。
 
 ### 传输并发与速率
 
@@ -111,13 +126,15 @@ HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可�
 
 匿名下载与实例限制的关系见[传输并发与速率](#传输并发与速率)。收紧分享名额只影响新建，修改有效期不会改写已经签发的链接。实际计数见[分享仓储](../persistence/sqlite/CONTRACTS.md#分享范围与生命周期)。
 
+### 不同来源的配置要求
+
 [解析器](internal/ConfigurationText.cc)按配置来源决定能否补默认值。所有来源都要验证键名、类型、范围和字段组合。
 
 | 来源 | 完整性要求 |
 |---|---|
-| 已发布实例的 `config.toml` | 启动和持锁核对内容绑定均要求显式 `[content]`。可以省略整个 `[sharing]` 或其中部分字段，缺项按默认值读取，不回写原文件 |
-| `restore --config` 指定的替代配置 | 仅分享设置可省略或部分提供，恢复目标写出完整配置 |
-| 初始化续作、封存的备份配置、待发布的恢复副本 | 要求完整配置，分享表及八个字段缺一即拒绝 |
+| 已发布实例的 `config.toml` | 启动和持锁核对内容绑定均要求显式 `[content]`。`[sessions]` 和 `[sharing]` 可分别省略整表或部分字段，缺项按默认值读取，不回写原文件 |
+| `restore --config` 指定的替代配置 | 仅 `[sessions]` 和 `[sharing]` 可省略或部分提供，恢复目标写出完整配置 |
+| 初始化续作、封存的备份配置、待发布的恢复副本 | 要求完整配置，会话表的两项和分享表的八项都必须写出 |
 
 内容预算存于 SQLite，`content_budget_bytes` 不是 TOML 键。
 
@@ -153,8 +170,8 @@ toml++ 负责语法、UTF-8、重复定义与整数溢出检查。适配器按�
 
 [ConfigurationText](internal/ConfigurationText.h) 共用解析、校验和序列化。序列化写出完整配置，使用固定数值 locale 和可往返的 double 精度。新实例的配置由初始化 lease 发布，重开 pending 不能以默认值补齐半成品。
 
-恢复使用 [loadExplicitContentConfiguration](TomlInstanceConfiguration.h) 读取独立配置。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则，仍限制 64 KiB。恢复不继承备份中的监听地址、origin 或代理。内容模式须与备份一致，加密实例可以指定新的密钥文件路径，但文件必须包含原密钥。
+恢复使用 [loadExplicitContentConfiguration](TomlInstanceConfiguration.h) 读取独立配置。路径必须是规范绝对路径，父目录受控，文件满足私有普通文件规则，仍限制 64 KiB。恢复从目标配置取得监听地址、origin、代理和会话策略。省略会话设置时使用默认值，恢复后的用户须重新登录。内容模式须与备份一致，加密实例可以指定新的密钥文件路径，但文件必须包含原密钥。
 
 ## 修改时检查什么
 
-[配置测试](tests/InstanceConfiguration_unittest.cc) 对比不同来源的分享缺项规则，覆盖字段、精确类型、模式组合、大小边界、短读/增长/EINTR/EIO、危险文件、描述符清理和锁寿命。[内容测试](../persistence/sqlite/tests/SqliteContent_unittest.cc)核对生成的 TOML、初始化续作和重新取锁后的下载并发配置。配置完整序列化与初始化重开还由[初始化文件测试](../system/tests/InstanceInitializer_unittest.cc)覆盖；启动短路顺序见[准备流程测试](../persistence/sqlite/tests/InstancePreparation_unittest.cc)。测试注册入口是 [CMakeLists.txt](tests/CMakeLists.txt)，统一运行方法见 [BUILDING](../../../BUILDING.md#测试)。
+[配置测试](tests/InstanceConfiguration_unittest.cc) 对比不同来源的会话和分享缺项规则，覆盖字段、精确类型、模式组合、大小边界、短读/增长/EINTR/EIO、危险文件、描述符清理和锁寿命。[内容测试](../persistence/sqlite/tests/SqliteContent_unittest.cc)核对生成的 TOML、初始化续作和重新取锁后的下载并发配置。配置完整序列化与初始化重开还由[初始化文件测试](../system/tests/InstanceInitializer_unittest.cc)覆盖；启动短路顺序见[准备流程测试](../persistence/sqlite/tests/InstancePreparation_unittest.cc)。测试注册入口是 [CMakeLists.txt](tests/CMakeLists.txt)，统一运行方法见 [BUILDING](../../../BUILDING.md#测试)。

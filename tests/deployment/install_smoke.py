@@ -18,6 +18,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+import tomllib
 import uuid
 from tls_proxy import proxy_config, wait_for_share_time, localhost_certificate, initialize, ready, stop, require, PASSWORD
 
@@ -55,7 +56,8 @@ def run(args, content_key=None):
                     'installed version output mismatch')
         spec = (data / 'api/openapi.yaml').read_bytes()
         require(spec == (Path(__file__).resolve().parents[2] / 'api/openapi.yaml').read_bytes()
-                and f'  version: {args.anof_version}\n'.encode() in spec, 'installed API specification mismatch')
+                and f'  version: {args.anof_version}\n  x-anof-implementation-status: implemented\n'.encode() in spec,
+                'installed API specification mismatch')
         needed = command(['readelf', '-d', executable]).stdout.decode()
         require(not re.search(r'NEEDED.*\[/[^]]*sqlite', needed), 'absolute SQLite DT_NEEDED')
         linked = command(['ldd', executable]).stdout.decode()
@@ -99,15 +101,20 @@ def run(args, content_key=None):
             config.write_text(current)
             marker = root / '.anof/instance.json'
             original = json.loads(marker.read_bytes())
-            require(original['format_version'] == 13, 'instance format')
-            marker.write_text(json.dumps({**original, 'format_version': 12}) + '\n')
-            command([*limit, 'show', '--root', root], 3)
-            require(json.loads(marker.read_bytes())['format_version'] == 12, 'old marker changed')
+            require(original['format_version'] == 14, 'instance format')
+            for version in (12, 13):
+                previous = json.dumps({**original, 'format_version': version}) + '\n'
+                marker.write_text(previous)
+                command([*limit, 'show', '--root', root], 3)
+                require(marker.read_text() == previous, 'old marker changed')
             return
         config = root / '.anof/config.toml'
         tls_port = unused_port()
         origin = f'https://localhost:{tls_port}'
         config_text = (deploy / 'config.toml').read_text().replace('https://cloud.example.test', origin)
+        sessions = {'lifetime_days': 7, 'max_active_per_user': 32}
+        require(tomllib.loads(config_text)['sessions'] == sessions, 'deployment session defaults')
+        require(tomllib.loads(config.read_text())['sessions'] == sessions, 'initial session defaults')
         config_text = re.sub(r'^port = .*$', 'port = 0', config_text, flags=re.M)
         config_text = re.sub(r'^disk_safety_min_bytes = .*$', 'disk_safety_min_bytes = 0', config_text, flags=re.M)
         if content_key:
@@ -171,6 +178,12 @@ def run(args, content_key=None):
                 require('access_token' not in json.loads(b),'Cookie response token')
                 cookie=h['set-cookie'].split(';',1)[0]; secrets.append(cookie); return cookie
             cookie=login(); read={'Cookie':cookie}; write={**read,**same}
+            _, data = call('GET', '/api/v1/server/info', 200)
+            require(json.loads(data)['capabilities']['cookie_login'] is True, 'installed cookie capability')
+            _, data = call('GET', '/api/v1/auth/sessions', 200, headers=read)
+            active = json.loads(data)
+            require(active['max_active_sessions'] == sessions['max_active_per_user'] and len(active['items']) == 1
+                    and active['items'][0]['current'], 'installed session list')
             invites = '/api/v1/admin/invites'
             def issue(headers):
                 _, data = call('POST', invites, 201, {}, headers)
@@ -348,7 +361,7 @@ def run(args, content_key=None):
             shutil.copytree(backup, old)
             manifest = old / 'manifest.json'
             info = json.loads(manifest.read_bytes())
-            require(info['schema'] == info['format'] == 13 and info['backup_format'] == 3
+            require(info['schema'] == info['format'] == 14 and info['backup_format'] == 3
                     and info['application_version'] == args.anof_version
                     and bool(info['key_id']) == bool(content_key), 'backup format')
             manifest.write_text(json.dumps({**info, 'schema': 12, 'format': 12, 'backup_format': 2}) + '\n')
@@ -364,6 +377,7 @@ def run(args, content_key=None):
             command([*restore, '--backup', backup])
             command([*restore, '--backup', backup], 3)
             effective = (restored / '.anof/config.toml').read_text()
+            require(tomllib.loads(effective)['sessions'] == sessions, 'restored session configuration')
             days = 3 if content_key else 7
             require(f'default_expiration_days = {days}\n' in effective and
                     'max_concurrent_anonymous_downloads = 3\n' in effective and

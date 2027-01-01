@@ -33,7 +33,15 @@ instance=$(mktemp -d /tmp/anof-test.XXXXXXXX)
 curl --fail http://127.0.0.1:8080/health/ready
 ```
 
-就绪时返回 `{"status":"ready"}`。开发 HTTP 支持在 `POST /api/v1/auth/sessions` 使用 Bearer 模式登录。需要验证 HTTPS 时，按[部署与维护](README.md)配置代理和证书。
+就绪时返回 `{"status":"ready"}`。还可以在登录前查看服务提供的功能。
+
+```sh
+curl --fail http://127.0.0.1:8080/api/v1/server/info
+```
+
+开发 HTTP 下，响应中的 `api_version` 为 `v1`，`capabilities.cookie_login` 为 `false`。只启用明确返回 `true` 的可选功能，忽略未知字段。如果旧服务返回 404，可以继续使用已知的基础操作。遇到 401、403 请检查请求凭据和来源，超时或 5xx 则检查服务状态。即使登录已经失效，能力查询也可能成功。
+
+开发 HTTP 支持在 `POST /api/v1/auth/sessions` 使用 Bearer 模式登录。需要验证 HTTPS 时，按[部署与维护](README.md)配置代理和证书。
 
 ## 停止和删除
 

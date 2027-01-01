@@ -724,3 +724,120 @@ BOOST_AUTO_TEST_CASE(previewDisconnectDuringBodyReleasesStreamAndAllowance) {
     BOOST_CHECK(gate->consumedBytes >= kTransferBlockBytes && gate->consumedBytes < length);
     BOOST_CHECK_EQUAL(credit->charged, gate->consumedBytes);
 }
+
+namespace {
+enum class Access { Owner,
+                    Anonymous,
+                    Member };
+
+/// 同一输入分别通过账户和分享入口打开，仅替代已授权的文件结果。
+std::string previewExchange(DownloadFixture& f, Access access, bool head, const std::string& headers,
+                            Result<OpenedDownload> result) {
+    Client c(f.server.listenAddress());
+    anof::testing::PendingCompletion<OpenedDownload> pending;
+    if (access == Access::Owner) {
+        const auto i = f.dispatcher.jobs.size();
+        submitted(f, c, uploadRequest(head ? "HEAD" : "GET", previewPath, {}, headers));
+        auto job = f.job(i);
+        BOOST_CHECK(job->command.metadataOnly == head && job->command.purpose == ContentPurpose::Preview);
+        job->result.emplace(std::move(result));
+        f.dispatcher.release(job);
+    } else {
+        const bool member = access == Access::Member;
+        prepareShared(f, pending, head, member, ContentPurpose::Preview);
+        auto input = sharedRequest(headers + (member ? "Authorization: Bearer test-token\r\n" : ""), head);
+        input.replace(input.find("/content"), 8, "/preview");
+        c.send(input);
+        f.until([&] { return pending.start(); });
+        BOOST_REQUIRE(pending.finish(std::move(result)));
+    }
+    f.until([&] { c.read(); return c.eof; });
+    BOOST_CHECK(f.policy.shares.downloads.empty());
+    return c.bytes;
+}
+}  // namespace
+
+// 任意字节边界的 Range 必须保留原始 BOM、字节序及半个码元，不得重编码或补前缀。
+BOOST_AUTO_TEST_CASE(newPreviewTypesKeepRawByteRanges) {
+    DownloadFixture f;
+    struct Sample {
+        PreviewType type;
+        const char* mime;
+        std::string data;
+    };
+    const Sample samples[] = {
+        { PreviewType::Utf16Text, "text/plain; charset=utf-16", std::string("\xff\xfe\x41\x00\x3d\xd8\x00\xde", 8) },
+        { PreviewType::Utf16Text, "text/plain; charset=utf-16", std::string("\xfe\xff\x00\x41\xd8\x3d\xde\x00", 8) },
+        { PreviewType::QuickTimeVideo, "video/quicktime", "ftypqt  " }
+    };
+    for (auto access : { Access::Owner, Access::Anonymous, Access::Member }) {
+        for (const auto& sample : samples) {
+            for (auto [head, headers, expected] : {
+                     std::tuple{ true, "Range: bytes=3-5\r\n", 200 },
+                     { false, "", 200 },
+                     { false, "Range: bytes=3-5\r\n", 206 },
+                     { false, "Range: bytes=0-2\r\n", 206 },
+                     { false, "Range: bytes=3-5\r\nIf-Range: \"other\"\r\n", 200 } }) {
+                auto gate = std::make_shared<ReadGate>(f.loop);
+                gate->autoRead = true;
+                gate->sample = sample.data;
+                auto credit = std::make_shared<CreditGate>();
+                auto wire = previewExchange(f, access, head, headers,
+                                            OpenedDownload{ descriptor(8), head ? nullptr : std::make_unique<GateDownload>(gate),
+                                                            head ? nullptr : std::make_unique<GateAllowance>(credit), sample.type });
+                status(wire, expected);
+                BOOST_CHECK(wire.find(std::string("content-type: ") + sample.mime + "\r\n") != std::string::npos);
+                BOOST_CHECK(wire.find("etag: " + etag) != std::string::npos);
+                BOOST_CHECK(wire.find("content-disposition: inline\r\n") != std::string::npos);
+                BOOST_CHECK(wire.find("x-content-type-options: nosniff") != std::string::npos);
+                BOOST_CHECK(wire.find("sandbox; default-src 'none'; frame-ancestors 'none'") != std::string::npos);
+                BOOST_CHECK(wire.find("cache-control: private, no-store") != std::string::npos);
+                const auto bytes = expected == 200 ? sample.data
+                                                   : sample.data.substr(std::string_view(headers).find("0-2") != std::string_view::npos ? 0 : 3, 3);
+                BOOST_CHECK(body(wire) == (head ? "" : bytes));
+                BOOST_CHECK_EQUAL(credit->charged, head ? 0u : bytes.size());
+                BOOST_CHECK(head || (gate->cancelled && credit->cancelled));
+            }
+        }
+    }
+}
+
+// 条件命中不能绕过分享授权、准入、存储检查或预览类型识别。
+BOOST_AUTO_TEST_CASE(sharedPreviewFailuresAndConditions) {
+    DownloadFixture f;
+    for (auto access : { Access::Anonymous, Access::Member }) {
+        for (bool head : { false, true }) {
+            const auto condition = "If-None-Match: " + etag + "\r\n";
+            const std::pair<int, ErrorCode> failures[] = {
+                { 404, ErrorCode::NotFound },
+                { 500, ErrorCode::IntegrityError },
+                { 429, ErrorCode::DownloadConcurrencyLimitReached },
+                { 503, ErrorCode::Retryable },
+            };
+            for (auto [code, error] : failures) {
+                if (head && code == 429) continue;
+                auto wire = previewExchange(f, access, head, condition, error);
+                status(wire, code);
+                BOOST_CHECK(wire.find("etag:") == std::string::npos);
+                BOOST_CHECK(body(wire).empty() == head);
+            }
+            auto wire = previewExchange(f, access, head, condition,
+                                        OpenedDownload{ descriptor(), nullptr, nullptr, PreviewUnsupported{} });
+            status(wire, 415);
+            BOOST_CHECK(body(wire).empty() == head);
+            for (auto [code, headers] : { std::pair{ 304, condition }, { 412, "If-Match: \"other\"\r\n" }, { 416, "Range: bytes=20-\r\n" } }) {
+                if (head && code == 416) continue;
+                auto gate = std::make_shared<ReadGate>(f.loop);
+                auto credit = std::make_shared<CreditGate>();
+                wire = previewExchange(f, access, head, headers,
+                                       OpenedDownload{ descriptor(8), head ? nullptr : std::make_unique<GateDownload>(gate),
+                                                       head ? nullptr : std::make_unique<GateAllowance>(credit),
+                                                       PreviewType::QuickTimeVideo });
+                status(wire, code);
+                BOOST_CHECK(!gate->pulls && !credit->charged);
+                BOOST_CHECK(head || (gate->cancelled && credit->cancelled));
+                if (head || code != 412) BOOST_CHECK(body(wire).empty());
+            }
+        }
+    }
+}

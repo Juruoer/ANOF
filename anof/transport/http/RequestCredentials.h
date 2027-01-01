@@ -23,6 +23,8 @@ struct RequestCredentials {
     SessionDigest digest;
     CredentialMode mode;
 };
+/// 检查公开入口携带的可选账户凭据，只验证格式和歧义，不生成摘要或查询会话。
+std::optional<ProtocolError> validateOptionalCredentials(const muduox::net::HttpHeaders&);
 /// 要求唯一的会话 Cookie 或 Bearer，成功只保留摘要，授权留给应用。
 std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const muduox::net::HttpHeaders& headers,
                                                                        const SessionTokenCodec& codec);

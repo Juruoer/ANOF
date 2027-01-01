@@ -26,14 +26,15 @@ import transfer_policy
 PASSWORD = "isolated-TLS-fixture-password"
 
 
-def wait_for_share_time(created):
+def wait_for_share_time(created, *, stable=False):
     """回拨时先等 UTC 恢复，再验证会话、撤销及恢复。不得用尚未生效的链接证明撤销成功。"""
     now = time.time()
-    if now >= created:
+    if now >= created and not stable:
         return
-    print(f'UTC behind share creation by {created - now:.3f}s', file=sys.stderr)
+    if now < created:
+        print(f'UTC behind share creation by {created - now:.3f}s', file=sys.stderr)
     deadline = time.monotonic() + 12
-    # 短暂向前跳变也可能马上回拨。只在已观察到回拨时检查连续有效的时间窗口。
+    # UTC 瞬时前跳后可能马上回拨。连续请求可在首次使用前显式检查生效窗口。
     valid_since = None
     while time.monotonic() < deadline:
         if time.time() < created:
@@ -177,13 +178,13 @@ def proxy_config(deploy, base, tls_port, backend, cert, key):
     return text
 
 
-def run(args):
+def run(args, key_file=None):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="anof-tls-") as directory:
         base = Path(directory)
         root = base / "instance"
         root.mkdir(mode=0o700)
-        initialize(args.anof, root)
+        initialize(args.anof, root, key_file=key_file)
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -192,6 +193,7 @@ def run(args):
         text = config.read_text()
         # 双向传输用例显式对齐两组限额，验证两个方向各自饱和时互不占位。
         for name, value in {"port": "0", "max_concurrent_downloads_total": "5", "default_concurrent_downloads": "2",
+                            "lifetime_days": "2", "max_active_per_user": "2",
                             "development_http": "false", "web_enabled": "true",
                             "public_origin": json.dumps(origin), "trusted_proxies": '["127.0.0.1"]'}.items():
             text, count = re.subn(rf"^{name}\s*=.*$", f"{name} = {value}", text, flags=re.MULTILINE)
@@ -260,11 +262,20 @@ def run(args):
 
                 same = {"Origin": origin, "X-ANOF-Request": "1"}
                 credentials = {"login": "administrator", "password": PASSWORD, "credential_mode": "cookie"}
+                sessions = "/api/v1/auth/sessions"
+                info = "/api/v1/server/info"
+                _, public = call("GET", info, 200)
+                require(public["capabilities"]["cookie_login"] is True, "proxy cookie capability")
+                start = time.time()
                 fields, value = call("POST", "/api/v1/auth/sessions", 201, credentials, same)
                 require(set(value) == {"user", "expires_at", "credential_mode"}, "cookie login exposed extra fields")
+                end = time.time()
                 session = fields["set-cookie"]
+                age = int(next(x.removeprefix("Max-Age=") for x in session.split("; ") if x.startswith("Max-Age=")))
+                expires = datetime.fromisoformat(value["expires_at"]).timestamp()
+                require(int(expires - max(start, end)) <= age <= int(expires - min(start, end)), "cookie remaining seconds")
                 require(
-                    all(x in session for x in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800")),
+                    all(x in session for x in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/")),
                     "cookie attributes")
                 require("Domain=" not in session, "host cookie domain")
                 cookie = session.split(";", 1)[0]
@@ -276,6 +287,21 @@ def run(args):
                 fields, bearer = call("POST", "/api/v1/auth/sessions", 201, credentials)
                 require("set-cookie" not in fields, "bearer set cookie")
                 auth = {"Authorization": "Bearer " + bearer["access_token"]}
+                call("GET", info, 400, headers={**auth, **read})
+                _, devices = call("GET", sessions, 200, headers=read)
+                rows = devices["items"]
+                require(devices["max_active_sessions"] == 2 and len(rows) == 2 and
+                        {r["credential_mode"] for r in rows} == {"cookie", "bearer"}, "mixed sessions")
+                for r in rows:
+                    current = r["credential_mode"] == "cookie"
+                    expiry = (value if current else bearer)["expires_at"]
+                    require(r["current"] == current and r["expires_at"] == expiry and
+                            datetime.fromisoformat(expiry) - datetime.fromisoformat(r["created_at"]) == timedelta(days=2),
+                            "current session or expiry mismatch")
+                _, result = call("GET", sessions, 200, headers=auth)
+                require(result["items"] == [dict(r, current=not r["current"]) for r in rows], "bearer perspective")
+                target = sessions + "/" + next(r["session_id"] for r in rows if not r["current"])
+                call("DELETE", target, 403, headers=read)
                 call("GET", "/api/v1/users/me", 200, headers=dict(auth, Cookie="theme=dark"))
                 call("GET", "/api/v1/users/me", 401,
                      headers={"Cookie": "__Host-anof_session=" + bearer["access_token"]})
@@ -297,7 +323,7 @@ def run(args):
                 call("GET", "/api/v1/users/me", 200, headers=spoof)
                 _, spaces = call("GET", "/api/v1/spaces", 200, headers=read)
                 space = next(s for s in spaces["items"] if s["kind"] == "private")
-                payload = b"0123456789abcdef" * 2048
+                payload = b"\xff\xfe" + ("测" * 16383).encode("utf-16le")
                 _, upload = call("POST", "/api/v1/uploads", 201,
                                  {"client_upload_id": str(uuid.uuid4()), "space_id": space["id"],
                                   "parent_id": space["root_node_id"], "name": "content.txt",
@@ -324,6 +350,8 @@ def run(args):
                 _, link = call("POST", "/api/v1/shares", 201, {
                     "client_share_id": str(uuid.uuid4()), "node_id": upload["result_node_id"],
                     "password": PASSWORD}, write)
+                created = datetime.fromisoformat(link["share"]["created_at"]).timestamp()
+                wait_for_share_time(created, stable=True)
                 share_id = link["share"]["id"]
                 guest = "/api/v1/shared/" + share_id
                 shared_file = guest + content_path.removeprefix("/api/v1")
@@ -350,11 +378,12 @@ def run(args):
                     fields, empty = call("HEAD", resource, 200, headers=dict(creds, Range="bytes=0-1"))
                     tag = fields["etag"]
                     require(not empty and fields["content-length"] == str(len(payload)) and
+                            fields["content-type"] == "text/plain; charset=utf-16" and
                             fields["content-disposition"] == "inline", "proxy preview HEAD")
                     fields, sample = call("GET", resource, 206,
                                           headers={**creds, "If-Range": tag, "Range": "bytes=7-99"})
                     require(sample == payload[7:100] and fields["content-range"] == f"bytes 7-99/{len(payload)}"
-                            and fields["content-type"] == "text/plain" and fields["etag"] == tag
+                            and fields["content-type"] == "text/plain; charset=utf-16" and fields["etag"] == tag
                             and fields["content-disposition"] == "inline"
                             and fields["x-content-type-options"] == "nosniff"
                             and fields["content-security-policy"] == "sandbox; default-src 'none'; frame-ancestors 'none'"
@@ -391,19 +420,31 @@ def run(args):
                 other = {"Authorization": "Bearer " + session["access_token"]}
                 _, member_spaces = call("GET", "/api/v1/spaces", 200, headers=other)
                 other_space = next(s for s in member_spaces["items"] if s["kind"] == "private")
-                transfer_policy.exercise(call, lambda: http.client.HTTPSConnection("localhost", port, context=context, timeout=8),
-                                         root, space, read, write, auth, other, other_space, content_path, payload)
+                # 传输策略夹具用明文 .part 的精确字节数同步请求，密文槽不具有相同布局。
+                if key_file is None:
+                    transfer_policy.exercise(call, lambda: http.client.HTTPSConnection("localhost", port, context=context, timeout=8),
+                                             root, space, read, write, auth, other, other_space, content_path, payload)
+                call("DELETE", target, 404, headers=other)
+                fields, _ = call("DELETE", target, 204, headers=write)
+                require("set-cookie" not in fields, "revoking another session changed the cookie")
+                call("DELETE", target, 404, headers=write)
+                call("GET", sessions, 401, headers=auth)
+                call("POST", sessions + "/revoke-others", 403, headers=read)
+                fields, _ = call("POST", sessions + "/revoke-others", 204, headers=write)
+                require("set-cookie" not in fields, "no-op changed the cookie")
+                _, fresh = call("POST", sessions, 201, credentials)
                 fields, _ = call("DELETE", "/api/v1/auth/session", 204, headers=write)
                 require("Max-Age=0" in fields["set-cookie"], "logout did not clear")
                 call("GET", "/api/v1/users/me", 401, headers=read)
-                call("GET", "/api/v1/users/me", 200, headers=auth)
+                call("GET", "/api/v1/users/me", 200, headers=other)
+                call("GET", sessions, 200, headers={"Authorization": "Bearer " + fresh["access_token"]})
                 stop(proxy, signal.SIGQUIT)
                 proxy = None
                 logs = startup + stop(server)
                 server = None
                 logs += (base / "access.log").read_bytes()
                 logs += (base / "server.err").read_bytes() + (base / "startup.log").read_bytes()
-                for secret in (PASSWORD, cookie, bearer["access_token"], link["token"],
+                for secret in (PASSWORD, cookie, bearer["access_token"], fresh["access_token"], link["token"],
                                share_cookie.split("=", 1)[1], token_grant["access_token"]):
                     require(secret.encode() not in logs, "secret found in process logs")
                 # 正常停止后锁已释放，真实本地校验无需恢复或重建。
@@ -428,4 +469,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("anof", "nginx", "openssl"):
         parser.add_argument("--" + name, required=True)
-    run(parser.parse_args())
+    options = parser.parse_args()
+    run(options)
+    with tempfile.TemporaryDirectory(dir=Path.home()) as keys:
+        master = Path(keys) / "master"
+        master.write_bytes(os.urandom(32))
+        master.chmod(0o400)
+        run(options, master)

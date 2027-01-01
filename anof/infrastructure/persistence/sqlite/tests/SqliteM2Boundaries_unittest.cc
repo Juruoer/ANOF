@@ -1,5 +1,6 @@
 // 用独立连接与子进程固定注册竞争和实例发布中断的顺序。
 
+#include <anof/domain/identity/SessionSettings.h>
 #define BOOST_TEST_MODULE AnofM2Boundaries
 #include <anof/infrastructure/persistence/sqlite/SqliteInstanceMaintenance.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteStatement.h>
@@ -152,7 +153,7 @@ void compete(Race race, bool rollbackFirst = false) {
         } else {
             auto count = tx.sessions().countActive(seed.adminUserId, seed.createdAt);
             require(count);
-            require((count.value().value() < kMaxActiveSessions) == wins);
+            require((count.value().value() < SessionSettings{}.maxActivePerUser.value()) == wins);
             if (wins) {
                 require(tx.sessions().insert(session(second ? 33 : 32)));
                 require(tx.identityAudit().append(

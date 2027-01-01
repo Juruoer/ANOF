@@ -53,9 +53,32 @@ CookieSession readCookie(const muduox::net::HttpHeaders& headers, std::string_vi
     } while (true);
     return session;
 }
+/// 提取借用的 Bearer 值，缺少方案、空值或分隔符歧义均返回空视图。
+std::string_view bearerToken(std::string_view header) {
+    auto value = trim(header);
+    const auto split = value.find(' ');
+    if (split == std::string_view::npos || !equalAscii(value.substr(0, split), "Bearer")) return {};
+    value.remove_prefix(split);
+    while (!value.empty() && value.front() == ' ') value.remove_prefix(1);
+    if (value.empty() || value.find_first_of(" \t\r\n,") != std::string_view::npos) return {};
+    return value;
+}
 }  // namespace
 CookieSession readCookieSession(const muduox::net::HttpHeaders& h) { return readCookie(h, "__Host-anof_session"); }
 CookieSession readShareCookie(const muduox::net::HttpHeaders& h) { return readCookie(h, "__Secure-anof_share"); }
+
+std::optional<ProtocolError> validateOptionalCredentials(const muduox::net::HttpHeaders& headers) {
+    using Single = muduox::net::HttpHeaders::SingleStatus;
+    const auto auth = headers.getSingle("authorization");
+    auto cookie = readCookieSession(headers);
+    if (auto* error = std::get_if<ProtocolError>(&cookie)) return *error;
+    auto session = std::get<std::optional<std::string_view>>(cookie);
+    if (auth.status == Single::Multiple || (auth.status != Single::Missing && session))
+        return ProtocolError::InvalidArgument;
+    if (auth.status == Single::Unique) session = bearerToken(auth.value);
+    if (session && !SecretToken::session(*session)) return ProtocolError::Unauthenticated;
+    return std::nullopt;
+}
 
 std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const muduox::net::HttpHeaders& headers,
                                                                        const SessionTokenCodec& codec) {
@@ -72,12 +95,8 @@ std::variant<RequestCredentials, ProtocolError> readRequestCredentials(const mud
         return RequestCredentials{ digest.value(), CredentialMode::Cookie };
     }
     if (auth.status != Single::Unique) return ProtocolError::Unauthenticated;
-    auto value = trim(auth.value);
-    const auto split = value.find(' ');
-    if (split == std::string_view::npos || !equalAscii(value.substr(0, split), "Bearer")) return ProtocolError::Unauthenticated;
-    value.remove_prefix(split);
-    while (!value.empty() && value.front() == ' ') value.remove_prefix(1);
-    if (value.empty() || value.find_first_of(" \t\r\n,") != std::string_view::npos) return ProtocolError::Unauthenticated;
+    auto value = bearerToken(auth.value);
+    if (value.empty()) return ProtocolError::Unauthenticated;
     // 编码规范与摘要算法属于注入端口；只传 token，不复制或记录凭据。
     const auto digest = codec.digestBearer(value);
     if (!digest) return digest.error().code == ErrorCode::Unauthenticated ? ProtocolError::Unauthenticated : ProtocolError::InternalError;

@@ -475,3 +475,23 @@ BOOST_AUTO_TEST_CASE(expired_invitation_can_be_revealed_until_deleted) {
     BOOST_REQUIRE(!registration);
     BOOST_CHECK(registration.error().code == ErrorCode::InviteUnavailable);
 }
+
+// 下调签发上限不改变旧会话或其期限，清理只能移除已失效行。
+BOOST_AUTO_TEST_CASE(lower_limit_keeps_existing_sessions) {
+    Fixture f;
+    const auto first = f.login();
+    auto ctx = f.context(first);
+    f.login();
+    auto& r = *f.resources;
+    IdentityService limited(*r.metadata, *r.clock, *r.identity->ids, *r.identity->issuer, *r.identity->invites,
+                            r.identity->protection.get(), { SessionLifetimeDays::from(1).value(), ActiveSessionLimit::from(1).value() });
+    BOOST_REQUIRE(limited.cleanupSessions());
+    auto list = limited.execute(ctx, ListSessionsCommand{}).value();
+    BOOST_CHECK_EQUAL(list.maxActiveSessions.value(), 1);
+    BOOST_REQUIRE_EQUAL(list.items.size(), 2);
+    for (const auto& row : list.items) BOOST_CHECK(row.expiresAt - row.createdAt == std::chrono::hours(168));
+    auto login = loginCommand();
+    auto snapshot = limited.prepareLogin(login.login).value();
+    auto failed = limited.completeLogin(request(), login, snapshot, true);
+    BOOST_CHECK(!failed && failed.error().code == ErrorCode::SessionLimitReached);
+}

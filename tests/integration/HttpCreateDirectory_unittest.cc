@@ -264,6 +264,7 @@ struct Fixture {
                 c.developmentHttp = true;
                 return c;
             }(),
+            identities, ServerInfo{},
             HttpObservation{ {}, [this](auto value) { record(finished, std::move(value)); } },
             HttpApiOptions{ 4, 15, responseSeconds });
         api->configure(server);

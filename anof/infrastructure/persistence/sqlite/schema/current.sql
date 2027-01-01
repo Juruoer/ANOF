@@ -1,5 +1,5 @@
--- 当前 schema 13；用于新实例建库，无开发版本升级链。
-PRAGMA user_version=13;
+-- 当前 schema 14；用于新实例建库，无开发版本升级链。
+PRAGMA user_version=14;
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -73,10 +73,11 @@ CREATE TABLE sessions
     revoked INTEGER NOT NULL CHECK (typeof(revoked) = 'integer' AND revoked IN (0, 1)),
     created_at INTEGER NOT NULL CHECK (typeof(created_at)='integer'),
     credential_mode TEXT NOT NULL CHECK (typeof(credential_mode)='text' AND credential_mode IN ('bearer','cookie')),
+    session_id TEXT COLLATE BINARY NOT NULL UNIQUE CHECK(anof_uuid(session_id)),
     CHECK (expires_at>created_at)
 );
 
-CREATE INDEX sessions_user ON sessions (user_id);
+CREATE INDEX sessions_user ON sessions (user_id, revoked, auth_epoch, expires_at);
 CREATE INDEX sessions_expiry ON sessions (expires_at, token_hash);
 
 CREATE TABLE space_identities (id TEXT PRIMARY KEY CHECK(anof_uuid(id)));

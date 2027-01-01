@@ -16,7 +16,7 @@
 
 namespace anof::infrastructure::sqlite {
 namespace {
-static_assert(kSqliteSchemaVersion == 13 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
+static_assert(kSqliteSchemaVersion == 14 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
 /// 保护结构检查和建库中途返回的路径，活动事务由析构清理。
 class RollbackGuard {
 public:

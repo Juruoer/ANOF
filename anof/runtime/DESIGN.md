@@ -85,6 +85,10 @@ MetadataExecutor 停止时将尚未运行的任务标为取消，正在运行的
 
 ## 身份与密码任务
 
+[InstanceServer](InstanceServer.cc) 从启动配置取得登录策略，交给 [IdentityExecutor](IdentityExecutor.cc)。列出和撤销会话共用身份任务名额，只需访问元数据线程，不占密码线程。退出其他登录不会中断已获准的读取，新请求仍须重新鉴权。
+
+服务器能力查询直接读取[装配时生成的快照](InstanceServer.h)。Cookie 登录取决于 webEnabled，查询无须投递元数据任务，也不能据此判断请求方的登录状态。
+
 [AdminResourceExecutor](AdminResourceExecutor.h) 通过元数据队列校验管理员会话。注册默认额度从数据库读取，替换时带版本条件。完整概况由 [UploadExecutor](UploadExecutor.h) 分阶段读取元数据、磁盘状态和所属循环的传输名额。三处有各自的采样时间。轻量刷新在授权后只取循环上的计数，不排队等待磁盘。
 
 [InstanceIdentity](InstanceIdentity.cc) 在元数据线程读取实例 ID 与密钥标识，关闭读快照后通过实例锁分别加载邀请和分享密钥。绑定不符时启动失败。密钥由工作线程持有，先于服务器释放实例锁销毁。只传数据库路径的离线工厂无法签发或回看邀请。
@@ -131,7 +135,7 @@ PATCH 的 `feed` 接纳后移交缓冲，拒绝时仍归调用者；前一个 fe
 
 下载先取得元数据授权，再通过 [BlobAccessRegistry](BlobAccessRegistry.h) 取得共享读资格，重新检查权限和内容关联，最后打开文件核对类型与长度。HEAD 不占正文名额，但仍受控制命令和磁盘队列限制。
 
-预览时，[UploadExecutor](UploadExecutor.cc) 在文件所属的磁盘线程上读取起始位置最多 32 KiB 的原文，交给[类型识别器](../domain/transfer/README.md#如何识别预览类型)。探测和后续 Range 使用同一句柄。探测样本不会作为第一段正文发送，也不向网络限速器扣费。HEAD 和不支持的预览都先关闭文件，再交付无流结果。可读取的 GET 交付流，由 HTTP 层根据条件和范围决定是否读取正文。
+预览时，[UploadExecutor](UploadExecutor.cc) 在文件所属的磁盘线程上向[类型识别器](../domain/transfer/README.md#如何识别预览类型)提供按原文偏移定位的读取接口。每次请求都从首块开始探测，需要时复用缓冲区读取其他块。探测和后续 Range 使用同一句柄。探测样本不会作为第一段正文发送，也不向网络限速器扣费。HEAD 和不支持的预览都先关闭文件，再交付无流结果。可读取的 GET 交付流，由 HTTP 层根据条件和范围决定是否读取正文。
 
 下载范围按原文定位。即使只读取加密块中的一个字节，文件线程也要取得对应版本并认证整块，再交付请求范围内的数据。认证失败时不得交付该块，响应已开始时的处理见[内容加密与传输](../transport/http/STREAMS.md#内容加密与传输)。存储布局见[内容格式与随机读取](../infrastructure/storage/local/CONTRACTS.md#内容格式与随机读取)。
 

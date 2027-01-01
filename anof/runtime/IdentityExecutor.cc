@@ -106,7 +106,8 @@ struct SimpleJob final : TypedJob<T> {
     SimpleJob(std::shared_ptr<Control> c, RequestContext ctx, C cmd, Completion<T> cb)
         : TypedJob<T>(std::move(c), Phase::Final, false, std::move(cb)), context(std::move(ctx)), command(std::move(cmd)) {}
     ErrorCode exceptionCode() const noexcept override {
-        constexpr bool writes = std::is_same_v<C, LogoutCommand> || std::is_same_v<C, CreateInviteCommand> || std::is_same_v<C, RevokeInviteCommand> ||
+        constexpr bool writes = std::is_same_v<C, RevokeSessionCommand> || std::is_same_v<C, RevokeOtherSessionsCommand> ||
+                                std::is_same_v<C, LogoutCommand> || std::is_same_v<C, CreateInviteCommand> || std::is_same_v<C, RevokeInviteCommand> ||
                                 std::is_same_v<C, RevealInviteCommand> ||
                                 std::is_same_v<C, DeleteInviteCommand> ||
                                 std::is_same_v<C, UpdateDisplayNameCommand> || std::is_same_v<C, SetUserEnabledCommand> || std::is_same_v<C, SetQuotaLimitCommand>;
@@ -620,7 +621,7 @@ struct IdentityExecutor::Impl {
                     return ErrorCode::InternalError;
                 IdentityService service(*resources.metadata, *resources.clock, *resources.identity->ids,
                                         *resources.identity->issuer, *resources.identity->invites,
-                                        resources.identity->protection.get());
+                                        resources.identity->protection.get(), options.sessions);
                 // 登录触发有界清理，独立短事务；不会持有事务等待密码。
                 if (job->cleanupBeforeFinal() && job->phase == Phase::Final) {
                     const auto now = std::chrono::steady_clock::now();
@@ -948,6 +949,9 @@ TaskSubmission IdentityExecutor::submit(RequestContext context, DeleteInvitesBat
         return impl_->submit<SimpleJob<Command, __VA_ARGS__>>(std::move(context), std::move(command), std::move(callback)); \
     }
 ANOF_IDENTITY_SUBMIT(LogoutCommand, void)
+ANOF_IDENTITY_SUBMIT(ListSessionsCommand, ActiveSessionList)
+ANOF_IDENTITY_SUBMIT(RevokeSessionCommand, void)
+ANOF_IDENTITY_SUBMIT(RevokeOtherSessionsCommand, void)
 ANOF_IDENTITY_SUBMIT(GetMeCommand, CurrentUserView)
 ANOF_IDENTITY_SUBMIT(CreateInviteCommand, CreatedInvite)
 ANOF_IDENTITY_SUBMIT(RevealInviteCommand, RevealedInvite)

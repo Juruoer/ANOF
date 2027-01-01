@@ -1679,17 +1679,26 @@ struct UploadExecutor::Impl::Read : std::enable_shared_from_this<Read> {
     /// 仅在磁盘线程执行。定位读取不会改变后续 Range 的起点，探测字节不交给写端。
     Result<void> probe(TransferFileStore& fs) {
         static_assert(kPreviewProbeBytes <= kTransferBlockBytes);
-        auto size = grant.descriptor.blob.size;
-        auto count = PreviewProbe::required(size);
-        TransferBlock sample;
-        if (count) {
-            auto result = status(fs.read(*file, UploadOffset{}, count, sample));
-            if (!result) return result.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError } : result.error();
-            if (sample.size != count) return ErrorCode::IntegrityError;
-        }
-        auto prefix = PreviewProbe::from(size, { reinterpret_cast<const char*>(sample.bytes.data()), count });
-        if (!prefix) return prefix.error();
-        presentation = prefix.value().identify();
+        // 句柄和缓冲只在本次同步磁盘任务内使用，关闭仍由读租约的统一清理路径负责。
+        struct Input final : PreviewInput {
+            TransferFileStore& store;
+            TransferFileHandle& handle;
+            FileLength length;
+            TransferBlock sample;
+            Input(TransferFileStore& source, TransferFileHandle& file, FileLength size)
+                : store(source), handle(file), length(size) {}
+            FileLength size() const noexcept override { return length; }
+            std::chrono::steady_clock::time_point now() const noexcept override { return std::chrono::steady_clock::now(); }
+            Result<std::string_view> read(PreviewRead part) override {
+                auto result = status(store.read(handle, part.offset(), part.count(), sample));
+                if (!result) return result.error().code == ErrorCode::NotFound ? Error{ ErrorCode::IntegrityError } : result.error();
+                if (sample.size != part.count()) return ErrorCode::IntegrityError;
+                return std::string_view(reinterpret_cast<const char*>(sample.bytes.data()), sample.size);
+            }
+        } input(fs, *file, grant.descriptor.blob.size);
+        auto result = PreviewProbe::identify(input);
+        if (!result) return result.error();
+        presentation = result.value();
         return {};
     }
     void close(std::function<void()> cb = {}) {

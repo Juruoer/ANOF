@@ -5,6 +5,8 @@
 #include <anof/transport/http/internal/JsonOutput.h>
 #include <anof/transport/http/internal/NodeJson.h>
 
+#include <set>
+
 namespace anof::http {
 namespace {
 using Json = nlohmann::json;
@@ -101,7 +103,48 @@ Result<JsonResponse> currentUserResponse(const CurrentUserView& current, Request
     output.headers.addHeader("ETag", userTag(current.user));
     return output;
 }
-Result<JsonResponse> cookieLoginResponse(LoginResult result, RequestId id) {
+JsonResponse serverInfoResponse(ServerInfo info, RequestId id) {
+    Json capabilities{ { "sharing", info.sharing },
+                       { "share_save", info.shareSave },
+                       { "preview", info.preview },
+                       { "preview_utf16", info.previewUtf16 },
+                       { "preview_quicktime", info.previewQuickTime },
+                       { "session_management", info.sessionManagement },
+                       { "cookie_login", info.cookieLogin } };
+    return response(200, id, { { "api_version", "v1" }, { "capabilities", std::move(capabilities) } });
+}
+
+Result<JsonResponse> sessionListResponse(const ActiveSessionList& list, RequestId id) {
+    // 调低签发上限不驱逐旧登录，实际列表只受硬上限约束。
+    if (list.items.size() > kSessionListLimit) return ErrorCode::InternalError;
+    Json items = Json::array();
+    std::set<std::string> seen;
+    const ActiveSession* previous = nullptr;
+    bool current = false;
+    for (const auto& item : list.items) {
+        const auto key = item.id.toString();
+        if (!seen.insert(key).second || (current && item.current) || item.createdAt >= item.expiresAt ||
+            (item.mode != CredentialMode::Cookie && item.mode != CredentialMode::Bearer))
+            return ErrorCode::InternalError;
+        if (previous && (item.createdAt > previous->createdAt ||
+                         (item.createdAt == previous->createdAt && key < previous->id.toString())))
+            return ErrorCode::InternalError;
+        previous = &item;
+        current = current || item.current;
+        auto created = formatUtcTimestamp(item.createdAt);
+        auto expires = formatUtcTimestamp(item.expiresAt);
+        if (!created || !expires) return ErrorCode::InternalError;
+        items.push_back({ { "session_id", key },
+                          { "credential_mode", item.mode == CredentialMode::Cookie ? "cookie" : "bearer" },
+                          { "created_at", created.value() },
+                          { "expires_at", expires.value() },
+                          { "current", item.current } });
+    }
+    if (!current) return ErrorCode::InternalError;
+    return response(200, id, { { "items", std::move(items) }, { "max_active_sessions", list.maxActiveSessions.value() } });
+}
+
+Result<JsonResponse> cookieLoginResponse(LoginResult result, RequestId id, UtcTime now) {
     auto user = userJson(result.user);
     auto expires = formatUtcTimestamp(result.expiresAt);
     if (!user || !expires || !SecretToken::session(result.accessToken.view())) return ErrorCode::InternalError;
@@ -115,7 +158,7 @@ Result<JsonResponse> cookieLoginResponse(LoginResult result, RequestId id) {
     cookie.reserve(128);
     cookie = "__Host-anof_session=";
     cookie.append(result.accessToken.view());
-    cookie += "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800";
+    cookie += "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=" + std::to_string(result.remainingSeconds(now));
     output.headers.addHeader("Set-Cookie", cookie);
     return output;
 }

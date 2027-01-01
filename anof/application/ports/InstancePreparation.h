@@ -4,6 +4,7 @@
 
 #include <anof/core/Result.h>
 #include <anof/domain/identity/PublicOrigin.h>
+#include <anof/domain/identity/SessionSettings.h>
 #include <anof/domain/maintenance/MaintenanceValues.h>
 #include <anof/domain/sharing/SharingSettings.h>
 #include <anof/domain/transfer/TransferPolicySettings.h>
@@ -45,6 +46,7 @@ struct InstanceConfiguration {
     UploadSettings uploads{};
     ContentConfiguration content{};
     SharingSettings sharing{};
+    SessionSettings sessions{};
 };
 
 /// 成功取得后独占整个实例，析构释放；不得删除锁文件或以 PID 文件代替内核锁。

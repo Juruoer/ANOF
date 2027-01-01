@@ -20,6 +20,6 @@
 
 ## 修改时检查什么
 
-[内容专项](../../persistence/sqlite/tests/SqliteContent_unittest.cc)组合真实 SQLite 与文件，覆盖尾槽、提交未知、预览前缀、跨块随机读取、句柄释放、损坏拒绝、密钥和恢复。[底层文件测试](tests/TransferFiles_unittest.cc)覆盖短 I/O、EINTR、同步故障、不覆盖发布、危险条目、目录替换、哈希和描述符寿命。[维护专项](../../persistence/sqlite/tests/SqliteMaintenance_unittest.cc)检查取消、隔离证据及恢复同步。
+[内容专项](../../persistence/sqlite/tests/SqliteContent_unittest.cc)组合真实 SQLite 与文件，覆盖尾槽、提交未知、预览的对齐定位与读取预算、跨版本页和尾块读取、句柄释放、损坏拒绝、密钥和恢复。[底层文件测试](tests/TransferFiles_unittest.cc)覆盖短 I/O、EINTR、同步故障、不覆盖发布、危险条目、目录替换、哈希和描述符寿命。[维护专项](../../persistence/sqlite/tests/SqliteMaintenance_unittest.cc)检查取消、隔离证据及恢复同步。
 
 构建运行方式见 [BUILDING](../../../../BUILDING.md#测试)。小文件与系统调用故障测试不证明大文件吞吐或硬件掉电耐久性。

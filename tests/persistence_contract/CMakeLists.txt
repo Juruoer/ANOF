@@ -62,3 +62,9 @@ foreach(target IN ITEMS anof_history_deletion_contract_cases anof_share_contract
     target_compile_definitions(${target} PUBLIC BOOST_TEST_DYN_LINK)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wconversion -Wshadow)
 endforeach()
+
+# 第三步由数据库适配器与真实的 TestMetadataBackend 一同链接。
+add_library(anof_session_management_contract_cases OBJECT SessionManagementContract_unittest.cc)
+target_link_libraries(anof_session_management_contract_cases PUBLIC anof_application Boost::unit_test_framework)
+target_compile_definitions(anof_session_management_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
+target_compile_options(anof_session_management_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)

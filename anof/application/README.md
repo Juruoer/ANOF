@@ -5,7 +5,7 @@
 | 目录 | 用例 |
 | --- | --- |
 | [批量命令](batch/BatchCommands.h) | 目标及版本条件、逐项结果和停止信号 |
-| [identity](identity/README.md) | 登录、注册、账户注销与清理、注册默认额度、成员额度与管理员概况 |
+| [identity](identity/README.md) | 登录、会话管理、注册、账户注销与清理、注册默认额度、成员额度与管理员概况 |
 | [browse](browse/README.md) | 排序列表、上传记录删除与原路径恢复 |
 | [sharing](sharing/README.md) | 管理分享、兑换凭据、验证访问范围和保存副本 |
 | [drive](drive/README.md) | 创建目录、移动、复制、回收站和内容清理 |

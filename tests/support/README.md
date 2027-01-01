@@ -4,6 +4,8 @@
 
 [SharingFixture.h](SharingFixture.h) 提供可重建的 ID 和可回拨的时钟。[ShareDispatcherFixture.h](ShareDispatcherFixture.h) 允许测试控制任务接纳、取消和完成顺序。核对分享者名称脱敏、兑换结果、批次大小和预览前缀长度时，见[共享契约测试](Sharing_unittest.cc)。需要真实事务的场景见[访客集成测试](../integration/Visitor_unittest.cc)。
 
+[SessionManagementFixture.h](SessionManagementFixture.h) 允许测试分别控制列表、单撤和退出其他登录的完成结果。[PreviewInputFixture.h](PreviewInputFixture.h) 构造媒体结构并控制定位读取和计时。[共享测试](SessionPreview_unittest.cc)核对会话期限、Cookie 剩余秒数、命令归属、块对齐和探测预算。
+
 ## 事件循环等待
 
 异步测试需要让事件循环继续运行，直到条件满足或等待超时。[EventLoopWait.h](EventLoopWait.h) 为此提供 `anof::test::waitFor(loop, predicate, seconds, file, line)`。 它只能在所属 loop 线程、loop 未运行时调用，不支持嵌套事件循环。默认轮询间隔为 1ms，等待上限为 3s；调用方仍应配置有限 CTest 超时，因为 loop 内的阻塞回调无法由定时器抢占。

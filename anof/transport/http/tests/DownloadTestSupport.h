@@ -25,6 +25,8 @@ inline DownloadDescriptor descriptor(std::int64_t size = 100000) {
 /// 保存请求范围与唯一缓冲，控制异步读完成和运行时撤销。
 struct ReadGate {
     EventLoop& loop;
+    // 指定样本时按原文偏移取字节，未指定时沿用循环字母序列。
+    std::string sample;
     OwnedTransferBlock buffer;
     TransferBlock* original = nullptr;
     Completion<OwnedTransferBlock> callback;
@@ -39,7 +41,9 @@ struct ReadGate {
     void deliver(std::optional<ErrorCode> error = {}, bool shortRead = false) {
         BOOST_REQUIRE(callback);
         BOOST_REQUIRE(buffer);
-        for (std::size_t i = 0; i < requested; ++i) buffer->bytes[i] = static_cast<std::uint8_t>('a' + (offset + i) % 26);
+        for (std::size_t i = 0; i < requested; ++i)
+            buffer->bytes[i] = sample.empty() ? static_cast<std::uint8_t>('a' + (offset + i) % 26)
+                                              : static_cast<std::uint8_t>(sample.at(offset + i));
         buffer->size = requested - (shortRead ? 1 : 0);
         unconsumed = buffer->size;
         auto cb = std::move(callback);
@@ -136,7 +140,7 @@ public:
               },
               identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy,
               policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview, cursors,
-              developmentConfiguration(), { {}, [this](auto) { ++finished; } }, options) {
+              developmentConfiguration(), policy.sessions, {}, { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {

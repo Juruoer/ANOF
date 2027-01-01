@@ -11,7 +11,8 @@
 - `AuthorizationReader` 根据摘要、凭据模式、期限、撤销状态、用户启用状态和 epoch 检查 Session。业务必须在同一快照检查可见性；写用例在修改与提交前复验。
 - `UserReader::list` 返回按规范 UserId 升序的有界资料页，仅列在册用户，包括管理员与禁用账户，严格晚于给定位置；不读取密码快照，不携带授权或跨页快照。授权由应用在所属快照或事务中完成。
 - `UserRepository` 的登录名冲突为 `LoginConflict`。条件写失败为 `PreconditionFailed`。替换密码要求用户启用且密码版本、epoch、用户 revision 均匹配，然后递增三者。禁用管理员被拒绝；禁用实际发生时递增 epoch/revision，再启用只增 revision。撤销 Session 和审计由应用在同事务完成；人数检查与插入也必须在同一写事务。
-- `SessionRepository` 的活跃计数不含到期、撤销或 epoch 失效项。应用在插入事务检查每用户最多 32 个活跃会话，超限为 `SessionLimitReached`。清理按 expires_at/digest 排序、每批最多 200 项。撤销返回实际变更标志，避免重复审计。
+- `SessionRepository` 的活跃计数不含到期、撤销或 epoch 失效项。应用在插入事务内检查 Cookie 和 Bearer 的合计数量，达到配置上限时返回 `SessionLimitReached`。清理按 expires_at/digest 排序、每批最多 200 项。撤销返回实际变更标志，避免重复审计。
+- 同一快照的 `sessions()` 还需提供 [SessionManagementReader](SessionManagementRepository.h)，写事务则提供 `SessionManagementRepository`。仓储核对调用者凭据和账户的绑定。列表按创建时间降序、会话 ID 升序返回，必须恰有一项为当前登录。传给应用的列表不含令牌摘要。
 - `InviteRepository` 的消费必须原子递增次数；未知、到期、撤销、耗尽统一为 `InviteUnavailable` ，注册其余步骤失败时一并回滚。列表不包含摘要或明文；撤销不存在项为 `NotFound`，已撤销项返回 false。
 - `SpaceReader::findPrivate` 按用户查私有空间，无匹配返回空值，不执行授权；应用确认用户存在后将必需空间缺失视为 `IntegrityError`。`listAccessible` 返回本人私有空间和公共空间，按 SpaceId 排序；必需空间缺失为 `IntegrityError`。 `NodeReader` 查询前需检查父路径及可见性，children 按 UTF-8 名称字节及 NodeId 排序。`Page` 至多返回请求条数，next 表示仍有后续项，不代表跨页快照。
 - `QuotaRepository` 以 expected revision 修改额度；下调不得低于 used+reserved，否则 `QuotaExceeded`。实际额度或占用变更递增 revision，溢出整体失败。根插入、空间、初始额度由同一事务完成；根初始 revision 为 1。
@@ -62,6 +63,8 @@
 [InviteKeyStore](InviteProtection.h) 在持锁期间加载实例密钥。InviteProtection 使用内存中的密钥加解密。调用方须核对实例 ID 和密钥标识，并在加解密前释放数据库事务。
 
 [IdentityDispatcher.h](IdentityDispatcher.h) 提供注册、登录、登出、当前用户、邀请、空间/节点查询及账户管理的类型化重载；实现位于 runtime，应用编排见 [IdentityService](../identity/IdentityService.h)。匿名命令携带 RequestId，鉴权命令使用 [RequestContext](../RequestContext.h)。注册/登录还携带由可信入口核实的 AuthenticationSource，供 runtime 限流。开发 HTTP 使用 socket peer；HTTPS 代理模式由 transport 验证代理及转发信息后构造来源，不能直接相信客户端提供的头。秘密命令和返回值只能移动。游标结构校验在 transport；命令携带的用户/空间/父目录绑定由应用在同一读快照内、授权和可见性检查之后核实。仓储 seek 位置不携带权限；身份 dispatcher 的分页结果由应用加入已核实的 InviteCursor/ChildrenCursor 绑定，供 transport 编码。
+
+[SessionManagementDispatcher](SessionManagementDispatcher.h) 复用身份执行器。单撤命令只携带目标 SessionId，操作者仍由 RequestContext 提供。[ServerInfo](ServerInfo.h) 是启动时生成的公开能力快照，可按值交给 HTTP 入口，不包含账户数据。
 
 `CreateDirectoryDispatcher` 使用同一 TaskSubmission/TaskHandle；其完成结构额外保留 `CreateDirectoryAttempt`，用于提交未知的目录诊断。它不是身份调度的包装。
 
@@ -143,7 +146,7 @@ GC 标记/结算的应用组合见[MaintenanceService](../drive/MaintenanceServi
 - [AuditRetention.h](AuditRetention.h)：各审计表共用批次上限；另有固定90天的已完成执行记录清理，须复验全部动作和不存在文件责任，不能删除仍负责任的记录。
 - [MaintenanceIdGenerator.h](MaintenanceIdGenerator.h)：不同用途的随机 ID 返回不同类型。
 
-`InstanceConfiguration` 包含 Cookie 会话开关、规范 HTTPS Origin、精确 loopback 代理及受检审计保留/批次值。 开发模式禁止 Cookie 会话、Origin 和代理；正式配置必须配置 Origin 和可信代理。配置检查负责拒绝无效组合，实际请求还由 transport 执行来源与 CSRF 检查。 `CredentialMode` 声明 Bearer/Cookie；Session 活跃计数要求跨模式合计。`CurrentUserView` 是独立公开模型， dispatcher 的 me 返回 `CurrentUserView`，应用在同一鉴权快照读取实例身份。 登录应用接纳两种模式并持久化模式绑定；HTTP 通过统一凭据与同源策略接入两种模式；底层模式支持不能替代入口防护。
+`InstanceConfiguration` 包含[登录策略](../../domain/identity/SessionSettings.h)、Cookie 会话开关、规范 HTTPS Origin、精确 loopback 代理及受检审计保留/批次值。 开发模式禁止 Cookie 会话、Origin 和代理；正式配置必须配置 Origin 和可信代理。配置检查负责拒绝无效组合，实际请求还由 transport 执行来源与 CSRF 检查。 `CredentialMode` 声明 Bearer/Cookie；Session 活跃计数要求跨模式合计。`CurrentUserView` 是独立公开模型， dispatcher 的 me 返回 `CurrentUserView`，应用在同一鉴权快照读取实例身份。 登录应用接纳两种模式并持久化模式绑定；HTTP 通过统一凭据与同源策略接入两种模式；底层模式支持不能替代入口防护。
 
 `anof_maintenance_headers_check` 独立编译维护公共头；`anof_maintenance_values_unittest` 验证类型边界、证据、配置和计量，不证明真实 SQLite、文件同步、备份恢复或 Cookie 安全性。
 

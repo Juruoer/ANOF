@@ -117,6 +117,7 @@ J configurationData(const InstanceConfiguration& v) {
         { "disk_safety_min_bytes", std::to_string(v.diskSafety.minimum.value()) },
         { "disk_safety_percent", v.diskSafety.percent.value() },
         { "web_enabled", v.webEnabled },
+        { "sessions", { { "lifetime_days", v.sessions.lifetimeDays.value() }, { "max_active_per_user", v.sessions.maxActivePerUser.value() } } },
         { "public_origin", v.publicOrigin },
         { "trusted_proxies", v.trustedProxies },
         { "audit_retention_days", v.auditRetentionDays.value() },

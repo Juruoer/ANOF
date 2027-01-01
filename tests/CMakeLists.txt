@@ -3,6 +3,13 @@ add_subdirectory(support)
 
 # 每个公共头文件单独编译，防止依赖其他头文件的偶然 include 顺序。
 set(public_headers
+        anof/domain/identity/SessionSettings.h
+        anof/application/ports/SessionManagementRepository.h
+        anof/application/ports/SessionManagementDispatcher.h
+        anof/application/ports/ServerInfo.h
+        anof/domain/transfer/PreviewInput.h
+        tests/support/PreviewInputFixture.h
+        tests/support/SessionManagementFixture.h
         anof/application/sharing/ShareCommands.h
         anof/application/sharing/ShareSaveBudget.h
         anof/application/sharing/SaveSharedBatch.h

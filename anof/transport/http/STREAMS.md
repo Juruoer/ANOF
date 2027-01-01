@@ -6,6 +6,8 @@ HTTP 收到完整请求时，业务工作往往还没结束。接入层把阻塞
 
 选择器在 HTTP 所属事件循环上同步运行，只做来源、凭据格式、路径、查询和头部检查，不访问数据库、磁盘或密码算法。路由参数、query 和正文都是借用；需要在异步阶段使用的内容，必须先转换为自有命令、条件值或有限头部副本。
 
+[服务器能力查询](WIRE.md#服务器能力)通过预检和就绪检查后直接用选择器持有的 [ServerInfo](../../application/ports/ServerInfo.h) 生成缓冲响应。它仍占用 HTTP 请求名额，但不提交后台任务。
+
 多数控制操作使用 [makeIdentityStream](IdentityStream.h)，它接收 dispatcher、自有 RequestId、RequestContext 或 VisitorContext、正文种类、parser、formatter、ready 回调和错误映射函数。需要通知在途任务的操作还可提供取消回调。每次进入流式回调都会建立一份 [AsyncRequestState](internal/AsyncRequestState.h)。收齐请求后，状态拒绝 trailer，再检查 ready，解析正文并最多提交一次任务。
 
 ```mermaid
@@ -40,6 +42,12 @@ JSON 响应先检查 512 KiB 上限，再复制到自有固定缓冲并清零临
 
 这些清理只覆盖 transport 管理的存储，不能保证 JSON lexer、sender、连接或内核中的所有副本被擦除。Bearer 登录、邀请与分享的创建和回看、token 模式兑换只把令牌写入最终成功正文。Cookie 登录和 cookie 模式兑换把令牌写入最终 Set-Cookie。其清除响应策略与构造失败限制见[安全说明](SECURITY.md#哪些响应清除-cookie)。
 
+## 查询和撤销登录
+
+[HttpApi](HttpApi.cc) 将列表、单撤和退出其他登录作为无正文请求交给 [SessionManagementDispatcher](../../application/ports/SessionManagementDispatcher.h)。选择时把目标路径参数解析为自有 SessionId。每个请求只提交一个命令，退出其他登录由应用在一次事务中完成，无需先取列表再逐条提交。
+
+[身份用例](../../application/identity/IdentityService.cc) 在同一快照内确认请求方和可见登录。HTTP 只核对列表结构、顺序及当前项，按该快照返回，不用发送时刻再次过滤。撤销时，取消尚未开始的任务可以阻止写入。事务一旦开始，超时或断连后仍可能提交。迟到结果只释放任务资源，提交未知或丢失回执后的处理见[管理本人登录](WIRE.md#管理本人登录)。
+
 ## 回看邀请码与审计提交
 
 `POST /api/v1/admin/invites/{invite_id}/reveal` 通过公共异步入口提交一次 `RevealInviteCommand`。[身份服务](../../application/identity/IdentityService.cc) 在读快照内确认管理员和邀请可见性，关闭快照后解密，再在写事务中复核同一操作者、目标可见性、摘要及密文。若期间发生注册消费或撤销，成功响应采用最终事务中的使用次数和撤销时间。若邀请已删除，回看返回 404。
@@ -66,9 +74,19 @@ PATCH 可以在加密块中间结束。文件适配器先同步候选数据，�
 
 下载时，文件适配器[验证与读取范围相交的块](../../infrastructure/storage/local/CONTRACTS.md#内容格式与随机读取)，只交付请求范围内的原文。附件 HEAD 无需读取文件正文。预览 HEAD 仍需认证并探测文件前缀。局部 Range 成功也只证明该范围可读。认证失败时，本次读取的数据不会交给 writer。若响应头已经发出，客户端可能收到 200 或 206 后连接中断，需核对实际接收长度。
 
+## 预览探测与正文读取
+
+普通及分享预览每次都重新授权。GET 先申请正文名额，因此即使条件可能命中，也可能先收到 429 或 503。HEAD 不占正文名额，仍需调度文件检查和探测。撤销登录或分享会阻止后续使用该资格的请求，已经获准的流可继续读取，并保留原有名额直到清理完成。
+
+[下载执行器](../../runtime/UploadExecutor.cc) 在磁盘线程借用同一读取句柄，通过 [PreviewProbe](../../domain/transfer/PreviewProbe.cc) 从原文零偏移开始识别。空文件无需读盘取样。首块足以判型时不再追加读取。遇到大标签或远端轨道时，根据已验证的结构偏移读取相应块，跳过的媒体数据无需逐块读取。
+
+[单次预算](../../domain/transfer/PreviewInput.h)包含首块，最多读取 16 个对齐的 32 KiB 块，共 512 KiB，末块按实际长度缩短。最多检查 1024 个结构、8 层嵌套和 64 条轨道。500 ms 单调时钟预算在读取与解析之间检查，不能强制中断已经开始的磁盘调用。各次 HEAD、GET 和 Range 不共享探测结果。
+
+预算耗尽或无法识别返回 415。已发生的短读、文件缺失或认证失败按完整性错误处理，不转换为格式不支持。探测字节不进入响应或网络速率结算。后续正文按客户端请求的原文偏移读取，见[在线预览](WIRE.md#在线预览)。
+
 ## 下载如何等待输出
 
-[DownloadStream](DownloadStream.cc) 收齐无正文请求后异步打开文件。普通和分享入口都传递读取用途，附件使用 `ContentPurpose::Attachment`，预览使用 `ContentPurpose::Preview`。应用和 runtime 完成授权、GET 准入、文件检查及所需的[预览探测](WIRE.md#在线预览)。探测在工作线程执行，使用同一已打开对象。返回非零偏移的范围时，不得将探测前缀拼入响应或重复计费。
+[DownloadStream](DownloadStream.cc) 收齐无正文请求后异步打开文件。普通和分享入口都传递读取用途，附件使用 `ContentPurpose::Attachment`，预览使用 `ContentPurpose::Preview`。应用和 runtime 完成授权、GET 准入、文件检查及所需的[预览探测](WIRE.md#在线预览)。探测和额度的关系见[预览探测与正文读取](#预览探测与正文读取)。
 
 打开回调先核对任务、节点与用途，再求值条件和范围。处理结果时必须同时检查读取流和字节额度。
 

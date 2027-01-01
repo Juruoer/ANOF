@@ -22,7 +22,11 @@
 
 ## 会话、模型与事件
 
-[User.h](User.h)、[Session.h](Session.h)、[Invite.h](Invite.h) 将公开用户属性与秘密密码快照分离。UserProfile 中 epoch 等内部字段不应直接全部序列化为 HTTP 用户表示。`UserListPosition` 仅保存用户 ID，供按规范 ID 升序的 seek 分页使用，不含游标编码或权限。会话只保存令牌摘要。[InviteHistoryRecord](InviteHistory.h) 将邀请信息、注册摘要与回看密文放在一起。撤销后仍有记录，删除后不再返回该记录。这些类型检查各自的字段。用户、会话和邀请之间是否匹配，仍由应用和仓储检查。
+[User.h](User.h)、[Session.h](Session.h)、[Invite.h](Invite.h) 将公开用户属性与秘密密码快照分离。UserProfile 中 epoch 等内部字段不应直接全部序列化为 HTTP 用户表示。`UserListPosition` 仅保存用户 ID，供按规范 ID 升序的 seek 分页使用，不含游标编码或权限。[InviteHistoryRecord](InviteHistory.h) 将邀请信息、注册摘要与回看密文放在一起。撤销后仍有记录，删除后不再返回该记录。这些类型检查各自的字段。用户、会话和邀请之间是否匹配，仍由应用和仓储检查。
+
+[Session.h](Session.h) 区分签发时交给调用者的令牌、写入仓储的摘要和列表展示的 `ActiveSession`。每条登录另有一个公开的 `SessionId`，供本人指定撤销目标。知道 ID 不能代替持有凭据。
+
+[SessionSettings](SessionSettings.h) 限制新登录的期限和名额。期限按签发时刻加整天计算，超出时间类型范围时拒绝签发。列表的硬上限为 128，独立于当前配置的签发上限，避免重启降额后漏掉仍然有效的登录。
 
 [IdentityEvent.h](IdentityEvent.h) 使用 variant 要求事件对应的归属字段，不接受任意 action 或秘密载荷。领域值不负责事件持久化。
 

@@ -1,6 +1,7 @@
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/identity/InviteBinding.h>
 #include <anof/application/ports/HistoryDeletion.h>
+#include <anof/application/ports/SessionManagementRepository.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 #include <anof/domain/identity/LoginPolicy.h>
 
@@ -90,13 +91,13 @@ Result<LoginResult> IdentityService::completeLogin(RequestId request, const Logi
     if (!user) return user.error();
     if (!user.value()) return ErrorCode::IntegrityError;
     const auto now = clock_.now();
-    auto expiry = later(now, 7 * 86400);
+    auto expiry = sessions_.expiresAt(now);
     if (!expiry) return expiry.error();
     // 同一账户的并发登录可能同时完成验密。把名额检查和会话插入放在同一写事务内，
     // 否则两次登录都可能拿到最后一个名额。
     auto count = tx->sessions().countActive(snapshot->userId, now);
     if (!count) return count.error();
-    if (count.value().value() >= kMaxActiveSessions) return ErrorCode::SessionLimitReached;
+    if (count.value().value() >= sessions_.maxActivePerUser.value()) return ErrorCode::SessionLimitReached;
     if (auto inserted = tx->sessions().insert(
             { token.value().digest, snapshot->userId, snapshot->authEpoch, command.mode, now, expiry.value() });
         !inserted)
@@ -156,6 +157,53 @@ Result<UserProfile> IdentityService::registerUser(RequestId request, const Regis
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
 }
+Result<ActiveSessionList> IdentityService::execute(const RequestContext& context, ListSessionsCommand) {
+    auto read = store_.beginRead();
+    if (!read) return read.error();
+    if (!read.value()) return ErrorCode::InternalError;
+    const auto now = clock_.now();
+    auto user = read.value()->authorization().requireActiveSession(context.credential, now);
+    if (!user) return user.error();
+    auto* repo = dynamic_cast<SessionManagementReader*>(&read.value()->sessions());
+    if (!repo) return ErrorCode::InternalError;
+    auto items = repo->listActive(user.value().userId, context.credential, now);
+    if (!items) return items.error();
+    return ActiveSessionList{ std::move(items).value(), sessions_.maxActivePerUser };
+}
+
+Result<void> IdentityService::execute(const RequestContext& context, RevokeSessionCommand command) {
+    return revoke(context, command.target);
+}
+
+Result<void> IdentityService::execute(const RequestContext& context, RevokeOtherSessionsCommand) {
+    return revoke(context, std::nullopt);
+}
+
+Result<void> IdentityService::revoke(const RequestContext& context, std::optional<SessionId> target) {
+    auto opened = store_.beginWrite();
+    if (!opened) return opened.error();
+    auto tx = std::move(opened).value();
+    if (!tx) return ErrorCode::InternalError;
+    const auto now = clock_.now();
+    auto user = tx->authorization().requireActiveSession(context.credential, now);
+    if (!user) return user.error();
+    const auto owner = user.value().userId;
+    auto* repo = dynamic_cast<SessionManagementRepository*>(&tx->sessions());
+    if (!repo) return ErrorCode::InternalError;
+    if (target) {
+        auto changed = repo->revokeOther(owner, context.credential, *target, now);
+        if (!changed) return changed.error();
+    } else {
+        // 在写锁内选择目标，避免用旧列表覆盖同时发生的登录。
+        auto count = repo->revokeOthers(owner, context.credential, now);
+        if (!count) return count.error();
+        if (!count.value().value()) return tx->commit();
+    }
+    auto audit = tx->identityAudit().append({ context.requestId, now, SessionRevoked{ owner } });
+    if (!audit) return audit.error();
+    return tx->commit();
+}
+
 Result<void> IdentityService::cleanupSessions() {
     auto opened = store_.beginWrite();
     if (!opened) return opened.error();

@@ -98,6 +98,20 @@ sudo -u anof /usr/local/bin/anof --json config validate --root /var/lib/anof/ins
 配置检查通过后再继续。也可以用 `config show --root /var/lib/anof/instance` 查看配置。ANOF 只需监听回环地址，不必向外开放
 8080 端口。
 
+### 登录有效期和会话上限
+
+在 `config.toml` 中找到下面一段。没有这一段时，可以把它加在文件末尾。修改后检查配置并重启服务。
+
+```toml
+[sessions]
+lifetime_days = 7
+max_active_per_user = 32
+```
+
+`lifetime_days` 可设为 1～365 天，每天按 24 小时计算。到期时间在登录时确定，持续使用不会续期。修改配置不会改变已经签发的到期时间。
+
+`max_active_per_user` 可设为 1～128。每次登录占一个名额，同一台设备也可能有多条登录。Cookie 和 Bearer 共用上限，分享链接的访问凭据另计。调低上限不会把已有登录挤下线。例如，从 5 调到 3 时，如果已有 4 条有效登录，至少要退出两条才能再次登录。
+
 ### 设置新成员的默认额度
 
 `init` 的 `--private-bytes`、`--private-nodes` 决定新成员的私有空间额度，`--contribution-bytes`、`--contribution-nodes` 限制这个成员在公共空间中可以贡献多少内容。公共空间本身还有一份共享总额度。
@@ -250,7 +264,7 @@ sudo -u anof /usr/local/bin/anof --json backup \
 
 如果实例中有隔离文件，备份默认会拒绝。确认不需要将这些文件纳入备份时，可以使用 `--exclude-quarantine`，排除项会记录在备份中。
 
-恢复时使用新目录，提供包含 `[content]` 的目标配置。若省略 `[sharing]` 中的设置，将采用默认值。
+恢复时使用新目录，提供包含 `[content]` 的目标配置。若省略 `[sessions]` 或 `[sharing]` 中的设置，将采用默认值。
 
 ```sh
 sudo -u anof /usr/local/bin/anof --json restore \
@@ -311,6 +325,20 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 
 输入新密码后，原有登录会话会被撤销，文件内容不变。
 
+## 管理登录会话
+
+登录后请求 `GET /api/v1/auth/sessions`，可以看到自己的有效登录和上限 `max_active_sessions`。列表按登录时间从新到旧排列。每条记录包含登录方式、创建时间和到期时间，用 `current: true` 认出发出请求的会话。同一设备可以出现多次，别把第一条当成当前登录。
+
+| 想做什么 | 请求 |
+| --- | --- |
+| 退出另一条登录 | `DELETE /api/v1/auth/sessions/{session_id}`，使用列表里的标识 |
+| 只保留当前登录 | `POST /api/v1/auth/sessions/revoke-others` |
+| 退出当前登录 | `DELETE /api/v1/auth/session` |
+
+三个请求都不带正文，成功时返回 204。使用 Cookie 时还要发送同源 `Origin` 和 `X-ANOF-Request: 1`。如果请求中断或返回 `COMMIT_OUTCOME_UNKNOWN`，先重新查询会话列表，再决定是否重试。退出登录会阻止后续请求，已获准的下载或预览可以继续。
+
+登录返回 `409 SESSION_LIMIT_REACHED` 时，用仍在线的会话退出不需要的登录。如果没有可用的登录，可以等已有会话到期，或请管理员调整[会话上限](#登录有效期和会话上限)。反复提交密码可能触发请求限流。
+
 ## 邀请成员
 
 管理员通过 `POST /api/v1/admin/invites` 创建邀请。提交 `{}` 时，邀请码可用一次，七天后过期。把邀请码私下发给要加入的成员。只要还有可用次数，拿到有效邀请码的人就能用它注册。
@@ -369,7 +397,11 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 
 ## 在线预览
 
-普通文件使用 `/api/v1/nodes/{node_id}/preview`，分享文件使用 `/api/v1/shared/{share_id}/nodes/{node_id}/preview`，凭据和下载时相同。先用 HEAD 查看类型和长度，再用 GET 读取原文。服务器根据文件开头识别格式，不依赖扩展名。如果无法预览，例如 PDF 或压缩包，服务器会返回 415，用户仍可选择下载原文件。
+普通文件使用 `/api/v1/nodes/{node_id}/preview`，分享文件使用 `/api/v1/shared/{share_id}/nodes/{node_id}/preview`，凭据和下载时相同。先用 HEAD 查看类型和长度，再用 GET 读取原文。服务器按文件内容识别格式，必要时会跳过较大的标签或媒体数据，查找音视频轨道。如果无法预览，例如 PDF 或压缩包，服务器会返回 415，用户仍可选择下载原文件。
+
+带 BOM 的 UTF-16 文本返回 `text/plain; charset=utf-16`。请从文件开头读取字节序标记，连续读取时保留解码状态。服务器按字节返回范围，不会在下一段补上标记或把边界移到完整字符处。
+
+扩展名为 `.mp4` 的文件也可能返回 `video/quicktime`。如果播放器不支持其中的编码，可以通过同一节点的 `/content` 下载原件。
 
 预览不会自动缩小图片、转码视频或截断长文本。如果只想看文本开头的 256 KiB，可在 GET 请求中带上 `Range: bytes=0-262143`。继续读取时，把首次响应的强 ETag 放入 `If-Match`。若收到 412，说明内容已变化，请重新获取文件信息。
 

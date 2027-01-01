@@ -35,3 +35,9 @@ set_tests_properties(anof_sharing_unittest PROPERTIES TIMEOUT 10 LABELS "unit;do
 target_sources(anof_sharing_unittest PRIVATE SharingFixture.h ShareDispatcherFixture.h)
 target_link_libraries(anof_sharing_unittest PRIVATE anof_application)
 target_compile_options(anof_sharing_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_session_preview_unittest SessionPreview_unittest.cc)
+set_tests_properties(anof_session_preview_unittest PROPERTIES TIMEOUT 10 LABELS "unit;domain;identity;transfer")
+target_sources(anof_session_preview_unittest PRIVATE PreviewInputFixture.h SessionManagementFixture.h)
+target_link_libraries(anof_session_preview_unittest PRIVATE anof_application)
+target_compile_options(anof_session_preview_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

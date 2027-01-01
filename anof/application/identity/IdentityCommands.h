@@ -11,6 +11,9 @@
 #include <anof/domain/identity/Session.h>
 #include <anof/domain/identity/User.h>
 
+#include <chrono>
+#include <cstdint>
+
 namespace anof {
 /// 使用邀请码注册账户，密码和邀请码随请求移交。
 struct RegisterCommand {
@@ -34,6 +37,15 @@ struct LoginResult {
     SecretToken accessToken;
     UtcTime expiresAt;
     UserProfile user;
+
+    /// 用已签发的绝对期限计算 Cookie 剩余整秒。响应等待不延长有效期。
+    std::int64_t remainingSeconds(UtcTime now) const noexcept {
+        if (now >= expiresAt) return 0;
+        // 在无符号域求差，避免 UTC 两个极值相减溢出。
+        const auto micros = static_cast<std::uint64_t>(expiresAt.time_since_epoch().count()) -
+                            static_cast<std::uint64_t>(now.time_since_epoch().count());
+        return static_cast<std::int64_t>(micros / 1000000);
+    }
 };
 
 /// 撤销本次请求使用的会话。

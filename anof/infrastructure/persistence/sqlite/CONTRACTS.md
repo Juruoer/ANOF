@@ -6,7 +6,7 @@
 
 业务写连接启用外键、WAL 和 FULL 同步，busy timeout 默认 100 ms，允许范围为 0–5000 ms。竞争超时返回可重试错误，由调用者结束当前作用域、重新读取后决定是否重试。连接、语句及事务留在同一线程，语句必须先于连接销毁。磁盘线程的在线只读连接与离线备份副本使用不同的[打开模式](SqliteConnection.h)。
 
-[current.sql](schema/current.sql)、[history.sql](schema/history.sql)、[browse.sql](schema/browse.sql)、[deletion.sql](schema/deletion.sql)、[content.sql](schema/content.sql) 和 [sharing.sql](schema/sharing.sql) 共同构成 schema 13 的唯一建库定义，由 [CMake](CMakeLists.txt) 合并嵌入。`createSqliteDatabase` 独占创建 0600 主库，已有空文件或伴随文件也会导致拒绝。`verifySqliteSchema` 核对 `PRAGMA user_version`、`schema_info` 中的版本及完整 DDL。实例路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
+[current.sql](schema/current.sql)、[history.sql](schema/history.sql)、[browse.sql](schema/browse.sql)、[deletion.sql](schema/deletion.sql)、[content.sql](schema/content.sql) 和 [sharing.sql](schema/sharing.sql) 共同构成 schema 14 的唯一建库定义，由 [CMake](CMakeLists.txt) 合并嵌入。`createSqliteDatabase` 独占创建 0600 主库，已有空文件或伴随文件也会导致拒绝。`verifySqliteSchema` 核对 `PRAGMA user_version`、`schema_info` 中的版本及完整 DDL。实例路径与初始化顺序见[启动契约](../../InstanceStartupContract.md)。
 
 结构校验在内存中建立参考库，比较实际表、索引和触发器的类型、名称、所属表、SQL 定义及数量，不执行待检库提供的定义文本。完整性检查要求 `PRAGMA integrity_check(1)` 只返回一行 `ok`，并通过外键检查；限制诊断数量不代表检查耗时恒定。
 
@@ -45,9 +45,28 @@
 
 显示名和启用状态更新先比较预期 revision，再判断是否无变化或触及管理员保护。停用推进 epoch 和 revision，重新启用只推进 revision。密码更新复核账户启用状态及相关版本，即使新编码相同也按密码变更推进版本。更新时间取本次时间、创建时间和旧更新时间的最大值；无变化操作保留旧时间和版本。
 
-Session 的活动计数涵盖两种认证模式。每用户 32 个活动 Session 的策略由应用在写事务内组合计数、检查和插入，不由仓储自动驱逐旧记录。过期清理单批最多 200 条。邀请消费以条件更新完成，不可用结果统一为 `InviteUnavailable`；注册中的邀请消费、建用户和审计可以一起回滚。首次撤销时间稳定，重复撤销不改写历史。
+邀请消费以条件更新完成，不可用结果统一为 `InviteUnavailable`；注册中的邀请消费、建用户和审计可以一起回滚。首次撤销时间稳定，重复撤销不改写历史。
 
 身份审计使用类型化事件，不保存密码或 token；是否跳过无变化操作的审计由应用决定。管理员密码重置使用本地操作者事件，actor 为空、subject 指向唯一管理员；密码、epoch、Session 撤销和事件必须同事务完成。
+
+## 登录会话的查询与撤销
+
+[IdentityService](../../../application/identity/IdentityService.cc) 在同一写事务中复核账户、计算固定到期时间、检查[签发名额](../../config/README.md#登录会话)、登记登录并追加 `SessionCreated`。Cookie 与 Bearer 合并计数。签发成功后才交付凭据，已有会话不会因新登录或调低上限被驱逐。
+
+[sessions 表](schema/current.sql)以凭据摘要 `token_hash` 为主键，另有非空唯一的 `session_id`。[插入适配器](SqliteSessionRepository.cc)用 `getrandom` 独立取得 16 字节并生成规范小写 UUID v4。随机源失败或唯一性冲突使事务失败。公开标识用于选择撤销目标，鉴权始终使用凭据摘要和模式。
+
+在[读快照](SqliteMetadataReadSnapshot.cc)的 `sessions()` 上取得 [SessionManagementReader](../../../application/ports/SessionManagementRepository.h)，写事务对应 `SessionManagementRepository`。应用和仓储在同一作用域使用同一个 UTC 时刻。仓储复核请求方凭据和账户归属，当前凭据无效返回 `Unauthenticated`。账户须启用，会话须未撤销、认证代次与账户一致且 `expires_at` 严格晚于观察时刻。
+
+| 操作 | 行为 |
+|---|---|
+| `listActive` | 按 `sessions_user` 索引取本人有效登录，最多读取 129 条。按创建时间降序、同刻按 ID 升序返回，只有当前凭据对应项标为 `current`。超过 128 条、标识重复或当前项不唯一均返回 `IntegrityError` |
+| `revokeOther` | 指定当前登录返回 `InvalidArgument`，退出当前登录走原有 `revoke`。他人、已失效或不存在的目标统一返回 `NotFound` |
+| `revokeOthers` | 在写锁内选取除当前凭据外的全部本人有效登录，一次更新并返回实际撤销数。随后提交的新登录保留，账户认证代次不变 |
+| `eraseInactive` | 按 `sessions_expiry` 的到期时间和摘要顺序删除已撤销、到期或代次失效的行。后台每批最多删除 200 条，实际扫描行数可能更多 |
+
+一次撤销有实际变化时，应用在同一事务追加一条 `SessionRevoked`，批量零变化不写审计。审计失败回滚撤销。若提交结果未知，用新连接重新查询，直接重放批量撤销可能误伤随后签发的登录。
+
+[共享契约](../../../../tests/persistence_contract/SessionManagementContract_unittest.cc)覆盖排序、重开、回滚和账户隔离。[SQLite 专项](tests/SqliteSessionManagement_unittest.cc)核对索引、标识冲突、硬上限、到期边界、写锁竞争、审计失败、提交未知及备份副本。
 
 ## 空间、节点与配额
 

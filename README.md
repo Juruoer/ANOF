@@ -2,12 +2,15 @@
 
 ANOF（ANOF is Not Only a Folder）是一个运行在 Linux 上的个人和家庭云盘。你可以把它部署在自己的服务器上，通过 HTTP API 管理文件。
 
-当前版本为 **0.3.2**。各版本变化见 [更新记录](CHANGELOG.md)。
+当前版本为 **0.3.3**。各版本变化见 [更新记录](CHANGELOG.md)。
 
 所有 `0.x.x` 版本均为非正式版，不保证兼容已有版本，也不保证后续版本兼容当前版本。接口、配置和数据格式可能变化，更新前请查看对应的版本说明并备份数据；旧实例不一定能直接用于新版本。
 
+**如果你在使用 0.3.2**，请勿直接替换程序。新版无法打开格式 13 的实例或恢复相应的备份。请保留原程序和数据，按[数据格式说明](deploy/RELEASE.md#数据格式)另建实例。
+
 ## 功能
 
+- 可以[查看自己的登录会话](deploy/README.md#管理登录会话)，退出指定会话，或只保留当前登录。
 - 管理员可以[邀请成员](deploy/README.md#邀请成员)注册，回看邀请码，单独或批量撤销邀请、删除记录。
 - 可以用[只读链接](deploy/README.md#分享文件和目录)分享私有空间中的文件或目录，设置有效期和可选密码，随时撤销。访客无需注册即可查看，登录后还能[保存副本](deploy/README.md#保存分享副本)。
 - 可以[在线预览](deploy/README.md#在线预览)文本、图片、音频和视频。预览和下载共用带宽和并发名额。
@@ -48,7 +51,7 @@ git submodule update --init --recursive
 
 接下来按 [部署说明](deploy/README.md) 创建实例，配置 HTTPS 并启动服务。日常使用可查阅：
 
-- [HTTP API](api/openapi.yaml)
+- [HTTP API](api/openapi.yaml) 和[本机测试服务器](deploy/CLIENT-TESTING.md)
 - [命令行用法](apps/anof/README.md)
 - [备份与恢复](deploy/README.md#备份与恢复)
 

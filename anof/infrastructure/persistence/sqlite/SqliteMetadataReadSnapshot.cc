@@ -41,8 +41,11 @@ private:
 };
 
 /// 在快照中统计会话，不提供撤销操作。
-class SessionView final : public SessionReader {
+class SessionView final : public SessionReader, public SessionManagementReader {
 public:
+    Result<std::vector<ActiveSession>> listActive(UserId user, const SessionCredential& current, UtcTime now) override {
+        return implementation_.listActive(user, current, now);
+    }
     SessionView(SqliteTransactionContext& context) : implementation_(context) {}
     Result<SessionCount> countActive(UserId id, UtcTime now) override { return implementation_.countActive(id, now); }
 

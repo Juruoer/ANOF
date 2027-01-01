@@ -10,6 +10,10 @@ namespace {
 /// 仅使用已探测的安全类型，不从扩展名或请求头推断。
 const char* mediaType(PreviewType type) {
     switch (type) {
+    case PreviewType::QuickTimeVideo:
+        return "video/quicktime";
+    case PreviewType::Utf16Text:
+        return "text/plain; charset=utf-16";
     case PreviewType::PlainText:
         return "text/plain";
     case PreviewType::Jpeg:

@@ -1,17 +1,19 @@
 // 用可逐字段改写的最小结构检查预览类型、歧义和截断。样本无需外部解码器。
 #define BOOST_TEST_MODULE PreviewProbe
 #include <anof/domain/transfer/PreviewProbe.h>
+#include <tests/support/PreviewInputFixture.h>
 
 #include <boost/test/unit_test.hpp>
 #include <string>
 using namespace anof;
+using namespace anof::testing;
 using namespace std::string_literals;
 
 namespace {
 ContentPresentation identify(const std::string& input) {
-    auto size = FileLength::from(static_cast<std::int64_t>(input.size())).value();
-    auto probe = PreviewProbe::from(size, std::string_view(input).substr(0, PreviewProbe::required(size)));
-    return probe.value().identify();
+    PreviewInputFixture file;
+    file.bytes = input;
+    return PreviewProbe::identify(file).value();
 }
 void expect(const std::string& input, PreviewType type) {
     auto got = identify(input);
@@ -116,9 +118,9 @@ BOOST_AUTO_TEST_CASE(mp4_brand_track_and_sample_boundaries) {
     reject(m4a + box("moov", video));
     reject(box("ftyp", "isom" + little(0) + "avif") + box("moov", video));
     reject(iso + box("moov", audio + box("trak", "bad")));
-    reject(iso + box("moov", audio + box("free", std::string(kPreviewProbeBytes, 0)) + video));
+    expect(iso + box("moov", audio + box("free", std::string(kPreviewProbeBytes, 0)) + video), PreviewType::Mp4Video);
     reject(iso + "\0\0\0\1moov"s + std::string(8, char(255)));
-    reject(iso + box("mdat", std::string(kPreviewProbeBytes, 0)) + box("moov", audio));
+    expect(iso + box("mdat", std::string(kPreviewProbeBytes, 0)) + box("moov", audio), PreviewType::Mp4Audio);
 }
 
 // 流式 Segment 可未知长度。错误 DocType、纯音频和越过父元素的 TrackEntry 都应拒绝。
@@ -135,4 +137,117 @@ BOOST_AUTO_TEST_CASE(webm_requires_video_track) {
     reject(file);
     file[21] = 0;
     reject(file);
+}
+
+// 从 BOM 决定字节序。采样边界上的高代理必须配对，后续正文无需全文扫描。
+BOOST_AUTO_TEST_CASE(utf16_boundary_and_controls) {
+    for (bool littleEndian : { false, true }) {
+        auto encode = [&](std::u16string_view s) { return previewUtf16(s, littleEndian); };
+        expect(encode(u"文本🍵\t\n"), PreviewType::Utf16Text);
+        for (char16_t c : { 0, 1, 127, 128, 159, 0xd800, 0xdfff }) reject(encode(std::u16string(1, c)));
+        reject(encode(u"ok") + "x");
+        auto head = std::u16string(kPreviewProbeBytes / 2 - 2, u'a');
+        expect(encode(head + u"🍵"), PreviewType::Utf16Text);
+        head += char16_t(0xd800);
+        reject(encode(head));
+        reject(encode(head + u"z"));
+    }
+    reject("\xff\xfe\0\0"s);
+    reject("\0\0\xfe\xff"s);
+    reject("A\0B\0"s);
+}
+
+// ID3 长度和页脚必须能互相核对。改变第二帧码率允许，改变采样率或截短帧拒绝。
+BOOST_AUTO_TEST_CASE(distant_tags_and_frame_consistency) {
+    auto mp3 = previewMp3(300000);
+    expect(mp3, PreviewType::Mp3);
+    auto second = mp3.size() - 417;
+    mp3[second + 2] = char(0x80);
+    expect(mp3, PreviewType::Mp3);
+    mp3[second + 2] = char(0x84);
+    reject(mp3);
+    mp3 = previewMp3(32756);
+    expect(mp3, PreviewType::Mp3);
+    mp3.pop_back();
+    reject(mp3);
+    for (unsigned i : { 3, 4, 5, 6, 7, 8, 9 }) {
+        auto bad = previewMp3(1);
+        bad[i] = char(255);
+        reject(bad);
+    }
+    auto v4 = previewMp3(32753);
+    v4[3] = 4;
+    v4[5] = 16;
+    v4.insert(32763, "3DI" + v4.substr(3, 7));
+    expect(v4, PreviewType::Mp3);
+    v4[32769] ^= 1;
+    reject(v4);
+    expect(previewJpeg(), PreviewType::Jpeg);
+    reject(previewJpeg().substr(0, 32774));
+    expect(previewWave(), PreviewType::Wav);
+    auto bad = previewWave();
+    bad[19] = char(255);
+    reject(bad);
+}
+
+// 对较大的结构按绝对偏移定位，不能跳过第二条轨道或接受伪造的子结构。
+BOOST_AUTO_TEST_CASE(remote_tracks_and_container_bounds) {
+    auto video = track("vide"), audio = track("soun"), moov = box("moov", video);
+    auto iso = box("ftyp", "mp42" + little(0) + "fake");
+    expect(previewMovie(true, 180000), PreviewType::QuickTimeVideo);
+    expect(previewMovie(false, 1300000), PreviewType::Mp4Video);
+    expect(iso + box("moov", track("tmcd") + audio), PreviewType::Mp4Audio);
+    expect(iso + box("free", std::string(32765 - iso.size() - 8, 0)) + moov, PreviewType::Mp4Video);
+    expect(iso + "\0\0\0\1free\0\0\0\0\0\0\0\x10"s + moov, PreviewType::Mp4Video);
+    expect(iso + "\0\0\0\0moov"s + video, PreviewType::Mp4Video);
+    reject(iso + moov + moov);
+    reject(iso + moov + "x");
+    reject(iso + box("moov", track("meta")));
+    reject(iso + box("moov", video + track("xxxx")));
+    reject(iso + box("moov", "\0\0\0\0trak"s + video.substr(8)));
+    reject(iso + box("moov", box("trak", audio.substr(8) + video.substr(8))));
+    reject(box("ftyp", "qt  " + little(0)) + box("moov", audio));
+    reject(box("ftyp", "avif" + little(0) + "mp42") + moov);
+    reject(box("ftyp", "zzzz" + little(0) + "qt  ") + moov);
+    reject(box("ftyp", "M4A " + little(0)) + box("mdat", std::string(70000, 0)) + moov);
+    auto tracks = video;
+    for (int i = 1; i < 64; ++i) tracks += audio;
+    expect(iso + box("moov", tracks), PreviewType::Mp4Video);
+    reject(iso + box("moov", tracks + audio));
+    std::string padding;
+    for (unsigned i = 0; i < 1019; ++i) padding += box("free", "");
+    expect(iso + padding + moov, PreviewType::Mp4Video);
+    reject(iso + padding + box("free", "") + moov);
+}
+
+// 每块最多读取一次，跨过大段正文不计入预算。预算耗尽与读失败同时发生时保留读错误。
+BOOST_AUTO_TEST_CASE(probe_budget_and_faults) {
+    PreviewInputFixture file;
+    file.bytes = previewMovie(false, 200000);
+    BOOST_REQUIRE(std::get<PreviewType>(PreviewProbe::identify(file).value()) == PreviewType::Mp4Video);
+    BOOST_REQUIRE_EQUAL(file.reads.size(), 3U);
+    BOOST_CHECK_EQUAL(file.reads.back().offset().value(), 7 * kPreviewProbeBytes);
+    file.reads.clear();
+    file.latency = std::chrono::milliseconds(250);
+    BOOST_CHECK(std::holds_alternative<PreviewUnsupported>(PreviewProbe::identify(file).value()));
+    BOOST_CHECK_EQUAL(file.reads.size(), 2U);
+    file.logicalSize = file.size();
+    for (bool shortRead : { false, true }) {
+        file.reads.clear();
+        file.onRead = [&](PreviewRead part) -> Result<std::string_view> {
+            if (!part.offset().value()) return std::string_view(file.bytes).substr(0, part.count());
+            if (shortRead) return std::string_view{};
+            return ErrorCode::Retryable;
+        };
+        auto failed = PreviewProbe::identify(file);
+        BOOST_REQUIRE(!failed);
+        BOOST_CHECK(failed.error().code == (shortRead ? ErrorCode::IntegrityError : ErrorCode::Retryable));
+    }
+    file = {};
+    file.bytes = box("ftyp", "isom" + little(0));
+    for (int i = 0; i < 16; ++i) file.bytes += box("free", std::string(kPreviewProbeBytes - 8, 0));
+    file.bytes += box("moov", track("vide"));
+    BOOST_CHECK(std::holds_alternative<PreviewUnsupported>(PreviewProbe::identify(file).value()));
+    BOOST_REQUIRE_EQUAL(file.reads.size(), 16U);
+    for (unsigned i = 0; i < 16; ++i) BOOST_CHECK_EQUAL(file.reads[i].offset().value(), i * kPreviewProbeBytes);
 }

@@ -77,6 +77,9 @@ using OperationId = Id<struct OperationIdTag>;
 /// 同一节点的每条独立分享都有自己的标识，标识本身不授予访问权。
 using ShareId = Id<struct ShareIdTag>;
 
+/// 登录列表中的独立标识，不能用来认证或推断令牌摘要。
+using SessionId = Id<struct SessionIdTag>;
+
 /// 标识邀请记录，不能用来兑换邀请码。
 using InviteId = Id<struct InviteIdTag>;
 

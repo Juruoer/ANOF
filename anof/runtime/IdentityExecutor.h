@@ -7,6 +7,7 @@
 #include <anof/application/ports/IdentityDispatcher.h>
 #include <anof/application/ports/InviteHistoryDispatcher.h>
 #include <anof/application/ports/PasswordHasher.h>
+#include <anof/application/ports/SessionManagementDispatcher.h>
 #include <anof/application/ports/ShareDispatcher.h>
 #include <anof/runtime/MetadataExecutor.h>
 
@@ -22,11 +23,12 @@ struct IdentityExecutorOptions {
     std::size_t maxOutstanding = 128;
     // 包含读快照、排队、计算及最终事务，直到完成回调退出。
     std::size_t maxPasswordRequests = 8;
+    SessionSettings sessions{};
 };
 
 /// 调度身份、账户和邀请操作，将耗时的口令计算从串行的元数据读写中分离。
 /// 跨线程只传递自有快照。所属事件循环处理取消和最终通知，分别限制身份任务总量与需要口令计算的任务数。
-class IdentityExecutor final : public IdentityDispatcher, public AccountDeletionDispatcher, public ManagementBatchDispatcher, public InviteHistoryDispatcher, public ShareManagementDispatcher {
+class IdentityExecutor final : public IdentityDispatcher, public SessionManagementDispatcher, public AccountDeletionDispatcher, public ManagementBatchDispatcher, public InviteHistoryDispatcher, public ShareManagementDispatcher {
 public:
     /// 访客兑换和只读请求独立验证账户，不能借用普通节点授权。
     TaskSubmission submit(VisitorContext, OpenShare, Completion<ShareExchange>);
@@ -95,6 +97,11 @@ public:
 
     /// 异步验证登录凭据并按请求的模式签发会话。
     TaskSubmission submit(RequestId, LoginCommand, Completion<LoginResult>) override;
+
+    /// 本人会话管理共用身份队列，不占用密码计算名额。
+    TaskSubmission submit(RequestContext, ListSessionsCommand, Completion<ActiveSessionList>) override;
+    TaskSubmission submit(RequestContext, RevokeSessionCommand, Completion<void>) override;
+    TaskSubmission submit(RequestContext, RevokeOtherSessionsCommand, Completion<void>) override;
 
     /// 异步撤销本次请求使用的会话。
     TaskSubmission submit(RequestContext, LogoutCommand, Completion<void>) override;

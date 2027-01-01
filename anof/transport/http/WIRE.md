@@ -6,7 +6,7 @@ dispatcher；下表描述正常通过预检后的操作。应用负责身份、�
 
 ## 路由
 
-下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。健康检查、注册、登录、[分享兑换和访客读取](#分享管理和访客访问)允许匿名请求。其余操作均需账户凭据，包括保存分享副本。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
+下表列出健康检查、单项操作和原有集合查询，另见[管理员资源](#管理员资源)、[批量操作与注销任务分页](#批量操作与注销任务分页)和[传输策略](#传输策略)。花括号表示路径参数。健康检查、[服务器能力](#服务器能力)、注册、登录、[分享兑换和访客读取](#分享管理和访客访问)允许匿名请求。其余操作均需账户凭据，包括保存分享副本。安全检查和容量限制先于路由分派，因此错误来源请求不保证得到
 404；通过这些检查后，未知路径为 404，已知路径的方法不匹配为 405 并带 Allow。只有表中显式 HEAD 可用，不自动回退 GET，也不自动处理
 OPTIONS。
 
@@ -14,8 +14,12 @@ OPTIONS。
 |---------------------------------------------------------------------|-------------------------------------------------------------------------|
 | `GET /health/live`                                                  | 返回 `{"status":"live"}`，不访问业务存储                                |
 | `GET /health/ready`                                                 | ready=true 时返回 `{"status":"ready"}`，否则为 503 错误 envelope        |
+| `GET /api/v1/server/info` | 200 返回 [API 主版本和服务器能力](#服务器能力) |
 | `POST /api/v1/auth/register`                                        | 匿名注册，201 用户资料，不创建 Session                                  |
 | `POST /api/v1/auth/sessions`                                        | 匿名登录，201 按模式返回 Bearer token 或 Set-Cookie、到期时间及用户资料 |
+| `GET /api/v1/auth/sessions` | 200 返回[本人有效登录和签发上限](#管理本人登录) |
+| `DELETE /api/v1/auth/sessions/{session_id}` | 撤销本人另一条有效登录，成功 204 |
+| `POST /api/v1/auth/sessions/revoke-others` | 退出其他所有登录，保留请求方，无其他登录也返回 204 |
 | `DELETE /api/v1/auth/session`                                       | 登出当前 Session，成功 204                                              |
 | `POST /api/v1/admin/invites`                                        | 创建邀请，201 元信息及明文 token                                  |
 | `GET /api/v1/admin/invites`                                         | 未删除邀请的元信息分页，包含已撤销和失效项                                       |
@@ -135,6 +139,65 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 
 用户和额度 ETag 来自返回资源的 revision；列表不生成单资源 ETag。元数据 JSON GET 不实现条件缓存，If-None-Match 不使其返回
 304。改密成功为 204，不返回新 token 或 ETag。旧密码不正确、最终 Session 失效和条件变化分别由应用返回 403、401、412。
+
+## 服务器能力
+
+客户端连接时可匿名发送 `GET /api/v1/server/info`，省略查询、正文和凭据。成功返回 200、`Cache-Control: no-store` 和服务端 `X-Request-ID`。下面是关闭 Cookie 登录的实例示例。
+
+```json
+{
+  "api_version": "v1",
+  "capabilities": {
+    "sharing": true,
+    "share_save": true,
+    "preview": true,
+    "preview_utf16": true,
+    "preview_quicktime": true,
+    "session_management": true,
+    "cookie_login": false
+  }
+}
+```
+
+`api_version` 表示 HTTP API 主版本。能力只描述服务提供的功能，具体操作仍需鉴权。响应不包含程序版本、实例 ID、用户资料或原始配置。携带一个格式正确的账户凭据得到相同结果，即使该登录已到期或撤销。详见[公开查询的凭据检查](SECURITY.md#公开查询的凭据检查)。
+
+客户端忽略未知键，缺失或为 false 的功能不启用。例如未声明 `session_management` 时隐藏会话管理入口。旧服务返回 404 时仍可使用已知基础操作。401 或 403 应先检查凭据与来源，超时或 5xx 表示本次查询失败，避免将其缓存为永久缺少某项能力。
+
+## 管理本人登录
+
+同一条 `/api/v1/auth/sessions` 路径上，POST 用于[登录](#登录与邀请)，GET 要求已有账户凭据。列表、指定撤销和退出其他登录均不接受查询、正文或尾部字段。使用 Cookie 撤销时须通过[同源与 CSRF 检查](SECURITY.md#管理其他登录的写保护)。成功响应带 `Cache-Control: no-store` 和 `X-Request-ID`。三项操作成功或失败都不改变 Cookie。
+
+例如，用 Bearer 发送 `GET /api/v1/auth/sessions`，可能得到以下 200 响应。这里的实例刚把签发上限调为 1，已有两条有效登录。
+
+```json
+{
+  "max_active_sessions": 1,
+  "items": [
+    {
+      "session_id": "40000000-0000-4000-8000-000000000001",
+      "credential_mode": "cookie",
+      "created_at": "2027-01-02T09:00:00.000000Z",
+      "expires_at": "2027-01-09T09:00:00.000000Z",
+      "current": false
+    },
+    {
+      "session_id": "50000000-0000-4000-8000-000000000001",
+      "credential_mode": "bearer",
+      "created_at": "2027-01-01T09:00:00.000000Z",
+      "expires_at": "2027-01-08T09:00:00.000000Z",
+      "current": true
+    }
+  ]
+}
+```
+
+列表一次返回 1～128 条有效账户登录，按创建时间降序排列，同一微秒按小写 ID 升序排列。只有请求方的 `current` 为 true。同一设备可有多条登录，分享访问资格不计入列表。公开的 `session_id` 只能用来指认目标，无法用于登录。
+
+- 用示例中的 Bearer 发送 `DELETE /api/v1/auth/sessions/40000000-0000-4000-8000-000000000001` 可撤销第一项。目标接受大小写十六进制非零 UUID。格式错误或指定当前项返回 400 `INVALID_ARGUMENT`。他人、未知、已撤销或过期的目标统一返回 404 `NOT_FOUND`。请求方登录失效返回 401 `UNAUTHENTICATED`。
+- 只保留当前登录时，发送 `POST /api/v1/auth/sessions/revoke-others`，不要发送 `{}`。撤销范围以写事务中可见的有效登录为准，事务之后的新登录保留。两种撤销成功均返回 204，无正文。退出当前登录使用单数路径 `DELETE /api/v1/auth/session`，见 [Cookie 清除规则](SECURITY.md#哪些响应清除-cookie)。
+- 收到 500 `COMMIT_OUTCOME_UNKNOWN` 或丢失回执后重新查询列表。避免自动重放退出其他登录，以免撤掉稍后新登录的设备。限流、队列不可用和元数据存储已满分别为 429、503 和 507。
+
+[会话配置](../../../deploy/config.toml)中的 `sessions.lifetime_days` 默认 7 天，范围 1～365。`sessions.max_active_per_user` 默认 32，范围 1～128。Cookie 与 Bearer 共用名额。重启后新期限只影响新登录，调低上限保留旧登录。占用达到或超过上限时，新登录返回 409 `SESSION_LIMIT_REACHED`。可从仍有效的登录退出其他会话，必要时再退出当前会话。若手边没有有效凭据，可等待到期，或请部署者在硬上限内临时提高上限并重启，登录清理后再恢复配置。
 
 ## 登录与邀请
 
@@ -412,18 +475,33 @@ filename 固定为 download；filename* 按原名 UTF-8 字节百分号编码。
 
 ### 在线预览
 
-普通和分享文件均可用 `/preview` 替换末尾的 `/content`。两者复用上面的授权、条件与范围规则，正文都是文件原始字节。预览在授权后、条件求值前，读取同一对象开头最多 32768 个原文字节来识别类型。HEAD 也需要探测。扩展名不决定类型，探测成功也不保证浏览器能解码整个文件。
+普通和分享文件均可用 `/preview` 替换末尾的 `/content`。两者复用上面的授权、条件与范围规则，正文都是文件原始字节。预览在授权后、条件求值前探测同一对象。HEAD 和非零 Range 也从文件开头识别类型。首块最多 32 KiB，必要时按结构定位后续块，例如跳过大 ID3 标签或定位文件末尾的 MP4 轨道。见[探测预算](STREAMS.md#预览探测与正文读取)。扩展名不决定类型，探测成功也不保证浏览器能解码整个文件。
 
 | 类型 | 允许的 Content-Type |
 | --- | --- |
-| 文本 | `text/plain`，不附加 charset。空文件按文本处理，HTML、SVG 和脚本源码只按纯文本展示 |
+| ASCII、UTF-8 和空文件 | `text/plain`，不附加 charset。HTML、SVG 和脚本源码只按纯文本展示 |
+| 带 BOM 的 UTF-16 LE 或 BE | `text/plain; charset=utf-16`，保留原始字节序 |
 | 图片 | `image/jpeg`、`image/png`、`image/gif`、`image/webp` |
 | 音频 | `audio/mpeg`、`audio/wav`、`audio/flac`、`audio/ogg`、`audio/mp4` |
-| 视频 | `video/mp4`、`video/webm` |
+| 视频 | `video/mp4`、`video/webm`、`video/quicktime` |
+
+MP4 根据轨道集合区分音频和视频，音轨排在视频轨前面时仍返回 `video/mp4`。QuickTime 的主品牌为 `qt` 后跟两个空格，有有效视频轨时即使扩展名为 .mp4 也返回 `video/quicktime`。纯音频 QuickTime 暂不支持。WebM 仍要求在首块中取得判型所需的信息。播放器无法解码时可切换到附件下载。
+
+UTF-16 的 HEAD、完整 GET 和单范围 GET 均使用同一类型。客户端应先读取文件开头的 BOM 识别字节序，连续分段时保留解码状态。服务端不为非首段补 BOM，也不调整码元边界。例如原文为十六进制 `ff fe 41 00 3d d8 00 de` 时，请求 `Range: bytes=3-5` 得到以下主要响应头，正文恰为 `00 3d d8`。
+
+```http
+HTTP/1.1 206 Partial Content
+Content-Type: text/plain; charset=utf-16
+Content-Range: bytes 3-5/8
+Content-Length: 3
+Content-Disposition: inline
+```
+
+若 If-Range 不匹配而返回 200，客户端应从头重新解码。展示长度限制由客户端决定，截断处可能只有半个字符。
 
 预览 200／206 使用 `Content-Disposition: inline`，省略文件名。响应保留精确长度、强 ETag、`Accept-Ranges: bytes`、`X-Request-ID`，并设置 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'`。304 保留 ETag 和缓存限制。
 
-无法识别或不支持的内容（例如 PDF、压缩包或探测窗口内缺少必要信息的 MP4）返回 415 `PREVIEW_UNSUPPORTED`。GET 返回 JSON 错误，HEAD 不发正文。即使条件命中也不会改成 304。用户仍可主动通过附件地址下载。
+不支持的内容（例如 PDF、压缩包）或在预算内无法确认类型的文件返回 415 `PREVIEW_UNSUPPORTED`。GET 返回 JSON 错误，HEAD 不发正文。即使条件命中也不会改成 304。授权后探测时发生短读或认证失败返回 500 `INTEGRITY_ERROR`。用户仍可主动通过附件地址下载。
 
 ## 错误分类
 

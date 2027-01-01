@@ -21,6 +21,7 @@
 #include <muduox/net/middleware/AdmissionLimits.h>
 #include <muduox/net/router/RouterHttpAdapter.h>
 
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -59,7 +60,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                  TransferCapacityDispatcher& capacityDispatcher, AdminResourceDispatcher& resources,
                  ShareDispatcher& shares, ShareActionDispatcher& actions, HistoryDeletionDispatcher& deletion,
                  OverviewDispatcher& overview, const CursorAuthenticator& cursorAuthenticator,
-                 const InstanceConfiguration& configuration, HttpObservation observation, HttpApiOptions options)
+                 const InstanceConfiguration& configuration, SessionManagementDispatcher& sessions,
+                 ServerInfo capabilities, HttpObservation observation, HttpApiOptions options)
     : identityDispatcher_(identityDispatcher),
       transferDispatcher_(transferDispatcher),
       driveDispatcher_(driveDispatcher),
@@ -79,6 +81,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     const auto unbound = [](const HttpRequest&, const Router::RouteParams&, HttpResponse*) {
         throw std::logic_error("Unbound HTTP endpoint");
     };
+    registered(router->addRoute(HttpRequest::kGet, "/api/v1/server/info", unbound, 0));
     registered(router->addRoute(HttpRequest::kGet, "/health/live", unbound, 0));
     registered(router->addRoute(HttpRequest::kGet, "/health/ready", unbound, 0));
     registered(router->addStreamRoute(
@@ -87,7 +90,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             throw std::logic_error("Unbound HTTP stream");
         },
         kMaxJsonBytes));
-    for (const auto* path : { "/api/v1/admin/quota-defaults",
+    for (const auto* path : { "/api/v1/auth/sessions",
+                              "/api/v1/admin/quota-defaults",
                               "/api/v1/admin/overview",
                               "/api/v1/admin/runtime",
                               "/api/v1/shares",
@@ -140,7 +144,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             throw std::logic_error("Unbound HTTP invites stream");
         },
         0));
-    for (const auto* path : { "/api/v1/auth/session", "/api/v1/admin/invites/:invite_id/history",
+    for (const auto* path : { "/api/v1/auth/session", "/api/v1/auth/sessions/:session_id", "/api/v1/admin/invites/:invite_id/history",
                               "/api/v1/shares/:share_id/history", "/api/v1/uploads/:upload_id/history" }) {
         registered(router->addStreamRoute(
             HttpRequest::kDelete, path,
@@ -149,7 +153,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
             },
             0));
     }
-    for (auto path : { "/api/v1/shares/:share_id/revoke", "/api/v1/admin/invites/:invite_id/revoke" })
+    for (auto path : { "/api/v1/auth/sessions/revoke-others", "/api/v1/shares/:share_id/revoke", "/api/v1/admin/invites/:invite_id/revoke" })
         registered(router->addStreamRoute(
             HttpRequest::kPost, path,
             [](const HttpRequest&, const Router::RouteParams&, const auto&) -> HttpStreamCallbacks {
@@ -232,7 +236,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, &inviteHistory,
                      &accountDeletionDispatcher, uploads = &transferDispatcher_, drive = &driveDispatcher_,
                      &browseDispatcher, &managementBatch, &driveBatch, &policyDispatcher, &capacityDispatcher,
-                     &resources, &shares, &actions, &deletion, &overview, &cursorAuthenticator, security,
+                     &resources, &shares, &actions, &deletion, &overview, &cursorAuthenticator, &sessions, capabilities, security,
                      ready = std::move(ready), stream = std::move(stream),
                      options](const HttpRequest& request, const HttpRequestMetadata& metadata,
                               const BrowserRequest& browser) {
@@ -256,7 +260,16 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     // 健康检查要能报告未就绪状态，其余路由此时不得接纳新工作。
                     if (!ready()) return reject(ProtocolError::TemporarilyUnavailable, id);
                     const auto& pattern = selection->match.endpoint->pattern;
-                    if (pattern == "/api/v1/auth/register" || pattern == "/api/v1/auth/sessions") {
+                    if (pattern == "/api/v1/server/info") {
+                        if (auto error = validateBodylessHeaders(head.headers())) return reject(*error, id);
+                        if (auto error = validateNoQuery(head.query())) return reject(*error, id);
+                        if (auto error = validateOptionalCredentials(head.headers())) return reject(*error, id);
+                        return HttpRequestDecision::buffered([id, capabilities](const auto&, auto* response) {
+                            *response = serverInfoResponse(capabilities, id).buffered(false);
+                        });
+                    }
+                    if (head.method() == HttpRequest::kPost &&
+                        (pattern == "/api/v1/auth/register" || pattern == "/api/v1/auth/sessions")) {
                         if (const auto error = validateNoQuery(head.query())) return reject(*error, id);
                         if (const auto error = validateJsonContentHeaders(head.headers())) return reject(*error, id);
                         if (pattern == "/api/v1/auth/register") {
@@ -284,9 +297,11 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                                 return command;
                             },
                             [state = browser.response](LoginResult result, RequestId requestId) {
-                                return state->loginMode == CredentialMode::Cookie
-                                           ? cookieLoginResponse(std::move(result), requestId)
-                                           : loginResponse(std::move(result), requestId);
+                                if (state->loginMode != CredentialMode::Cookie)
+                                    return loginResponse(std::move(result), requestId);
+                                auto now = std::chrono::time_point_cast<std::chrono::microseconds>(
+                                    std::chrono::system_clock::now());
+                                return cookieLoginResponse(std::move(result), requestId, now);
                             },
                             ready));
                     }
@@ -522,6 +537,22 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     if (pattern == "/api/v1/spaces") {
                         return bodylessDecision<ListSpacesCommand, std::vector<SpaceView>>(
                             ListSpacesCommand{}, *dispatcher, context, spacesResponse, ready);
+                    }
+                    if (pattern == "/api/v1/auth/sessions") {
+                        return bodylessDecision<ListSessionsCommand, ActiveSessionList>(
+                            ListSessionsCommand{}, sessions, context, sessionListResponse, ready);
+                    }
+                    if (pattern == "/api/v1/auth/sessions/:session_id") {
+                        const auto raw = Router::findParam(selection->match.params, "session_id");
+                        if (!raw) return reject(ProtocolError::InternalError, id);
+                        auto target = SessionId::parse(*raw);
+                        if (!target) return reject(ProtocolError::InvalidArgument, id);
+                        return bodylessDecision<RevokeSessionCommand, void>(
+                            RevokeSessionCommand{ target.value() }, sessions, context, noContentResponse, ready);
+                    }
+                    if (pattern == "/api/v1/auth/sessions/revoke-others") {
+                        return bodylessDecision<RevokeOtherSessionsCommand, void>(
+                            RevokeOtherSessionsCommand{}, sessions, context, noContentResponse, ready);
                     }
                     if (pattern == "/api/v1/auth/session") {
                         return bodylessDecision<LogoutCommand, void>(LogoutCommand{}, *dispatcher, context,

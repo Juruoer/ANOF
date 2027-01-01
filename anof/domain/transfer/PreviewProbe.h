@@ -1,7 +1,7 @@
 // 校验交给预览识别器的原文前缀，区分对象短读和格式不支持。
 #pragma once
 
-#include <anof/domain/transfer/Preview.h>
+#include <anof/domain/transfer/PreviewInput.h>
 #include <anof/domain/transfer/TransferValues.h>
 
 #include <string_view>
@@ -23,8 +23,8 @@ public:
         return PreviewProbe(size, prefix);
     }
 
-    /// 从已认证的前缀识别原文。无法确定类型时拒绝预览，不把它视为文件损坏。
-    ContentPresentation identify() const noexcept;
+    /// 在同一次探测预算内按需定位。格式不支持与预算耗尽返回 PreviewUnsupported，读取错误原样上报。
+    static Result<ContentPresentation> identify(PreviewInput& input);
 
     FileLength fileSize() const noexcept { return size_; }
     std::string_view prefix() const noexcept { return prefix_; }

@@ -5,7 +5,7 @@ info:
   license:
     name: BSD 3-Clause License
     identifier: BSD-3-Clause
-  version: 0.3.2
+  version: 0.3.3
   x-anof-implementation-status: implemented
   description: |-
     使用邀请码注册，登录后从空间列表获取根目录 ID，即可浏览、上传、预览和下载文件。浏览器请通过同源 HTTPS 入口访问服务。
@@ -25,7 +25,7 @@ tags:
     description: 探针无需登录。存活检查用于判断进程能否响应，就绪检查用于判断实例能否接收业务请求。
   - name: Identity
     x-displayName: 身份认证
-    description: 用邀请码注册后再登录。登录时选择 Bearer 或 Cookie，同一账户的两种会话合计最多 32 个。
+    description: 用邀请码注册后再登录。登录时选择 Bearer 或 Cookie，同一账户的两种会话合计默认最多 32 个，可在实例配置中调整。
   - name: Profile
     x-displayName: 个人账户
     description: 管理自己的显示名、密码和账户。修改密码会使已有会话失效，注销会永久删除账户。
@@ -963,7 +963,7 @@ paths:
       description: |-
         每次请求都需对应分享的有效短期凭据。匿名访客跨链接共享额度，登录访客使用本人额度。失效账户返回 401，不降级。越界或分享不可用返回 404。预览不增加分享下载次数。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
 
-        按前 32 KiB 原文判定类型，允许纯文本、图片、音频和视频。空文件按空文本处理。只读原始字节，不转码。无法安全预览返回 415，客户端可提示用户下载。用 If-Match 防止跨版本拼接。先判断普通条件，再处理单段 Range。与附件共用强 ETag，无 Last-Modified，日期条件忽略。
+        先读前 32 KiB，必要时按文件结构定位补读。每次探测最多读取 16 块、共 512 KiB，超预算返回 415。带 BOM 的 UTF-16 原样返回 `text/plain; charset=utf-16`，按文件开头的 BOM 确定字节序。QuickTime 视频使用 `video/quicktime`，能否播放取决于客户端。空文件按空文本处理。只读原始字节，不转码。无法安全预览返回 415，客户端可提示用户下载。用 If-Match 防止跨版本拼接。先判断普通条件，再处理单段 Range。与附件共用强 ETag，无 Last-Modified，日期条件忽略。
 
         每条活动正文流与下载共用并发和带宽，不抢占旧请求。账户或匿名名额满返回 429，实例满或服务繁忙返回 503，不保证 Retry-After。响应开始后读取失败只能断连。
       responses:
@@ -1040,7 +1040,7 @@ paths:
       description: |-
         每次请求都需对应分享的有效短期凭据。匿名访客跨链接共享额度，登录访客使用本人额度。失效账户返回 401，不降级。越界或分享不可用返回 404。预览不增加分享下载次数。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
 
-        授权后最多探测前 32 KiB 原文。成功时返回文件类型、完整长度和内容强 ETag，不占下载正文并发。忽略 Range，所有状态均无正文。415 表示不支持预览。
+        授权后先读前 32 KiB，必要时按结构定位补读，合计最多 16 块、512 KiB。类型与完整或分段 GET 一致。成功时返回文件类型、完整长度和内容强 ETag，不占下载正文并发。忽略 Range，所有状态均无正文。415 表示不支持预览。
       responses:
         '200':
           $ref: '#/components/responses/PreviewHead200'
@@ -2645,13 +2645,61 @@ paths:
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
+  /api/v1/server/info:
+    get:
+      operationId: getServerInfo
+      tags: [Health]
+      summary: 查询服务器能力
+      description: |-
+        无需登录，不带查询或正文。只返回 API 主版本和已接入的功能标识，cookie_login 取决于实例是否启用 Cookie 模式。不会返回程序版本、内部配置或账户权限。建议省略凭据。按常规检查来源和凭据格式，格式正确的单一账户凭据不用于鉴权，响应与身份无关。没有此入口的旧服务器可能返回 404，不能将网络异常或访问被拒绝视为不支持。
+      security: []
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+      responses:
+        '200':
+          description: 查询成功。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServerInfo' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
   /api/v1/auth/sessions:
+    get:
+      operationId: listSessions
+      tags: [Identity]
+      summary: 查看本人登录会话
+      description: |-
+        不带查询或正文。按创建时间降序、会话 ID 升序返回全部有效登录，恰有一条 current 为 true。分享访问会话不在此列。
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+      responses:
+        '200':
+          description: 查询成功。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActiveSessionList' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
     post:
       operationId: createSession
       tags: [Identity]
       summary: 登录
       description: |-
-        必须指定 `credential_mode`。选择 `bearer` 获取令牌，选择 `cookie` 由浏览器保存会话。会话有效期为 7 天。
+        必须指定 `credential_mode`。选择 `bearer` 获取令牌，选择 `cookie` 由浏览器保存会话。会话默认有效期为 7 天，可由实例配置调整。以签发时的 expires_at 为准，使用期间不自动续期。
 
         登录和注册均不接受 `Authorization`。Bearer 模式也不接受会话 Cookie。Cookie 模式须提供同源 `Origin` 和 `X-ANOF-Request: 1`。已有会话 Cookie 格式正确时仍按密码登录，格式错误时返回 401。两种模式只要带有浏览器来源标头，都要通过同源检查。
 
@@ -2838,6 +2886,57 @@ paths:
       parameters:
       - $ref: '#/components/parameters/M5Origin'
       - $ref: '#/components/parameters/M5BrowserRequest'
+  /api/v1/auth/sessions/{session_id}:
+    delete:
+      operationId: revokeSession
+      tags: [Identity]
+      summary: 撤销本人的另一登录会话
+      description: |-
+        不带正文或查询。当前会话请用 DELETE /auth/session，指定自身返回 400 INVALID_ARGUMENT。目标不存在、不属于本人或已失效均返回 404 NOT_FOUND。提交结果不明时重新查询列表。
+      parameters:
+        - in: path
+          name: session_id
+          required: true
+          schema: { $ref: '#/components/schemas/M2InputId' }
+        - { $ref: '#/components/parameters/M5Origin' }
+        - { $ref: '#/components/parameters/M5BrowserRequest' }
+      responses:
+        '204':
+          description: 操作完成，不返回正文，也不清除当前 Cookie。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '404': { $ref: '#/components/responses/M2M2NotFound' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
+        '507': { $ref: '#/components/responses/M2M2StorageFull' }
+  /api/v1/auth/sessions/revoke-others:
+    post:
+      operationId: revokeOtherSessions
+      tags: [Identity]
+      summary: 退出其他所有登录
+      description: |-
+        不带正文或查询。保留当前会话，撤销事务中可见的其他有效登录，没有其他登录也返回 204。结果不明时先查询，避免重放误撤新登录。
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+        - { $ref: '#/components/parameters/M5BrowserRequest' }
+      responses:
+        '204':
+          description: 操作完成，不返回正文，也不清除当前 Cookie。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/M2M2Unavailable' }
+        '507': { $ref: '#/components/responses/M2M2StorageFull' }
   /api/v1/auth/session:
     delete:
       operationId: revokeCurrentSession
@@ -6650,7 +6749,7 @@ paths:
       description: |-
         按个人或公共空间的文件读取权限授权。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
 
-        按前 32 KiB 原文判定类型，允许纯文本、图片、音频和视频。空文件按空文本处理。只读原始字节，不转码。无法安全预览返回 415，客户端可提示用户下载。用 If-Match 防止跨版本拼接。先判断普通条件，再处理单段 Range。与附件共用强 ETag，无 Last-Modified，日期条件忽略。
+        先读前 32 KiB，必要时按文件结构定位补读。每次探测最多读取 16 块、共 512 KiB，超预算返回 415。带 BOM 的 UTF-16 原样返回 `text/plain; charset=utf-16`，按文件开头的 BOM 确定字节序。QuickTime 视频使用 `video/quicktime`，能否播放取决于客户端。空文件按空文本处理。只读原始字节，不转码。无法安全预览返回 415，客户端可提示用户下载。用 If-Match 防止跨版本拼接。先判断普通条件，再处理单段 Range。与附件共用强 ETag，无 Last-Modified，日期条件忽略。
 
         每条活动正文流与下载共用并发和带宽，不抢占旧请求。账户或匿名名额满返回 429，实例满或服务繁忙返回 503，不保证 Retry-After。响应开始后读取失败只能断连。
       responses:
@@ -6711,7 +6810,7 @@ paths:
       description: |-
         按个人或公共空间的文件读取权限授权。同源原生媒体可直接使用 Cookie，勿在 URL 携带凭据。
 
-        授权后最多探测前 32 KiB 原文。成功时返回文件类型、完整长度和内容强 ETag，不占下载正文并发。忽略 Range，所有状态均无正文。415 表示不支持预览。
+        授权后先读前 32 KiB，必要时按结构定位补读，合计最多 16 块、512 KiB。类型与完整或分段 GET 一致。成功时返回文件类型、完整长度和内容强 ETag，不占下载正文并发。忽略 Range，所有状态均无正文。415 表示不支持预览。
       responses:
         '200':
           $ref: '#/components/responses/PreviewHead200'
@@ -8962,10 +9061,70 @@ components:
         type: string
         const: Bearer realm="anof"
     M5SetCookie:
-      description: 仅Cookie模式按安全契约设置或清除；Bearer响应不得设置。失败清除仅在同源防护通过后，网络中断不保证送达。
+      description: 登录成功时 Max-Age 为签发期限剩余的整秒数。仅Cookie模式按安全契约设置或清除；Bearer响应不得设置。失败清除仅在同源防护通过后，网络中断不保证送达。
       schema:
         type: string
   schemas:
+    ServerInfo:
+      type: object
+      required: [api_version, capabilities]
+      properties:
+        api_version: { type: string, const: v1 }
+        capabilities:
+          type: object
+          description: 忽略未知键。缺少某个可选标识时不假定支持。功能可用不代表当前账户有权限。
+          additionalProperties: { type: boolean }
+          required: [sharing, share_save, preview, preview_utf16, preview_quicktime, session_management, cookie_login]
+          properties:
+            sharing: { type: boolean }
+            share_save: { type: boolean }
+            preview: { type: boolean }
+            preview_utf16: { type: boolean }
+            preview_quicktime: { type: boolean }
+            session_management: { type: boolean }
+            cookie_login: { type: boolean }
+      example:
+        api_version: v1
+        capabilities: { sharing: true, share_save: true, preview: true, preview_utf16: true, preview_quicktime: true, session_management: true, cookie_login: false }
+    ActiveSessionList:
+      type: object
+      additionalProperties: false
+      required: [items, max_active_sessions]
+      properties:
+        max_active_sessions:
+          type: integer
+          minimum: 1
+          maximum: 128
+          description: 当前签发上限。管理员调低上限后，已有会话数可能暂时超过此值。
+        items:
+          type: array
+          minItems: 1
+          maxItems: 128
+          contains:
+            type: object
+            required: [current]
+            properties:
+              current: { type: boolean, const: true }
+          minContains: 1
+          maxContains: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [session_id, credential_mode, created_at, expires_at, current]
+            properties:
+              session_id: { $ref: '#/components/schemas/M2OutputId' }
+              credential_mode: { type: string, enum: [bearer, cookie] }
+              created_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+              expires_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+              current: { type: boolean }
+      example:
+        max_active_sessions: 32
+        items:
+          - session_id: 'ac67231e-5681-46a8-99a1-739dba6657bd'
+            credential_mode: cookie
+            created_at: '2027-01-01T04:00:00.000000Z'
+            expires_at: '2027-01-08T04:00:00.000000Z'
+            current: true
     MaskedSharerName:
       type: string
       minLength: 4
@@ -12310,6 +12469,9 @@ components:
         text/plain:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
+        text/plain; charset=utf-16:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
         image/jpeg:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
@@ -12341,6 +12503,9 @@ components:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
         video/webm:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        video/quicktime:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
     PreviewGet206:
@@ -12376,6 +12541,9 @@ components:
         text/plain:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
+        text/plain; charset=utf-16:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
         image/jpeg:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
@@ -12407,6 +12575,9 @@ components:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
         video/webm:
+          schema:
+            $ref: '#/components/schemas/PreviewBytes'
+        video/quicktime:
           schema:
             $ref: '#/components/schemas/PreviewBytes'
     PreviewGet403:
@@ -12565,6 +12736,7 @@ components:
             type: string
             enum:
             - text/plain
+            - text/plain; charset=utf-16
             - image/jpeg
             - image/png
             - image/gif
@@ -12576,6 +12748,7 @@ components:
             - audio/mp4
             - video/mp4
             - video/webm
+            - video/quicktime
         Content-Security-Policy:
           schema:
             type: string
