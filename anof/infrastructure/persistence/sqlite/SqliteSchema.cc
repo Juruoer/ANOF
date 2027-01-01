@@ -15,8 +15,8 @@
 #include "SqliteSchemaSql.h"
 
 namespace anof::infrastructure::sqlite {
+static_assert(kSqliteSchemaVersion == 15 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
 namespace {
-static_assert(kSqliteSchemaVersion == 14 && kContentInstanceFormat == kSqliteSchemaVersion, "Update current.sql with the instance format");
 /// 保护结构检查和建库中途返回的路径，活动事务由析构清理。
 class RollbackGuard {
 public:
@@ -100,6 +100,16 @@ Result<void> verifyInside(SqliteConnection& connection) {
     auto version = record.value()->integer(0);
     auto matches = record.value()->integer(1);
     if (!version || !matches || version.value() != kSqliteSchemaVersion || matches.value() != 1) return ErrorCode::IntegrityError;
+    // 审计清理可能已经移除最大号。允许高水位领先存活行，但不能回退或出现重复记录。
+    for (std::string name : { "identity_audit_events", "deletion_audit_events", "transfer_policy_audit_events",
+                              "transfer_audit_events", "user_limit_audit_events", "maintenance_audit_events" }) {
+        auto valid = scalar(connection,
+                            "SELECT count(*)<=1 AND coalesce(min(typeof(seq)='integer' AND seq>=0),1) "
+                            "AND coalesce(max(seq),0)>=(SELECT coalesce(max(sequence),0) FROM " +
+                                name +
+                                ") FROM sqlite_sequence WHERE name='" + name + "'");
+        if (!valid || !valid.value()) return ErrorCode::IntegrityError;
+    }
     auto policyOwners = scalar(connection,
                                "SELECT NOT EXISTS(SELECT 1 FROM transfer_policy p JOIN users u ON p.user_id=u.id WHERE u.lifecycle<>0) "
                                "AND NOT EXISTS(SELECT 1 FROM transfer_policy_audit_events e JOIN users u ON e.actor_id=u.id WHERE u.role<>1)");

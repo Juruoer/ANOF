@@ -1,5 +1,6 @@
 #include <anof/application/batch/BatchProgress.h>
 #include <anof/application/identity/AccountService.h>
+#include <anof/application/identity/ActivityService.h>
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/sharing/SaveSharedBatch.h>
 #include <anof/application/sharing/ShareService.h>
@@ -7,6 +8,7 @@
 #include <anof/runtime/CompletionPump.h>
 #include <anof/runtime/IdentityExecutor.h>
 #include <anof/runtime/VisitLimiter.h>
+#include <anof/runtime/internal/FailedLoginWindow.h>
 #include <anof/runtime/internal/ShutdownTrace.h>
 #include <muduox/net/EventLoop.h>
 
@@ -126,6 +128,7 @@ struct LoginJob final : TypedJob<LoginResult> {
     LoginCommand command;
     std::optional<PasswordSnapshot> snapshot;
     bool verified = false;
+    std::optional<UtcTime> rejectedAt;
     LoginJob(std::shared_ptr<Control> c, RequestId id, LoginCommand cmd, Completion<LoginResult> cb)
         : TypedJob(std::move(c), Phase::Read, true, std::move(cb)), request(id), command(std::move(cmd)) {}
     void metadata(IdentityService& service, AccountService&, ShareService*, VisitorService*, MetadataWorkerResources&) override {
@@ -142,8 +145,16 @@ struct LoginJob final : TypedJob<LoginResult> {
         auto checked = resources.hasher->verify(command.password, snapshot ? snapshot->encodedHash : resources.dummy);
         if (!checked)
             fail(checked.error().code);
-        else
+        else {
             verified = checked.value();
+            if (!verified && snapshot && snapshot->enabled)
+                rejectedAt = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now());
+        }
+    }
+    /// 只有正常返回错误密码时才采样。移动客户端信息，不将验密材料传给后台。
+    void sample(FailedLoginSink& sink) noexcept {
+        if (!rejectedAt || failed || result || result.error().code != ErrorCode::InvalidCredentials || control->state.load() != State::Running) return;
+        sink.offer({ snapshot->userId, { snapshot->passwordVersion, snapshot->authEpoch, snapshot->userRevision }, request, *rejectedAt, { command.mode, { command.source, std::move(command.client) } } });
     }
 };
 /// 先计算口令散列，再由注册事务核对邀请与账户条件。
@@ -501,7 +512,28 @@ IdentityExecutorOptions checked(IdentityExecutorOptions value) {
 }  // namespace
 
 /// 所属循环分配名额和切换阶段，密码线程只接收已移交的任务。
-struct IdentityExecutor::Impl {
+struct IdentityExecutor::Impl final : FailedLoginSink {
+    internal::FailedLoginWindow samples;
+    void offer(FailedLoginSample sample) noexcept override {
+        if (state != MetadataExecutorState::Ready) return;
+        try {
+            samples.admit(sample.subject, sample.login.origin.source, std::chrono::steady_clock::now(), [&] {
+                auto write = [value = std::move(sample)](MetadataWorkerResources& resources) {
+                    resources.needsFreshConnection = true;
+                    auto saved = recordFailedLogin(*resources.metadata, value);
+                    resources.needsFreshConnection = !saved && saved.error().code == ErrorCode::CommitOutcomeUnknown;
+                    return saved;
+                };
+                auto accepted = metadata.submitOperation(std::move(write), [this](TaskCompletion<void>) {
+                    samples.complete();
+                    if (state == MetadataExecutorState::Stopping) pump.notify();
+                });
+                return std::holds_alternative<AcceptedTask>(accepted);
+            });
+        } catch (...) {
+            // 采样是尽力而为的旁路，分配或入队失败不改变认证结果。
+        }
+    }
     muduox::net::EventLoop& loop;
     MetadataExecutor& metadata;
     IdentityExecutorOptions options;
@@ -718,6 +750,7 @@ struct IdentityExecutor::Impl {
                 queueMetadata(job);
             } else {
                 try {
+                    if (auto* login = dynamic_cast<LoginJob*>(job.get())) login->sample(*this);
                     job->deliver();
                 } catch (...) {
                 }
@@ -735,7 +768,7 @@ struct IdentityExecutor::Impl {
 
     /// 等待请求和密码线程都退出后再通知上层停机。
     void finish() noexcept {
-        if (state != MetadataExecutorState::Stopping || outstanding || !pump.idle()) return;
+        if (state != MetadataExecutorState::Stopping || outstanding || !samples.idle() || !pump.idle()) return;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!workerFinished || !startupDelivered) return;

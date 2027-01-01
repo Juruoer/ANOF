@@ -30,6 +30,7 @@ struct LoginCommand {
     PasswordInput password;
     CredentialMode mode;
     AuthenticationSource source;
+    LoginClient client{};
 };
 
 /// 携带新凭据及过期时刻，令牌明文不得记入日志。

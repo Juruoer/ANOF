@@ -336,6 +336,12 @@ BOOST_AUTO_TEST_CASE(pending_json_is_bounded_exact_canonical_and_versioned) {
         BOOST_REQUIRE(offset != std::string::npos);
         text.replace(offset, field.size(), prefix + std::to_string(current + 1));
         errorIs(detail::parsePending(text, InitStage::Verify), InitError::UnsupportedFormat, InitStage::Verify);
+        if (current > 1) {
+            // 只改其中一个版本，确保半切换的旧 pending 也不会触发初始化续作。
+            text = valid;
+            text.replace(offset, field.size(), prefix + std::to_string(current - 1));
+            errorIs(detail::parsePending(text, InitStage::Verify), InitError::UnsupportedFormat, InitStage::Verify);
+        }
     }
     auto duplicate = valid;
     duplicate.insert(1, "\"instance_id\":\"11111111-1111-4111-8111-111111111111\",");

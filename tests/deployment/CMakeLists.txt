@@ -1,5 +1,8 @@
 set(ANOF_TEST_NGINX "" CACHE FILEPATH "Explicit nginx executable for isolated TLS proxy acceptance")
 find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
+add_test(NAME anof_activity_process_test COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/activity.py" "$<TARGET_FILE:anof>")
+set_tests_properties(anof_activity_process_test PROPERTIES TIMEOUT 90 LABELS "integration;identity;http;sqlite;process;storage")
 add_test(NAME anof_session_management_process_test COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/session_management.py" "$<TARGET_FILE:anof>")
 set_tests_properties(anof_session_management_process_test PROPERTIES TIMEOUT 60 LABELS "integration;identity;http;sqlite;process")

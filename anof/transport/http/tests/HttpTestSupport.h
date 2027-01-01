@@ -5,6 +5,7 @@
 #include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/HttpApi.h>
 #include <sys/socket.h>
+#include <tests/support/ActivityFixture.h>
 #include <tests/support/AdminResourceDispatcherFixture.h>
 #include <tests/support/SessionManagementFixture.h>
 #include <tests/support/ShareDispatcherFixture.h>
@@ -224,6 +225,7 @@ struct PolicyFixture final : TransferPolicyDispatcher {
     anof::testing::ShareDispatcherFixture shares;
     anof::testing::ShareActionDispatcherFixture actions;
     anof::testing::HistoryDeletionDispatcherFixture deletion;
+    anof::testing::ActivityFixture activity;
     anof::testing::SessionManagementFixture sessions;
     anof::testing::OverviewDispatcherFixture overview;
     anof::testing::TransferCapacityDispatcherFixture capacity;

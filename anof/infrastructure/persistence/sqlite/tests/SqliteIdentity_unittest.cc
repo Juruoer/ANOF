@@ -79,7 +79,7 @@ NewInvite newInvite(unsigned n, std::int64_t maximum = 1, std::int64_t created =
 }
 
 NewSession newSession(unsigned n, unsigned user = 2, std::int64_t epoch = 0, std::int64_t expires = 100) {
-    return { digest(n), id<UserId>(user), AuthEpoch::from(epoch).value(), CredentialMode::Bearer, time(0), time(expires) };
+    return { digest(n), id<UserId>(user), AuthEpoch::from(epoch).value(), CredentialMode::Bearer, time(0), time(expires), LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } };
 }
 
 InstanceSettings settings(std::int64_t maxUsers = 10) {
@@ -820,18 +820,19 @@ BOOST_AUTO_TEST_CASE(identity_audit_encodes_every_variant_without_secret_columns
         "INSERT INTO spaces VALUES('" + space.toString() + "',1,NULL,'" + root.toString() +
         "'); INSERT INTO nodes(id,space_id,parent_id,name,kind,created_by,blob_id,revision,trashed,created_at,updated_at) VALUES('" +
         root.toString() + "','" + space.toString() + "',NULL,'',0,'" + admin.toString() + "',NULL,1,0,0,0)"));
+    const SettingChange<QuotaDelta> limits{ {}, { ByteCount::from(1).value(), NodeCount::from(1).value() } };
     const IdentityAction actions[] = { InstanceInitialized{ admin, id<InstanceId>(10) },
                                        InviteCreated{ admin, invite },
                                        InviteRevoked{ admin, invite },
                                        UserRegistered{ member, invite },
-                                       SessionCreated{ member },
-                                       SessionRevoked{ member },
+                                       SessionCreated{ member, LoginFact{ CredentialMode::Bearer, LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } } },
+                                       SessionRevoked{ member, RevocationKind::Logout, SessionCount::from(1).value() },
                                        PasswordChanged{ member },
                                        UserEnabled{ admin, member },
                                        UserDisabled{ admin, member },
                                        DisplayNameChanged{ member },
-                                       QuotaChanged{ admin, SpaceQuota{ space } },
-                                       QuotaChanged{ admin, PublicContributionQuota{ space, member } } };
+                                       QuotaChanged{ admin, SpaceQuota{ space }, {}, limits },
+                                       QuotaChanged{ admin, PublicContributionQuota{ space, member }, member, limits } };
     for (const auto& action : actions) BOOST_REQUIRE(t.audit.append({ id<RequestId>(20), time(0), action }));
     BOOST_REQUIRE(t.context.commit());
     BOOST_CHECK_EQUAL(scalar(*f.connection, "SELECT count(*) FROM identity_audit_events"), 12);
@@ -998,7 +999,7 @@ BOOST_AUTO_TEST_CASE(commit_failure_does_not_claim_audit_or_identity_success) {
     Transaction t(*f.connection, f.active);
     BOOST_REQUIRE(t.context.begin());
     BOOST_REQUIRE(t.users.insert(newUser(3, "uncertain")));
-    BOOST_REQUIRE(t.audit.append({ id<RequestId>(20), time(1), SessionCreated{ id<UserId>(3) } }));
+    BOOST_REQUIRE(t.audit.append({ id<RequestId>(20), time(1), SessionCreated{ id<UserId>(3), LoginFact{ CredentialMode::Bearer, LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } } } }));
     auto deny = [](void*, int operation, const char* first, const char*, const char*, const char*) {
         return operation == SQLITE_TRANSACTION && first && std::string_view(first) != "BEGIN" ? SQLITE_DENY : SQLITE_OK;
     };

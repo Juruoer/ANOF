@@ -70,7 +70,7 @@ struct Fixture {
         BOOST_REQUIRE(dynamic_cast<SqliteMetadataTransaction&>(*tx).insertContentBinding({}));
         BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(1), now, InstanceInitialized{ id<UserId>(1), id<InstanceId>(1) } }));
         BOOST_REQUIRE(tx->sessions().insert({ SessionDigest{ SessionDigest::Bytes{ 1 } }, id<UserId>(1), AuthEpoch{},
-                                              CredentialMode::Bearer, now, now + std::chrono::hours(1) }));
+                                              CredentialMode::Bearer, now, now + std::chrono::hours(1), LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } }));
         BOOST_REQUIRE(tx->commit());
     }
     std::unique_ptr<MetadataTransaction> write() {
@@ -640,7 +640,7 @@ BOOST_AUTO_TEST_CASE(quota_revision_limit_noop_and_reservation_floor) {
     auto changed = tx->quotas().setLimit(scope, Revision{}, amount(50, 3));
     BOOST_REQUIRE(changed);
     BOOST_CHECK_EQUAL(changed.value().revision.value(), 2);
-    BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(2), now, QuotaChanged{ id<UserId>(1), scope } }));
+    BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(2), now, QuotaChanged{ id<UserId>(1), scope, id<UserId>(1), { amount(100, 10), amount(50, 3) } } }));
     BOOST_REQUIRE(tx->commit());
     tx = f.write();
     errorIs(tx->quotas().setLimit(scope, Revision{}, amount(50, 3)), ErrorCode::PreconditionFailed);
@@ -664,7 +664,7 @@ BOOST_AUTO_TEST_CASE(caller_appends_quota_audit_only_for_actual_limit_changes) {
             auto changed = tx->quotas().setLimit(scope, before.value().revision, amount(200, 20));
             BOOST_REQUIRE(changed);
             if (changed.value().revision != before.value().revision)
-                BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(5), now, QuotaChanged{ id<UserId>(1), scope } }));
+                BOOST_REQUIRE(tx->identityAudit().append({ id<RequestId>(5), now, QuotaChanged{ id<UserId>(1), scope, scope == scopes[1] ? std::optional<UserId>{} : id<UserId>(1), { before.value().state.limit, changed.value().state.limit } } }));
             BOOST_REQUIRE(tx->commit());
         }
     }
@@ -697,7 +697,7 @@ BOOST_AUTO_TEST_CASE(quota_revision_overflow_and_audit_failure_roll_back_all_wri
         "CREATE TRIGGER fail_identity_audit BEFORE INSERT ON identity_audit_events BEGIN SELECT RAISE(ABORT,'injected'); END"));
     tx = f.write();
     BOOST_REQUIRE(tx->quotas().setLimit(space, Revision{}, amount(100, 20)));
-    errorIs(tx->identityAudit().append({ id<RequestId>(3), now, QuotaChanged{ id<UserId>(1), space } }), ErrorCode::IntegrityError);
+    errorIs(tx->identityAudit().append({ id<RequestId>(3), now, QuotaChanged{ id<UserId>(1), space, id<UserId>(1), { amount(100, 10), amount(100, 20) } } }), ErrorCode::IntegrityError);
     BOOST_CHECK(!tx->commit());
     BOOST_CHECK_EQUAL(f.read()->quotas().get(space).value().revision.value(), 1);
 }

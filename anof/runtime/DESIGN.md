@@ -109,6 +109,16 @@ MetadataExecutor 停止时将尚未运行的任务标为取消，正在运行的
 
 登录与注册最终阶段前，按需至多每分钟清理一次失效会话，每次最多 200 条；没有空闲周期清理，改密也不触发该清理。业务事务与会话规则见[身份用例](../application/identity/README.md)。
 
+### 登录失败采样
+
+密码错误返回给请求方时，不等待审计写入。[IdentityExecutor](IdentityExecutor.cc) 在所属循环上用[单调时钟窗口](internal/FailedLoginWindow.h)限制额外任务。同一账户和来源地址 60 秒内最多接纳一次，整个进程每秒最多 8 次，最多保留 4096 个组合和 32 个未完成任务。只有成功入队才占用窗口。进程重启后窗口清空，已提交的记录仍在数据库中。
+
+采样任务只带账户标识、版本和登录事实等复核材料，不保留密码或令牌。即使登录请求已经结束，停机也要等已接纳任务的完成通知归还名额。写入结果未知时，下一项任务先换连接，不重放该样本。
+
+### 事件与存储查询
+
+[InstanceServer](InstanceServer.h) 的 `activityDispatcher()` 由 [AdminResourceExecutor](AdminResourceExecutor.cc) 实现。本人查询也走这个执行器，权限由[应用服务](../application/identity/ActivityService.cc)在元数据快照中判断。事件分页和存储汇总都通过元数据队列执行。排队期间取消会收到 `CancelledBeforeStart`，已经开始的查询仍要等工作线程交回结果。HTTP 连接断开不能当作查询已经释放快照。
+
 ## 文件线程与传输
 
 [DiskExecutor](DiskExecutor.h) 固定使用两个线程，各自创建和销毁文件 Store。任务绑定通道，文件句柄和哈希状态不能换线程。默认普通待执行队列为 256、清理队列为 8，加上两项运行任务，最多保留 266 项未消费工作。普通任务不能占清理预留槽。接纳的文件任务仍要执行并交付结果，停止后也不跳过清理。

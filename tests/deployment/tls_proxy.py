@@ -267,7 +267,10 @@ def run(args, key_file=None):
                 _, public = call("GET", info, 200)
                 require(public["capabilities"]["cookie_login"] is True, "proxy cookie capability")
                 start = time.time()
-                fields, value = call("POST", "/api/v1/auth/sessions", 201, credentials, same)
+                agent = "ANOF-Proxy-Sample/17 Linux Firefox/100"
+                client = "private-test-device"
+                fields, value = call("POST", sessions, 201, dict(credentials, client_name=client),
+                                     {**same, "User-Agent": agent, "X-Forwarded-For": "192.0.2.39"})
                 require(set(value) == {"user", "expires_at", "credential_mode"}, "cookie login exposed extra fields")
                 end = time.time()
                 session = fields["set-cookie"]
@@ -300,6 +303,24 @@ def run(args, key_file=None):
                             "current session or expiry mismatch")
                 _, result = call("GET", sessions, 200, headers=auth)
                 require(result["items"] == [dict(r, current=not r["current"]) for r in rows], "bearer perspective")
+                # 代理覆盖伪造地址，显式名称和推断平台只出现在登录详情及本人会话。
+                current = next(r for r in rows if r["current"])
+                require((current["source_ip"], current["client_name"], current["platform"]) ==
+                        ("127.0.0.1", client, "linux"), "proxy login origin")
+                events = "/api/v1/users/me/security-events?type=login_succeeded&limit=1"
+                _, page = call("GET", events, 200, headers=read)
+                cursor = page["next_cursor"]
+                require(cursor, "missing login cursor")
+                _, older = call("GET", events + "&cursor=" + cursor, 200, headers=auth)
+                details = [p["items"][0]["details"] for p in (page, older)]
+                require(any(d["credential_mode"] == "cookie" and d["client_name"] == client and
+                            d["source_ip"] == "127.0.0.1" and d["platform"] == "linux" for d in details),
+                        "login event lost origin")
+                for route in ("/admin/audit-events", "/admin/storage/statistics",
+                              "/admin/users/" + value["user"]["id"] + "/security-events"):
+                    path = "/api/v1" + route
+                    call("GET", path, 200, headers=read)
+                    call("GET", path, 403, headers=dict(read, Origin="https://evil.test"))
                 target = sessions + "/" + next(r["session_id"] for r in rows if not r["current"])
                 call("DELETE", target, 403, headers=read)
                 call("GET", "/api/v1/users/me", 200, headers=dict(auth, Cookie="theme=dark"))
@@ -444,7 +465,7 @@ def run(args, key_file=None):
                 server = None
                 logs += (base / "access.log").read_bytes()
                 logs += (base / "server.err").read_bytes() + (base / "startup.log").read_bytes()
-                for secret in (PASSWORD, cookie, bearer["access_token"], fresh["access_token"], link["token"],
+                for secret in (agent, client, cursor, PASSWORD, cookie, bearer["access_token"], fresh["access_token"], link["token"],
                                share_cookie.split("=", 1)[1], token_grant["access_token"]):
                     require(secret.encode() not in logs, "secret found in process logs")
                 # 正常停止后锁已释放，真实本地校验无需恢复或重建。

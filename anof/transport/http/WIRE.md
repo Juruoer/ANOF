@@ -17,6 +17,9 @@ OPTIONS。
 | `GET /api/v1/server/info` | 200 返回 [API 主版本和服务器能力](#服务器能力) |
 | `POST /api/v1/auth/register`                                        | 匿名注册，201 用户资料，不创建 Session                                  |
 | `POST /api/v1/auth/sessions`                                        | 匿名登录，201 按模式返回 Bearer token 或 Set-Cookie、到期时间及用户资料 |
+| `GET /api/v1/users/me/security-events` | 200 本人[安全记录](#安全记录与管理审计) |
+| `GET /api/v1/admin/users/{user_id}/security-events` | 200 管理员查看指定账户的安全记录 |
+| `GET /api/v1/admin/audit-events` | 200 [管理审计](#安全记录与管理审计)，可按关联账户筛选 |
 | `GET /api/v1/auth/sessions` | 200 返回[本人有效登录和签发上限](#管理本人登录) |
 | `DELETE /api/v1/auth/sessions/{session_id}` | 撤销本人另一条有效登录，成功 204 |
 | `POST /api/v1/auth/sessions/revoke-others` | 退出其他所有登录，保留请求方，无其他登录也返回 204 |
@@ -64,6 +67,7 @@ OPTIONS。
 | `HEAD /api/v1/nodes/{node_id}/content`                              | metadataOnly open，返回完整表示头，无正文、无流式槽                     |
 | `GET /api/v1/nodes/{node_id}/preview` | [在线预览](#在线预览)，支持条件请求和单范围 |
 | `HEAD /api/v1/nodes/{node_id}/preview` | 识别预览类型并返回表示头，无正文 |
+| `GET /api/v1/admin/storage/statistics` | 200 [存储统计](#存储统计)，包括文件引用、物理开销和上传进度 |
 | `GET /api/v1/admin/storage`                                         | 预算、计量、独立 ETag 与磁盘采样                                        |
 | `PUT /api/v1/admin/storage`                                         | 强 If-Match 条件更新预算，200                                           |
 
@@ -110,7 +114,7 @@ Content-Length 或 Transfer-Encoding，由缓冲响应或流式发送器处理�
 | 操作           | 正文字段                                                                                                         |
 |----------------|------------------------------------------------------------------------------------------------------------------|
 | 注册           | 必填 login、display_name、password、invite_token；可选 credential_mode，默认 bearer                              |
-| 登录           | 必填 login、password、credential_mode，模式为 bearer 或 cookie                                                   |
+| 登录           | 必填 login、password、credential_mode，模式为 bearer 或 cookie。可选 `client_name`                                                   |
 | 创建邀请       | max_uses 可省略，默认 1、范围 1～10000；valid_for_seconds 默认 604800、范围 1～2592000；空对象合法，空正文不合法 |
 | 本人改名       | 仅 display_name 字符串                                                                                           |
 | 本人改密       | current_password 和 new_password 字符串                                                                          |
@@ -154,12 +158,17 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
     "preview_utf16": true,
     "preview_quicktime": true,
     "session_management": true,
-    "cookie_login": false
+    "cookie_login": false,
+    "security_events": true,
+    "admin_audit_events": true,
+    "storage_statistics": true
   }
 }
 ```
 
 `api_version` 表示 HTTP API 主版本。能力只描述服务提供的功能，具体操作仍需鉴权。响应不包含程序版本、实例 ID、用户资料或原始配置。携带一个格式正确的账户凭据得到相同结果，即使该登录已到期或撤销。详见[公开查询的凭据检查](SECURITY.md#公开查询的凭据检查)。
+
+`security_events` 对应本人和管理员指定账户的安全记录，`admin_audit_events` 对应管理审计，`storage_statistics` 对应详细存储统计。
 
 客户端忽略未知键，缺失或为 false 的功能不启用。例如未声明 `session_management` 时隐藏会话管理入口。旧服务返回 404 时仍可使用已知基础操作。401 或 403 应先检查凭据与来源，超时或 5xx 表示本次查询失败，避免将其缓存为永久缺少某项能力。
 
@@ -178,6 +187,9 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
       "credential_mode": "cookie",
       "created_at": "2027-01-02T09:00:00.000000Z",
       "expires_at": "2027-01-09T09:00:00.000000Z",
+      "source_ip": "2001:db8::1",
+      "client_name": null,
+      "platform": null,
       "current": false
     },
     {
@@ -185,11 +197,16 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
       "credential_mode": "bearer",
       "created_at": "2027-01-01T09:00:00.000000Z",
       "expires_at": "2027-01-08T09:00:00.000000Z",
+      "source_ip": "192.0.2.1",
+      "client_name": "Desktop",
+      "platform": "linux",
       "current": true
     }
   ]
 }
 ```
+
+每项都含登录时的 `source_ip`、`client_name` 和 `platform`。地址必有值，名称和平台可以各自为 null。客户端名称可能由用户填写，不能用来判断哪一项是当前登录。见[登录来源](SECURITY.md#登录来源)。
 
 列表一次返回 1～128 条有效账户登录，按创建时间降序排列，同一微秒按小写 ID 升序排列。只有请求方的 `current` 为 true。同一设备可有多条登录，分享访问资格不计入列表。公开的 `session_id` 只能用来指认目标，无法用于登录。
 
@@ -199,7 +216,66 @@ CurrentUserView 额外输出 instance_id，保持原用户 ETag；登录、注�
 
 [会话配置](../../../deploy/config.toml)中的 `sessions.lifetime_days` 默认 7 天，范围 1～365。`sessions.max_active_per_user` 默认 32，范围 1～128。Cookie 与 Bearer 共用名额。重启后新期限只影响新登录，调低上限保留旧登录。占用达到或超过上限时，新登录返回 409 `SESSION_LIMIT_REACHED`。可从仍有效的登录退出其他会话，必要时再退出当前会话。若手边没有有效凭据，可等待到期，或请部署者在硬上限内临时提高上限并重启，登录清理后再恢复配置。
 
+## 安全记录与管理审计
+
+下列 GET 请求省略 `/api/v1` 前缀。请使用单一有效账户凭据，不发送正文。成功返回 200、`Cache-Control: no-store` 和 `X-Request-ID`。
+
+| 请求示例 | 可见范围 |
+| --- | --- |
+| `/users/me/security-events?category=session&limit=20` | 只看本人。分类可选 `account`、`session`、`quota`、`transfer` |
+| `/admin/users/40000000-0000-4000-8000-000000000001/security-events?type=login_failed` | 管理员查看指定成员，字段与本人入口相同。禁用、注销中及已注销的账户仍可按原 ID 查询，未知目标返回 404 |
+| `/admin/audit-events?category=invitation` | 管理员查看管理操作。分类可选 `account`、`invitation`、`quota`、`transfer`、`maintenance`。仅此入口接受 `user_id`，匹配操作者或目标，无匹配时返回空页 |
+
+例如，第一项查询只有一条登录失败记录时，响应如下。失败记录采用[有限采样](SECURITY.md#登录与注册)。
+
+```json
+{
+  "items": [{
+    "event_id": "1-7",
+    "occurred_at": "2027-01-01T00:00:00.000000Z",
+    "category": "session",
+    "type": "login_failed",
+    "details": {
+      "credential_mode": "bearer",
+      "source_ip": "192.0.2.1",
+      "client_name": "Desktop",
+      "platform": "linux"
+    }
+  }],
+  "next_cursor": null
+}
+```
+
+例如，管理员查询 `GET /api/v1/admin/audit-events?category=account&type=user_registered` 时，注册人尚无已认证的操作者 ID。响应中的 `subject_id` 指向注册成功的账户。
+
+```json
+{
+  "items": [{
+    "event_id": "1-6",
+    "occurred_at": "2026-12-31T23:59:00.000000Z",
+    "category": "account",
+    "type": "user_registered",
+    "actor": "registration",
+    "actor_id": null,
+    "subject_id": "40000000-0000-4000-8000-000000000001",
+    "details": {"invite_id": "50000000-0000-4000-8000-000000000002"}
+  }],
+  "next_cursor": null
+}
+```
+
+管理审计另有 `actor`（user、registration、local_operator 或 system）、`actor_id` 和 `subject_id`，后两个键无对应账户时为 null。个人注册的 `details` 为 `{}`，管理侧注册和邀请操作可见 `invite_id`。撤销数量 `count` 为整数。设置变化用 `before` 和 `after`，计量值是十进制字符串，例如上传并发恢复继承为 `{"before":"3","after":null}`。速率的 `"0"` 表示不限速。维护事件只返回 `outcome`。各类型和详情见 [OpenAPI](../../../api/openapi.yaml) 的 SecurityEvent 和 AdminAuditEvent。
+
+### 筛选与续页
+
+- `category` 和 `type` 区分大小写，必须属于当前视角且相互匹配。`from` 含起点，`to` 不含终点，采用示例中的六位微秒 UTC 格式，同时提供时要求 `from < to`。每页按当时的 `audit_retention_days` 过滤，默认保留 90 天。
+- `limit` 默认 50，范围 1～200。按时间降序排列，同一微秒按来源编号升序、来源内序号降序排列。`event_id` 由来源编号和序号组成，只在同一实例历史内标识事件，不能当作游标。
+- 将非空 `next_cursor` 原样作为下次的 `cursor`，保持入口、账户、目标、筛选和页长一致。末页为 null。每页重新鉴权，新增记录可能需要刷新首页才能看到，过期记录可能消失。服务重启后从首页重新查询。
+- 未知、重复或空参数、超过 2048 字节或失效的游标返回 400 `INVALID_ARGUMENT`。凭据失效返回 401，权限不足返回 403。查询受限时见[错误分类](#错误分类)。
+
 ## 登录与邀请
+
+登录请求可在三个必填字段外添加 `"client_name":"Desktop"`。名称须为 1～64 个 UTF-8 字节，保留首尾空格，不截断。空串、null、控制字符以及正文自报的 `source_ip` 或 `platform` 均返回 400 `INVALID_ARGUMENT`。省略名称时按[登录来源](SECURITY.md#登录来源)规则识别。登录成功响应不回显来源，查看当前设备请查询[本人登录](#管理本人登录)。
 
 登录失败时按 `error.code` 判断原因。两种凭据模式使用相同的业务码，失败时保留旧 Cookie。
 
@@ -341,7 +417,7 @@ q 为 1～128 UTF-8 字节，保留 `%`、`_`、反斜杠和空格的字面意�
 UTF-8 JSON，最多 1472 字节，完整游标最多 2048 字节，认证标签为 32 字节。签名器先验证原始
 payload，成功后才解析字段；不接受未知、重复字段、旧版本或非规范十进制。编码直接保留非 ASCII UTF-8，不做全量 Unicode 转义。
 
-版本 2 的固定字段为
+上述六类排序列表使用版本 2 的游标，固定字段为
 v、scope、instance_id、user_id、space_id、parent_id、root_node_id、q、sort_by、sort_order、limit、as_of、key、id。不适用字段必须为
 null；as_of 和数值 key 是规范十进制字符串，v 和 limit 是 JSON
 整数。签名包含实例、用户、查询条件、排序、页大小和末项位置；改变排序或页大小须重新从首页查询。应用仍在当前授权快照核对绑定，签名不是权限。
@@ -452,6 +528,29 @@ Storage PUT 要求 content_budget_bytes 规范十进制字符串及唯一强标�
 序列化先校验计量子集和受检求和，但不会仅因异常占用使 retained＋reserved 超过预算就拒绝只读响应。磁盘采样不可用时
 free_bytes、safety_margin_bytes、sampled_at 全为 null。storage ETag 取预算账本 revision，不绑定这些派生计数，revision 不另放入正文。
 
+### 存储统计
+
+管理员按需发送 `GET /api/v1/admin/storage/statistics`，不带查询参数或正文。成功返回 200 和 `Cache-Control: no-store`，不提供 ETag。修改预算仍须从[实例内容预算](#实例内容预算)获取条件标签。以下是加密实例在 `sampled_at` 同一快照中的统计，所有计量值均为十进制字符串。
+
+```json
+{
+  "sampled_at": "2027-01-01T00:00:00.000000Z",
+  "live": {"files": "3", "directories": "1", "logical_bytes": "65538"},
+  "trash": {"files": "2", "directories": "2", "logical_bytes": "65538"},
+  "unique_objects": "3", "unique_bytes": "65538",
+  "shared_objects": "1", "extra_references": "2", "saved_bytes": "65538",
+  "envelope_bytes": "688", "index_bytes": "96",
+  "active_uploads": "1", "confirmed_upload_bytes": "4", "unwritten_bytes": "6",
+  "reserved_bytes": "299", "retained_bytes": "66322",
+  "pending_objects": "0", "pending_bytes": "0",
+  "unavailable_bytes": "0", "quarantined_bytes": "0"
+}
+```
+
+- 正常树不计空间根，回收树计入被移除的根及全部后代。两树共 5 个文件，按对象 ID 合并后有 3 个唯一对象，其中 1 个被多次引用。复制或保存分享可共用对象，独立上传相同内容仍分别计数。额外引用数为 5 − 3，节省的原文字节为 65538 × 2 − 65538。
+- 本例没有待回收和异常对象，保留量为唯一原文、封装和索引之和，即 65538 + 688 + 96。明文实例的封装和索引均为零。待回收量包含删除中的对象。待回收、不可用和隔离字节均已计入 `retained_bytes`，不要再加一次。
+- 活动上传已确认 4 字节，还需写入 6 字节。物理预留为 299 字节，含加密开销及尾块预留。上传终结后，待清理预留也可能尚未释放。不能用 `reserved_bytes` 推算剩余上传量。
+
 ## 内容下载与条件请求
 
 GET／HEAD 内容入口拒绝 query 和正文，只复制 If-Match、If-None-Match、Range、If-Range，合计最多 100 个字段、65536 字节值。普通下载提交 `OpenDownloadCommand`，分享下载提交 `OpenSharedDownload`。应用／runtime 完成授权和文件类型／长度检查，成功后才计算条件；未授权者不能借条件响应探测摘要或长度。HEAD
@@ -522,11 +621,28 @@ Content-Disposition: inline
 | 提交结果未知                                               | 500 COMMIT_OUTCOME_UNKNOWN；写入可能已提交，不自动重试                   |
 | 上传已终止／上传记录限额                                   | 410 UPLOAD_TERMINATED／429 UPLOAD_LIMIT_REACHED                          |
 
+安全记录、管理审计和存储统计都可能返回 503。按 `error.code` 区分原因。例如查询工作量超过预算时，`request_id` 与响应头 `X-Request-ID` 一致。
+
+```json
+{
+  "error": {
+    "code": "QUERY_LIMIT_EXCEEDED",
+    "message": "Service Unavailable",
+    "request_id": "00000000-0000-4000-8000-000000000004",
+    "details": {}
+  }
+}
+```
+
+事件查询可缩小时间范围或增加筛选后从首页重查。统计接口没有筛选参数，持续超限时请带请求 ID 排查。若为 `TEMPORARILY_UNAVAILABLE`，可等待服务恢复后再查。统计计量损坏返回 500 `INTERNAL_ERROR`，不返回部分统计。
+
 上传键、偏移、长度、状态和完成阶段冲突以及实例预算冲突使用对应 409 code。文件管理的
 CROSS_SPACE_MOVE、DIRECTORY_CYCLE、TREE_LIMIT_EXCEEDED、NODE_LIMIT_REACHED、RESTORE_TARGET_UNAVAILABLE 和 NOT_A_FILE 也为
 409。未认证为 401，不可见资源通常由应用返回 404；这些业务结论不能由 transport 的格式检查代替。
 
 ## 读取的调度入口
+
+[安全记录与管理审计](#安全记录与管理审计)及[存储统计](#存储统计)通过 [ActivityDispatcher](../../application/ports/ActivityDispatcher.h) 读取。事件游标与排序列表共用[签名封装](internal/CursorJson.h)，使用独立的 `v=1`、`kind=activity` 载荷，不能混用。
 
 六类排序列表统一经 BrowseDispatcher；回收站详情和恢复分别提交 GetHistoricalTrashCommand 与 RestoreOriginalPathCommand。DriveDispatcher 负责节点修改、复制、移入回收站和永久删除。恢复条件仍完整交给应用，在身份和可见性检查后判断条件类型与版本。
 

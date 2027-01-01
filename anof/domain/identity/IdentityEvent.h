@@ -4,8 +4,12 @@
 
 #include <anof/core/Clock.h>
 #include <anof/core/Id.h>
+#include <anof/core/SettingChange.h>
 #include <anof/domain/drive/Quota.h>
+#include <anof/domain/identity/LoginOrigin.h>
+#include <anof/domain/instance/QuotaDefaults.h>
 
+#include <optional>
 #include <variant>
 
 namespace anof {
@@ -34,13 +38,27 @@ struct UserRegistered {
 };
 
 /// 记录会话签发，不能包含可重放凭据。
-struct SessionCreated {
-    UserId subject;
+struct LoginFact {
+    CredentialMode mode;
+    LoginOrigin origin;
 };
 
-/// 记录会话撤销，与账户禁用区分。
+/// 会话签发和登录来源同事务落库。
+struct SessionCreated {
+    UserId subject;
+    LoginFact login;
+};
+
+/// 批量退出即使实际只撤销一条，也应记录发起的操作。
+enum class RevocationKind { Logout,
+                            Single,
+                            Others };
+
+/// 记录实际撤销方式及条数，零变化不产生事件。
 struct SessionRevoked {
     UserId subject;
+    RevocationKind kind;
+    SessionCount count;
 };
 
 /// 标识由本地管理流程发起的密码重置。
@@ -74,12 +92,15 @@ struct DisplayNameChanged {
 struct QuotaChanged {
     UserId actor;
     QuotaScope scope;
+    std::optional<UserId> subject{};
+    SettingChange<QuotaDelta> limits;
 };
 
 /// 标识实例的新账户默认额度发生变更。
 struct QuotaDefaultsChanged {
     UserId actor;
     InstanceId instance;
+    SettingChange<QuotaDefaults> limits;
 };
 
 /// 按事件种类保留身份或额度变更的审计事实。

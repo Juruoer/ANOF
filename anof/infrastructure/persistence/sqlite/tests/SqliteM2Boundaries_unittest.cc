@@ -80,7 +80,7 @@ NewSession session(unsigned number) {
     bytes[0] = static_cast<std::uint8_t>(number);
     auto seed = bootstrapSeed();
     return { SessionDigest{ bytes }, seed.adminUserId, AuthEpoch{},
-             CredentialMode::Bearer, seed.createdAt, seed.createdAt + std::chrono::hours(1) };
+             CredentialMode::Bearer, seed.createdAt, seed.createdAt + std::chrono::hours(1), LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } };
 }
 InviteDigest inviteDigest() { return InviteDigest{ InviteDigest::Bytes{ 1 } }; }
 /// 单向放行另一工作线程以固定写入、竞争和提交次序。
@@ -157,7 +157,7 @@ void compete(Race race, bool rollbackFirst = false) {
             if (wins) {
                 require(tx.sessions().insert(session(second ? 33 : 32)));
                 require(tx.identityAudit().append(
-                    { bootstrapId<RequestId>(second ? 9 : 8), seed.createdAt, SessionCreated{ seed.adminUserId } }));
+                    { bootstrapId<RequestId>(second ? 9 : 8), seed.createdAt, SessionCreated{ seed.adminUserId, LoginFact{ CredentialMode::Bearer, LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } } } }));
             }
         }
     };

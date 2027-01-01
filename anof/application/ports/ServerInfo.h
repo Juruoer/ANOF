@@ -11,5 +11,8 @@ struct ServerInfo {
     bool previewQuickTime = false;
     bool sessionManagement = false;
     bool cookieLogin = false;
+    bool securityEvents = false;
+    bool adminAuditEvents = false;
+    bool storageStatistics = false;
 };
 }  // namespace anof

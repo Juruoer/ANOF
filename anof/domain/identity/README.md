@@ -26,6 +26,10 @@
 
 [Session.h](Session.h) 区分签发时交给调用者的令牌、写入仓储的摘要和列表展示的 `ActiveSession`。每条登录另有一个公开的 `SessionId`，供本人指定撤销目标。知道 ID 不能代替持有凭据。
 
+[LoginOrigin.h](LoginOrigin.h) 把可信入口确定的地址和客户端提供的展示信息分开。地址取自登录请求，名称和平台可以各自缺省，后续请求不会更新它们。不能根据名称或平台合并会话。
+
+[Activity.h](Activity.h) 定义事件类型与可见范围。个人和管理员查指定账户时都得到 `SecurityEvent`，管理操作使用独立的 `AdminAuditEvent`。同一时刻的记录还要按来源和来源内序号区分。`ActivityPosition` 保存这三个排序值，`ActivityBinding` 则限定谁能在哪次查询中使用这个位置。
+
 [SessionSettings](SessionSettings.h) 限制新登录的期限和名额。期限按签发时刻加整天计算，超出时间类型范围时拒绝签发。列表的硬上限为 128，独立于当前配置的签发上限，避免重启降额后漏掉仍然有效的登录。
 
 [IdentityEvent.h](IdentityEvent.h) 使用 variant 要求事件对应的归属字段，不接受任意 action 或秘密载荷。领域值不负责事件持久化。

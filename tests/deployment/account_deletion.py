@@ -227,6 +227,15 @@ def exercise(exe, base):
             reuse = api.register(fresh_invite)
             require(reuse["id"] != user["id"], "historical ID reused")
             new_member = api.login(True)
+            # 登录名可复用。旧 ID 保留注销历史，但不再展示登录来源。
+            history = target + "/security-events"
+            old = api.call("GET", history, auth=administrator)["items"]
+            logins = [row["details"] for row in old if row["type"] == "login_succeeded"]
+            require(logins and all(d["source_ip"] is d["client_name"] is d["platform"] is None for d in logins),
+                    "deleted user origin visible")
+            require(any(row["type"] == "deletion_completed" for row in old), "missing deletion history")
+            new = api.call("GET", ME + "/security-events", auth=new_member)["items"]
+            require(not {r["event_id"] for r in new}.intersection(r["event_id"] for r in old), "history reused")
             require(api.call("GET", task, auth=administrator) == final, "registration changed historical task")
             new_spaces = api.call("GET", "/spaces", auth=new_member)["items"]
             require(all(s["id"] != private["id"] for s in new_spaces), "private space reused")

@@ -4,10 +4,11 @@
 
 ## 选择覆盖范围
 
-[tests/CMakeLists.txt](tests/CMakeLists.txt) 通过根目录的共享 Boost.Test helper 注册 18 个可执行目标，逐目标显式设置 unit／http 标签和 30 秒 CTest 超时，浏览器安全与 Browse 协议目标另带 security 标签；这些测试使用假应用端口，真实回环网络用于验证 HTTP 组件，不等同于真实存储／runtime 集成。公开头的独立编译检查是构建目标，不作为运行测试计数。注册约定统一见[项目测试说明](../../../tests/README.md#添加或整理测试)。
+[tests/CMakeLists.txt](tests/CMakeLists.txt) 通过根目录的共享 Boost.Test helper 注册 19 个可执行目标，逐目标显式设置 unit／http 标签和 30 秒 CTest 超时，浏览器安全、Browse 协议和活动协议目标另带 security 标签；这些测试使用假应用端口，真实回环网络用于验证 HTTP 组件，不等同于真实存储／runtime 集成。公开头的独立编译检查是构建目标，不作为运行测试计数。注册约定统一见[项目测试说明](../../../tests/README.md#添加或整理测试)。
 
 | 目标与源码 | 主要覆盖 |
 | --- | --- |
+| `anof_http_activity_protocol_unittest`：[ActivityProtocol_unittest.cc](tests/ActivityProtocol_unittest.cc) | 事件类型与视角、时间边界、验签后的字段检查、同微秒顺序、继承设置和加密存储计量 |
 | `anof_http_browser_security_unittest`：[BrowserSecurity_unittest.cc](tests/BrowserSecurity_unittest.cc) | 永久注销与任务分页、常规批量写入、分享管理、密码挑战、保存副本与原生预览、管理员概况与实时占用、断连和超时、Cookie 清除与保留、Host/Origin/CSRF、服务器能力、会话管理、登录/注册、me 实例 ID、上传与下载 |
 | `anof_http_drive_protocol_unittest`：[DriveProtocol_unittest.cc](tests/DriveProtocol_unittest.cc) | Node/Trash 条件种类、严格 JSON/查询/游标、Trash DTO、上传删除证据、GC/节点统计和错误映射 |
 | `anof_http_drive_handlers_unittest`：[DriveHandlers_unittest.cc](tests/DriveHandlers_unittest.cc) | 八个类型化入口、异类条件交应用、成功头/204、过载/停止/迟到/超时、共享容量和 keep-alive |
@@ -66,12 +67,23 @@ Release 使用对应的 release-tests preset，顺序执行，不与 Debug 共�
 
 | 排查场景 | 测试入口 |
 | --- | --- |
-| 能力响应意外依赖账户 | `serverInfoIsIndependentOfIdentity` 核对匿名、Cookie、Bearer 的相同响应，检查七项字段、错误凭据、无摘要调用和无投递 |
+| 能力响应意外依赖账户 | `serverInfoIsIndependentOfIdentity` 核对匿名、Cookie、Bearer 的相同响应，检查十项能力、错误凭据、无摘要调用和无投递 |
 | 列表丢项或标错当前登录 | `listMixedLoginsKeepsCurrentMarker` 核对两种访问视角。[身份协议测试](tests/IdentityProtocol_unittest.cc)检查 128／129 条、同刻排序、重复 ID 与唯一 current |
 | 撤销清错 Cookie 或发生重试 | `sessionManagementRejectsBeforeSubmission`、`revocationKeepsCurrentCookie` 和 `revokeOthersRetiresOnceAfterTimeout` 覆盖来源保护、空正文、目标、204、限流、拒绝、提交未知和迟到完成 |
 | Cookie 到期与服务器不一致 | [身份协议测试](tests/IdentityProtocol_unittest.cc)用固定时刻验证两天期限和不足一秒的余量。[浏览器集成测试](../../../tests/integration/HttpBrowserSecurity_unittest.cc)按请求两端的 UTC 和 expires_at 核对 Max-Age，验证到期边界及不续期 |
 | 重启降额、竞争最后一个名额、已撤销凭据查询能力 | `anof_session_management_process_test` 运行[真实服务](../../../tests/deployment/session_management.py)。[身份执行器](../../../tests/integration/IdentityExecutor_unittest.cc)验证登录与撤销交错 |
 | 跨账户隔离、重复撤销和零变化 | [TLS 代理测试](../../../tests/deployment/tls_proxy.py)核对同一账户的两种凭据与另一账户。[会话仓储测试](../../infrastructure/persistence/sqlite/tests/SqliteSessionManagement_unittest.cc)核对事务和审计 |
+
+## 安全记录与存储统计
+
+| 要核对的行为 | 测试入口 |
+| --- | --- |
+| 显式名称的 UTF-8 字节边界、重复字段、浏览器匹配顺序、超长或重复 User-Agent | [身份协议](tests/IdentityProtocol_unittest.cc)和[直连登录](tests/IdentityHandlers_unittest.cc) |
+| 可信代理、非法输入零投递、游标篡改、注销后来源隐藏、管理字段、预算错误和超时后的迟到完成 | [浏览器回环](tests/BrowserSecurity_unittest.cc)中的 `proxyLoginCarriesVerifiedOriginWithoutEcho` 和 `activity` 开头的用例。用受控调度器区分排队取消和运行中完成 |
+| 保留期边界、两页间清理、重启后的旧游标 | [真实 HTTP 身份测试](../../../tests/integration/HttpIdentity_unittest.cc) |
+| 跨账户及跨目标拒绝、同内容独立上传、复制及保存的共享引用、回收与还原、加密开销及上传预留 | `anof_activity_process_test` 运行[真实进程](../../../tests/deployment/activity.py)。[文件管理集成测试](../../../tests/integration/HttpDrive_unittest.cc)另对照 GC 前后的统计和预算 |
+
+定位翻页失败时，先用[活动协议测试](tests/ActivityProtocol_unittest.cc)排除格式和字段错误。回环测试控制命令及返回值，真实签名密钥、身份复核和保留期过滤需在集成测试中核对。
 
 ## 登录失败与邀请历史
 
@@ -142,7 +154,7 @@ DTO 校验通过 Browse、创建键重放和移入回收站的响应函数执行
 
 ## 分享与来源矩阵
 
-[浏览器回环测试](tests/BrowserSecurity_unittest.cc) 的 `allOperationsShareOriginProtectionBeforeDispatch` 对 69 条路径上的全部 94 个操作发送错误 Origin，检查 403、无业务投递、无意外 Cookie、静态路由模板和请求 ID。新增路由时需同步 [OpenAPI](../../../api/openapi.yaml)、[注册表](HttpApi.cc) 和该测试的路由矩阵。
+[浏览器回环测试](tests/BrowserSecurity_unittest.cc) 的 `allOperationsShareOriginProtectionBeforeDispatch` 对 73 条路径上的全部 98 个操作发送错误 Origin，检查 403、无业务投递、无意外 Cookie、静态路由模板和请求 ID。新增路由时需同步 [OpenAPI](../../../api/openapi.yaml)、[注册表](HttpApi.cc) 和该测试的路由矩阵。
 
 | 排查场景 | 模块内的检查 |
 | --- | --- |

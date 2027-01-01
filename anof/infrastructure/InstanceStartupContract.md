@@ -6,7 +6,7 @@
 
 ## 实例布局
 
-实例格式与 SQLite schema 均为 **14**。以下路径相对实例根目录。加密实例的内容主密钥由部署者单独保管，位于实例目录之外。
+实例格式与 SQLite schema 均为 **15**。以下路径相对实例根目录。加密实例的内容主密钥由部署者单独保管，位于实例目录之外。
 
 ```text
 <instance>/
@@ -27,7 +27,7 @@
 
 初始化、启动和离线检查使用同一组[格式常量](../domain/instance/InstanceFormat.h)。SQLite 同时核对 `user_version`、`schema_info` 和表、索引及触发器的实际定义。改动 DDL 时核对[建库与校验](persistence/sqlite/CONTRACTS.md#打开连接与校验结构)，不能只修改版本号。
 
-[产品备份清单](storage/local/internal/BackupEncoding.cc)记录 `backup_format=3`、`schema=14`、`format=14` 及内容绑定。[检查报告和修复计划](../domain/instance/InstanceFormat.h)仍用格式 2，记录实例和数据库版本 14。遇到不匹配的实例、初始化标记或备份时保留现场，不自动迁移。[恢复](storage/local/CONTRACTS.md#备份与恢复发布)保留内容密钥绑定，分别生成新的邀请密钥和分享密钥。
+[产品备份清单](storage/local/internal/BackupEncoding.cc)记录 `backup_format=3`、`schema=15`、`format=15` 及内容绑定。[检查报告和修复计划](../domain/instance/InstanceFormat.h)仍用格式 2，记录实例和数据库版本 15。遇到不匹配的实例、初始化标记或备份时保留现场，不自动迁移。[恢复](storage/local/CONTRACTS.md#备份与恢复发布)保留内容密钥绑定，分别生成新的邀请密钥和分享密钥。
 
 业务打开和普通启动不创建缺失数据库、不升级或静默重置数据。格式不支持时拒绝打开，不能删除标记或手工改版本号来绕过检查。
 
@@ -80,13 +80,13 @@ schema 创建和业务引导是两个事务。引导失败保留文件和 pendin
 `initialization.pending` 最多 4096 字节，精确包含七个字段。`version` 是初始化协议版本。下面是明文实例的示例。
 
 ```json
-{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":14,"target_format":14,"content_format":0,"key_id":null}
+{"version":1,"operation_id":"12345678-1234-4234-8234-123456789ab1","instance_id":"12345678-1234-4234-8234-123456789abc","target_schema":15,"target_format":15,"content_format":0,"key_id":null}
 ```
 
 `instance.json` 同样最多 4096 字节，精确包含四个字段。
 
 ```json
-{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":14,"content_format":0,"key_id":null}
+{"instance_id":"12345678-1234-4234-8234-123456789abc","format_version":15,"content_format":0,"key_id":null}
 ```
 
 两个标记中的 `content_format` 和 `key_id` 必须与数据库 `content_binding` 匹配。明文使用 0 和 null，加密使用 1 和 64 位小写十六进制[密钥标识](crypto/CONTRACTS.md#内容密钥与身份)。标记中没有密钥原文或路径。
@@ -99,7 +99,7 @@ rename/unlink 已发生但同步无法确认时，返回带阶段的 `Publicatio
 
 ## 普通启动验证到哪里
 
-[带保护对象的实例维护](persistence/sqlite/SqliteInstanceMaintenance.cc)和业务 Store 共用 [openVerifiedContentConnection](persistence/sqlite/SqliteInstanceFiles.cc)。它拒绝 pending，复核持锁路径、格式、数据库身份和内容绑定，检查 schema、外键、引导记录、空间根、额度、密码编码预算、内容归属、块版本及账目。注销中的账户仍须保有私有空间，注销完成后检查历史身份与任务。已过保留期的初始化审计可以被清理。
+[带保护对象的实例维护](persistence/sqlite/SqliteInstanceMaintenance.cc)和业务 Store 共用 [openVerifiedContentConnection](persistence/sqlite/SqliteInstanceFiles.cc)。它拒绝 pending，复核持锁路径、格式、数据库身份和内容绑定，检查 [schema 和审计序号高水位](persistence/sqlite/CONTRACTS.md#打开连接与校验结构)、外键、引导记录、空间根、额度、密码编码预算、内容归属、块版本及账目。注销中的账户仍须保有私有空间，注销完成后检查历史身份与任务。已过保留期的初始化审计可以被清理。
 
 启动时还要核对 `invite.key`、`share.key` 与数据库中的实例身份和密钥标识。分批认证[邀请](persistence/sqlite/internal/InviteEvidence.cc)及[分享](persistence/sqlite/internal/ShareEvidence.cc)的回看密文和摘要，包括已经失效但仍保留凭据的记录。恢复产生的分享历史必须没有凭据。密钥缺失、被替换或认证失败均阻止启动，不能通过生成新密钥绕过检查。
 
@@ -110,6 +110,8 @@ rename/unlink 已发生但同步无法确认时，返回带阶段的 `Publicatio
 这种检查可能触发 SQLite 的 WAL/SHM 管理，不能当作源文件字节不变的检查工具。需要保留损坏源原样时，使用[离线捕获](system/README.md#离线获取和捕获)，只在副本打开 SQLite。
 
 结构维护允许可解释的待恢复上传和超预算状态。[上传恢复](../application/transfer/TransferRecovery.cc)还要核对维护状态、隔离证据、上传确认点和删除意图，按[文件恢复规则](storage/local/CONTRACTS.md#确认一次-patch)处理可恢复内容并复核账本。未完成离线维护或无法确认内容时不能进入正常服务。
+
+启动对账在同一读快照中按空间和公共贡献者汇总活动上传的逻辑预留，终态待清理上传只计入物理预留。每个回收条目展开一次，按节点 ID 保存成员信息，供已完成上传逐条核对结果。对账结束即释放这些信息，在线[存储组成查询](persistence/sqlite/ACTIVITY.md#存储组成)按请求重新读取。
 
 ## 错误与实现入口
 

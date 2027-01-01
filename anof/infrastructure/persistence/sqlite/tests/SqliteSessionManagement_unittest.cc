@@ -67,7 +67,7 @@ struct Fixture {
         std::filesystem::remove_all(base, ignored);
     }
     NewSession login(std::uint8_t n) const {
-        return { SessionDigest({ n }), user, AuthEpoch{}, n == 1 ? CredentialMode::Bearer : CredentialMode::Cookie, now, now + std::chrono::hours(1) };
+        return { SessionDigest({ n }), user, AuthEpoch{}, n == 1 ? CredentialMode::Bearer : CredentialMode::Cookie, now, now + std::chrono::hours(1), LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } };
     }
     void issue(unsigned total) {
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
@@ -92,7 +92,7 @@ BOOST_FIXTURE_TEST_CASE(uuid_and_schema_evidence, Fixture) {
     // 在真实插入之前占用候选标识，令外层语句命中唯一约束。
     BOOST_REQUIRE(db->execute(
         "CREATE TEMP TRIGGER collide BEFORE INSERT ON sessions BEGIN "
-        "INSERT INTO sessions SELECT zeroblob(32),NEW.user_id,NEW.auth_epoch,NEW.expires_at,0,NEW.created_at,'cookie',NEW.session_id; END"));
+        "INSERT INTO sessions SELECT zeroblob(32),NEW.user_id,NEW.auth_epoch,NEW.expires_at,0,NEW.created_at,'cookie',NEW.session_id,NEW.source_ip,NULL,NULL; END"));
     {
         SqliteMetadataTransaction tx(*db, active, bootstrapBudget);
         BOOST_REQUIRE(tx.begin());
@@ -179,7 +179,7 @@ BOOST_FIXTURE_TEST_CASE(revoke_and_audit_share_one_writer, Fixture) {
         auto attempt = concurrent.begin();
         BOOST_REQUIRE(!attempt);
         BOOST_CHECK(attempt.error().code == ErrorCode::Retryable);
-        auto audit = tx.identityAudit().append({ seed.requestId, now, SessionRevoked{ user } });
+        auto audit = tx.identityAudit().append({ seed.requestId, now, SessionRevoked{ user, RevocationKind::Others, SessionCount::from(2).value() } });
         BOOST_CHECK_EQUAL(bool(audit), !failure);
         BOOST_CHECK_EQUAL(bool(tx.commit()), !failure);
     }
@@ -204,7 +204,7 @@ BOOST_FIXTURE_TEST_CASE(unknown_commit_preserves_revoke_and_single_audit, Fixtur
         BOOST_REQUIRE_EQUAL(rows.size(), 2);
         auto target = rows[0].current ? rows[1].id : rows[0].id;
         BOOST_REQUIRE(repo.revokeOther(user, current, target, now));
-        BOOST_REQUIRE(tx.identityAudit().append({ seed.requestId, now, SessionRevoked{ user } }));
+        BOOST_REQUIRE(tx.identityAudit().append({ seed.requestId, now, SessionRevoked{ user, RevocationKind::Single, SessionCount::from(1).value() } }));
         sqlite3_wal_hook(db->handle(), [](void*, sqlite3* handle, const char*, int) {
             sqlite3_wal_hook(handle, nullptr, nullptr);
             return SQLITE_IOERR; }, nullptr);

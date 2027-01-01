@@ -1,8 +1,46 @@
 #include <anof/transport/http/JsonResponse.h>
 #include <anof/transport/http/internal/IdentityJson.h>
+#include <arpa/inet.h>
+
+#include <algorithm>
 
 namespace anof::http::internal {
 using Json = nlohmann::json;
+Result<Json> originJson(const std::optional<LoginOrigin>& origin) {
+    Json fields{ { "source_ip", nullptr }, { "client_name", nullptr }, { "platform", nullptr } };
+    if (!origin) return fields;
+    const auto& bytes = origin->source.bytes();
+    const bool mapped = std::all_of(bytes.begin(), bytes.begin() + 10, [](auto b) { return !b; }) &&
+                        bytes[10] == 255 && bytes[11] == 255;
+    char ip[INET6_ADDRSTRLEN];
+    if (!inet_ntop(mapped ? AF_INET : AF_INET6, bytes.data() + (mapped ? 12 : 0), ip, sizeof(ip)))
+        return ErrorCode::InternalError;
+    fields["source_ip"] = ip;
+    if (origin->client.name) fields["client_name"] = origin->client.name->value();
+    if (origin->client.platform) {
+        const char* name = nullptr;
+        switch (*origin->client.platform) {
+        case ClientPlatform::Android:
+            name = "android";
+            break;
+        case ClientPlatform::Ios:
+            name = "ios";
+            break;
+        case ClientPlatform::Windows:
+            name = "windows";
+            break;
+        case ClientPlatform::Macos:
+            name = "macos";
+            break;
+        case ClientPlatform::Linux:
+            name = "linux";
+            break;
+        }
+        if (!name) return ErrorCode::InternalError;
+        fields["platform"] = name;
+    }
+    return fields;
+}
 std::string userTag(const UserProfile& user) {
     return "\"user-" + user.id.toString() + "-" + std::to_string(user.revision.value()) + "\"";
 }

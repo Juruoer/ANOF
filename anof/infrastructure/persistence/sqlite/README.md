@@ -14,6 +14,8 @@ Store 独占连接，快照和事务借用 Store；这些对象都在所属元�
 |---|---|
 | 连接设置、读快照、提交失败和仓储条件更新 | [事务与仓储契约](CONTRACTS.md) |
 | 本人登录列表、撤销和到期清理 | [会话契约](CONTRACTS.md#登录会话的查询与撤销) · [会话仓储](SqliteSessionRepository.cc) · [事务与维护测试](tests/SqliteSessionManagement_unittest.cc) |
+| 登录来源、失败采样和跨表分页 | [安全记录与管理审计](ACTIVITY.md) · [查询实现](SqliteActivity.cc) |
+| 引用节省量、加密开销和预留核对 | [存储组成](ACTIVITY.md#存储组成) · [统计实现](SqliteComposition.cc) |
 | 邀请回看、删除与注册消费 | [邀请历史与审计](CONTRACTS.md#邀请历史与审计) · [维护校验](internal/InviteEvidence.cc) |
 | 账户传输策略的版本与审计、整树复制的计费与提交 | [传输策略与目录复制](CONTRACTS.md#传输策略与目录复制) · [SQLite 共享契约工厂及故障测试](tests/SqliteTestTransferPolicyBackend.cc) |
 | 默认配额、过时标签和审计 | [默认配额与设置版本](CONTRACTS.md#默认配额与设置版本) · [管理资源测试](tests/SqliteTestAdminResourceBackend.cc) |

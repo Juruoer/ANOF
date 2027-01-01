@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace anof {
-/// 可信入口从 socket peer 地址构造；不接受 JSON、X-Forwarded-For 或客户端自报来源。
+/// 可信入口从连接对端或经代理策略核实的唯一地址构造，不能采信客户端自报地址。
 /// IPv4 统一为 IPv4-mapped IPv6，避免相同来源使用两种表示绕过限流。
 class AuthenticationSource {
 public:
@@ -18,6 +18,8 @@ public:
         return AuthenticationSource(value);
     }
     static AuthenticationSource ipv6(std::array<std::uint8_t, 16> bytes) { return AuthenticationSource(bytes); }
+    /// 以网络字节序交给持久化和展示层。
+    const std::array<std::uint8_t, 16>& bytes() const noexcept { return bytes_; }
     friend bool operator==(const AuthenticationSource& a, const AuthenticationSource& b) { return a.bytes_ == b.bytes_; }
 
 private:

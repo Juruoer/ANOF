@@ -20,6 +20,8 @@ public:
         sqlite3_progress_handler(db_, static_cast<int>(quantum_), progress, this);
     }
     ~QueryGuard() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+    /// 返回进度回调是否实际请求了 SQLite 中断。
+    bool interrupted() const noexcept { return limited_; }
     /// 同时检查已触发的指令限制和本次查询的墙钟耗时。
     bool exceeded() { return limited_ || std::chrono::steady_clock::now() - start_ >= budget_.elapsed; }
     /// 只有预算实际耗尽时才把数据库错误归类为查询超限。

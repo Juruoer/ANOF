@@ -64,7 +64,7 @@ struct Scenario {
         auto store = backend->connect();
         auto tx = checked(store->beginWrite());
         SessionDigest digest(SessionDigest::Bytes{ key });
-        BOOST_REQUIRE(tx->sessions().insert({ digest, owner, AuthEpoch{}, mode, clock.current, clock.expires }));
+        BOOST_REQUIRE(tx->sessions().insert({ digest, owner, AuthEpoch{}, mode, clock.current, clock.expires, LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } }));
         BOOST_REQUIRE(tx->commit());
         return { { digest, mode }, InviteSample{}.request };
     }

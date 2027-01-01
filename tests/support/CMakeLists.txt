@@ -41,3 +41,8 @@ set_tests_properties(anof_session_preview_unittest PROPERTIES TIMEOUT 10 LABELS 
 target_sources(anof_session_preview_unittest PRIVATE PreviewInputFixture.h SessionManagementFixture.h)
 target_link_libraries(anof_session_preview_unittest PRIVATE anof_application)
 target_compile_options(anof_session_preview_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_activity_unittest Activity_unittest.cc)
+set_tests_properties(anof_activity_unittest PROPERTIES TIMEOUT 10 LABELS "unit;domain;application;security")
+target_link_libraries(anof_activity_unittest PRIVATE anof_application)
+target_compile_options(anof_activity_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

@@ -3,6 +3,14 @@ add_subdirectory(support)
 
 # 每个公共头文件单独编译，防止依赖其他头文件的偶然 include 顺序。
 set(public_headers
+        anof/core/SettingChange.h
+        anof/domain/identity/LoginOrigin.h
+        anof/domain/identity/Activity.h
+        anof/domain/drive/StorageComposition.h
+        anof/application/ports/ActivityRepository.h
+        anof/application/ports/ActivityDispatcher.h
+        tests/support/ActivityFixture.h
+        tests/persistence_contract/ActivitySamples.h
         anof/domain/identity/SessionSettings.h
         anof/application/ports/SessionManagementRepository.h
         anof/application/ports/SessionManagementDispatcher.h
@@ -156,6 +164,8 @@ set(contract_headers
         anof/domain/drive/Space.h
         anof/domain/identity/AuthenticationSource.h
         anof/application/identity/AccountService.h
+        anof/application/identity/SessionAuthorization.h
+        anof/application/identity/ActivityService.h
         anof/application/identity/AccountCommands.h
         anof/application/identity/IdentityService.h
         anof/application/identity/InviteBinding.h

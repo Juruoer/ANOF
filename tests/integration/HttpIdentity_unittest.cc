@@ -75,6 +75,38 @@ BOOST_AUTO_TEST_CASE(invite_consumption_rolls_back_and_revocation_reaches_http) 
     BOOST_CHECK_EQUAL(revoked["error"]["code"].get<std::string>(), "INVITE_UNAVAILABLE");
 }
 
+// 在两次 HTTP 读取之间用独立连接提交保留期清理，严格早于界线的行消失，边界行仍可续读。
+BOOST_AUTO_TEST_CASE(activity_cursor_rechecks_retained_rows_and_restart_key) {
+    Fixture f;
+    const auto start = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::system_clock::now());
+    f.controlledUtc = std::make_shared<std::atomic<std::int64_t>>(start.time_since_epoch().count());
+    f.start();
+    auto token = f.login();
+    ++*f.controlledUtc;
+    f.login();
+    ++*f.controlledUtc;
+    f.login();
+    const std::string path = "/api/v1/users/me/security-events?type=login_succeeded";
+    const auto before = f.call("GET", path, 200, nullptr, token);
+    BOOST_REQUIRE_EQUAL(before.at("items").size(), 3U);
+    auto page = f.call("GET", path + "&limit=1", 200, nullptr, token);
+    const auto next = path + "&limit=1&cursor=" + page.at("next_cursor").get<std::string>();
+    {
+        auto resources = makeInstanceMetadataResources(*f.activeLease, *f.activeKeys);
+        BOOST_REQUIRE(resources && resources.value().auditRetention);
+        auto removed = resources.value().auditRetention->eraseExpired({ start + std::chrono::microseconds(1) });
+        BOOST_REQUIRE(removed && removed.value().removed.value() > 0);
+    }
+    page = f.call("GET", next, 200, nullptr, token);
+    BOOST_REQUIRE_EQUAL(page.at("items").size(), 1U);
+    BOOST_CHECK(page.at("items").at(0) == before.at("items").at(1));
+    BOOST_CHECK(page.at("next_cursor").is_null());
+    f.stop();
+    f.start();
+    f.call("GET", next, 400, nullptr, token);
+    BOOST_CHECK_EQUAL(f.call("GET", path, 200, nullptr, token).at("items").size(), 2U);
+}
+
 // 会话数已满返回冲突，来源请求过快返回限流。
 BOOST_AUTO_TEST_CASE(real_session_cap_is_409_and_peer_rate_limit_is_429) {
     Fixture f;
@@ -458,6 +490,11 @@ BOOST_AUTO_TEST_CASE(resource_routes_enforce_admin_and_use_loaded_configuration_
     BOOST_CHECK(f.call("PUT", defaults, 200, changed, admin, "If-Match: " + tag + "\r\n") == changed);
     f.call("PUT", defaults, 412, body, admin, "If-Match: " + tag + "\r\n");
     BOOST_CHECK(f.call("GET", defaults, 200, nullptr, admin) == changed);
+    auto audit = f.call("GET", "/api/v1/admin/audit-events?type=quota_defaults_changed", 200, nullptr, admin);
+    BOOST_REQUIRE_EQUAL(audit.at("items").size(), 1U);
+    const auto& change = audit.at("items").at(0).at("details");
+    BOOST_CHECK(change.at("before") == body);
+    BOOST_CHECK(change.at("after") == changed);
     auto overview = f.call("GET", limits, 200, nullptr, admin);
     BOOST_CHECK(overview.at("quota_defaults") == changed);
     BOOST_CHECK(overview.at("transfer_rate_defaults") == f.call("GET", "/api/v1/admin/transfer-rate-defaults", 200, nullptr, admin));

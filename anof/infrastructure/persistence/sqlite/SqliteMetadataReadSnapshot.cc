@@ -20,6 +20,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteTreeRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUploadRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteUserRepository.h>
+#include <anof/infrastructure/persistence/sqlite/internal/ActivityRead.h>
 #include <anof/infrastructure/persistence/sqlite/internal/ContentRows.h>
 namespace anof::infrastructure::sqlite {
 namespace {
@@ -225,8 +226,11 @@ public:
 };
 /// 在一条只读事务中向各业务端口提供一致的元数据视图。
 /// 开始快照后，各读取器借用同一个上下文。销毁快照时先释放读取器，再结束事务并归还连接。
-class Snapshot final : public ShareQueries<ShareReader>, public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader, public ContentReader {
+class Snapshot final : public ShareQueries<ShareReader>, public DeletionListingSnapshot, public TransferPolicyReader, public DownloadConcurrencyReader, public ContentReader, public ActivityReader {
 public:
+    Result<Page<SecurityEvent, ActivityPosition>> securityEvents(const ActivityQuery& q) override { return detail::securityEvents(context_, q); }
+    Result<Page<AdminAuditEvent, ActivityPosition>> auditEvents(const ActivityQuery& q) override { return detail::auditEvents(context_, q); }
+    Result<StorageComposition> storageComposition(UtcTime at, QueryBudget b) override { return detail::storageComposition(context_, at, b); }
     Result<ContentBinding> contentBinding() override { return detail::ContentRows(context_).contentBinding(); }
     /// 读取上传当前拥有的内容确认点。
     Result<ContentCheckpoint> checkpoint(UploadId id) override { return detail::ContentRows(context_).checkpoint(id); }

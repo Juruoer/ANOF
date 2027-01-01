@@ -44,7 +44,7 @@ void checkRow(TestAdminResourceBackend& backend, const InstanceSettings& before,
 
 IdentityEvent event(TestAdminResourceBackend& backend, const InstanceSettings& row) {
     return { RequestId::parse("00000000-0000-4000-8000-000000000123").value(), row.initializedAt,
-             QuotaDefaultsChanged{ backend.administrator(), row.instanceId } };
+             QuotaDefaultsChanged{ backend.administrator(), row.instanceId, SettingChange<QuotaDefaults>{ take(quotaDefaultsView(row)).value, replacement(row) } } };
 }
 
 void reject(MetadataStore& store, QuotaDefaultsTag tag, const QuotaDefaults& value, ErrorCode error) {

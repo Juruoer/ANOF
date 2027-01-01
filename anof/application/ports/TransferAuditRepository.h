@@ -1,6 +1,7 @@
 // 记录上传发布、传输管理和存储变化所需的审计事实。
 
 #pragma once
+#include <anof/core/SettingChange.h>
 #include <anof/domain/transfer/Upload.h>
 
 namespace anof {
@@ -22,6 +23,8 @@ struct TransferEvent {
     std::optional<UploadId> upload;
     UtcTime occurredAt;
     std::optional<TransferFailure> failure;
+    /// 仅实例内容预算变更携带前后字节数。
+    std::optional<SettingChange<ByteCount>> budget{};
 };
 
 /// 将传输事件写入对应的业务事务。

@@ -25,6 +25,7 @@ add_library(anof_application STATIC
         identity/AccountDeletionCleanup.cc
         identity/AccountService.cc
         identity/IdentityService.cc
+        identity/ActivityService.cc
         maintenance/InitializeInstance.cc
         maintenance/Initialization.cc
         maintenance/PrepareInstance.cc

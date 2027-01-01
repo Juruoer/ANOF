@@ -108,7 +108,7 @@ public:
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
               batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
-              cursors, developmentConfiguration(), policy.sessions, {},
+              cursors, developmentConfiguration(), policy.sessions, policy.activity, {},
               { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();
@@ -187,6 +187,7 @@ BOOST_AUTO_TEST_CASE(loginReturnsBearerSecretOnlyAfterCompletion) {
     auto job = f.job<LoginJob>();
     BOOST_CHECK(job->command->source == AuthenticationSource::ipv4({ 127, 0, 0, 1 }));
     BOOST_CHECK(job->command->mode == CredentialMode::Bearer);
+    BOOST_CHECK(!job->command->client.name && !job->command->client.platform);
     BOOST_CHECK_EQUAL(job->command->password.view(), "..password..");
     client.read();
     BOOST_CHECK(client.bytes.empty());

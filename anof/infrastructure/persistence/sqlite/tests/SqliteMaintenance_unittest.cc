@@ -1,7 +1,9 @@
 // 核对离线检查、修复、隔离、备份恢复的持久证据与取消边界。
 
+#include <anof/application/ports/ActivityRepository.h>
 #include <anof/application/ports/ContentMaintenance.h>
 #include <anof/application/ports/HistoryDeletion.h>
+#include <anof/infrastructure/persistence/sqlite/tests/SqliteTestStore.h>
 
 #include "PlainContentFixture.h"
 #include "PlainProtection.h"
@@ -179,6 +181,14 @@ BOOST_AUTO_TEST_CASE(quarantine_receipts_bind_run_revision_and_charge_once) {
         BOOST_REQUIRE(tx.value()->commit(f.call));
     }
     BOOST_CHECK_EQUAL(f.scalar("SELECT retained_bytes FROM storage_accounting"), 4);
+    {
+        auto store = anof::infrastructure::sqlite::testing::openTestMetadataStore(f.root / ".anof/metadata.sqlite3").value();
+        auto read = store->beginRead().value();
+        auto stats = dynamic_cast<ActivityReader&>(*read).storageComposition(now(), {});
+        BOOST_REQUIRE(stats);
+        BOOST_CHECK_EQUAL(stats.value().gc.quarantinedBytes.value(), 4);
+        BOOST_CHECK_EQUAL(stats.value().ledger.retained.value(), 4);
+    }
     BOOST_REQUIRE(f.files->quarantine(f.call, *f.lease, entry));
     MaintenanceEvidenceBinding binding{ run.instance, run.id, run.plan, run.planDigest, action.id, {} };
     auto receipt = f.files->verifyAction(f.call, *f.lease, binding, action);
@@ -532,7 +542,7 @@ BOOST_AUTO_TEST_CASE(audit_cleanup_uses_one_total_budget_and_keeps_startup_valid
         auto db = f.db();
         for (int i = 0; i < 3; ++i)
             BOOST_REQUIRE(db->execute(
-                "INSERT INTO transfer_audit_events(kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(6,'" +
+                "INSERT INTO transfer_audit_events(old_budget,new_budget,kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(1024,2048,6,'" +
                 id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "',NULL," +
                 std::to_string(124 + i) + ",NULL)"));
     }
@@ -1806,11 +1816,11 @@ BOOST_AUTO_TEST_CASE(audit_budget_one_rotates_tables_instead_of_starving_newer_e
     auto db = f.db();
     for (int i = 0; i < 5; ++i)
         BOOST_REQUIRE(db->execute(
-            "INSERT INTO identity_audit_events(subject_user_id,actor_id,request_id,action,occurred_at) VALUES('" +
+            "INSERT INTO identity_audit_events(subject_user_id,actor_id,request_id,action,occurred_at,mode,source_ip) VALUES('" +
             bootstrapSeed().adminUserId.toString() + "','" + bootstrapSeed().adminUserId.toString() + "','" +
-            id<RequestId>(1).toString() + "','session_created',1)"));
+            id<RequestId>(1).toString() + "','session_created',1,0,zeroblob(16))"));
     BOOST_REQUIRE(
-        db->execute("INSERT INTO transfer_audit_events(kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(6,'" +
+        db->execute("INSERT INTO transfer_audit_events(old_budget,new_budget,kind,request_id,actor_id,upload_id,occurred_at,failure) VALUES(1024,2048,6,'" +
                     id<RequestId>(1).toString() + "','" + bootstrapSeed().adminUserId.toString() + "',NULL,999,NULL)"));
     auto retention = openSqliteAuditRetention(f.root / ".anof/metadata.sqlite3");
     BOOST_REQUIRE(retention);

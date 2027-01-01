@@ -71,12 +71,14 @@ public:
     std::vector<IdentityEvent> quotaDefaultsAudit() override {
         auto db = take(SqliteConnection::open(path));
         auto q = take(SqliteStatement::prepare(*db,
-                                               "SELECT request_id,occurred_at,actor_id,instance_id FROM identity_audit_events "
+                                               "SELECT request_id,occurred_at,actor_id,instance_id,old_bytes,old_nodes,new_bytes,new_nodes,old_public_bytes,old_public_nodes,new_public_bytes,new_public_nodes FROM identity_audit_events "
                                                "WHERE action='quota_defaults_changed' ORDER BY sequence"));
         std::vector<IdentityEvent> events;
         while (take(q->step())) {
+            auto quota = [&](int i) { return QuotaDelta{ take(readQuantity<ByteCount>(*q, i)), take(readQuantity<NodeCount>(*q, i + 1)) }; };
+            auto limits = SettingChange<QuotaDefaults>{ take(QuotaDefaults::from(quota(4), quota(8))), take(QuotaDefaults::from(quota(6), quota(10))) };
             events.push_back({ take(readId<RequestId>(*q, 0)), take(readTime(*q, 1)),
-                               QuotaDefaultsChanged{ take(readId<UserId>(*q, 2)), take(readId<InstanceId>(*q, 3)) } });
+                               QuotaDefaultsChanged{ take(readId<UserId>(*q, 2)), take(readId<InstanceId>(*q, 3)), limits } });
         }
         return events;
     }
@@ -113,8 +115,8 @@ BOOST_AUTO_TEST_CASE(current_schema_opens_and_rejects_wrong_audit_targets) {
     const auto instance = "'" + seed.identity.instanceId.toString() + "'";
     const auto space = "'" + seed.publicSpaceId.toString() + "'";
     const std::string insert =
-        "INSERT INTO identity_audit_events(request_id,occurred_at,action,actor_id,instance_id,"
-        "subject_user_id,invite_id,space_id,user_id,quota_scope) VALUES('" +
+        "INSERT INTO identity_audit_events(old_bytes,old_nodes,new_bytes,new_nodes,old_public_bytes,old_public_nodes,new_public_bytes,new_public_nodes,request_id,occurred_at,action,actor_id,instance_id,"
+        "subject_user_id,invite_id,space_id,user_id,quota_scope) VALUES(1024,10,2048,20,1024,10,1024,10,'" +
         seed.requestId.toString() + "',123,'quota_defaults_changed',";
     const std::string empty = ",NULL,NULL,NULL,NULL,NULL)";
     const auto targets = actor + "," + instance;
@@ -161,7 +163,7 @@ BOOST_AUTO_TEST_CASE(wal_sync_failure_requires_reopening_to_resolve_defaults_and
         const auto instance = seed.identity.instanceId;
         BOOST_REQUIRE(take(tx->settings().replaceQuotaDefaults({ instance, {} }, next)).changed);
         BOOST_REQUIRE(tx->identityAudit().append(
-            { seed.requestId, seed.createdAt, QuotaDefaultsChanged{ seed.adminUserId, instance } }));
+            { seed.requestId, seed.createdAt, QuotaDefaultsChanged{ seed.adminUserId, instance, { initial, next } } }));
         vfs.arm(SqliteFaultVfs::Failure::WalSync);
         auto result = tx->commit();
         BOOST_REQUIRE(vfs.triggered() && !result);
@@ -200,7 +202,7 @@ BOOST_AUTO_TEST_CASE(concurrent_writers_commit_one_complete_pair_and_its_audit) 
         if (!result) return result.error();
         if (!result.value().changed) return ErrorCode::InternalError;
         auto audit = tx.value()->identityAudit().append(
-            { request, seed.createdAt, QuotaDefaultsChanged{ seed.adminUserId, expected.instance } });
+            { request, seed.createdAt, QuotaDefaultsChanged{ seed.adminUserId, expected.instance, { take(QuotaDefaults::from(seed.quotas.privateSpace, seed.quotas.contribution)), value } } });
         if (!audit) return audit.error();
         return tx.value()->commit();
     };
@@ -220,5 +222,8 @@ BOOST_AUTO_TEST_CASE(concurrent_writers_commit_one_complete_pair_and_its_audit) 
     auto saved = take(quotaDefaultsView(*settings));
     BOOST_CHECK_EQUAL(saved.tag.revision.value(), 2);
     BOOST_CHECK(saved.value == (a ? left : right));
+    const auto& limits = std::get<QuotaDefaultsChanged>(events.front().action).limits;
+    BOOST_CHECK(limits.before == take(QuotaDefaults::from(seed.quotas.privateSpace, seed.quotas.contribution)));
+    BOOST_CHECK(limits.after == saved.value);
 }
 }  // namespace anof::testing

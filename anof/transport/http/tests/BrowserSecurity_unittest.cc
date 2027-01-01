@@ -119,7 +119,7 @@ public:
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
               batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
-              cursors, formalConfiguration(), policy.sessions, { true, true, true, false, true, true, true },
+              cursors, formalConfiguration(), policy.sessions, policy.activity, { true, true, true, false, true, true, true, true, true, true },
               { [this](auto record) { committed.push_back(std::move(record)); },
                 [this](auto record) { finished.push_back(std::move(record)); } },
               options) {
@@ -134,6 +134,9 @@ public:
         policy.setRateDefaults = accept;
         policy.getUserRates = accept;
         policy.setUserRates = accept;
+        policy.activity.security = accept;
+        policy.activity.audit = accept;
+        policy.activity.stats = accept;
         policy.sessions.list = accept;
         policy.sessions.revoke = accept;
         policy.sessions.others = accept;
@@ -546,6 +549,10 @@ BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
         const char* pattern;
     };
     const Route routes[] = {
+        { "GET", "/api/v1/users/me/security-events", "/api/v1/users/me/security-events" },
+        { "GET", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/security-events", "/api/v1/admin/users/:user_id/security-events" },
+        { "GET", "/api/v1/admin/audit-events", "/api/v1/admin/audit-events" },
+        { "GET", "/api/v1/admin/storage/statistics", "/api/v1/admin/storage/statistics" },
         { "GET", "/api/v1/server/info", "/api/v1/server/info" },
         { "GET", "/api/v1/auth/sessions", "/api/v1/auth/sessions" },
         { "DELETE", "/api/v1/auth/sessions/40000000-0000-4000-8000-000000000001", "/api/v1/auth/sessions/:session_id" },
@@ -666,7 +673,7 @@ BOOST_AUTO_TEST_CASE(allOperationsShareOriginProtectionBeforeDispatch) {
         { "PUT", "/api/v1/admin/users/40000000-0000-4000-8000-000000000001/upload-concurrency",
           "/api/v1/admin/users/:user_id/upload-concurrency" },
     };
-    BOOST_REQUIRE_EQUAL(std::size(routes), 94u);
+    BOOST_REQUIRE_EQUAL(std::size(routes), 98u);
     for (const auto& route : routes) {
         auto wire = f.exchange(request(route.method, route.path, "Origin: https://evil.example\r\n"));
         status(wire, "403 Forbidden");
@@ -2378,6 +2385,9 @@ BOOST_AUTO_TEST_CASE(serverInfoIsIndependentOfIdentity) {
                       { "preview_utf16", false },
                       { "preview_quicktime", true },
                       { "session_management", true },
+                      { "security_events", true },
+                      { "admin_audit_events", true },
+                      { "storage_statistics", true },
                       { "cookie_login", true } };
     const Json expected{ { "api_version", "v1" }, { "capabilities", flags } };
     for (const auto& headers : { std::string{}, cookie, bearer }) {
@@ -2415,8 +2425,8 @@ BOOST_AUTO_TEST_CASE(listMixedLoginsKeepsCurrentMarker) {
     const auto second = SessionId::parse(iid.toString()).value();
     const auto end = UtcTime{} + std::chrono::hours(24);
     for (bool browser : { false, true }) {
-        ActiveSessionList list{ { { first, CredentialMode::Bearer, UtcTime{}, end, !browser },
-                                  { second, CredentialMode::Cookie, UtcTime{}, end, browser } },
+        ActiveSessionList list{ { { first, CredentialMode::Bearer, UtcTime{}, end, !browser, f.policy.activity.desktop },
+                                  { second, CredentialMode::Cookie, UtcTime{}, end, browser, f.policy.activity.unknown } },
                                 ActiveSessionLimit::from(1).value() };
         auto wire = f.success<SessionsJob>(request("GET", loginPath, browser ? cookie : auth), list);
         status(wire, "200 OK");
@@ -2432,6 +2442,9 @@ BOOST_AUTO_TEST_CASE(listMixedLoginsKeepsCurrentMarker) {
                                     { "credential_mode", i ? "cookie" : "bearer" },
                                     { "created_at", "1970-01-01T00:00:00.000000Z" },
                                     { "expires_at", "1970-01-02T00:00:00.000000Z" },
+                                    { "source_ip", i ? "2001:db8::1" : "192.0.2.1" },
+                                    { "client_name", i ? Json(nullptr) : Json("Desktop") },
+                                    { "platform", i ? Json(nullptr) : Json("linux") },
                                     { "current", list.items[i].current } };
             BOOST_CHECK(json["items"][i] == expected);
         }
@@ -2535,4 +2548,232 @@ BOOST_AUTO_TEST_CASE(revokeOthersRetiresOnceAfterTimeout) {
     BOOST_CHECK(client.bytes == before);
     BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
     BOOST_CHECK_EQUAL(f.finished.size(), 1u);
+}
+
+// 同源登录仅沿用预检确认的地址。显式名称替换浏览器名，不替换识别的平台。
+BOOST_AUTO_TEST_CASE(proxyLoginCarriesVerifiedOriginWithoutEcho) {
+    Fixture f;
+    const std::string ua = "User-Agent: Linux Android Chrome/123 EdgA/12\r\n";
+    for (auto extra : { "X-Real-IP: 192.0.2.1\r\n", "X-Forwarded-For: 192.0.2.1\r\n", "Forwarded: for=192.0.2.1\r\n" })
+        status(f.exchange(request("POST", loginPath, same + extra, cookieLogin)), "400 Bad Request");
+    auto data = Json::parse(cookieLogin);
+    data["platform"] = "android";
+    status(f.exchange(request("POST", loginPath, same, data.dump())), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+    for (bool named : { false, true }) {
+        auto input = Json::parse(named ? cookieLogin : login);
+        if (named) input["client_name"] = "ClientExample";
+        const auto i = f.dispatcher.jobs.size();
+        Client c(f.server.listenAddress());
+        c.send(request("POST", loginPath, same + ua, input.dump()));
+        f.until([&] { return f.dispatcher.jobs.size() == i + 1; });
+        auto job = f.job<LoginJob>(i);
+        BOOST_CHECK(job->command->source == AuthenticationSource::ipv4({ 203, 0, 113, 7 }));
+        BOOST_REQUIRE(job->command->client.name);
+        BOOST_CHECK_EQUAL(job->command->client.name->value(), named ? "ClientExample" : "Edge");
+        BOOST_CHECK(job->command->client.platform == ClientPlatform::Android);
+        job->result.emplace(ErrorCode::InvalidCredentials);
+        f.dispatcher.release(job);
+        f.until([&] { c.read(); return c.eof; });
+        status(c.bytes, "401 Unauthorized");
+        BOOST_CHECK(body(c.bytes)["error"]["code"] == "INVALID_CREDENTIALS");
+        cleared(c.bytes, false);
+        for (auto secret : { "EdgA/12", "ClientExample", "203.0.113.7", "source_ip" })
+            BOOST_CHECK(c.bytes.find(secret) == std::string::npos);
+    }
+}
+
+namespace {
+using SecurityJob = Fake::TypedJob<SecurityEventsCommand, SecurityEventPage>;
+using AuditJob = Fake::TypedJob<AuditEventsCommand, AdminAuditPage>;
+using StatsJob = Fake::TypedJob<StorageStatisticsCommand, StorageComposition>;
+const std::string securityPath = "/api/v1/users/me/security-events";
+const std::string memberPath = "/api/v1/admin/users/" + uid.toString() + "/security-events";
+const std::string auditPath = "/api/v1/admin/audit-events";
+const std::string statisticsPath = "/api/v1/admin/storage/statistics";
+}  // namespace
+
+// 四个入口均拒绝正文、越权筛选和歧义凭据。静态模板不含原始查询和用户 ID。
+BOOST_AUTO_TEST_CASE(activityRejectsInvalidInputBeforeDispatch) {
+    Fixture f;
+    for (const auto& path : { securityPath, memberPath, auditPath, statisticsPath }) {
+        status(f.exchange(request("GET", path, "")), "401 Unauthorized");
+        status(f.exchange(request("GET", path, cookie + auth)), "400 Bad Request");
+        status(f.exchange(request("GET", path, auth, "{}")), "413 Content Too Large");
+        status(f.exchange(request("GET", path, auth + "Trailer: Foo\r\n")), "400 Bad Request");
+        for (auto method : { "HEAD", "POST", "OPTIONS" }) {
+            auto wire = f.exchange(request(method, path, auth));
+            status(wire, "405 Method Not Allowed");
+            BOOST_CHECK(wire.find("allow: GET\r\n") != std::string::npos);
+        }
+        for (auto query : { "?limit=0", "?limit=-1", "?limit=201", "?limit=1&%6cimit=2", "?sort_by=name",
+                            "?type=", "?category=Account", "?cursor=invalid", "?from=2027-02-29T00:00:00.000000Z",
+                            "?from=2027-01-01T00:00:00Z", "?to=0000-01-01T00:00:00.000000Z",
+                            "?from=2027-01-01T00:00:00.000000Z&to=2027-01-01T00:00:00.000000Z" }) {
+            auto wire = f.exchange(request("GET", path + query, auth));
+            status(wire, "400 Bad Request");
+            BOOST_CHECK(body(wire)["error"]["code"] == "INVALID_ARGUMENT");
+            BOOST_CHECK(f.finished.back().route.find('?') == std::string_view::npos);
+        }
+    }
+    for (const auto& path : { securityPath, memberPath }) {
+        for (auto query : { "?user_id=40000000-0000-4000-8000-000000000001", "?type=invite_created",
+                            "?category=maintenance", "?category=account&type=login_failed" })
+            status(f.exchange(request("GET", path + query, auth)), "400 Bad Request");
+    }
+    for (auto query : { "?type=login_failed", "?category=session", "?user_id=invalid" })
+        status(f.exchange(request("GET", auditPath + query, auth)), "400 Bad Request");
+    status(f.exchange(request("GET", "/api/v1/admin/users/invalid/security-events", auth)), "400 Bad Request");
+    status(f.exchange(request("GET", statisticsPath + "?limit=1", auth)), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 0u);
+}
+
+// 同一微秒按来源定位。改动已签名的字节在 HTTP 拒绝，合法载荷与当前身份的比对留给应用。
+BOOST_AUTO_TEST_CASE(activityCursorBindsLastPositionAndPreservesScope) {
+    Fixture f;
+    const auto& a = f.policy.activity;
+    const auto at = UtcTime{};
+    const ActivityPosition pos{ at, ActivitySource::Identity, ActivitySequence::from(7).value() };
+    const auto size = PageSize::from(1).value();
+    const ActivityBinding binding{ a.instance, a.first, ActivityScope::Self, {}, {}, ActivityCategory::Session, ActivityType::LoginFailed, at, at + std::chrono::microseconds(1), size };
+    const std::string path = securityPath +
+                             "?from=1970-01-01T00:00:00.000000Z&to=1970-01-01T00:00:00.000001Z"
+                             "&limit=1&category=session&type=login_failed";
+    SecurityEventPage page{ { { pos, ActivityType::LoginFailed, LoginDetail{ CredentialMode::Bearer, a.desktop } } },
+                            ActivityCursor{ binding, pos } };
+    auto wire = f.success<SecurityJob>(request("GET", path, cookie), page);
+    status(wire, "200 OK");
+    cleared(wire, false);
+    BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos);
+    BOOST_CHECK(wire.find("x-request-id: " + f.finished.back().requestId.toString()) != std::string::npos);
+    auto json = body(wire);
+    const auto& row = json["items"][0];
+    BOOST_CHECK_EQUAL(row.size(), 5u);
+    BOOST_CHECK(row["event_id"] == "1-7" && row["category"] == "session" && row["type"] == "login_failed");
+    BOOST_CHECK(row["details"]["source_ip"] == "192.0.2.1" && row["details"]["client_name"] == "Desktop");
+    const auto cursor = json["next_cursor"].get<std::string>();
+    BOOST_REQUIRE(!cursor.empty() && cursor.size() <= 2048);
+    auto tampered = cursor;
+    tampered[0] = tampered[0] == 'a' ? 'b' : 'a';
+    status(f.exchange(request("GET", path + "&cursor=" + tampered, auth)), "400 Bad Request");
+    BOOST_CHECK_EQUAL(f.dispatcher.submissions, 1u);
+    Client c(f.server.listenAddress());
+    c.send(request("GET", path + "&cursor=" + cursor, auth));
+    f.until([&] { return f.dispatcher.jobs.size() == 2; });
+    auto job = f.job<SecurityJob>(1);
+    const auto& filter = job->command->filter;
+    BOOST_REQUIRE(filter.cursor);
+    BOOST_CHECK(filter.cursor->matches(binding));
+    BOOST_CHECK(filter.from == at && filter.to == binding.to && filter.limit == size);
+    BOOST_CHECK(!job->command->target && filter.cursor->after.sequence == pos.sequence);
+    job->result.emplace(SecurityEventPage{});
+    f.dispatcher.release(job);
+    f.until([&] { c.read(); return c.eof; });
+    status(c.bytes, "200 OK");
+    BOOST_CHECK(body(c.bytes)["next_cursor"].is_null());
+    BOOST_CHECK_EQUAL(f.finished.back().route, securityPath);
+    wire = f.success<SecurityJob>(request("GET", memberPath + "?cursor=" + cursor, auth), ErrorCode::InvalidArgument);
+    status(wire, "400 Bad Request");
+    BOOST_CHECK(wire.find(cursor) == std::string::npos);
+    BOOST_CHECK_EQUAL(f.finished.back().route, "/api/v1/admin/users/:user_id/security-events");
+}
+
+// 已注销目标保留类型与模式。管理员查询成员仍只看到个人表示，管理审计另有主体字段。
+BOOST_AUTO_TEST_CASE(activityProjectsMemberAndAdministratorSeparately) {
+    Fixture f;
+    const ActivityPosition pos{ UtcTime{}, ActivitySource::Identity, {} };
+    Client c(f.server.listenAddress());
+    c.send(request("GET", memberPath, cookie));
+    f.until([&] { return f.dispatcher.jobs.size() == 1; });
+    auto job = f.job<SecurityJob>();
+    BOOST_CHECK(job->command->target == uid && job->command->filter.limit.value() == 50);
+    job->result.emplace(SecurityEventPage{ { { pos, ActivityType::LoginSucceeded, LoginDetail{ CredentialMode::Cookie, {} } } }, {} });
+    f.dispatcher.release(job);
+    f.until([&] { c.read(); return c.eof; });
+    status(c.bytes, "200 OK");
+    auto row = body(c.bytes)["items"][0];
+    BOOST_CHECK_EQUAL(row.size(), 5u);
+    BOOST_CHECK(row["details"]["credential_mode"] == "cookie");
+    for (auto key : { "client_name", "platform", "source_ip" })
+        BOOST_CHECK(row["details"].contains(key) && row["details"][key].is_null());
+    Client admin(f.server.listenAddress());
+    admin.send(request("GET", auditPath + "?type=user_registered&user_id=" + uid.toString(), auth));
+    f.until([&] { return f.dispatcher.jobs.size() == 2; });
+    auto audit = f.job<AuditJob>(1);
+    BOOST_CHECK(audit->command->related == uid && audit->command->filter.type == ActivityType::UserRegistered);
+    audit->result.emplace(AdminAuditPage{ { { pos, ActivityType::UserRegistered, ActivityActor::Registration, {}, uid, iid } }, {} });
+    f.dispatcher.release(audit);
+    f.until([&] { admin.read(); return admin.eof; });
+    status(admin.bytes, "200 OK");
+    row = body(admin.bytes)["items"][0];
+    BOOST_CHECK_EQUAL(row.size(), 8u);
+    BOOST_CHECK(row["actor"] == "registration" && row["actor_id"].is_null() && row["subject_id"] == uid.toString());
+    BOOST_CHECK(row["details"]["invite_id"] == iid.toString() && row["details"].size() == 1);
+    BOOST_CHECK(admin.bytes.find("source_ip") == std::string::npos);
+}
+
+// 详细统计不采用概况或附件的缓存规则。空快照可返回，损坏快照不返回部分数字。
+BOOST_AUTO_TEST_CASE(activityStatisticsUsesDedicatedPort) {
+    Fixture f;
+    const auto input = request("GET", statisticsPath, cookie + "If-None-Match: *\r\n");
+    StorageComposition stats{};
+    auto wire = f.success<StatsJob>(input, stats);
+    status(wire, "200 OK");
+    BOOST_CHECK(wire.find("cache-control: no-store") != std::string::npos && wire.find("etag:") == std::string::npos);
+    BOOST_CHECK(body(wire)["saved_bytes"] == "0");
+    stats.live.files = NodeCount::from(1).value();
+    wire = f.success<StatsJob>(input, stats);
+    status(wire, "500 Internal Server Error");
+    BOOST_CHECK(body(wire)["error"]["code"] == "INTERNAL_ERROR");
+    BOOST_CHECK(wire.find("saved_bytes") == std::string::npos);
+    BOOST_CHECK(!f.policy.overview.full.start());
+}
+
+// 权限、预算和基础设施错误分别处理，查询不会重放写入或清除 Cookie。
+BOOST_AUTO_TEST_CASE(activityAccessAndBudgetErrors) {
+    Fixture f;
+    for (auto [error, expected, code] : {
+             std::tuple{ ErrorCode::Unauthenticated, "401 Unauthorized", "UNAUTHENTICATED" },
+             { ErrorCode::Forbidden, "403 Forbidden", "FORBIDDEN" },
+             { ErrorCode::QueryLimitExceeded, "503 Service Unavailable", "QUERY_LIMIT_EXCEEDED" },
+             { ErrorCode::Retryable, "503 Service Unavailable", "TEMPORARILY_UNAVAILABLE" },
+             { ErrorCode::IntegrityError, "500 Internal Server Error", "INTERNAL_ERROR" } }) {
+        for (auto wire : { f.success<SecurityJob>(request("GET", memberPath, cookie), error),
+                           f.success<AuditJob>(request("GET", auditPath, cookie), error),
+                           f.success<StatsJob>(request("GET", statisticsPath, cookie), error) }) {
+            status(wire, expected);
+            BOOST_CHECK(body(wire)["error"]["code"] == code);
+            cleared(wire, false);
+        }
+    }
+    status(f.success<SecurityJob>(request("GET", memberPath, auth), ErrorCode::NotFound), "404 Not Found");
+    f.dispatcher.rejection = SubmitError::RateLimited;
+    status(f.exchange(request("GET", securityPath, auth)), "429 Too Many Requests");
+    for (auto error : { SubmitError::QueueFull, SubmitError::Stopping }) {
+        f.dispatcher.rejection = error;
+        status(f.exchange(request("GET", statisticsPath, auth)), "503 Service Unavailable");
+    }
+}
+
+// 请求超时只能取消排队查询，运行中的查询在迟到通知交付后才释放执行器容量。
+BOOST_AUTO_TEST_CASE(activityTimeoutRetiresQueuedAndRunningJobs) {
+    Fixture f({ 1, 0.1, 0.1 });
+    for (bool running : { false, true }) {
+        const auto i = f.dispatcher.jobs.size();
+        Client client(f.server.listenAddress());
+        client.send(request("GET", auditPath, cookie));
+        f.until([&] { return f.dispatcher.jobs.size() == i + 1; });
+        auto job = f.job<AuditJob>(i);
+        if (running) BOOST_REQUIRE(f.dispatcher.startFinal(job));
+        f.until([&] { client.read(); return client.eof; });
+        BOOST_CHECK_EQUAL(job->cancelled, !running);
+        BOOST_CHECK_EQUAL(f.dispatcher.deliveries, i);
+        auto before = client.bytes;
+        job->result.emplace(AdminAuditPage{});
+        f.dispatcher.release(job);
+        f.until([&] { return f.dispatcher.deliveries == i + 1; });
+        client.read();
+        BOOST_CHECK(client.bytes == before);
+        BOOST_CHECK_EQUAL(f.finished.size(), i + 1);
+    }
 }

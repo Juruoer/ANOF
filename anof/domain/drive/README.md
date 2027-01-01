@@ -22,6 +22,12 @@ UNAVAILABLE 表示已登记的异常内容，保留原内容身份、文件证�
 
 [NodeAccounting.h](NodeAccounting.h) 保证 used+reserved 不超过 100000；预留、发布与释放均为不修改输入的受检纯计算，零变化不推进版本，溢出或下溢失败。额度释放与物理占用释放分别计算，不混淆两个账本。
 
+## 如何核对存储用量
+
+[StorageComposition](StorageComposition.h) 从两个角度计算同一批数据。活动树和回收树按文件引用累计逻辑字节，内容对象则按 Blob ID 只算一次。两树的文件数之和必须等于对象引用总数。两树逻辑字节之和减去唯一对象的内容长度，才是共用内容节省的字节数。不要用包含加密开销的计费量做减数。
+
+上传已经确认多少内容、还要写入多少内容，与为这次上传预留多少物理空间分别计算。具体的[快照汇总规则](../../infrastructure/persistence/sqlite/ACTIVITY.md)也解释了删除中和不可用的对象如何计费。
+
 ## 测试
 
 [领域测试](tests/DrivePolicy_unittest.cc) 覆盖树权限、1000/1001 及深度边界、共享内容计费、保留期/回拨、节点计数和上传删除证据。事务组合与内容删除调度可继续阅读[文件管理用例](../../application/drive/README.md)。

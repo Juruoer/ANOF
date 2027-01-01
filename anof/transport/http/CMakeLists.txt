@@ -1,4 +1,7 @@
 add_library(anof_http STATIC
+        internal/ActivityHandler.cc
+        internal/ActivityProtocol.cc
+        internal/ActivityResponse.cc
         internal/AdminResourceHandler.cc
         internal/TransferPolicyHandler.cc
         internal/BatchHandler.cc

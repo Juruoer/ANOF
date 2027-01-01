@@ -153,7 +153,7 @@ public:
               },
               identityDispatcher, invitesDispatcher, identityDispatcher, uploadDispatcher, driveDispatcher,
               unexpectedBrowse, batches, batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions,
-              policy.deletion, policy.overview, cursors, developmentConfiguration(), policy.sessions, {},
+              policy.deletion, policy.overview, cursors, developmentConfiguration(), policy.sessions, policy.activity, {},
               { {},
                 [this](auto record) {
                     exchanges.push_back(std::move(record));

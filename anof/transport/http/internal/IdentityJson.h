@@ -6,6 +6,8 @@
 #include <nlohmann/json.hpp>
 
 namespace anof::http::internal {
+/// 将已核实的登录来源编码为三个公开字段。已注销账户的事件可传空来源。
+Result<nlohmann::json> originJson(const std::optional<LoginOrigin>&);
 /// 根据用户标识和档案版本生成账户响应使用的强标签。
 std::string userTag(const UserProfile& user);
 /// 校验身份字段、角色和时间，拒绝输出不完整档案。

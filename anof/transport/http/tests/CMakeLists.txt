@@ -120,3 +120,8 @@ anof_add_unit_test(anof_http_browser_security_unittest BrowserSecurity_unittest.
 set_tests_properties(anof_http_browser_security_unittest PROPERTIES TIMEOUT 30 LABELS "unit;http;security")
 target_link_libraries(anof_http_browser_security_unittest PRIVATE anof_http nlohmann_json::nlohmann_json)
 target_compile_options(anof_http_browser_security_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_http_activity_protocol_unittest ActivityProtocol_unittest.cc)
+set_tests_properties(anof_http_activity_protocol_unittest PROPERTIES TIMEOUT 30 LABELS "unit;http;security")
+target_link_libraries(anof_http_activity_protocol_unittest PRIVATE anof_http nlohmann_json::nlohmann_json)
+target_compile_options(anof_http_activity_protocol_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)

@@ -566,11 +566,15 @@ BOOST_AUTO_TEST_CASE(cookieLifetimeUsesRemainingWholeSeconds) {
 
 // 列表可超过调低后的签发上限，但不能截短、重复标识或丢失唯一的当前登录。
 BOOST_AUTO_TEST_CASE(sessionSnapshotChecksOrderAndBound) {
+    const auto origin = anof::testing::ActivityFixture{}.desktop;
     ActiveSessionList list{ {}, ActiveSessionLimit::from(1).value() };
     for (int i = 0; i < 128; ++i) {
         auto id = SessionId::parse("40000000-0000-4000-8000-000000000" + std::to_string(100 + i)).value();
-        list.items.push_back({ id, CredentialMode::Cookie, timeValue(), timeValue() + std::chrono::hours(24), i == 0 });
+        list.items.push_back({ id, CredentialMode::Cookie, timeValue(), timeValue() + std::chrono::hours(24), i == 0, origin });
     }
+    list.items[0].origin.reset();
+    BOOST_CHECK(!sessionListResponse(list, requestId()));
+    list.items[0].origin = origin;
     auto result = sessionListResponse(list, requestId());
     BOOST_REQUIRE(result);
     BOOST_CHECK_EQUAL(Json::parse(result.value().body)["items"].size(), 128u);
@@ -584,9 +588,71 @@ BOOST_AUTO_TEST_CASE(sessionSnapshotChecksOrderAndBound) {
     BOOST_CHECK(!sessionListResponse(list, requestId()));
     list.items.front().current = true;
     list.items.push_back({ SessionId::parse(inviteId).value(), CredentialMode::Bearer, timeValue(),
-                           timeValue() + std::chrono::hours(24), false });
+                           timeValue() + std::chrono::hours(24), false, origin });
     BOOST_CHECK(!sessionListResponse(list, requestId()));
     list.items.pop_back();
     list.items[1].id = list.items[0].id;
     BOOST_CHECK(!sessionListResponse(list, requestId()));
+}
+
+// 浏览器与平台独立识别，优先使用具体标记，重复或超长头不采信任何片段。
+BOOST_AUTO_TEST_CASE(loginClientUsesBoundedUserAgent) {
+    struct Sample {
+        std::string text;
+        std::string name;
+        std::optional<ClientPlatform> platform;
+    };
+    const Sample samples[] = {
+        { "Edg/1 Chrome/2 Windows Linux", "Edge", ClientPlatform::Windows },
+        { "Android Linux EdgA/2 OPR/4", "Edge", ClientPlatform::Android },
+        { "EdgiOS/1 iPhone Macintosh", "Edge", ClientPlatform::Ios },
+        { "OPR/1 Chrome/2 Linux", "Opera", ClientPlatform::Linux },
+        { "Chrome/3 Version/1 Safari/1", "Chrome", {} },
+        { "CriOS/1 iPod", "Chrome", ClientPlatform::Ios },
+        { "Firefox/1 Macintosh", "Firefox", ClientPlatform::Macos },
+        { "FxiOS/1 iPad", "Firefox", ClientPlatform::Ios },
+        { "Version/2 Safari/1", "Safari", {} },
+        { "Safari/1 Linux", "", ClientPlatform::Linux },
+        { std::string(505, 'x') + "Chrome/", "Chrome", {} },
+        { std::string(506, 'x') + "Chrome/", "", {} },
+        { "unknown", "", {} }
+    };
+    for (const auto& sample : samples) {
+        HttpHeaders headers;
+        headers.append("User-Agent", sample.text);
+        auto client = loginClient(headers);
+        BOOST_CHECK_EQUAL(client.name ? client.name->value() : "", sample.name);
+        BOOST_CHECK(client.platform == sample.platform);
+    }
+    HttpHeaders headers;
+    auto missing = loginClient(headers);
+    BOOST_CHECK(!missing.name && !missing.platform);
+    headers.append("User-Agent", "Chrome/1 Linux");
+    headers.append("User-Agent", "Firefox/2 Windows");
+    auto ambiguous = loginClient(headers);
+    BOOST_CHECK(!ambiguous.name && !ambiguous.platform);
+    auto input = loginBody();
+    input["client_name"] = "  桌面  ";
+    auto parsed = parseLoginJson(input.dump(), source(), ambiguous);
+    BOOST_REQUIRE(std::holds_alternative<LoginCommand>(parsed));
+    const auto& client = std::get<LoginCommand>(parsed).client;
+    BOOST_REQUIRE(client.name);
+    BOOST_CHECK_EQUAL(client.name->value(), "  桌面  ");
+    BOOST_CHECK(!client.platform);
+}
+
+// 显式名称按 UTF-8 字节计长，不能从请求体提交来源地址或平台。
+BOOST_AUTO_TEST_CASE(explicitClientNameRejectsAmbiguousOrOversizedValues) {
+    auto input = loginBody();
+    input["client_name"] = std::string(61, 'x') + "云";
+    BOOST_CHECK(std::holds_alternative<LoginCommand>(parseLoginJson(input.dump(), source())));
+    for (const auto& value : { Json(nullptr), Json(""), Json(1), Json("a\nb"), Json(std::string(62, 'x') + "云") }) {
+        input["client_name"] = value;
+        invalid(parseLoginJson(input.dump(), source()));
+    }
+    input["client_name"] = "Desktop";
+    auto prefix = input.dump();
+    prefix.pop_back();
+    for (auto rest : { R"(,"client_\u006eame":"x"})", R"(,"source_ip":"192.0.2.1"})", R"(,"platform":"linux"})" })
+        invalid(parseLoginJson(prefix + rest, source()));
 }

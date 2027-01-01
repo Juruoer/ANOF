@@ -68,3 +68,9 @@ add_library(anof_session_management_contract_cases OBJECT SessionManagementContr
 target_link_libraries(anof_session_management_contract_cases PUBLIC anof_application Boost::unit_test_framework)
 target_compile_definitions(anof_session_management_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
 target_compile_options(anof_session_management_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+# 由具备活动记录读写扩展的元数据后端链接。
+add_library(anof_activity_contract_cases OBJECT ActivityContract_unittest.cc)
+target_link_libraries(anof_activity_contract_cases PUBLIC anof_application Boost::unit_test_framework)
+target_compile_definitions(anof_activity_contract_cases PUBLIC BOOST_TEST_DYN_LINK)
+target_compile_options(anof_activity_contract_cases PRIVATE -Wall -Wextra -Wconversion -Wshadow)

@@ -25,8 +25,10 @@ struct RegistrationRequest {
 };
 /// 校验注册所需的身份字段和邀请码，未指定凭据模式时使用 Bearer。
 Parsed<RegistrationRequest> parseRegisterJson(std::string_view body, AuthenticationSource source);
-/// 构造带限流来源的登录命令。正文须明确选择 Bearer 或 Cookie 模式。
-Parsed<LoginCommand> parseLoginJson(std::string_view body, AuthenticationSource source);
+/// 从唯一且有界的 User-Agent 提取固定名称及平台，不保留原始头部。
+LoginClient loginClient(const muduox::net::HttpHeaders&);
+/// 构造带限流来源的登录命令。显式名称覆盖识别出的名称，保留平台。正文须明确选择 Bearer 或 Cookie 模式。
+Parsed<LoginCommand> parseLoginJson(std::string_view body, AuthenticationSource source, LoginClient client = {});
 /// 将可选次数和有效秒数限制在领域范围内。
 Parsed<CreateInviteCommand> parseCreateInviteJson(std::string_view body);
 /// 将路径标识转换为单节点查询，不判断可见性。

@@ -99,7 +99,7 @@ public:
               },
               dispatcher, invitesDispatcher, dispatcher, uploadDispatcher, driveDispatcher, dispatcher, batches,
               batches, policy, policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview,
-              cursors, developmentConfiguration(), policy.sessions, {},
+              cursors, developmentConfiguration(), policy.sessions, policy.activity, {},
               { {}, [this](auto record) { finished.push_back(std::move(record)); } }, options) {
         api.configure(server);
         server.start();

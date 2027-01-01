@@ -1,6 +1,6 @@
-# 时钟与等待诊断
+# 启动、时钟与等待诊断
 
-如果测试偶发超时，或关停迟迟不能完成，可以用这里的工具同时观察时钟和进程阶段。工具只记录信息，不修改系统时间或测试期限。
+排查启动变慢时，可用[恢复探针](#启动对账和进程就绪时间)区分元数据访问和进程启动的开销。如果测试偶发超时，或关停迟迟不能完成，可以用这里的工具同时观察时钟和进程阶段。工具只记录信息，不修改系统时间或测试期限。
 
 - `observe_clocks.py`：使用 Python 标准库，每 20ms 采样系统时间与单调时钟，串行运行四组 HTTP 测试、 ServeProcess 测试和独立定时器探针。每轮六个进程；默认三轮，最多十轮。单进程上限为 45 秒，探针为 15 秒，超时会终止该次进程组。输出目录必须尚不存在，避免覆盖已有证据。
 - `WaitTrace.h`：设置 `ANOF_WAIT_TRACE` 时输出等待调用位置、回调顺序、单调经过时间、系统经过时间和 最近一次完成条件检查结果。不会为诊断额外执行有副作用的 predicate；`observed_done=0` 仅表示最近的检查未完成，不代表超时回调执行瞬间重新检查过。调用点由 GCC/Clang 的 C++17 内建函数捕获。
@@ -57,3 +57,28 @@ ctest --test-dir cmake-build-debug -V --output-on-failure -j 1 \
 ```
 
 [账户及上传应用测试](../integration/AccountService_unittest.cc) 的 `clock_rollback_*` 用例注入可控业务时钟，核对上传回拨下进度、终态及保留量，以及账户更新时间与提交响应的一致性。[HTTP 身份集成测试](../integration/HttpIdentity_unittest.cc) 覆盖时钟回拨和重启后的真实响应、时间戳与 ETag。 真实系统时钟的 UploadExecutor 用例没有注入回拨。日志中的 CommitOutcomeUnknown 也可能来自原有故障注入，必须结合用例边界和 stage 判断，不能仅凭某一条诊断认定环境故障。以上命令不修改宿主/WSL 时间。
+
+## 启动对账和进程就绪时间
+
+[恢复探针](RecoveryProbe.cc)在独立临时库中准备账户、目录、上传、回收树或审计记录，然后调用服务启动时使用的 `auditTransferMetadata`。它不会打开现有实例。需要 GNU C++、配套的 gcov 和 Python 3。在仓库根目录执行以下命令，输出目录须尚不存在。
+
+```bash
+cmake --preset release-tests
+cmake --build --preset release-tests --parallel 2 --target anof_recovery_probe anof_recovery_counts
+python3 tests/diagnostics/observe_recovery.py --build cmake-build-release --smoke --output cmake-build-release/recovery-smoke
+```
+
+`--smoke` 每个维度只检查最小样本。去掉它并另选输出目录，可测至一万条目录或历史记录，耗时随机器和文件系统变化。两个探针都按需构建，不参加常规 CTest。
+
+- `database.csv` 按微秒分别记录准备、打开连接、对账与关闭。每组只准备一次，setup_us 在同组各行重复。前两次用于预热。verify_us 在单独的 verification.csv 中，验密不访问数据库。
+- `visits.csv` 来自单独编译的 gcov 进程，记录应用层调用和循环体执行次数。更改对账算法后，先检查[采样脚本](observe_recovery.py)中的 SITES 是否仍准确。计时程序不使用覆盖率插桩。
+- `summary.csv` 给出中位数、最大值和 20 次样本的 p95。它不包含创建测试数据的时间。
+
+如需测量从启动服务到就绪的时间，可在允许监听回环地址的环境运行下面的命令。测试会在当前用户主目录下创建私有临时实例，并用同一份已停机数据分别启动明文和加密样本。每种模式都测空实例和带已发布文件、未完成上传的实例。
+
+```bash
+cmake --build --preset release-tests --parallel 2 --target anof
+python3 tests/diagnostics/observe_recovery.py --server cmake-build-release/apps/anof/anof --output cmake-build-release/recovery-process
+```
+
+initialization.csv 记录初始化。process.csv 中每组第 0 次单列，第 1、2 次预热，之后五次计入就绪时间汇总。login_us 包含完整的登录请求，不能当成纯验密时间。测试不会清空操作系统缓存。

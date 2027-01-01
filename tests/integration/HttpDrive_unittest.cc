@@ -100,6 +100,13 @@ BOOST_AUTO_TEST_CASE(real_file_management_preserves_content_accounting_and_delet
         BOOST_CHECK_EQUAL(storage["deleting_bytes"].get<std::string>(), "0");
         BOOST_CHECK_EQUAL(storage["retained_bytes"].get<std::string>(), expectedCharge);
         BOOST_CHECK_EQUAL(storage["used_nodes"].get<std::string>(), "2");
+        // 最后一份引用消失后，逻辑用量已清零，物理计费仍延续到磁盘删除完成。
+        const auto statsPath = "/api/v1/admin/storage/statistics";
+        auto stats = f.call("GET", statsPath, 200, nullptr, token);
+        BOOST_CHECK(stats.at("unique_objects") == "0");
+        BOOST_CHECK(stats.at("pending_objects") == "1");
+        BOOST_CHECK(stats.at("pending_bytes") == expectedCharge);
+        BOOST_CHECK(stats.at("retained_bytes") == storage.at("retained_bytes"));
         f.locked();
         f.stop();
         f.start();
@@ -134,7 +141,11 @@ BOOST_AUTO_TEST_CASE(real_file_management_preserves_content_accounting_and_delet
         BOOST_REQUIRE(std::filesystem::is_regular_file(object));
         f.start();
         BOOST_CHECK(!std::filesystem::exists(object));
-        storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, f.login());
+        auto afterGc = f.login();
+        storage = f.call("GET", "/api/v1/admin/storage", 200, nullptr, afterGc);
+        stats = f.call("GET", statsPath, 200, nullptr, afterGc);
+        for (const auto* field : { "pending_objects", "pending_bytes", "retained_bytes", "unique_objects" })
+            BOOST_CHECK(stats.at(field) == "0");
         for (const auto* field : { "pending_gc_objects", "deleting_objects", "pending_gc_bytes", "deleting_bytes", "retained_bytes" })
             BOOST_CHECK_EQUAL(storage.at(field).get<std::string>(), "0");
     }

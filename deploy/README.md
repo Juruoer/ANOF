@@ -201,6 +201,8 @@ sudo install -m 0644 /path/to/anof.conf /etc/nginx/conf.d/anof.conf
 sudo nginx -t
 ```
 
+如果沿用旧的代理配置，请对照[站点模板](nginx/anof.conf)检查 API 所在的 `location` 中的转发设置。用 `proxy_set_header X-Forwarded-For $remote_addr;` 覆盖请求方传来的地址。模板关闭了默认的请求头透传，需要加上 `proxy_set_header User-Agent $http_user_agent;`，ANOF 才能从请求头识别客户端和平台。
+
 保留模板里的请求头转发设置。分享需要 `Cookie` 或 `X-ANOF-Share`，分段读取需要 `Range`、`If-Range` 和条件头。使用 Cookie 写入时还要转发 `Origin` 和 `X-ANOF-Request`。不要把请求头或分享凭据写进日志。
 
 模板开启 HSTS，浏览器访问后会记住使用 HTTPS。启用前应确保域名和证书可持续使用。它只监听 443，没有配置 HTTP 跳转或证书验证站点。
@@ -284,7 +286,7 @@ sudo -u anof /usr/local/bin/anof --json fsck \
 正式切换时，将 systemd 的 `ExecStartPre` 和 `ExecStart` 中的实例路径改为恢复目录，再执行
 `daemon-reload` 和 `start`。保留原实例，等重新登录、核对目录和下载文件都正常后再决定如何处理它。
 
-恢复后需要重新登录。新实例生成独立的邀请和分享密钥。旧邀请码无法注册，旧分享链接无法访问，保留的分享历史也无法回看原令牌。请重新邀请尚未加入的成员，并按需重新分享文件。不要直接把备份文件覆盖到正在使用的实例上。
+恢复后需要重新登录。备份保留的安全记录仍可能显示此前的登录，这些记录不能用来恢复会话。新实例生成独立的邀请和分享密钥。旧邀请码无法注册，旧分享链接无法访问，保留的分享历史也无法回看原令牌。请重新邀请尚未加入的成员，并按需重新分享文件。不要直接把备份文件覆盖到正在使用的实例上。
 
 ## 检查和修复
 
@@ -329,6 +331,8 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 
 登录后请求 `GET /api/v1/auth/sessions`，可以看到自己的有效登录和上限 `max_active_sessions`。列表按登录时间从新到旧排列。每条记录包含登录方式、创建时间和到期时间，用 `current: true` 认出发出请求的会话。同一设备可以出现多次，别把第一条当成当前登录。
 
+用 `source_ip` 查看登录时的来源地址。登录请求可选填 `client_name`（1～64 个 UTF-8 字节），省略时服务会尝试从 User-Agent 识别名称。名称和平台 `platform` 都可能为空。两者来自客户端提供的信息，只能辅助辨认设备。
+
 | 想做什么 | 请求 |
 | --- | --- |
 | 退出另一条登录 | `DELETE /api/v1/auth/sessions/{session_id}`，使用列表里的标识 |
@@ -338,6 +342,30 @@ sudo -u anof /usr/local/bin/anof admin reset-password --root /var/lib/anof/insta
 三个请求都不带正文，成功时返回 204。使用 Cookie 时还要发送同源 `Origin` 和 `X-ANOF-Request: 1`。如果请求中断或返回 `COMMIT_OUTCOME_UNKNOWN`，先重新查询会话列表，再决定是否重试。退出登录会阻止后续请求，已获准的下载或预览可以继续。
 
 登录返回 `409 SESSION_LIMIT_REACHED` 时，用仍在线的会话退出不需要的登录。如果没有可用的登录，可以等已有会话到期，或请管理员调整[会话上限](#登录有效期和会话上限)。反复提交密码可能触发请求限流。
+
+## 查看安全记录和管理操作
+
+如果在会话列表中看到陌生设备，可以先退出那条登录，再查最近的登录记录。即使会话已经退出，保留期内的登录记录仍可查到。
+
+| 想查看的记录 | 请求示例 |
+| --- | --- |
+| 自己最近的登录和会话变动 | `GET /api/v1/users/me/security-events?category=session&limit=20` |
+| 某个账户的密码错误记录（管理员） | `GET /api/v1/admin/users/{user_id}/security-events?type=login_failed` |
+| 邀请相关的管理操作（管理员） | `GET /api/v1/admin/audit-events?category=invitation` |
+
+这些请求使用正常登录凭据。结果按时间从新到旧排列。下一页沿用原筛选和页长，把 `next_cursor` 作为 `cursor` 传回。服务重启后从第一页重新查。完整筛选条件见 [HTTP API](../api/openapi.yaml)。
+
+只有已启用账户的密码错误才可能留下失败记录。同一服务进程对同一账户和来源 IP 在 60 秒内最多采样一次，繁忙时可能漏记。不能用记录条数推算尝试次数。账户开始注销后，管理员仍可按原 ID 查历史，但看不到登录地址、客户端名称和平台。
+
+要调整保留期，在 `config.toml` 顶层（第一个表头之前）设置 `audit_retention_days`，默认 90 天，范围 7～3650 天。重启后查询按新期限返回结果。后台分批清理过期记录，`audit_batch_size` 默认每批合计 200 条，可设为 1～1000。延长保留期无法找回已清理的记录。
+
+## 查看存储明细
+
+管理员想知道空间用在哪里时，可以请求 `GET /api/v1/admin/storage/statistics`。例如，把一个 10 MiB 的文件复制一份，两份文件合计占用 20 MiB 的逻辑额度，底层仍只引用一个 10 MiB 的内容对象。移入回收站只是改变归类。即使永久删除其中一份，另一份仍在使用这个对象。
+
+统计会分别列出加密开销、上传进度和物理预留。预留量可能包含加密和临时写入所需的空间，不能当作还需上传的字节数。待回收的对象已算在保留量中，无需重复相加。
+
+日常查看预算用 `GET /api/v1/admin/overview` 即可。明细查询需要汇总整个实例，建议按需调用。如果持续返回 `503 QUERY_LIMIT_EXCEEDED`，请保留请求 ID 排查，避免频繁重试。
 
 ## 邀请成员
 

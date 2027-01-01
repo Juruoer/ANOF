@@ -3,6 +3,7 @@
 #define BOOST_TEST_MODULE DriveServiceIntegration
 #include <anof/application/transfer/DownloadService.h>
 #include <anof/application/transfer/PolicyService.h>
+#include <anof/application/transfer/RecycledIndex.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <tests/integration/DriveFixture.h>
 #include <tests/integration/MaintenanceStateFixture.h>
@@ -487,4 +488,34 @@ BOOST_AUTO_TEST_CASE(self_policy_and_admin_target_have_distinct_authorization) {
     auto cleared = take(service.execute(*f.admin, SetUploadConcurrency{ self.tag.user, changed.tag, {} }));
     BOOST_CHECK(!cleared.overrideValue);
     BOOST_CHECK_EQUAL(cleared.effective.value(), 2);
+}
+
+// 达到实例节点上限仍可核对既有归属，重复成员和超限新成员都必须拒绝。
+BOOST_AUTO_TEST_CASE(startup_index_rejects_duplicate_and_excess_members) {
+    recovery::RecycledIndex index;
+    auto node = [](std::int64_t i) { return NodeId::parse("00000000-0000-4000-8000-" + std::to_string(100000000000LL + i)).value(); };
+    recovery::Recycled record{ SpaceId::parse(node(1).toString()).value(), UserId::parse(node(2).toString()).value(), {} };
+    BOOST_REQUIRE(index.insert(node(0), record));
+    error(index.insert(node(0), record), ErrorCode::IntegrityError);
+    for (std::int64_t i = 1; i < kInstanceNodeLimit; ++i)
+        if (!index.insert(node(i), record)) BOOST_FAIL("unexpected capacity failure");
+    error(index.insert(node(kInstanceNodeLimit), record), ErrorCode::IntegrityError);
+    BOOST_REQUIRE(index.find(node(0)));
+    BOOST_CHECK(!index.find(node(kInstanceNodeLimit)));
+}
+
+// 仅更改字节账本而保留节点总数，启动仍应识别不属于活动上传的额外预留。
+BOOST_AUTO_TEST_CASE(startup_rejects_unexplained_reservation_without_repairing_it) {
+    Fixture f;
+    f.createUpload(f.personal->rootNodeId, "pending", 12);
+    BOOST_REQUIRE(auditTransferMetadata(f.store(), f.resources.clock->now()));
+    const auto scope = SpaceQuota{ f.personal->id };
+    {
+        auto tx = take(f.store().beginDriveWrite());
+        BOOST_REQUIRE(tx->quotas().reserve(scope, { ByteCount::from(1).value(), {} }));
+        BOOST_REQUIRE(tx->commit());
+    }
+    error(auditTransferMetadata(f.store(), f.resources.clock->now()), ErrorCode::IntegrityError);
+    auto read = take(f.store().beginDriveRead());
+    BOOST_CHECK_EQUAL(take(read->quotas().get(scope)).state.reserved.bytes.value(), 13);
 }

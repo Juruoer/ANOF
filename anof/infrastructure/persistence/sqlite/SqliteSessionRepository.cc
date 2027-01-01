@@ -4,6 +4,7 @@
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteSessionRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteValue.h>
+#include <anof/infrastructure/persistence/sqlite/internal/LoginOrigin.h>
 #include <sys/random.h>
 
 #include <algorithm>
@@ -40,8 +41,9 @@ Result<std::vector<ActiveSession>> SqliteSessionRepository::listActive(UserId us
     auto epoch = requireOwner(context_, user, current, now);
     if (!epoch) return epoch.error();
     auto query = detail::query(context_,
-                               "SELECT session_id,credential_mode,created_at,expires_at,token_hash=?4 FROM sessions "
-                               "WHERE user_id=?1 AND revoked=0 AND auth_epoch=?2 AND expires_at>?3 "
+                               "SELECT session_id,credential_mode,created_at,expires_at,token_hash=?4,"
+                               "CASE WHEN length(source_ip)=16 THEN source_ip END,client_name,platform "
+                               "FROM sessions WHERE user_id=?1 AND revoked=0 AND auth_epoch=?2 AND expires_at>?3 "
                                "LIMIT ?5",
                                { user.toString(), epoch.value().value(), now.time_since_epoch().count(),
                                  detail::BlobParameter{ current.digest.bytes().data(), current.digest.bytes().size() }, kSessionListLimit + 1 });
@@ -63,9 +65,13 @@ Result<std::vector<ActiveSession>> SqliteSessionRepository::listActive(UserId us
             !mode || (mode.value() != "cookie" && mode.value() != "bearer") ||
             !created || !expires || created.value() >= expires.value() || !self || (found && self.value()))
             return context_.fail(ErrorCode::IntegrityError);
+
+        auto saved = detail::readOrigin(statement, 5);
+        if (!saved) return context_.fail(saved.error());
+
         found = found || self.value();
         items.push_back({ id.value(), mode.value() == "bearer" ? CredentialMode::Bearer : CredentialMode::Cookie,
-                          created.value(), expires.value(), self.value() });
+                          created.value(), expires.value(), self.value(), std::move(saved).value() });
     }
     if (!found) return context_.fail(ErrorCode::IntegrityError);
     // 先按索引取至多上限加一行，再按展示顺序排序，避免对异常账户的全部记录排序。
@@ -125,11 +131,9 @@ Result<void> SqliteSessionRepository::insert(const NewSession& s) {
     auto id = crypto::detail::uuidFromRandomBytes<SessionId>(bytes);
     if (!id) return context_.fail(id.error());
     auto count = detail::write(context_,
-                               "INSERT INTO sessions(token_hash,user_id,auth_epoch,expires_at,revoked,created_at,credential_mode,session_id) "
-                               "SELECT ?1,id,?3,?4,0,?5,?6,?7 FROM users WHERE id=?2 AND enabled=1 AND auth_epoch=?3",
-                               { detail::BlobParameter{ s.digest.bytes().data(), s.digest.bytes().size() }, s.userId.toString(),
-                                 s.authEpoch.value(), s.expiresAt.time_since_epoch().count(), s.createdAt.time_since_epoch().count(),
-                                 s.mode == CredentialMode::Bearer ? "bearer" : "cookie", id.value().toString() });
+                               "INSERT INTO sessions(token_hash,user_id,auth_epoch,expires_at,revoked,created_at,credential_mode,session_id,source_ip,client_name,platform) "
+                               "SELECT ?1,id,?3,?4,0,?5,?6,?7,?8,?9,?10 FROM users WHERE id=?2 AND enabled=1 AND auth_epoch=?3",
+                               { detail::BlobParameter{ s.digest.bytes().data(), s.digest.bytes().size() }, s.userId.toString(), s.authEpoch.value(), s.expiresAt.time_since_epoch().count(), s.createdAt.time_since_epoch().count(), s.mode == CredentialMode::Bearer ? "bearer" : "cookie", id.value().toString(), detail::address(s.origin), detail::clientName(s.origin), detail::platform(s.origin) });
     if (!count) return count.error();
     if (count.value() == 0) return context_.fail(ErrorCode::PreconditionFailed);
     return detail::one(context_, count);

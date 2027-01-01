@@ -2,10 +2,12 @@
 #include <anof/application/ports/ContentStore.h>
 #include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/UploadCapacityRepository.h>
+#include <anof/application/transfer/RecycledIndex.h>
 #include <anof/application/transfer/TransferRecovery.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
 
 #include <functional>
+#include <map>
 
 namespace anof {
 namespace {
@@ -19,6 +21,7 @@ Result<void> visitTrash(DriveReadSnapshot& r, const std::function<Result<void>(c
         for (const auto& entry : page.value().items) {
             auto tree = r.tree().trashSubtree(entry.id, {});
             if (!tree) return tree.error();
+            if (tree.value().root != entry.rootNodeId) return ErrorCode::IntegrityError;
             auto summary = summarizeTree(tree.value());
             if (!summary) return summary.error();
             if (summary.value().total.nodes != entry.nodeCount || summary.value().total.bytes != entry.logicalBytes ||
@@ -64,7 +67,7 @@ Result<void> countTree(TransferReadSnapshot& r, const Space& space, NodeId paren
     auto node = r.nodes().find(parent);
     if (!node) return node.error();
     if (!node.value()) return ErrorCode::IntegrityError;
-    if (node.value()->metadata.spaceId != space.id) return ErrorCode::IntegrityError;
+    if (node.value()->metadata.spaceId != space.id || (space.ownerId && node.value()->metadata.createdBy != *space.ownerId)) return ErrorCode::IntegrityError;
     if (!contributor || node.value()->metadata.createdBy == *contributor) {
         auto a = add(total, 0, 1);
         if (!a) return a;
@@ -74,6 +77,7 @@ Result<void> countTree(TransferReadSnapshot& r, const Space& space, NodeId paren
         auto page = r.nodes().listChildren(space.id, parent, PageSize::from(64).value(), after);
         if (!page) return page.error();
         for (const auto& child : page.value().items) {
+            if (child.metadata.spaceId != space.id || child.metadata.parentId != parent || (space.ownerId && child.metadata.createdBy != *space.ownerId)) return ErrorCode::IntegrityError;
             if (auto* file = std::get_if<FileContentMetadata>(&child.content)) {
                 auto blob = r.blobs().findByNode(child.metadata.id);
                 if (!blob) return blob.error();
@@ -94,46 +98,46 @@ Result<void> countTree(TransferReadSnapshot& r, const Space& space, NodeId paren
     return {};
 }
 
-/// 从上传任务重算指定空间的预留，核对个人贡献时只计入该用户的任务。
-Result<Totals> reserved(TransferReadSnapshot& r, SpaceId space, std::optional<UserId> user, UtcTime now) {
-    Totals total;
-    std::optional<UploadPosition> after;
-    do {
-        auto page = r.uploads().scan(UploadScan::Active, now, PageSize::from(64).value(), after);
-        if (!page) return page.error();
-        for (const auto& u : page.value().items)
-            if (u.original.spaceId == space && (!user || u.userId == *user)) {
-                auto a = add(total, u.original.length.value(), 1);
-                if (!a) return a.error();
-            }
-        after = page.value().next;
-    } while (after);
-    return total;
-}
+/// 账本的逻辑预留与回收占用，按权限域独立累计。
+struct Charges {
+    Totals reserved, trash;
+};
+/// 先按在册及注销中账户确定合法键，上传与回收成员不能自行扩张账本集合。
+struct StartupIndex {
+    std::map<SpaceId, Space> spaces;
+    std::optional<SpaceId> shared;
+    std::map<SpaceId, Charges> bySpace;
+    std::map<UserId, Charges> contributions;
+    recovery::RecycledIndex recycled;
 
-/// 将活动树、回收树及上传预留与持久账目核对，发现差异时不直接改账。
-Result<void> checkQuota(DriveReadSnapshot& r, const Space& space, std::optional<UserId> user, UtcTime now) {
-    auto res = reserved(r, space.id, user, now);
-    if (!res) return res.error();
-    Totals used;
+    Result<void> charge(SpaceId id, UserId user, std::int64_t bytes, bool active) {
+        auto it = spaces.find(id);
+        if (it == spaces.end()) return ErrorCode::IntegrityError;
+        const auto& space = it->second;
+        if (space.kind == SpaceKind::Private && space.ownerId != user) return ErrorCode::IntegrityError;
+        auto& both = bySpace[id];
+        auto total = add(active ? both.reserved : both.trash, bytes, 1);
+        if (!total || space.kind == SpaceKind::Private) return total;
+        auto found = contributions.find(user);
+        // 已注销者仍可拥有公共回收成员，但不会再有活动上传。
+        if (found == contributions.end()) {
+            if (active) return ErrorCode::IntegrityError;
+            return {};
+        }
+        return add(active ? found->second.reserved : found->second.trash, bytes, 1);
+    }
+};
+
+/// 将活动树和一次遍历得到的预留、回收汇总与同一快照的持久账目核对。
+Result<void> checkQuota(DriveReadSnapshot& r, const Space& space, std::optional<UserId> user, const Charges& charges) {
+    Totals used = charges.trash;
     auto counted = countTree(r, space, space.rootNodeId, user, used);
     if (!counted) return counted;
-    auto trashed = visitTrash(r, [&](const auto& entry, const auto& tree) -> Result<void> {
-        if (entry.spaceId != space.id) return {};
-        for (const auto& member : tree.members) {
-            if (user && member.node.metadata.createdBy != *user) continue;
-            auto* file = std::get_if<FileContentMetadata>(&member.node.content);
-            auto a = add(used, file ? file->size.value() : 0, 1);
-            if (!a) return a;
-        }
-        return {};
-    });
-    if (!trashed) return trashed;
     auto quota = r.quotas().get(user ? QuotaScope{ PublicContributionQuota{ space.id, *user } }
                                      : QuotaScope{ SpaceQuota{ space.id } });
     if (!quota) return quota.error();
     const auto& q = quota.value().state;
-    if (q.reserved.bytes != res.value().bytes || q.reserved.nodes != res.value().nodes || q.used.bytes != used.bytes ||
+    if (q.reserved.bytes != charges.reserved.bytes || q.reserved.nodes != charges.reserved.nodes || q.used.bytes != used.bytes ||
         q.used.nodes != used.nodes)
         return ErrorCode::IntegrityError;
     return {};
@@ -150,6 +154,71 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
     if (pending.value()) return ErrorCode::IntegrityError;
     auto storage = r.storage().get();
     if (!storage) return storage.error();
+    StartupIndex index;
+    std::optional<UserListPosition> userAfter;
+    auto auditUser = [&](UserId user) -> Result<void> {
+        if (index.contributions.size() >= kInstanceNodeLimit - 1 || !index.contributions.emplace(user, Charges{}).second)
+            return ErrorCode::IntegrityError;
+        auto accessible = r.spaces().listAccessible(user);
+        if (!accessible) return accessible.error();
+        bool personal = false, common = false;
+        for (const auto& space : accessible.value()) {
+            if (space.kind == SpaceKind::Private) {
+                if (personal || space.ownerId != user || !index.spaces.emplace(space.id, space).second) return ErrorCode::IntegrityError;
+                personal = true;
+            } else {
+                if (common || space.ownerId || (index.shared && *index.shared != space.id)) return ErrorCode::IntegrityError;
+                common = true;
+                index.shared = space.id;
+                const auto& stored = index.spaces.emplace(space.id, space).first->second;
+                if (stored.kind != SpaceKind::Public || stored.rootNodeId != space.rootNodeId) return ErrorCode::IntegrityError;
+            }
+        }
+        if (!common || !personal) return ErrorCode::IntegrityError;
+        return {};
+    };
+    do {
+        auto users = r.users().list(PageSize::from(64).value(), userAfter);
+        if (!users) return users.error();
+        for (const auto& user : users.value().items) {
+            auto checked = auditUser(user.id);
+            if (!checked) return checked;
+        }
+        userAfter = users.value().next;
+    } while (userAfter);
+    // 在注销完成前，私有根与剩余节点仍占用全局账本。普通成员列表已不再包含这些身份。
+    if (auto* view = dynamic_cast<AccountDeletionReadSnapshot*>(&r)) {
+        std::optional<UserId> after;
+        do {
+            auto page = view->deletions().unfinished(PageSize::from(64).value(), after);
+            if (!page) return page.error();
+            for (const auto& task : page.value().items) {
+                auto checked = auditUser(task.status.userId);
+                if (!checked) return checked;
+            }
+            after = page.value().next;
+        } while (after);
+    }
+    if (!index.shared) return ErrorCode::IntegrityError;
+    auto checkedTrash = visitTrash(r, [&](const auto& entry, const auto& tree) -> Result<void> {
+        for (const auto& member : tree.members) {
+            const auto& meta = member.node.metadata;
+            if (!index.recycled.insert(meta.id, { entry.spaceId, meta.createdBy, member.blobId })) return ErrorCode::IntegrityError;
+            if (entry.spaceId == *index.shared && !index.contributions.count(meta.createdBy)) {
+                auto* view = dynamic_cast<AccountDeletionReadSnapshot*>(&r);
+                if (!view) return ErrorCode::IntegrityError;
+                auto lifecycle = view->deletions().lifecycle(meta.createdBy);
+                if (!lifecycle) return lifecycle.error();
+                if (lifecycle.value() != AccountLifecycle::Deleted) return ErrorCode::IntegrityError;
+            }
+            auto file = std::get_if<FileContentMetadata>(&member.node.content);
+            if (bool(file) != member.blobId.has_value()) return ErrorCode::IntegrityError;
+            auto charged = index.charge(entry.spaceId, meta.createdBy, file ? file->size.value() : 0, false);
+            if (!charged) return charged;
+        }
+        return {};
+    });
+    if (!checkedTrash) return checkedTrash;
     ByteCount retained, reservedBytes;
     std::optional<BlobId> blobAfter;
     do {
@@ -183,6 +252,10 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
             auto page = r.uploads().scan(scan, now, PageSize::from(64).value(), after);
             if (!page) return page.error();
             for (const auto& u : page.value().items) {
+                if (scan == UploadScan::Active) {
+                    auto charged = index.charge(u.original.spaceId, u.userId, u.original.length.value(), true);
+                    if (!charged) return charged;
+                }
                 auto point = reader->checkpoint(u.id);
                 if (!point) return point.error();
                 const auto& c = point.value().content;
@@ -205,31 +278,22 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
     if (!physical) return ErrorCode::IntegrityError;
     if (physical.value() != storage.value().retained || reservedBytes != storage.value().reserved)
         return ErrorCode::IntegrityError;
-    std::optional<UserListPosition> userAfter;
-    bool publicChecked = false;
-    // 公共空间的节点也计入创建人的贡献额度。实例总数只能按空间汇总，否则会重复计算。
+    // 公共贡献重复计入空间账本，只累加空间级节点数。
     NodeCount usedNodes, reservedNodes;
-    auto auditUser = [&](UserId user) -> Result<void> {
-        auto spaces = r.spaces().listAccessible(user);
-        if (!spaces) return spaces.error();
-        for (const auto& space : spaces.value()) {
-            if (space.kind == SpaceKind::Private || !publicChecked) {
-                auto q = checkQuota(r, space, {}, now);
-                if (!q) return q;
-                auto quota = r.quotas().get(SpaceQuota{ space.id });
-                if (!quota) return quota.error();
-                auto used = usedNodes.add(quota.value().state.used.nodes.value());
-                auto reserved = reservedNodes.add(quota.value().state.reserved.nodes.value());
-                if (!used || !reserved) return ErrorCode::IntegrityError;
-                usedNodes = used.value();
-                reservedNodes = reserved.value();
-            }
-            if (space.kind == SpaceKind::Public) {
-                publicChecked = true;
-                auto q = checkQuota(r, space, user, now);
-                if (!q) return q;
-            }
-        }
+    for (const auto& [id, space] : index.spaces) {
+        auto checked = checkQuota(r, space, {}, index.bySpace[id]);
+        if (!checked) return checked;
+        auto quota = r.quotas().get(SpaceQuota{ id });
+        if (!quota) return quota.error();
+        auto used = usedNodes.add(quota.value().state.used.nodes.value());
+        auto reserved = reservedNodes.add(quota.value().state.reserved.nodes.value());
+        if (!used || !reserved || used.value().value() > kInstanceNodeLimit - reserved.value().value()) return ErrorCode::IntegrityError;
+        usedNodes = used.value();
+        reservedNodes = reserved.value();
+    }
+    for (const auto& [user, charges] : index.contributions) {
+        auto checked = checkQuota(r, index.spaces.at(*index.shared), user, charges);
+        if (!checked) return checked;
         std::optional<UploadPosition> after;
         do {
             auto page = r.uploads().list(user, PageSize::from(64).value(), after);
@@ -241,47 +305,21 @@ Result<void> auditTransferMetadata(TransferMetadataStore& store, UtcTime now) {
                     if (!node) return node.error();
                     auto blob = r.blobs().findByNode(*u.resultNodeId);
                     if (!blob) return blob.error();
-                    auto hidden = visitTrash(r, [&](const auto&, const auto& tree) -> Result<void> {
-                        for (const auto& member : tree.members)
-                            if (member.node.metadata.id == *u.resultNodeId) {
-                                if (node.value() || !member.blobId) return ErrorCode::IntegrityError;
-                                node = std::optional<NodeDetails>{ member.node };
-                                blob = r.blobs().find(*member.blobId);
-                                if (!blob) return blob.error();
-                            }
-                        return {};
-                    });
-                    if (!hidden) return hidden;
+                    auto hidden = index.recycled.find(*u.resultNodeId);
                     if (u.resultDeletedAt) {
-                        if (node.value()) return ErrorCode::IntegrityError;
-                    } else if (!node.value() || !blob.value() || blob.value()->id != *u.pendingBlobId ||
-                               blob.value()->size != u.original.length || blob.value()->sha256 != *u.actualSha256 ||
-                               node.value()->metadata.spaceId != u.original.spaceId || node.value()->metadata.createdBy != u.userId)
+                        if (node.value() || hidden) return ErrorCode::IntegrityError;
+                        continue;
+                    }
+                    if (hidden) {
+                        const auto& member = *hidden;
+                        if (node.value() || !member.blob || member.space != u.original.spaceId || member.creator != u.userId) return ErrorCode::IntegrityError;
+                        blob = r.blobs().find(*member.blob);
+                        if (!blob) return blob.error();
+                    } else if (!node.value() || node.value()->metadata.spaceId != u.original.spaceId || node.value()->metadata.createdBy != u.userId)
+                        return ErrorCode::IntegrityError;
+                    if (!blob.value() || blob.value()->id != *u.pendingBlobId || blob.value()->size != u.original.length || blob.value()->sha256 != *u.actualSha256)
                         return ErrorCode::IntegrityError;
                 }
-            after = page.value().next;
-        } while (after);
-        return {};
-    };
-    do {
-        auto users = r.users().list(PageSize::from(64).value(), userAfter);
-        if (!users) return users.error();
-        for (const auto& user : users.value().items) {
-            auto checked = auditUser(user.id);
-            if (!checked) return checked;
-        }
-        userAfter = users.value().next;
-    } while (userAfter);
-    // 在注销完成前，私有根与剩余节点仍占用全局账本。普通成员列表已不再包含这些身份。
-    if (auto* view = dynamic_cast<AccountDeletionReadSnapshot*>(&r)) {
-        std::optional<UserId> after;
-        do {
-            auto page = view->deletions().unfinished(PageSize::from(64).value(), after);
-            if (!page) return page.error();
-            for (const auto& task : page.value().items) {
-                auto checked = auditUser(task.status.userId);
-                if (!checked) return checked;
-            }
             after = page.value().next;
         } while (after);
     }

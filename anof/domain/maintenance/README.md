@@ -4,7 +4,7 @@
 
 [MaintenanceValues.h](MaintenanceValues.h) 定义独立运行/计划/动作/隔离/备份 ID、类型化 finding、报告、修复计划、持久动作证据和备份清单，不包含 SQL、JSON 对象、文件描述符或文件系统操作。
 
-[InstanceFormat.h](../instance/InstanceFormat.h) 统一定义格式号。实例标记和数据库使用格式 14，备份清单使用格式 3，检查报告和修复计划使用格式 2。核对格式后还要核对实例及内容绑定。同样使用加密的两个实例也不能互换修复计划。
+[InstanceFormat.h](../instance/InstanceFormat.h) 统一定义格式号。实例标记和数据库使用格式 15，备份清单使用格式 3，检查报告和修复计划使用格式 2。核对格式后还要核对实例及内容绑定。同样使用加密的两个实例也不能互换修复计划。
 
 ## 修复计划与证据
 

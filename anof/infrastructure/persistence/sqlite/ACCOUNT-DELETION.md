@@ -35,7 +35,7 @@ SQL 事务不跨文件删除、密码计算或 worker 等待。已有本地文�
 
 备份保留注销任务与历史身份。仅在副本中清除会话、邀请、上传及防重证据，移除分享凭据并重算账目；恢复后的 TRANSFERS 阶段根据实际空集合推进，不使用源实例的旧计数重复扣账。完成前后的同格式副本分别保留当时的账户状态。物理 GC 和 UNAVAILABLE/隔离证据的处置仍遵循[维护契约](MAINTENANCE.md)。
 
-账户进入注销生命周期时，数据库触发器在同一事务中清除该用户 ID 的传输策略。已有审计继续关联原 ID；同名新账户使用新 ID，按当前默认值解析策略。[策略定义](schema/current.sql) · [同名账户回归](tests/SqliteTestDeletionListingBackend.cc)
+账户进入注销生命周期时，数据库触发器在同一事务中清除该用户 ID 的传输策略。已有审计继续关联原 ID。从注销受理起，管理员按原 ID 查询[成员安全记录](ACTIVITY.md#查询范围与分页)时，登录事件保留认证方式，隐藏地址和客户端信息。注销完成事件的操作者为系统。同名新账户使用新 ID，按当前默认值解析策略。[策略定义](schema/current.sql) · [同名账户回归](tests/SqliteTestDeletionListingBackend.cc)
 
 提交返回 CommitOutcomeUnknown 后，应销毁旧 Store、重新打开连接，通过 `findTask()`、`lifecycle()` 及相关资源责任确认效果，不能重放 accept 或扣账。最终任务永久按原用户 ID 查询；审计按现有保留策略清理，任务不依赖审计行长期存在。
 

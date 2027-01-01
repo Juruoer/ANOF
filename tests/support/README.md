@@ -4,6 +4,8 @@
 
 [SharingFixture.h](SharingFixture.h) 提供可重建的 ID 和可回拨的时钟。[ShareDispatcherFixture.h](ShareDispatcherFixture.h) 允许测试控制任务接纳、取消和完成顺序。核对分享者名称脱敏、兑换结果、批次大小和预览前缀长度时，见[共享契约测试](Sharing_unittest.cc)。需要真实事务的场景见[访客集成测试](../integration/Visitor_unittest.cc)。
 
+[ActivityFixture.h](ActivityFixture.h) 提供可控时钟、不同账户和登录来源。测试可以分别接管安全记录、管理审计和存储统计的提交，模拟拒绝或迟到的完成通知。核对真实数据库的排序、清理和事务时，使用[仓储契约](../persistence_contract/ActivityContract_unittest.cc)。
+
 [SessionManagementFixture.h](SessionManagementFixture.h) 允许测试分别控制列表、单撤和退出其他登录的完成结果。[PreviewInputFixture.h](PreviewInputFixture.h) 构造媒体结构并控制定位读取和计时。[共享测试](SessionPreview_unittest.cc)核对会话期限、Cookie 剩余秒数、命令归属、块对齐和探测预算。
 
 ## 事件循环等待

@@ -1,5 +1,5 @@
 set(ANOF_SQLITE_SCHEMA "")
-foreach (script IN ITEMS current history browse deletion content sharing)
+foreach (script IN ITEMS current history browse deletion content sharing activity_indexes)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "schema/${script}.sql")
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/schema/${script}.sql" sql)
     string(APPEND ANOF_SQLITE_SCHEMA "${sql}\n")
@@ -73,6 +73,8 @@ add_library(anof_infrastructure STATIC
         SqliteMetadataStore.cc
         SqliteMaintenanceStateReader.cc
         SqliteMetadataReadSnapshot.cc
+        SqliteActivity.cc
+        SqliteComposition.cc
         SqliteMetadataTransaction.cc
         SqliteSpaceRepository.cc
         SqliteNodeRepository.cc

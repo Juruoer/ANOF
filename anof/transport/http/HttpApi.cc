@@ -13,6 +13,7 @@
 #include <anof/transport/http/TransferResponse.h>
 #include <anof/transport/http/UploadStream.h>
 #include <anof/transport/http/internal/AccountDeletionHandler.h>
+#include <anof/transport/http/internal/ActivityHandler.h>
 #include <anof/transport/http/internal/AdminResourceHandler.h>
 #include <anof/transport/http/internal/BatchHandler.h>
 #include <anof/transport/http/internal/Sharing.h>
@@ -61,7 +62,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                  ShareDispatcher& shares, ShareActionDispatcher& actions, HistoryDeletionDispatcher& deletion,
                  OverviewDispatcher& overview, const CursorAuthenticator& cursorAuthenticator,
                  const InstanceConfiguration& configuration, SessionManagementDispatcher& sessions,
-                 ServerInfo capabilities, HttpObservation observation, HttpApiOptions options)
+                 ActivityDispatcher& activity, ServerInfo capabilities, HttpObservation observation, HttpApiOptions options)
     : identityDispatcher_(identityDispatcher),
       transferDispatcher_(transferDispatcher),
       driveDispatcher_(driveDispatcher),
@@ -94,6 +95,10 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                               "/api/v1/admin/quota-defaults",
                               "/api/v1/admin/overview",
                               "/api/v1/admin/runtime",
+                              "/api/v1/users/me/security-events",
+                              "/api/v1/admin/users/:user_id/security-events",
+                              "/api/v1/admin/audit-events",
+                              "/api/v1/admin/storage/statistics",
                               "/api/v1/shares",
                               "/api/v1/shares/:share_id",
                               "/api/v1/shared/:share_id",
@@ -236,7 +241,7 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
     auto terminal = [adapter, trace = trace_, &codec, dispatcher = &identityDispatcher_, &inviteHistory,
                      &accountDeletionDispatcher, uploads = &transferDispatcher_, drive = &driveDispatcher_,
                      &browseDispatcher, &managementBatch, &driveBatch, &policyDispatcher, &capacityDispatcher,
-                     &resources, &shares, &actions, &deletion, &overview, &cursorAuthenticator, &sessions, capabilities, security,
+                     &resources, &shares, &actions, &deletion, &overview, &cursorAuthenticator, &sessions, &activity, capabilities, security,
                      ready = std::move(ready), stream = std::move(stream),
                      options](const HttpRequest& request, const HttpRequestMetadata& metadata,
                               const BrowserRequest& browser) {
@@ -286,8 +291,8 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                         }
                         return HttpRequestDecision::streaming(makeIdentityStream<LoginCommand, LoginResult>(
                             *dispatcher, id, RequestBody::Json,
-                            [security, browser](std::string_view body) -> Parsed<LoginCommand> {
-                                auto parsed = parseLoginJson(body, browser.source);
+                            [security, browser, client = loginClient(head.headers())](std::string_view body) -> Parsed<LoginCommand> {
+                                auto parsed = parseLoginJson(body, browser.source, client);
                                 if (auto* error = std::get_if<ProtocolError>(&parsed)) return *error;
                                 auto command = std::get<LoginCommand>(std::move(parsed));
                                 if (auto error = security.anonymousMode(command.mode, browser)) return *error;
@@ -314,6 +319,11 @@ HttpApi::HttpApi(const SessionTokenCodec& codec, const RequestIdentity& identity
                     if (const auto* error = std::get_if<ProtocolError>(&credential)) return reject(*error, id);
                     const auto credentials = std::get<RequestCredentials>(credential);
                     const RequestContext context{ { credentials.digest, credentials.mode }, id };
+                    if (pattern == "/api/v1/users/me/security-events" ||
+                        pattern == "/api/v1/admin/users/:user_id/security-events" ||
+                        pattern == "/api/v1/admin/audit-events" || pattern == "/api/v1/admin/storage/statistics")
+                        return internal::activityDecision(head, pattern, Router::findParam(selection->match.params, "user_id"),
+                                                          context, activity, cursorAuthenticator, ready);
                     if (pattern == "/api/v1/users/me/deletion" || pattern == "/api/v1/admin/users/:user_id/deletion") {
                         std::optional<UserId> target;
                         if (pattern == "/api/v1/admin/users/:user_id/deletion") {

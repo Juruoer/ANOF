@@ -30,11 +30,16 @@ Result<QuotaDefaultsView> AdminResourceService::execute(const RequestContext& co
     auto& tx = *opened.value();
     auto actor = administrator(tx.authorization(), context, clock_);
     if (!actor) return actor.error();
+    auto row = tx.settings().get();
+    if (!row) return row.error();
+    if (!row.value()) return ErrorCode::IntegrityError;
+    auto before = quotaDefaultsView(*row.value());
+    if (!before) return before.error();
     auto change = tx.settings().replaceQuotaDefaults(command.expected, command.value);
     if (!change) return change.error();
     const auto& current = change.value().current;
     if (change.value().changed) {
-        auto audit = tx.identityAudit().append({ context.requestId, clock_.now(), QuotaDefaultsChanged{ actor.value(), current.tag.instance } });
+        auto audit = tx.identityAudit().append({ context.requestId, clock_.now(), QuotaDefaultsChanged{ actor.value(), current.tag.instance, SettingChange<QuotaDefaults>{ before.value().value, current.value } } });
         if (!audit) return audit.error();
     }
     // 即使新旧额度相同，提交前也必须确认管理员会话仍然有效。

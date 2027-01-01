@@ -1,5 +1,6 @@
 // 这里处理 Blob 查询、传输审计和物理账本。对象登记和回收阶段的条件更新见 SqliteBlobLifecycle.cc。
 
+#include <anof/domain/identity/Activity.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteBlobRepository.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteIdentitySql.h>
 #include <anof/infrastructure/persistence/sqlite/SqliteNodeRepository.h>
@@ -169,6 +170,17 @@ Result<void> SqliteTransferAuditRepository::append(const TransferEvent& e) {
     if (kind < 0 || kind > 6 || (e.failure && (static_cast<int>(*e.failure) < 0 || static_cast<int>(*e.failure) > 11)) ||
         (e.kind == TransferEventKind::StorageLimit ? (!e.actor || e.upload || e.failure) : !e.upload))
         return context_.fail(ErrorCode::InvalidArgument);
+    if ((e.kind == TransferEventKind::StorageLimit) != e.budget.has_value() || !validActivityTime(e.occurredAt))
+        return context_.fail(ErrorCode::InvalidArgument);
+    if (e.budget) {
+        if (e.budget->before == e.budget->after) return {};
+        return detail::one(
+            context_, detail::write(context_,
+                                    "INSERT INTO transfer_audit_events(kind,request_id,actor_id,occurred_at,old_budget,new_budget) "
+                                    "VALUES(6,?1,?2,?3,?4,?5)",
+                                    { e.requestId.toString(), e.actor->toString(), e.occurredAt.time_since_epoch().count(),
+                                      e.budget->before.value(), e.budget->after.value() }));
+    }
     return detail::one(
         context_,
         detail::write(

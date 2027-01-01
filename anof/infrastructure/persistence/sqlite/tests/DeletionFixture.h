@@ -69,7 +69,8 @@ struct DeletionFixture {
                                                       {},
                                                       CredentialMode::Bearer,
                                                       accounts.now,
-                                                      accounts.now + std::chrono::hours(1) }));
+                                                      accounts.now + std::chrono::hours(1),
+                                                      LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } }));
         BOOST_REQUIRE(tx.value()->commit());
     }
     std::filesystem::path database() const { return root / ".anof/metadata.sqlite3"; }

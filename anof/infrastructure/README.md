@@ -17,6 +17,8 @@ infrastructure 把应用端口接到 SQLite、本地文件系统和 libsodium。
 | 批量操作的逐项提交与失败处理 | [批量写入的事务边界](persistence/sqlite/CONTRACTS.md#批量写入的事务边界) |
 | 登录验密与账户状态复核 | [身份与账户更新](persistence/sqlite/CONTRACTS.md#身份与账户更新) · [密码验证](crypto/README.md) |
 | 登录期限、有效会话列表及撤销 | [会话设置](config/README.md#登录会话) · [会话仓储与审计](persistence/sqlite/CONTRACTS.md#登录会话的查询与撤销) |
+| 登录来源、安全记录和管理审计 | [事件写入与分页](persistence/sqlite/ACTIVITY.md) · [保留与清理](persistence/sqlite/MAINTENANCE.md#审计与完成运行保留) |
+| 存储组成、引用节省量和上传进度 | [同一快照内的统计口径](persistence/sqlite/ACTIVITY.md#存储组成) |
 | 邀请密钥、回看与删除 | [认证加密](crypto/CONTRACTS.md#邀请码的认证加密)、[邀请历史与审计](persistence/sqlite/CONTRACTS.md#邀请历史与审计) |
 | 分享来源、保存到个人空间与副本计费 | [分享范围与生命周期](persistence/sqlite/CONTRACTS.md#分享范围与生命周期) · [保存分享内容](persistence/sqlite/CONTRACTS.md#保存分享内容) |
 | 预览探测、范围读取与下载名额 | [预览与范围读取](storage/local/CONTRACTS.md#预览与范围读取) · [传输并发与速率](config/README.md#传输并发与速率) |

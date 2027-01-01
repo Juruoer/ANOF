@@ -5,7 +5,7 @@ info:
   license:
     name: BSD 3-Clause License
     identifier: BSD-3-Clause
-  version: 0.3.3
+  version: 0.3.4
   x-anof-implementation-status: implemented
   description: |-
     使用邀请码注册，登录后从空间列表获取根目录 ID，即可浏览、上传、预览和下载文件。浏览器请通过同源 HTTPS 入口访问服务。
@@ -2670,13 +2670,126 @@ paths:
         '429': { $ref: '#/components/responses/M2M2RateLimited' }
         '500': { $ref: '#/components/responses/M2M2Internal' }
         '503': { $ref: '#/components/responses/M2M2Unavailable' }
+  /api/v1/users/me/security-events:
+    get:
+      operationId: listMySecurityEvents
+      tags: [Identity]
+      summary: 查看本人安全记录
+      description: 仅查询当前账户。登录失败记录是有限采样。 按时间倒序，同一时刻按来源升序、序号降序。时间范围左闭右开，分类与类型须匹配。续页重新鉴权并按当前保留期过滤，新增或过期可能改变结果。
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { $ref: '#/components/schemas/ActivityCursor' } }
+        - { name: category, in: query, schema: { $ref: '#/components/schemas/SecurityCategory' } }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/SecurityType' } }
+        - { name: from, in: query, schema: { $ref: '#/components/schemas/M2UtcTimestamp' } }
+        - { name: to, in: query, schema: { $ref: '#/components/schemas/M2UtcTimestamp' } }
+      responses:
+        '200':
+          description: 查询成功。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecurityEventPage' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/ActivityUnavailable' }
+  /api/v1/admin/users/{user_id}/security-events:
+    get:
+      operationId: listMemberSecurityEvents
+      tags: [Users]
+      summary: 查看指定成员的安全记录
+      description: 仅管理员。注销后来源隐去，不能据此查看成员有效会话。 按时间倒序，同一时刻按来源升序、序号降序。时间范围左闭右开，分类与类型须匹配。续页重新鉴权并按当前保留期过滤，新增或过期可能改变结果。
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+        - { name: user_id, in: path, required: true, schema: { $ref: '#/components/schemas/M2InputId' } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { $ref: '#/components/schemas/ActivityCursor' } }
+        - { name: category, in: query, schema: { $ref: '#/components/schemas/SecurityCategory' } }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/SecurityType' } }
+        - { name: from, in: query, schema: { $ref: '#/components/schemas/M2UtcTimestamp' } }
+        - { name: to, in: query, schema: { $ref: '#/components/schemas/M2UtcTimestamp' } }
+      responses:
+        '200':
+          description: 查询成功。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SecurityEventPage' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '404': { $ref: '#/components/responses/M2M2NotFound' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/ActivityUnavailable' }
+  /api/v1/admin/audit-events:
+    get:
+      operationId: listAdminAuditEvents
+      tags: [Users]
+      summary: 查询管理操作
+      description: 仅管理员。覆盖成员、邀请、额度、传输策略及本地维护，不含个人登录和文件活动。 按时间倒序，同一时刻按来源升序、序号降序。时间范围左闭右开，分类与类型须匹配。续页重新鉴权并按当前保留期过滤，新增或过期可能改变结果。
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+        - { name: user_id, in: query, description: 筛选操作者或目标账户。, schema: { $ref: '#/components/schemas/M2InputId' } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { $ref: '#/components/schemas/ActivityCursor' } }
+        - { name: category, in: query, schema: { $ref: '#/components/schemas/AdminAuditCategory' } }
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/AdminAuditType' } }
+        - { name: from, in: query, schema: { $ref: '#/components/schemas/M2UtcTimestamp' } }
+        - { name: to, in: query, schema: { $ref: '#/components/schemas/M2UtcTimestamp' } }
+      responses:
+        '200':
+          description: 查询成功。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminAuditEventPage' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/ActivityUnavailable' }
+  /api/v1/admin/storage/statistics:
+    get:
+      operationId: getStorageStatistics
+      tags: [Storage]
+      summary: 查看实例存储组成
+      description: 仅管理员。按同一元数据快照统计，字节量不代表磁盘可释放空间。无查询参数。
+      parameters:
+        - { $ref: '#/components/parameters/M5Origin' }
+      responses:
+        '200':
+          description: 查询成功。
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/M2RequestId' }
+            Cache-Control: { $ref: '#/components/headers/M2NoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageComposition' }
+        '400': { $ref: '#/components/responses/M2M2BadRequest' }
+        '401': { $ref: '#/components/responses/M2M2Unauthenticated' }
+        '403': { $ref: '#/components/responses/ManagementAccessForbidden' }
+        '429': { $ref: '#/components/responses/M2M2RateLimited' }
+        '500': { $ref: '#/components/responses/M2M2Internal' }
+        '503': { $ref: '#/components/responses/ActivityUnavailable' }
   /api/v1/auth/sessions:
     get:
       operationId: listSessions
       tags: [Identity]
       summary: 查看本人登录会话
       description: |-
-        不带查询或正文。按创建时间降序、会话 ID 升序返回全部有效登录，恰有一条 current 为 true。分享访问会话不在此列。
+        不带查询或正文。按创建时间降序、会话 ID 升序返回全部有效登录，恰有一条 current 为 true。分享访问会话不在此列。来源在登录时确定，无法识别的名称或平台为 null。
       parameters:
         - { $ref: '#/components/parameters/M5Origin' }
       responses:
@@ -2699,6 +2812,8 @@ paths:
       tags: [Identity]
       summary: 登录
       description: |-
+        可选 client_name 优先于浏览器识别结果。平台单独识别，名称和平台均不用于鉴权。登录来源由服务器从连接或可信代理取得。错误密码仅对有效账户有限采样，未记录不代表没有尝试。
+
         必须指定 `credential_mode`。选择 `bearer` 获取令牌，选择 `cookie` 由浏览器保存会话。会话默认有效期为 7 天，可由实例配置调整。以签发时的 expires_at 为准，使用期间不自动续期。
 
         登录和注册均不接受 `Authorization`。Bearer 模式也不接受会话 Cookie。Cookie 模式须提供同源 `Origin` 和 `X-ANOF-Request: 1`。已有会话 Cookie 格式正确时仍按密码登录，格式错误时返回 401。两种模式只要带有浏览器来源标头，都要通过同源检查。
@@ -9065,6 +9180,378 @@ components:
       schema:
         type: string
   schemas:
+    LoginClientName:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[^\x00-\x1f\x7f-\x9f]+$'
+      description: 1～64 个 UTF-8 字节，不接受控制字符。仅供识别，不保证真实。
+      example: Desktop
+    OptionalLoginName:
+      oneOf:
+        - { $ref: '#/components/schemas/LoginClientName' }
+        - { type: 'null' }
+    LoginAddress:
+      description: 登录时核实的 IP。IPv4 映射地址输出为点分十进制。
+      anyOf:
+        - { type: string, format: ipv4 }
+        - { type: string, format: ipv6 }
+    LoginPlatform:
+      type: [string, 'null']
+      enum: [android, ios, windows, macos, linux, null]
+    ActivityCursor:
+      type: string
+      minLength: 45
+      maxLength: 2048
+      pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$'
+      description: 已签名的续页位置。保留原查询条件，不能跨用户、视角或实例使用，重启后失效。
+    ActivityNumber:
+      type: string
+      pattern: '^(0|[1-9][0-9]{0,18})$'
+      description: 非负十进制整数，最大 9223372036854775807。
+    ActivityQuota:
+      type: object
+      additionalProperties: false
+      required: [bytes, nodes]
+      properties:
+        bytes: { $ref: '#/components/schemas/ActivityNumber' }
+        nodes: { $ref: '#/components/schemas/ActivityNumber' }
+    ActivityDefaults:
+      type: object
+      additionalProperties: false
+      required: [private, contribution]
+      properties:
+        private: { $ref: '#/components/schemas/ActivityQuota' }
+        contribution: { $ref: '#/components/schemas/ActivityQuota' }
+    ActivityOverride:
+      description: null 表示继承。速率以 KiB/s 为单位，0 表示不限速。
+      oneOf:
+        - { $ref: '#/components/schemas/ActivityNumber' }
+        - { type: 'null' }
+    ActivityRates:
+      type: object
+      additionalProperties: false
+      required: [upload, download]
+      properties:
+        upload: { $ref: '#/components/schemas/ActivityOverride' }
+        download: { $ref: '#/components/schemas/ActivityOverride' }
+    ActivityLogin:
+      type: object
+      additionalProperties: false
+      required: [credential_mode, source_ip, client_name, platform]
+      description: 已注销账户的地址、名称、平台均为 null。失败仅按账户与地址每 60 秒至多采样一次，可能丢弃。
+      properties:
+        credential_mode: { type: string, enum: [cookie, bearer] }
+        source_ip:
+          oneOf:
+            - { $ref: '#/components/schemas/LoginAddress' }
+            - { type: 'null' }
+        client_name: { $ref: '#/components/schemas/OptionalLoginName' }
+        platform: { $ref: '#/components/schemas/LoginPlatform' }
+    ActivityInvitation:
+      type: object
+      additionalProperties: false
+      required: [invite_id]
+      properties:
+        invite_id: { $ref: '#/components/schemas/M2OutputId' }
+    ActivityRevocation:
+      type: object
+      additionalProperties: false
+      required: [count]
+      properties:
+        count: { type: integer, minimum: 1, maximum: 128 }
+    ActivityRepair:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome: { type: string, enum: [not_started, confirmed, unknown] }
+    ActivityEmpty:
+      type: object
+      additionalProperties: false
+      properties: {}
+    ActivityUser:
+      oneOf:
+        - { $ref: '#/components/schemas/M2OutputId' }
+        - { type: 'null' }
+    ActivityNumberChange:
+      type: object
+      additionalProperties: false
+      required: [before, after]
+      properties:
+        before: { $ref: '#/components/schemas/ActivityNumber' }
+        after: { $ref: '#/components/schemas/ActivityNumber' }
+    ActivityQuotaChange:
+      type: object
+      additionalProperties: false
+      required: [before, after]
+      properties:
+        before: { $ref: '#/components/schemas/ActivityQuota' }
+        after: { $ref: '#/components/schemas/ActivityQuota' }
+    ActivityDefaultsChange:
+      type: object
+      additionalProperties: false
+      required: [before, after]
+      properties:
+        before: { $ref: '#/components/schemas/ActivityDefaults' }
+        after: { $ref: '#/components/schemas/ActivityDefaults' }
+    ActivityRatesChange:
+      type: object
+      additionalProperties: false
+      required: [before, after]
+      properties:
+        before: { $ref: '#/components/schemas/ActivityRates' }
+        after: { $ref: '#/components/schemas/ActivityRates' }
+    ActivityOverrideChange:
+      type: object
+      additionalProperties: false
+      required: [before, after]
+      properties:
+        before: { $ref: '#/components/schemas/ActivityOverride' }
+        after: { $ref: '#/components/schemas/ActivityOverride' }
+    SecurityType:
+      type: string
+      enum: [user_registered, user_enabled, user_disabled, administrator_password_reset, password_changed, display_name_changed, login_succeeded, login_failed, logged_out, session_revoked, other_sessions_revoked, private_quota_changed, contribution_quota_changed, deletion_requested, deletion_completed, upload_limit_changed, rates_changed, download_limit_changed]
+    SecurityCategory:
+      type: string
+      enum: [account, session, quota, transfer]
+    SecurityEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, occurred_at, category, type, details]
+      properties:
+        event_id: { type: string, pattern: '^[1-6]-[1-9][0-9]{0,18}$', description: 实例内稳定的事件标识。 }
+        occurred_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+        category: { $ref: '#/components/schemas/SecurityCategory' }
+        type: { $ref: '#/components/schemas/SecurityType' }
+        details: { type: object }
+      oneOf:
+        - required: [category, type, details]
+          properties:
+            category: { const: account }
+            type: { enum: [user_registered, user_enabled, user_disabled, administrator_password_reset, password_changed, display_name_changed, deletion_requested, deletion_completed] }
+            details: { $ref: '#/components/schemas/ActivityEmpty' }
+        - required: [category, type, details]
+          properties:
+            category: { const: session }
+            type: { enum: [login_succeeded, login_failed] }
+            details: { $ref: '#/components/schemas/ActivityLogin' }
+        - required: [category, type, details]
+          properties:
+            category: { const: session }
+            type: { enum: [logged_out, session_revoked, other_sessions_revoked] }
+            details: { $ref: '#/components/schemas/ActivityRevocation' }
+        - required: [category, type, details]
+          properties:
+            category: { const: quota }
+            type: { enum: [private_quota_changed, contribution_quota_changed] }
+            details: { $ref: '#/components/schemas/ActivityQuotaChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: transfer }
+            type: { enum: [upload_limit_changed, download_limit_changed] }
+            details: { $ref: '#/components/schemas/ActivityOverrideChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: transfer }
+            type: { enum: [rates_changed] }
+            details: { $ref: '#/components/schemas/ActivityRatesChange' }
+    SecurityEventPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/SecurityEvent' }
+        next_cursor:
+          oneOf:
+            - { $ref: '#/components/schemas/ActivityCursor' }
+            - { type: 'null' }
+      example:
+        items:
+          - event_id: '1-42'
+            occurred_at: '2027-01-01T00:00:00.000000Z'
+            category: session
+            type: login_succeeded
+            details: { credential_mode: bearer, source_ip: 192.0.2.1, client_name: Desktop, platform: linux }
+        next_cursor: null
+    AdminAuditType:
+      type: string
+      enum: [user_registered, user_enabled, user_disabled, administrator_password_reset, invite_created, invite_revealed, invite_revoked, invite_deleted, private_quota_changed, contribution_quota_changed, public_quota_changed, quota_defaults_changed, deletion_requested, deletion_completed, upload_limit_changed, rates_changed, download_limit_changed, rate_defaults_changed, storage_budget_changed, user_limit_changed, plan_started, action_prepared, action_applied, action_verified, plan_completed]
+    AdminAuditCategory:
+      type: string
+      enum: [account, invitation, quota, transfer, maintenance]
+    AdminAuditEvent:
+      type: object
+      additionalProperties: false
+      required: [event_id, occurred_at, category, type, details, actor, actor_id, subject_id]
+      properties:
+        event_id: { type: string, pattern: '^[1-6]-[1-9][0-9]{0,18}$', description: 实例内稳定的事件标识。 }
+        occurred_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+        category: { $ref: '#/components/schemas/AdminAuditCategory' }
+        type: { $ref: '#/components/schemas/AdminAuditType' }
+        details: { type: object }
+        actor: { type: string, enum: [user, registration, local_operator, system] }
+        actor_id: { $ref: '#/components/schemas/ActivityUser' }
+        subject_id: { $ref: '#/components/schemas/ActivityUser' }
+      oneOf:
+        - required: [category, type, details]
+          properties:
+            category: { const: account }
+            type: { enum: [user_registered] }
+            details: { $ref: '#/components/schemas/ActivityInvitation' }
+        - required: [category, type, details]
+          properties:
+            category: { const: account }
+            type: { enum: [user_enabled, user_disabled, administrator_password_reset, deletion_requested, deletion_completed] }
+            details: { $ref: '#/components/schemas/ActivityEmpty' }
+        - required: [category, type, details]
+          properties:
+            category: { const: invitation }
+            type: { enum: [invite_created, invite_revealed, invite_revoked, invite_deleted] }
+            details: { $ref: '#/components/schemas/ActivityInvitation' }
+        - required: [category, type, details]
+          properties:
+            category: { const: quota }
+            type: { enum: [private_quota_changed, contribution_quota_changed, public_quota_changed] }
+            details: { $ref: '#/components/schemas/ActivityQuotaChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: quota }
+            type: { enum: [quota_defaults_changed] }
+            details: { $ref: '#/components/schemas/ActivityDefaultsChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: transfer }
+            type: { enum: [upload_limit_changed, download_limit_changed] }
+            details: { $ref: '#/components/schemas/ActivityOverrideChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: transfer }
+            type: { enum: [rates_changed, rate_defaults_changed] }
+            details: { $ref: '#/components/schemas/ActivityRatesChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: quota }
+            type: { enum: [storage_budget_changed] }
+            details: { $ref: '#/components/schemas/ActivityNumberChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: account }
+            type: { enum: [user_limit_changed] }
+            details: { $ref: '#/components/schemas/ActivityNumberChange' }
+        - required: [category, type, details]
+          properties:
+            category: { const: maintenance }
+            type: { enum: [plan_started, action_prepared, action_applied, action_verified, plan_completed] }
+            details: { $ref: '#/components/schemas/ActivityRepair' }
+    AdminAuditEventPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/AdminAuditEvent' }
+        next_cursor:
+          oneOf:
+            - { $ref: '#/components/schemas/ActivityCursor' }
+            - { type: 'null' }
+      example:
+        items:
+          - event_id: '1-42'
+            occurred_at: '2027-01-01T00:00:00.000000Z'
+            category: invitation
+            type: invite_created
+            actor: user
+            actor_id: ac67231e-5681-46a8-99a1-739dba6657bd
+            subject_id: null
+            details: { invite_id: 6c17c996-2682-422b-bfa0-39e6bdc61699 }
+        next_cursor: null
+    StorageTreeUsage:
+      type: object
+      additionalProperties: false
+      required: [files, directories, logical_bytes]
+      properties:
+        files: { $ref: '#/components/schemas/ActivityNumber' }
+        directories: { $ref: '#/components/schemas/ActivityNumber' }
+        logical_bytes: { $ref: '#/components/schemas/ActivityNumber' }
+    StorageComposition:
+      type: object
+      additionalProperties: false
+      required: [sampled_at, live, trash, unique_objects, unique_bytes, shared_objects, extra_references, saved_bytes, envelope_bytes, index_bytes, active_uploads, confirmed_upload_bytes, unwritten_bytes, reserved_bytes, retained_bytes, pending_objects, pending_bytes, unavailable_bytes, quarantined_bytes]
+      properties:
+        sampled_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
+        live: { $ref: '#/components/schemas/StorageTreeUsage', description: 正常树，不计空间根。 }
+        trash: { $ref: '#/components/schemas/StorageTreeUsage', description: 回收树内全部成员。 }
+        unique_objects: { $ref: '#/components/schemas/ActivityNumber', description: 按两树引用的 Blob ID 计数。 }
+        unique_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 唯一对象的原文总字节。 }
+        shared_objects: { $ref: '#/components/schemas/ActivityNumber', description: 被多个文件引用的对象数。 }
+        extra_references: { $ref: '#/components/schemas/ActivityNumber', description: 文件总数减唯一对象数。 }
+        saved_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 逻辑总字节减唯一原文字节。 }
+        envelope_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 被引用对象的加密封装字节。 }
+        index_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 被引用对象的版本索引字节。 }
+        active_uploads: { $ref: '#/components/schemas/ActivityNumber', description: 未终结上传数。 }
+        confirmed_upload_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 活动上传的已确认原文字节。 }
+        unwritten_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 活动上传的剩余原文字节。 }
+        reserved_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 含待清理上传及尾槽的物理预留。 }
+        retained_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 全部对象及隔离文件的计费字节。 }
+        pending_objects: { $ref: '#/components/schemas/ActivityNumber', description: 待回收对象数，含删除中。 }
+        pending_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 待回收计费字节，已计入保留量。 }
+        unavailable_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 不可用对象计费字节，已计入保留量。 }
+        quarantined_bytes: { $ref: '#/components/schemas/ActivityNumber', description: 隔离计费字节，已计入保留量。 }
+      example:
+        sampled_at: '2027-01-01T00:00:00.000000Z'
+        live: { files: '3', directories: '1', logical_bytes: '65538' }
+        trash: { files: '2', directories: '2', logical_bytes: '65538' }
+        unique_objects: '3'
+        unique_bytes: '65538'
+        shared_objects: '1'
+        extra_references: '2'
+        saved_bytes: '65538'
+        envelope_bytes: '688'
+        index_bytes: '96'
+        active_uploads: '1'
+        confirmed_upload_bytes: '4'
+        unwritten_bytes: '6'
+        reserved_bytes: '299'
+        retained_bytes: '66322'
+        pending_objects: '0'
+        pending_bytes: '0'
+        unavailable_bytes: '0'
+        quarantined_bytes: '0'
+    ActivityUnavailableBody:
+      type: object
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          properties:
+            code:
+              type: string
+              enum:
+              - TEMPORARILY_UNAVAILABLE
+              - QUERY_LIMIT_EXCEEDED
+            message:
+              type: string
+            request_id:
+              $ref: '#/components/schemas/M2M2Id'
+            details:
+              type: object
+              additionalProperties: false
+              properties: {}
+              required: []
+          required:
+          - code
+          - message
+          - request_id
+          - details
+      required:
+      - error
     ServerInfo:
       type: object
       required: [api_version, capabilities]
@@ -9074,7 +9561,7 @@ components:
           type: object
           description: 忽略未知键。缺少某个可选标识时不假定支持。功能可用不代表当前账户有权限。
           additionalProperties: { type: boolean }
-          required: [sharing, share_save, preview, preview_utf16, preview_quicktime, session_management, cookie_login]
+          required: [sharing, share_save, preview, preview_utf16, preview_quicktime, session_management, cookie_login, security_events, admin_audit_events, storage_statistics]
           properties:
             sharing: { type: boolean }
             share_save: { type: boolean }
@@ -9083,9 +9570,12 @@ components:
             preview_quicktime: { type: boolean }
             session_management: { type: boolean }
             cookie_login: { type: boolean }
+            security_events: { type: boolean, description: 支持本人和管理员指定账户的安全记录查询。 }
+            admin_audit_events: { type: boolean, description: 支持管理操作查询。 }
+            storage_statistics: { type: boolean, description: 支持实例存储明细。 }
       example:
         api_version: v1
-        capabilities: { sharing: true, share_save: true, preview: true, preview_utf16: true, preview_quicktime: true, session_management: true, cookie_login: false }
+        capabilities: { sharing: true, share_save: true, preview: true, preview_utf16: true, preview_quicktime: true, session_management: true, cookie_login: false, security_events: true, admin_audit_events: true, storage_statistics: true }
     ActiveSessionList:
       type: object
       additionalProperties: false
@@ -9110,13 +9600,16 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [session_id, credential_mode, created_at, expires_at, current]
+            required: [session_id, credential_mode, created_at, expires_at, current, source_ip, client_name, platform]
             properties:
               session_id: { $ref: '#/components/schemas/M2OutputId' }
               credential_mode: { type: string, enum: [bearer, cookie] }
               created_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
               expires_at: { $ref: '#/components/schemas/M2UtcTimestamp' }
               current: { type: boolean }
+              source_ip: { $ref: '#/components/schemas/LoginAddress' }
+              client_name: { $ref: '#/components/schemas/OptionalLoginName' }
+              platform: { $ref: '#/components/schemas/LoginPlatform' }
       example:
         max_active_sessions: 32
         items:
@@ -9125,6 +9618,9 @@ components:
             created_at: '2027-01-01T04:00:00.000000Z'
             expires_at: '2027-01-08T04:00:00.000000Z'
             current: true
+            source_ip: 192.0.2.1
+            client_name: Desktop
+            platform: linux
     MaskedSharerName:
       type: string
       minLength: 4
@@ -10771,6 +11267,7 @@ components:
       type: object
       additionalProperties: false
       properties:
+        client_name: { $ref: '#/components/schemas/LoginClientName' }
         login:
           $ref: '#/components/schemas/M2LoginInput'
         password:
@@ -13500,6 +13997,22 @@ components:
           schema:
             type: string
             description: 框架协议错误可能无正文或非 JSON。
+    ActivityUnavailable:
+      description: 服务暂时不可用或查询超过预算。
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/M2RequestId'
+        Cache-Control:
+          $ref: '#/components/headers/M2NoStore'
+        Retry-After:
+          schema:
+            type: string
+            pattern: ^[0-9]+$
+          description: 可选等待秒数，不保证可安全重试写入。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ActivityUnavailableBody'
     M2M2Unavailable:
       description: 服务暂时不可用，请稍后重试。
       headers:

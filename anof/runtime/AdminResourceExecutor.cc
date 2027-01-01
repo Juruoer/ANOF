@@ -1,3 +1,4 @@
+#include <anof/application/identity/ActivityService.h>
 #include <anof/application/identity/AdminResourceService.h>
 #include <anof/runtime/AdminResourceExecutor.h>
 #include <anof/runtime/UploadExecutor.h>
@@ -6,8 +7,8 @@
 #include <type_traits>
 
 namespace anof::runtime {
-AdminResourceExecutor::AdminResourceExecutor(muduox::net::EventLoop& loop, MetadataExecutor& metadata, InstanceTransferLimits limits, UploadExecutor* transfers)
-    : loop_(loop), metadata_(metadata), limits_(limits), transfers_(transfers) {
+AdminResourceExecutor::AdminResourceExecutor(muduox::net::EventLoop& loop, MetadataExecutor& metadata, InstanceTransferLimits limits, UploadExecutor* transfers, AuditRetentionDays days)
+    : loop_(loop), metadata_(metadata), limits_(limits), transfers_(transfers), days_(days) {
     loop_.assertInLoopThread();
 }
 
@@ -25,11 +26,13 @@ TaskSubmission AdminResourceExecutor::enqueue(RequestContext context, Command co
     try {
         auto result = std::make_shared<Result<T>>(ErrorCode::InternalError);
         return metadata_.submitOperation(
-            [context, command, limits = limits_, result](MetadataWorkerResources& resources) -> Result<void> {
-                AdminResourceService service(*resources.metadata, *resources.clock, limits);
+            [context, command, limits = limits_, days = days_, result](MetadataWorkerResources& resources) -> Result<void> {
                 // 写任务抛出异常时也必须在下一笔任务前重开连接，不能重放。
                 if constexpr (write) resources.needsFreshConnection = true;
-                *result = service.execute(context, command);
+                if constexpr (write || std::is_same_v<Command, GetQuotaDefaults>)
+                    *result = AdminResourceService(*resources.metadata, *resources.clock, limits).execute(context, command);
+                else
+                    *result = ActivityService(*resources.metadata, *resources.clock, days).execute(context, command);
                 if constexpr (write)
                     resources.needsFreshConnection = !*result && result->error().code == ErrorCode::CommitOutcomeUnknown;
                 return {};
@@ -53,6 +56,15 @@ TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, GetQuotaDefault
     return enqueue(ctx, cmd, std::move(cb));
 }
 TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, SetQuotaDefaults cmd, Completion<QuotaDefaultsView> cb) {
+    return enqueue(ctx, cmd, std::move(cb));
+}
+TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, SecurityEventsCommand cmd, Completion<SecurityEventPage> cb) {
+    return enqueue(ctx, cmd, std::move(cb));
+}
+TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, AuditEventsCommand cmd, Completion<AdminAuditPage> cb) {
+    return enqueue(ctx, cmd, std::move(cb));
+}
+TaskSubmission AdminResourceExecutor::submit(RequestContext ctx, StorageStatisticsCommand cmd, Completion<StorageComposition> cb) {
     return enqueue(ctx, cmd, std::move(cb));
 }
 TaskSubmission AdminResourceExecutor::overview(RequestContext ctx, Completion<AdminOverview> cb) {

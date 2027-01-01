@@ -5,8 +5,8 @@
 | 目录                                 | 主要内容                               |
 |--------------------------------------|----------------------------------------|
 | [instance](instance/InstanceSettings.h) | 人数上限、注册默认额度、设置版本和[实例格式](instance/InstanceFormat.h) |
-| [identity](identity/README.md)       | 账户生命周期、会话、邀请和秘密值               |
-| [drive](drive/README.md)             | 文件树、空间、额度、回收站和内容状态   |
+| [identity](identity/README.md)       | 账户生命周期、登录来源、会话、安全记录与管理审计               |
+| [drive](drive/README.md)             | 文件树、空间、额度、回收站、内容状态与存储组成   |
 | [sharing](sharing/README.md) | 分享期限、活动名额、凭据和分享者名称脱敏 |
 | [transfer](transfer/README.md) | 上传记录、存储预算、传输限制与预览类型识别 |
 | [maintenance](maintenance/README.md) | 检查结果、修复计划、动作证据和备份清单 |

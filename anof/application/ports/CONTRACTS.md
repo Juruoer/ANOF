@@ -18,6 +18,14 @@
 - `QuotaRepository` 以 expected revision 修改额度；下调不得低于 used+reserved，否则 `QuotaExceeded`。实际额度或占用变更递增 revision，溢出整体失败。根插入、空间、初始额度由同一事务完成；根初始 revision 为 1。
 - `SettingsRepository::insertBootstrap` 仅用于首次引导。目录审计和身份审计分开访问，身份事件使用封闭 variant，不接受任意 action/JSON，不包含密码、token 或摘要。
 
+### 事件分页和存储明细
+
+[ActivityDispatcher](ActivityDispatcher.h) 接收已解码的请求和游标。[ActivityReader](ActivityRepository.h) 借用鉴权所用的读快照。一次查询的所有来源共用一份工作量预算，耗尽时返回 `QueryLimitExceeded`，不能返回不完整的页或合计值。存储统计直接使用快照内的账目，不扫描磁盘。
+
+事件按时间降序、来源编号升序、来源内序号降序排列。续页严格从给定位置之后读取，即使清理已删除定位行，也能沿用排序值。一次请求可能产生多条事件，不能按请求 ID 去重。各来源可展示的字段见[查询范围与分页](../../infrastructure/persistence/sqlite/ACTIVITY.md#查询范围与分页)。
+
+[FailedLoginSink](ActivityRepository.h) 只负责尝试接纳失败样本。写任务从同一事务的 `identityAudit()` 取得 `FailedLoginRepository`，原账户不再符合条件时 `appendIfCurrent` 返回 false。提交结果未知时不重放。
+
 ### 默认配额与实例限制
 
 [AdminResourceDispatcher](AdminResourceDispatcher.h) 读取和替换注册默认配额。[OverviewDispatcher](OverviewDispatcher.h) 提供管理员概况与轻量刷新。概况中的[传输限制](../../domain/transfer/InstanceTransferLimits.h)来自启动配置，账户实际额度单独查询。磁盘采样前结束元数据事务，轻量刷新只在鉴权后读取所属循环的名额计数。

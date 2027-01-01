@@ -52,7 +52,7 @@ struct History : infrastructure::sqlite::testing::DeletionFixture {
         options.pruneBatch = one;
         options.time.retention = UploadDays::from(1).value();
         auto tx = take(resources.metadata->beginWrite());
-        BOOST_REQUIRE(tx->sessions().insert({ admin.credential.digest, accounts.administrator, {}, CredentialMode::Bearer, clock.now(), clock.now() + std::chrono::hours(1) }));
+        BOOST_REQUIRE(tx->sessions().insert({ admin.credential.digest, accounts.administrator, {}, CredentialMode::Bearer, clock.now(), clock.now() + std::chrono::hours(1), LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } }));
         BOOST_REQUIRE(tx->commit());
     }
     AccountDeletionStore& store() { return dynamic_cast<AccountDeletionStore&>(*resources.metadata); }

@@ -10,7 +10,7 @@ runtime 把应用用例、具体适配器和 HTTP 入口装配为可启动、可
 | --- | --- |
 | [InstanceServer](InstanceServer.h) | 实例准备后的服务装配、监听与停止协调 |
 | [MetadataExecutor](MetadataExecutor.h)、[IdentityExecutor](IdentityExecutor.h)、[DriveExecutor](DriveExecutor.h) | 元数据、身份和文件管理调度 |
-| [AdminResourceExecutor](AdminResourceExecutor.h) | 管理注册默认配额，读取管理员概况和实时传输占用 |
+| [AdminResourceExecutor](AdminResourceExecutor.h) | 管理注册默认配额，读取管理员概况、实时传输占用、[安全记录、管理审计和存储明细](DESIGN.md#事件与存储查询) |
 | [ShareExecutor](ShareExecutor.h) | 分派分享管理、访客兑换和保存副本，通知访问与下载计数 |
 | [HistoryDeletionExecutor](HistoryDeletionExecutor.h) | 将上传和邀请的记录删除分别交给浏览和身份执行器 |
 | [BrowseExecutor](BrowseExecutor.h) | 复用元数据队列执行浏览、上传记录删除和原路径恢复 |

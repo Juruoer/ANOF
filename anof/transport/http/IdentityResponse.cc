@@ -110,6 +110,9 @@ JsonResponse serverInfoResponse(ServerInfo info, RequestId id) {
                        { "preview_utf16", info.previewUtf16 },
                        { "preview_quicktime", info.previewQuickTime },
                        { "session_management", info.sessionManagement },
+                       { "security_events", info.securityEvents },
+                       { "admin_audit_events", info.adminAuditEvents },
+                       { "storage_statistics", info.storageStatistics },
                        { "cookie_login", info.cookieLogin } };
     return response(200, id, { { "api_version", "v1" }, { "capabilities", std::move(capabilities) } });
 }
@@ -134,11 +137,15 @@ Result<JsonResponse> sessionListResponse(const ActiveSessionList& list, RequestI
         auto created = formatUtcTimestamp(item.createdAt);
         auto expires = formatUtcTimestamp(item.expiresAt);
         if (!created || !expires) return ErrorCode::InternalError;
+        if (!item.origin) return ErrorCode::InternalError;
+        auto origin = internal::originJson(item.origin);
+        if (!origin) return origin.error();
         items.push_back({ { "session_id", key },
                           { "credential_mode", item.mode == CredentialMode::Cookie ? "cookie" : "bearer" },
                           { "created_at", created.value() },
                           { "expires_at", expires.value() },
                           { "current", item.current } });
+        items.back().update(origin.value());
     }
     if (!current) return ErrorCode::InternalError;
     return response(200, id, { { "items", std::move(items) }, { "max_active_sessions", list.maxActiveSessions.value() } });

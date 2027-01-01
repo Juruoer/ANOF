@@ -256,3 +256,26 @@ set_tests_properties(anof_sqlite_history_deletion_unittest PROPERTIES TIMEOUT 60
 anof_add_unit_test(anof_sqlite_share_unittest SqliteShare_unittest.cc)
 target_link_libraries(anof_sqlite_share_unittest PRIVATE anof_infrastructure anof_share_contract_cases SQLite::SQLite3)
 set_tests_properties(anof_sqlite_share_unittest PROPERTIES TIMEOUT 90 LABELS "integration;sqlite;sharing;persistence_contract")
+
+# 仅供手工测量，时间和查询计划不作为 CTest 的通过条件。
+add_executable(anof_sqlite_probe EXCLUDE_FROM_ALL
+        SqliteProbe.cc SqliteTestDriveBackend.cc SqliteTestMetadataBackend.cc)
+target_link_libraries(anof_sqlite_probe PRIVATE anof_infrastructure SQLite::SQLite3)
+target_compile_options(anof_sqlite_probe PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+
+anof_add_unit_test(anof_sqlite_activity_contract_unittest SqliteTestMetadataBackend.cc)
+target_link_libraries(anof_sqlite_activity_contract_unittest PRIVATE
+        anof_infrastructure anof_activity_contract_cases SQLite::SQLite3)
+set_tests_properties(anof_sqlite_activity_contract_unittest PROPERTIES TIMEOUT 30 LABELS "integration;sqlite;persistence_contract")
+
+anof_add_unit_test(anof_sqlite_activity_unittest SqliteActivity_unittest.cc)
+target_sources(anof_sqlite_activity_unittest PRIVATE SqliteTestMetadataBackend.cc)
+target_link_libraries(anof_sqlite_activity_unittest PRIVATE anof_infrastructure SQLite::SQLite3)
+target_compile_options(anof_sqlite_activity_unittest PRIVATE -Wall -Wextra -Wconversion -Wshadow)
+set_tests_properties(anof_sqlite_activity_unittest PROPERTIES TIMEOUT 60 LABELS "integration;sqlite;identity")
+
+# 与第三步探针共享种子和计时器，使用正式结构执行查询和索引对照。
+add_executable(anof_sqlite_activity_probe EXCLUDE_FROM_ALL
+        SqliteProbe.cc SqliteTestDriveBackend.cc SqliteTestMetadataBackend.cc)
+target_link_libraries(anof_sqlite_activity_probe PRIVATE anof_infrastructure SQLite::SQLite3)
+target_compile_options(anof_sqlite_activity_probe PRIVATE -Wall -Wextra -Wconversion -Wshadow)

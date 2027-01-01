@@ -1,5 +1,5 @@
--- 当前 schema 14；用于新实例建库，无开发版本升级链。
-PRAGMA user_version=14;
+-- 当前 schema 15；用于新实例建库，无开发版本升级链。
+PRAGMA user_version=15;
 CREATE TABLE schema_info
 (
     singleton  INTEGER NOT NULL PRIMARY KEY CHECK (typeof(singleton) = 'integer' AND singleton = 1),
@@ -54,28 +54,20 @@ BEGIN
     SELECT RAISE(ABORT, 'user deletion is unsupported');
 END;
 
-CREATE TABLE sessions
-(
-    token_hash BLOB                NOT NULL CHECK (typeof(token_hash) = 'blob' AND length(token_hash) = 32) PRIMARY KEY,
-    user_id    TEXT COLLATE BINARY NOT NULL REFERENCES users (id) CHECK (
-        typeof(user_id) = 'text'
-            AND length(CAST(user_id AS BLOB)) = 36
-            AND substr(user_id, 9, 1) = '-'
-            AND substr(user_id, 14, 1) = '-'
-            AND substr(user_id, 19, 1) = '-'
-            AND substr(user_id, 24, 1) = '-'
-            AND length(replace(user_id, '-', '')) = 32
-            AND replace(user_id, '-', '') NOT GLOB '*[^0-9a-f]*'
-        AND user_id <> '00000000-0000-0000-0000-000000000000'
-) ,
-    auth_epoch INTEGER NOT NULL CHECK (typeof(auth_epoch) = 'integer' AND auth_epoch >= 0),
-    expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer'),
-    revoked INTEGER NOT NULL CHECK (typeof(revoked) = 'integer' AND revoked IN (0, 1)),
-    created_at INTEGER NOT NULL CHECK (typeof(created_at)='integer'),
-    credential_mode TEXT NOT NULL CHECK (typeof(credential_mode)='text' AND credential_mode IN ('bearer','cookie')),
-    session_id TEXT COLLATE BINARY NOT NULL UNIQUE CHECK(anof_uuid(session_id)),
-    CHECK (expires_at>created_at)
-);
+CREATE TABLE sessions (
+    token_hash BLOB PRIMARY KEY CHECK(length(token_hash)=32),
+    user_id TEXT NOT NULL REFERENCES users(id) CHECK(anof_uuid(user_id)),
+    auth_epoch INTEGER NOT NULL CHECK(auth_epoch>=0),
+    expires_at INTEGER NOT NULL,
+    revoked INTEGER NOT NULL CHECK(revoked IN (0,1)),
+    created_at INTEGER NOT NULL,
+    credential_mode TEXT NOT NULL CHECK(credential_mode IN ('bearer','cookie')),
+    session_id TEXT NOT NULL UNIQUE CHECK(anof_uuid(session_id)),
+    source_ip BLOB NOT NULL CHECK(length(source_ip)=16),
+    client_name TEXT CHECK(client_name IS NULL OR (length(CAST(client_name AS BLOB))<=64 AND anof_display_name(client_name))),
+    platform INTEGER CHECK(platform BETWEEN 0 AND 4),
+    CHECK(expires_at>created_at)
+) STRICT;
 
 CREATE INDEX sessions_user ON sessions (user_id, revoked, auth_epoch, expires_at);
 CREATE INDEX sessions_expiry ON sessions (expires_at, token_hash);
@@ -490,36 +482,54 @@ BEGIN
     SELECT RAISE(ABORT, 'initialization identity is immutable');
 END;
 
-CREATE TABLE identity_audit_events
-(
-    sequence        INTEGER             NOT NULL PRIMARY KEY CHECK (typeof(sequence) = 'integer' AND sequence > 0),
-    actor_id        TEXT COLLATE BINARY REFERENCES users (id),
-    subject_user_id TEXT COLLATE BINARY REFERENCES users (id),
-    invite_id       TEXT COLLATE BINARY CHECK (invite_id IS NULL OR anof_uuid(invite_id)),
-    instance_id     TEXT COLLATE BINARY REFERENCES instance_settings (instance_id),
-    space_id        TEXT COLLATE BINARY REFERENCES space_identities (id),
-    user_id         TEXT COLLATE BINARY REFERENCES users (id),
-    quota_scope     TEXT CHECK (quota_scope IS NULL OR quota_scope IN ('space', 'contribution')),
-    request_id      TEXT COLLATE BINARY NOT NULL CHECK (anof_uuid(request_id)),
-    action          TEXT                NOT NULL CHECK (typeof(action) = 'text'),
-    occurred_at     INTEGER             NOT NULL CHECK (typeof(occurred_at) = 'integer'),
+CREATE TABLE identity_audit_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
+    actor_id TEXT REFERENCES users(id),
+    subject_user_id TEXT REFERENCES users(id),
+    invite_id TEXT CHECK(invite_id IS NULL OR anof_uuid(invite_id)),
+    instance_id TEXT REFERENCES instance_settings(instance_id),
+    space_id TEXT REFERENCES space_identities(id),
+    user_id TEXT REFERENCES users(id),
+    quota_scope TEXT CHECK(quota_scope IN ('space','contribution')),
+    request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),
+    action TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    mode INTEGER CHECK(mode IN (0,1)),
+    source_ip BLOB CHECK(length(source_ip)=16),
+    client_name TEXT CHECK(client_name IS NULL OR (length(CAST(client_name AS BLOB))<=64 AND anof_display_name(client_name))),
+    platform INTEGER CHECK(platform BETWEEN 0 AND 4),
+    revoke_kind INTEGER CHECK(revoke_kind BETWEEN 0 AND 2),
+    revoked_count INTEGER CHECK(revoked_count BETWEEN 1 AND 128),
+    old_bytes INTEGER CHECK(old_bytes>=0), old_nodes INTEGER CHECK(old_nodes>=0),
+    new_bytes INTEGER CHECK(new_bytes>=0), new_nodes INTEGER CHECK(new_nodes>=0),
+    old_public_bytes INTEGER CHECK(old_public_bytes>=0), old_public_nodes INTEGER CHECK(old_public_nodes>=1),
+    new_public_bytes INTEGER CHECK(new_public_bytes>=0), new_public_nodes INTEGER CHECK(new_public_nodes>=1),
     CHECK (
-        (action='instance_initialized' AND actor_id IS NULL AND subject_user_id IS NOT NULL AND instance_id IS NOT NULL AND invite_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
-            OR
-        (action IN ('invite_created','invite_revoked','invite_revealed','invite_deleted') AND actor_id IS NOT NULL AND invite_id IS NOT NULL AND subject_user_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
-            OR
-        (action='user_registered' AND actor_id IS NULL AND subject_user_id IS NOT NULL AND invite_id IS NOT NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
-            OR
-        (action='administrator_password_reset' AND actor_id IS NULL AND subject_user_id IS NOT NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
-            OR
-        (action IN ('session_created','session_revoked','password_changed','display_name_changed') AND actor_id IS NOT NULL AND actor_id=subject_user_id AND subject_user_id IS NOT NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
-            OR
-        (action IN ('user_enabled','user_disabled') AND actor_id IS NOT NULL AND subject_user_id IS NOT NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL)
-            OR
-        (action='quota_defaults_changed' AND actor_id IS NOT NULL AND instance_id IS NOT NULL AND subject_user_id IS NULL AND invite_id IS NULL AND space_id IS NULL AND user_id IS NULL AND quota_scope IS NULL) OR (action='quota_changed' AND actor_id IS NOT NULL AND subject_user_id IS NULL AND invite_id IS NULL AND instance_id IS NULL AND space_id IS NOT NULL AND quota_scope IS NOT NULL
-            AND ((quota_scope='space' AND user_id IS NULL) OR (quota_scope='contribution' AND user_id IS NOT NULL)))
-        )
-);
+        (action='instance_initialized' AND actor_id IS NULL AND subject_user_id IS NOT NULL)
+        OR (action IN ('invite_created','invite_revoked','invite_revealed','invite_deleted') AND actor_id IS NOT NULL AND subject_user_id IS NULL)
+        OR (action IN ('user_registered','administrator_password_reset','login_failed') AND actor_id IS NULL AND subject_user_id IS NOT NULL)
+        OR (action IN ('session_created','session_revoked','password_changed','display_name_changed') AND actor_id IS NOT NULL AND actor_id IS subject_user_id)
+        OR (action IN ('user_enabled','user_disabled') AND actor_id IS NOT NULL AND subject_user_id IS NOT NULL)
+        OR (action='quota_defaults_changed' AND actor_id IS NOT NULL AND subject_user_id IS NULL AND old_nodes>=1 AND new_nodes>=1)
+        OR (action='quota_changed' AND actor_id IS NOT NULL AND quota_scope IS NOT NULL AND
+            ((quota_scope='space' AND user_id IS NULL) OR (quota_scope='contribution' AND user_id IS NOT NULL AND subject_user_id IS user_id)))
+    ),
+    CHECK((action IN ('invite_created','invite_revoked','invite_revealed','invite_deleted','user_registered'))=(invite_id IS NOT NULL)),
+    CHECK((action IN ('instance_initialized','quota_defaults_changed'))=(instance_id IS NOT NULL)),
+    CHECK((action='quota_changed')=(space_id IS NOT NULL) AND (action='quota_changed')=(quota_scope IS NOT NULL)),
+    CHECK(user_id IS NULL OR quota_scope IS 'contribution'),
+    CHECK((action IN ('session_created','login_failed'))=(mode IS NOT NULL) AND (source_ip IS NOT NULL)=(mode IS NOT NULL)),
+    CHECK(mode IS NOT NULL OR (client_name IS NULL AND platform IS NULL)),
+    CHECK((action='session_revoked')=(revoke_kind IS NOT NULL) AND (revoke_kind IS NOT NULL)=(revoked_count IS NOT NULL)),
+    CHECK(revoke_kind=2 OR revoked_count=1),
+    CHECK((action IN ('quota_changed','quota_defaults_changed'))=(old_bytes IS NOT NULL)
+        AND (old_bytes IS NULL)=(old_nodes IS NULL) AND (old_bytes IS NULL)=(new_bytes IS NULL) AND (old_bytes IS NULL)=(new_nodes IS NULL)),
+    CHECK((action='quota_defaults_changed')=(old_public_bytes IS NOT NULL)
+        AND (old_public_bytes IS NULL)=(old_public_nodes IS NULL) AND (old_public_bytes IS NULL)=(new_public_bytes IS NULL)
+        AND (old_public_bytes IS NULL)=(new_public_nodes IS NULL)),
+    CHECK(old_bytes IS NULL OR old_bytes<>new_bytes OR old_nodes<>new_nodes
+        OR old_public_bytes IS NOT new_public_bytes OR old_public_nodes IS NOT new_public_nodes)
+) STRICT;
 
 CREATE INDEX blobs_gc ON blobs (state, unreferenced_at, id);
 CREATE TRIGGER blobs_immutable
@@ -650,18 +660,19 @@ CREATE TRIGGER upload_original_immutable
 BEGIN
 SELECT RAISE(ABORT, 'upload invariant');
 END;
-CREATE TABLE transfer_audit_events
-(
-    sequence    INTEGER PRIMARY KEY,
-    kind        INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 6),
-    request_id  TEXT    NOT NULL CHECK (anof_uuid(request_id)),
-    actor_id    TEXT REFERENCES users (id),
-    upload_id   TEXT CHECK (upload_id IS NULL OR anof_uuid(upload_id)),
-    occurred_at INTEGER NOT NULL CHECK (typeof(occurred_at) = 'integer'),
-    failure     INTEGER CHECK (failure IS NULL OR failure BETWEEN 0 AND 11),
-    CHECK ((kind = 6 AND actor_id IS NOT NULL AND upload_id IS NULL AND failure IS NULL) OR
-           (kind!=6 AND upload_id IS NOT NULL))
-);
+CREATE TABLE transfer_audit_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 6),
+    request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),
+    actor_id TEXT REFERENCES users(id),
+    upload_id TEXT CHECK(upload_id IS NULL OR anof_uuid(upload_id)),
+    occurred_at INTEGER NOT NULL,
+    failure INTEGER CHECK(failure BETWEEN 0 AND 11),
+    old_budget INTEGER CHECK(old_budget>=0), new_budget INTEGER CHECK(new_budget>=0),
+    CHECK((kind=6 AND actor_id IS NOT NULL AND upload_id IS NULL AND failure IS NULL AND old_budget IS NOT NULL
+               AND new_budget IS NOT NULL AND old_budget<>new_budget)
+        OR (kind<>6 AND upload_id IS NOT NULL AND old_budget IS NULL AND new_budget IS NULL))
+) STRICT;
 
 CREATE TABLE trash_entries
 (
@@ -770,7 +781,7 @@ CREATE TABLE quarantine_entries
 );
 CREATE TABLE maintenance_audit_events
 (
-    sequence      INTEGER PRIMARY KEY,
+    sequence      INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
     actor         TEXT    NOT NULL CHECK (actor = 'local_operator'),
     run_id        TEXT    NOT NULL CHECK (anof_uuid(run_id)),
     operation_id  TEXT    NOT NULL CHECK (anof_uuid(operation_id)),
@@ -806,7 +817,7 @@ CREATE TRIGGER retire_transfer_policy AFTER UPDATE OF lifecycle ON users WHEN NE
 BEGIN DELETE FROM transfer_policy WHERE user_id=NEW.id; END;
 
 CREATE TABLE transfer_policy_audit_events (
-    sequence INTEGER PRIMARY KEY, request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0), request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),
     occurred_at INTEGER NOT NULL, actor_id TEXT NOT NULL REFERENCES users(id),
     kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 3), user_id TEXT REFERENCES users(id),
     old_up INTEGER, old_down INTEGER, new_up INTEGER, new_down INTEGER,
@@ -823,7 +834,7 @@ CREATE TABLE transfer_policy_audit_events (
 CREATE INDEX transfer_policy_audit_expiry ON transfer_policy_audit_events(occurred_at,sequence);
 
 CREATE TABLE user_limit_audit_events (
-    sequence INTEGER PRIMARY KEY,
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
     operation_id TEXT NOT NULL CHECK(anof_uuid(operation_id)),
     actor TEXT NOT NULL CHECK(actor='local_operator'),
     old_limit INTEGER NOT NULL CHECK(old_limit BETWEEN 1 AND 10000),

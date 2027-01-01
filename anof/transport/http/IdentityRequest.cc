@@ -20,14 +20,48 @@ Parsed<RegistrationRequest> parseRegisterJson(std::string_view body, Authenticat
                                   std::move(invite).value(), source },
                                 json[4].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer };
 }
-Parsed<LoginCommand> parseLoginJson(std::string_view body, AuthenticationSource source) {
-    FlatJson json{ { "login" }, { "password" }, { "credential_mode" } };
+LoginClient loginClient(const muduox::net::HttpHeaders& headers) {
+    const auto ua = headers.getSingle("User-Agent");
+    if (ua.status != muduox::net::HttpHeaders::SingleStatus::Unique || ua.value.size() > 512) return {};
+    const auto has = [&](std::string_view token) { return ua.value.find(token) != std::string_view::npos; };
+    LoginClient client;
+    // 派生浏览器也可能携带 Chrome 和 Safari 标志，先匹配更具体的名称。
+    if (has("Edg/") || has("EdgA/") || has("EdgiOS/"))
+        client.name = ClientName::parse("Edge").value();
+    else if (has("OPR/"))
+        client.name = ClientName::parse("Opera").value();
+    else if (has("Chrome/") || has("CriOS/"))
+        client.name = ClientName::parse("Chrome").value();
+    else if (has("Firefox/") || has("FxiOS/"))
+        client.name = ClientName::parse("Firefox").value();
+    else if (has("Version/") && has("Safari/"))
+        client.name = ClientName::parse("Safari").value();
+    if (has("Android"))
+        client.platform = ClientPlatform::Android;
+    else if (has("iPhone") || has("iPad") || has("iPod"))
+        client.platform = ClientPlatform::Ios;
+    else if (has("Windows"))
+        client.platform = ClientPlatform::Windows;
+    else if (has("Macintosh"))
+        client.platform = ClientPlatform::Macos;
+    else if (has("Linux"))
+        client.platform = ClientPlatform::Linux;
+    return client;
+}
+
+Parsed<LoginCommand> parseLoginJson(std::string_view body, AuthenticationSource source, LoginClient client) {
+    FlatJson json{ { "login" }, { "password" }, { "credential_mode" }, { "client_name", FieldType::Text, false } };
     if (auto error = json.parse(body)) return *error;
     auto login = LoginName::parse(json[0].text);
     auto password = PasswordInput::parse(json[1].text);
     if (!login || !password || (json[2].text != "bearer" && json[2].text != "cookie")) return ProtocolError::InvalidArgument;
+    if (json[3].seen) {
+        auto name = ClientName::parse(json[3].text);
+        if (!name) return ProtocolError::InvalidArgument;
+        client.name = std::move(name).value();
+    }
     return LoginCommand{ std::move(login).value(), std::move(password).value(),
-                         json[2].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer, source };
+                         json[2].text == "cookie" ? CredentialMode::Cookie : CredentialMode::Bearer, source, std::move(client) };
 }
 Parsed<CreateInviteCommand> parseCreateInviteJson(std::string_view body) {
     FlatJson json{ { "max_uses", FieldType::Integer, false }, { "valid_for_seconds", FieldType::Integer, false } };

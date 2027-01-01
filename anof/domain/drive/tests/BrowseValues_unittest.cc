@@ -2,7 +2,6 @@
 
 #define BOOST_TEST_MODULE AnofBrowseValues
 #include <anof/application/browse/BrowseCommands.h>
-#include <anof/application/maintenance/BrowseInitialization.h>
 #include <anof/application/ports/CursorAuthenticator.h>
 
 #include <boost/test/unit_test.hpp>

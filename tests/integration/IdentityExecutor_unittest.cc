@@ -780,7 +780,7 @@ BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_afte
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(block));
     BOOST_REQUIRE(drive(f.loop, [&] { return f.metadata.snapshot().running; }));
     unsigned cancelled = 0, completed = 0;
-    auto queued = executor.submit(ctx, GetQuotaDefaults{}, [&](auto result) {
+    auto queued = executor.submit(ctx, SecurityEventsCommand{}, [&](auto result) {
         BOOST_CHECK(std::holds_alternative<CancelledBeforeStart>(result.outcome));
         ++cancelled;
     });
@@ -796,7 +796,10 @@ BOOST_AUTO_TEST_CASE(admin_resource_commands_share_bounded_queue_and_retire_afte
     };
     for (int i = 0; i < 7; ++i) BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(submit()));
     BOOST_CHECK(std::get<SubmitError>(submit()) == SubmitError::QueueFull);
+    auto rejected = [](auto) { BOOST_FAIL("unexpected activity completion"); };
+    BOOST_CHECK(std::get<SubmitError>(executor.submit(ctx, AuditEventsCommand{}, rejected)) == SubmitError::QueueFull);
     executor.requestStop();
+    BOOST_CHECK(std::get<SubmitError>(executor.submit(ctx, StorageStatisticsCommand{}, rejected)) == SubmitError::Stopping);
     auto denied = executor.submit(ctx, same, [](auto) { BOOST_FAIL("stopped write callback"); });
     BOOST_CHECK(std::get<SubmitError>(denied) == SubmitError::Stopping);
 
@@ -972,4 +975,67 @@ BOOST_AUTO_TEST_CASE(competing_logins_share_last_slot) {
     BOOST_REQUIRE(drive(f.loop, [&] { return done == 2; }));
     BOOST_CHECK_EQUAL(accepted, 1U);
     BOOST_CHECK_EQUAL(full, 1U);
+}
+
+// 明细查询在元数据线程执行，所属循环只接收自有结果，过期凭据不能复用上次授权。
+BOOST_AUTO_TEST_CASE(storage_statistics_uses_current_authorization_and_completes_once) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    AdminResourceExecutor executor(f.loop, f.metadata, InstanceTransferLimits::from({}, {}).value());
+    auto run = [&] {
+        std::optional<Result<StorageComposition>> result;
+        auto task = executor.submit(ctx, StorageStatisticsCommand{}, [&](TaskCompletion<StorageComposition> done) {
+            f.loop.assertInLoopThread();
+            BOOST_CHECK(!result);
+            result = std::get<Result<StorageComposition>>(done.outcome);
+        });
+        BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
+        BOOST_CHECK(!result);
+        BOOST_REQUIRE(drive(f.loop, [&] { return result.has_value(); }));
+        return *result;
+    };
+    auto stats = run();
+    BOOST_REQUIRE(stats);
+    BOOST_CHECK_EQUAL(stats.value().live.directories.value(), 0);
+    BOOST_REQUIRE(f.execute<void>(ctx, LogoutCommand{}));
+    BOOST_CHECK(run().error().code == ErrorCode::Unauthenticated);
+}
+
+// 原凭据读回失败样本。重复错误合并，未知账户不生成，停止身份执行器后写入已排空。
+BOOST_AUTO_TEST_CASE(failed_login_sampling_drains_before_identity_stops) {
+    Fixture f;
+    f.start();
+    auto ctx = accountContext(f.execute<LoginResult>(request(), command()).value());
+    for (int i = 0; i < 4; ++i) {
+        auto wrong = command(i == 3 ? "unknown_account" : "administrator");
+        wrong.password = PasswordInput::parse("wrong-password-sample").value();
+        wrong.source = AuthenticationSource::ipv4({ 192, 0, 2, static_cast<std::uint8_t>(i < 2 ? 1 : 2) });
+        wrong.client.name = ClientName::parse("Desktop").value();
+        wrong.client.platform = ClientPlatform::Linux;
+        auto result = f.execute<LoginResult>(request(), std::move(wrong));
+        BOOST_REQUIRE(!result);
+        BOOST_CHECK(result.error().code == ErrorCode::InvalidCredentials);
+    }
+    f.identity.requestStop();
+    BOOST_REQUIRE(drive(f.loop, [&] { return f.identity.stopped(); }));
+    AdminResourceExecutor executor(f.loop, f.metadata, InstanceTransferLimits::from({}, {}).value());
+    SecurityEventsCommand q{};
+    q.filter.type = ActivityType::LoginFailed;
+    std::optional<Result<SecurityEventPage>> reply;
+    auto task = executor.submit(ctx, q, [&](TaskCompletion<SecurityEventPage> value) {
+        reply = std::get<Result<SecurityEventPage>>(std::move(value.outcome));
+    });
+    BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
+    BOOST_REQUIRE(drive(f.loop, [&] { return reply.has_value(); }));
+    BOOST_REQUIRE(*reply);
+    const auto& items = reply->value().items;
+    BOOST_REQUIRE_EQUAL(items.size(), 2U);
+    for (auto& item : items) {
+        auto& origin = std::get<LoginDetail>(item.details).origin;
+        BOOST_REQUIRE(origin && origin->client.name);
+        BOOST_CHECK_EQUAL(origin->client.name->value(), "Desktop");
+        BOOST_CHECK(origin->client.platform == ClientPlatform::Linux);
+    }
+    BOOST_CHECK(!(std::get<LoginDetail>(items[0].details).origin->source == std::get<LoginDetail>(items[1].details).origin->source));
 }

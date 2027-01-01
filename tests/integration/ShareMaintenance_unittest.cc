@@ -4,6 +4,8 @@
 #include <tests/integration/ContentRuntimeFixture.h>
 #include <tests/support/SharingFixture.h>
 
+#include <type_traits>
+
 namespace {
 using anof::testing::sharingId;
 /// 在同一服务上使用登录得到的令牌调用管理端口，HTTP 分享路由另行验收。
@@ -22,7 +24,12 @@ Result<T> manage(Fixture& f, const std::string& token, Command command) {
         else
             outcome.emplace(ErrorCode::Retryable);
     };
-    auto task = f.server->shareDispatcher().submit(ctx, std::move(command), std::move(callback));
+    auto task = [&] {
+        if constexpr (std::is_same_v<Command, SecurityEventsCommand>)
+            return f.server->activityDispatcher().submit(ctx, std::move(command), std::move(callback));
+        else
+            return f.server->shareDispatcher().submit(ctx, std::move(command), std::move(callback));
+    }();
     BOOST_REQUIRE(std::holds_alternative<AcceptedTask>(task));
     BOOST_REQUIRE(drive(f.loop, [&] { return bool(outcome); }));
     return std::move(*outcome);
@@ -69,6 +76,12 @@ BOOST_AUTO_TEST_CASE(real_share_backup_and_recovery) {
             ContentFixture f(encrypted);
             f.start();
             auto token = f.login();
+            SecurityEventsCommand query{};
+            query.filter.type = ActivityType::LoginSucceeded;
+            auto originalLogins = manage<SecurityEventPage>(f, token, query);
+            BOOST_REQUIRE(originalLogins);
+            BOOST_REQUIRE_EQUAL(originalLogins.value().items.size(), 1U);
+            auto previous = originalLogins.value().items.front().position;
             std::string data(32769, 'a');
             data.back() = 'z';
             auto node = publish(f, token, data);
@@ -90,8 +103,8 @@ BOOST_AUTO_TEST_CASE(real_share_backup_and_recovery) {
             auto saved = maintenance.backup(call, { f.root, backup, work.path, false });
             BOOST_REQUIRE(saved);
             BOOST_CHECK_EQUAL(saved.value().manifest.backupFormat, 3);
-            BOOST_CHECK_EQUAL(saved.value().manifest.schemaVersion, 14);
-            BOOST_CHECK_EQUAL(saved.value().manifest.formatVersion, 14);
+            BOOST_CHECK_EQUAL(saved.value().manifest.schemaVersion, 15);
+            BOOST_CHECK_EQUAL(saved.value().manifest.formatVersion, 15);
             BOOST_CHECK(!std::filesystem::exists(backup / "share.key"));
             f.start();
             BOOST_REQUIRE(manage<void>(f, token, RevokeShare{ id }));
@@ -106,7 +119,24 @@ BOOST_AUTO_TEST_CASE(real_share_backup_and_recovery) {
             auto source = f.root;
             f.root = restored;
             f.start();
+            // 副本清空会话，原登录事件保留原序号。恢复后的新登录不得复用旧序号。
+            auto expired = manage<SecurityEventPage>(f, token, query);
+            BOOST_REQUIRE(!expired);
+            BOOST_CHECK(expired.error().code == ErrorCode::Unauthenticated);
             auto user = f.login();
+            auto logins = manage<SecurityEventPage>(f, user, query);
+            BOOST_REQUIRE(logins);
+            BOOST_REQUIRE_EQUAL(logins.value().items.size(), 2U);
+            bool preserved = false, advanced = false;
+            for (auto& item : logins.value().items) {
+                if (item.position.sequence == previous.sequence) {
+                    preserved = true;
+                    BOOST_CHECK(item.position.at == previous.at);
+                    BOOST_CHECK(std::get<LoginDetail>(item.details).origin);
+                }
+                if (item.position.sequence.value() > previous.sequence.value()) advanced = true;
+            }
+            BOOST_CHECK(preserved && advanced);
             auto row = manage<ShareInfo>(f, user, GetShare{ id });
             BOOST_REQUIRE(row);
             BOOST_REQUIRE(row.value().invalidation);

@@ -25,7 +25,7 @@ CREATE TRIGGER user_lifecycle BEFORE UPDATE OF lifecycle ON users
 WHEN NEW.lifecycle<>OLD.lifecycle AND NOT ((OLD.lifecycle=0 AND NEW.lifecycle=1) OR (OLD.lifecycle=1 AND NEW.lifecycle=2))
 BEGIN SELECT RAISE(ABORT,'invalid account lifecycle'); END;
 CREATE TABLE deletion_audit_events (
- sequence INTEGER PRIMARY KEY,
+ sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK(sequence>0),
  user_id TEXT NOT NULL REFERENCES users(id),
  actor_id TEXT NOT NULL REFERENCES users(id),
  request_id TEXT NOT NULL CHECK(anof_uuid(request_id)),

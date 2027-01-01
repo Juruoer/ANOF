@@ -545,8 +545,8 @@ BOOST_AUTO_TEST_CASE(schema2_settings_and_identity_audit_have_typed_shapes) {
                                 quoted(kChild) + ",'session_created',0)"),
             ErrorCode::IntegrityError);
     BOOST_REQUIRE(connection->execute(
-        "INSERT INTO identity_audit_events(actor_id,subject_user_id,request_id,action,occurred_at) VALUES(" +
-        quoted(kUser) + "," + quoted(kUser) + "," + quoted(kChild) + ",'session_created',0)"));
+        "INSERT INTO identity_audit_events(actor_id,subject_user_id,request_id,action,occurred_at,mode,source_ip) VALUES(" +
+        quoted(kUser) + "," + quoted(kUser) + "," + quoted(kChild) + ",'session_created',0,0,zeroblob(16))"));
     errorIs(connection->execute("UPDATE identity_audit_events SET action='arbitrary'"), ErrorCode::IntegrityError);
     errorIs(connection->execute("UPDATE identity_audit_events SET invite_id=" + quoted(kOther)), ErrorCode::IntegrityError);
     BOOST_TEST(scalar(*connection, "SELECT count(*) FROM identity_audit_events") == 2);

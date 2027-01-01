@@ -795,7 +795,7 @@ Result<StorageView> UploadService::setBudget(const RequestContext& ctx, const Se
     if (!changed) return changed.error();
     if (changed.value().revision != before.value().revision) {
         auto event = tx.transferAudit().append(
-            { TransferEventKind::StorageLimit, ctx.requestId, actor.value().userId, {}, clock_.now(), {} });
+            { TransferEventKind::StorageLimit, ctx.requestId, actor.value().userId, {}, clock_.now(), {}, SettingChange<ByteCount>{ before.value().budget, changed.value().budget } });
         if (!event) return event.error();
     }
     auto final = authenticate(tx.authorization(), ctx, clock_);

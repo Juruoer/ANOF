@@ -78,6 +78,7 @@ public:
         info.sharing = info.shareSave = true;
         info.preview = info.previewUtf16 = info.previewQuickTime = true;
         info.sessionManagement = true;
+        info.securityEvents = info.adminAuditEvents = info.storageStatistics = true;
         info.cookieLogin = prepared_.configuration.webEnabled;
         return info;
     }
@@ -87,6 +88,8 @@ public:
     ShareDispatcher& shareDispatcher() { return shares_; }
     /// 为管理首页提供完整概况和独立的轻量刷新。
     OverviewDispatcher& overviewDispatcher() { return adminResources_; }
+    /// 个人记录和管理查询共享有界元数据队列。
+    ActivityDispatcher& activityDispatcher() { return adminResources_; }
     /// 历史删除依赖身份和浏览执行器，邀请回看和撤销保留各自的入口。
     HistoryDeletionDispatcher& historyDeletionDispatcher() { return historyDeletion_; }
     InviteHistoryDispatcher& inviteHistoryDispatcher();

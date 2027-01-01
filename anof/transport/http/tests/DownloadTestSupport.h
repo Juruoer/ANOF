@@ -140,7 +140,7 @@ public:
               },
               identities, invitesDispatcher, identities, dispatcher, drives, unexpectedBrowse, batches, batches, policy,
               policy.capacity, policy.resources, policy.shares, policy.actions, policy.deletion, policy.overview, cursors,
-              developmentConfiguration(), policy.sessions, {}, { {}, [this](auto) { ++finished; } }, options) {
+              developmentConfiguration(), policy.sessions, policy.activity, {}, { {}, [this](auto) { ++finished; } }, options) {
         if (!component)
             api.configure(server);
         else {

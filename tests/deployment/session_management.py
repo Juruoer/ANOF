@@ -45,7 +45,8 @@ def exercise(exe, root):
         public = api.call("GET", INFO)
         require(public == {"api_version": "v1", "capabilities": {
             "sharing": True, "share_save": True, "preview": True, "preview_utf16": True,
-            "preview_quicktime": True, "session_management": True, "cookie_login": False}}, "capability mismatch")
+            "preview_quicktime": True, "session_management": True,
+            "security_events": True, "admin_audit_events": True, "storage_statistics": True, "cookie_login": False}}, "capability mismatch")
         api.call("GET", INFO, 401, auth="invalid")
         api.call("POST", SESSIONS, 403, body=dict(LOGIN, credential_mode="cookie"))
         original = api.login()

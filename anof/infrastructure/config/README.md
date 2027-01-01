@@ -84,6 +84,10 @@ HTTPS 代理模式即使未启用 Cookie 会话，也必须提供 origin 和可�
 
 默认每账户可登记 128 条活动上传，实例活动数和两级记录总数均不限。登记成功后，空闲期和绝对截止时间随记录保存。进入终态时按当时的保留期确定最早清理时间。修改配置不会重算已经写入的期限。[上传配置](../../domain/transfer/UploadSettings.h) · [登记与清理](../persistence/sqlite/CONTRACTS.md#上传与物理计量)
 
+### 审计保留
+
+`audit_retention_days` 默认 90 天，决定[安全记录与管理审计](../persistence/sqlite/ACTIVITY.md#查询范围与分页)每页可见的最早时间和后台清理界线。`audit_batch_size` 默认 200 条，是[十张审计表合计的单批删除上限](../persistence/sqlite/MAINTENANCE.md#审计与完成运行保留)。延长保留期可能让尚未清理的记录重新可见，已经删除的记录无法找回。
+
 ### 登录会话
 
 `[sessions]` 控制账户登录。Cookie 与 Bearer 共用每账户名额。分享访问凭据的期限由[分享设置](#分享设置)控制，邀请期限也单独计算。

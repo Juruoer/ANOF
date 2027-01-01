@@ -37,6 +37,7 @@
 | 应用授权和多项写入 | integration 中的 Service/CreateDirectory 测试，检查真实事务、审计及失败后的持久状态 |
 | 异步调度与停止 | runtime 的队列、回调和线程测试，以及 integration 中 Executor/InstanceServer 的真实资源寿命测试 |
 | HTTP 请求和浏览器身份 | transport 的解析、映射和受控端口测试，以及 integration 中 Http 测试的真实身份和数据库行为 |
+| 安全记录、管理审计和存储明细 | [事件与计量规则](support/Activity_unittest.cc)、[仓储契约](persistence_contract/ActivityContract_unittest.cc)、[真实进程](deployment/activity.py)分别核对领域值、事务与分页、跨账户可见性和空间用量 |
 | 登录会话与服务能力 | [仓储契约](persistence_contract/SessionManagementContract_unittest.cc)、[撤销与登录竞争](integration/IdentityExecutor_unittest.cc)、[重启降额](deployment/session_management.py)和[同源登录](deployment/tls_proxy.py) |
 | 分享来源、授权与保存 | [访客身份与逐项提交](integration/Visitor_unittest.cc)、[分享维护](integration/ShareMaintenance_unittest.cc)和[跨账户保存](deployment/shared_preview.py) |
 | 预览与下载 | [类型识别](../anof/domain/transfer/tests/PreviewProbe_unittest.cc)、[内容认证](integration/DownloadExecutor_unittest.cc)、[反压与断连](integration/HttpDownload_unittest.cc)和[并发名额](deployment/share_access.py) |

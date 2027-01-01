@@ -1,28 +1,12 @@
 #include <anof/application/identity/AccountService.h>
+#include <anof/application/identity/SessionAuthorization.h>
 #include <anof/application/ports/DeletionListingStore.h>
 #include <anof/application/ports/UploadCapacityRepository.h>
 
 namespace anof {
+using identity::authorize;
+using identity::recheck;
 namespace {
-/// 检查会话与所需角色。批量处理还要保证本项与批次开始时的操作者一致。
-Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false, const Principal* expected = nullptr) {
-    auto user = reader.requireActiveSession(context.credential, clock.now());
-    if (!user) return user.error();
-    if (expected && (user.value().userId != expected->userId || user.value().authEpoch != expected->authEpoch ||
-                     user.value().role != expected->role)) return ErrorCode::Unauthenticated;
-    if (admin && user.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
-    return user;
-}
-
-/// 在原事务内重新核验身份，拒绝代次或角色已经改变的会话。
-Result<void> recheck(MetadataTransaction& tx, const RequestContext& context, Clock& clock, const Principal& initial) {
-    auto user = authorize(tx.authorization(), context, clock);
-    if (!user) return user.error();
-    if (user.value().userId != initial.userId || user.value().authEpoch != initial.authEpoch || user.value().role != initial.role)
-        return ErrorCode::Unauthenticated;
-    return {};
-}
-
 /// 返回已找到的资料，调用方根据目标缺失的业务含义指定错误。
 Result<UserProfile> profile(UserReader& users, UserId id, ErrorCode missing = ErrorCode::NotFound) {
     auto found = users.find(id);
@@ -50,7 +34,7 @@ Result<void> match(const AccountCondition& expected, const UserProfile& user) {
 }
 
 /// 定位额度及其关联的账户或空间，供查询和修改共用。
-Result<ManagedQuota> quota(UserReader& users, SpaceReader& spaces, QuotaReader& quotas, const QuotaScope& scope) {
+Result<ManagedQuota> quota(UserReader& users, SpaceReader& spaces, QuotaReader& quotas, const QuotaScope& scope, std::optional<UserId>* subject = nullptr) {
     const auto spaceId = std::visit([](const auto& value) { return value.spaceId; }, scope);
     auto space = spaces.find(spaceId);
     if (!space) return space.error();
@@ -59,6 +43,10 @@ Result<ManagedQuota> quota(UserReader& users, SpaceReader& spaces, QuotaReader& 
         if (space.value()->kind != SpaceKind::Public) return ErrorCode::NotFound;
         auto user = profile(users, contribution->userId);
         if (!user) return user.error();
+    }
+    if (subject) {
+        auto contribution = std::get_if<PublicContributionQuota>(&scope);
+        *subject = contribution ? std::optional<UserId>{ contribution->userId } : space.value()->ownerId;
     }
     auto found = quotas.get(scope);
     if (!found) return found.error();
@@ -189,7 +177,8 @@ Result<ManagedQuota> AccountService::execute(const RequestContext& context, SetQ
     if (!tx) return ErrorCode::InternalError;
     auto actor = authorize(tx->authorization(), context, clock_, true);
     if (!actor) return actor.error();
-    auto before = quota(tx->users(), tx->spaces(), tx->quotas(), command.scope);
+    std::optional<UserId> subject;
+    auto before = quota(tx->users(), tx->spaces(), tx->quotas(), command.scope, &subject);
     if (!before) return before.error();
     auto expected = std::get_if<QuotaCondition>(&command.expected);
     if (!expected || !(expected->scope == command.scope) || expected->revision != before.value().quota.revision)
@@ -198,7 +187,7 @@ Result<ManagedQuota> AccountService::execute(const RequestContext& context, SetQ
     if (!changed) return changed.error();
     if (changed.value().revision != before.value().quota.revision) {
         if (auto audited = tx->identityAudit().append(
-                { context.requestId, clock_.now(), QuotaChanged{ actor.value().userId, command.scope } });
+                { context.requestId, clock_.now(), QuotaChanged{ actor.value().userId, command.scope, subject, SettingChange<QuotaDelta>{ before.value().quota.state.limit, changed.value().state.limit } } });
             !audited)
             return audited.error();
     }

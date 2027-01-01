@@ -48,6 +48,12 @@ JSON 响应先检查 512 KiB 上限，再复制到自有固定缓冲并清零临
 
 [身份用例](../../application/identity/IdentityService.cc) 在同一快照内确认请求方和可见登录。HTTP 只核对列表结构、顺序及当前项，按该快照返回，不用发送时刻再次过滤。撤销时，取消尚未开始的任务可以阻止写入。事务一旦开始，超时或断连后仍可能提交。迟到结果只释放任务资源，提交未知或丢失回执后的处理见[管理本人登录](WIRE.md#管理本人登录)。
 
+## 事件查询与统计
+
+[ActivityHandler](internal/ActivityHandler.cc) 用 `makeIdentityStream` 接收四种无正文 GET。选择器把路径目标、筛选和已验签的位置复制到命令。本人和指定成员共用 `SecurityEventsCommand`，审计用 `AuditEventsCommand`，统计用 `StorageStatisticsCommand`。每次读取只投递一次，统计直接从一个快照取得全部计量，无需拼接概况、预算和上传查询。
+
+[响应转换器](internal/ActivityResponse.cc) 在所属事件循环上核对页序、筛选和末项位置，再对应用返回的续页位置签名。签名器与调度器须覆盖在途回调。每页独立读取，等待客户端翻页期间不保留事务。若等待结果时 HTTP 已超时，排队查询可取消，已运行的任务仍需交付完成通知并释放资源，迟到结果不会再次发送。
+
 ## 回看邀请码与审计提交
 
 `POST /api/v1/admin/invites/{invite_id}/reveal` 通过公共异步入口提交一次 `RevealInviteCommand`。[身份服务](../../application/identity/IdentityService.cc) 在读快照内确认管理员和邀请可见性，关闭快照后解密，再在写事务中复核同一操作者、目标可见性、摘要及密文。若期间发生注册消费或撤销，成功响应采用最终事务中的使用次数和撤销时间。若邀请已删除，回看返回 404。
@@ -143,7 +149,7 @@ PATCH 可以在加密块中间结束。文件适配器先同步候选数据，�
 
 [RequestTrace](RequestTrace.cc) 使用连接／交换编号，通过注入的 RequestIdentity 生成服务端请求 ID，忽略客户端同名头，不维护全局交换表。committed 表示响应提交，finished 表示交换终态；二者都不能证明客户端接收成功。底层响应头策略失败的兜底路径也不保证关联头完整。
 
-route 字段根据登记路径形状生成静态模板，去除 query；未知路径记为 unmatched。即使鉴权或解析失败也不向 sink 传原始 target、headers、body 或秘密。模板匹配仅用于观测，不是路由授权结果。sink 必须非阻塞且限制队列大小；日志存储、审计事务和日志丢弃策略不由 transport 实现。
+route 字段根据登记路径形状生成静态模板，去除 query；未知路径记为 unmatched。即使鉴权或解析失败也不向 sink 传原始 target、headers、body 或秘密。成员安全记录只记 `/api/v1/admin/users/:user_id/security-events`，不记录成员 ID、查询游标、User-Agent 或事件详情。模板匹配仅用于观测，不是路由授权结果。sink 必须非阻塞且限制队列大小；日志存储、审计事务和日志丢弃策略不由 transport 实现。
 
 ## 浏览任务与签名器寿命
 

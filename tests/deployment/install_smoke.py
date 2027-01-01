@@ -101,8 +101,8 @@ def run(args, content_key=None):
             config.write_text(current)
             marker = root / '.anof/instance.json'
             original = json.loads(marker.read_bytes())
-            require(original['format_version'] == 14, 'instance format')
-            for version in (12, 13):
+            require(original['format_version'] == 15, 'instance format')
+            for version in (12, 13, 14):
                 previous = json.dumps({**original, 'format_version': version}) + '\n'
                 marker.write_text(previous)
                 command([*limit, 'show', '--root', root], 3)
@@ -361,7 +361,7 @@ def run(args, content_key=None):
             shutil.copytree(backup, old)
             manifest = old / 'manifest.json'
             info = json.loads(manifest.read_bytes())
-            require(info['schema'] == info['format'] == 14 and info['backup_format'] == 3
+            require(info['schema'] == info['format'] == 15 and info['backup_format'] == 3
                     and info['application_version'] == args.anof_version
                     and bool(info['key_id']) == bool(content_key), 'backup format')
             manifest.write_text(json.dumps({**info, 'schema': 12, 'format': 12, 'backup_format': 2}) + '\n')

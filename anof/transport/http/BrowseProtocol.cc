@@ -1,5 +1,6 @@
 #include <anof/transport/http/BrowseProtocol.h>
 #include <anof/transport/http/internal/BatchHandler.h>
+#include <anof/transport/http/internal/CursorJson.h>
 #include <anof/transport/http/internal/FlatJson.h>
 #include <anof/transport/http/internal/Sharing.h>
 #include <muduox/net/http/HttpQueryParams.h>
@@ -204,6 +205,8 @@ Result<BrowsePageCommand<F, Id>> pageQuery(const Query& q, ListingOrder<F> order
     }
     return out;
 }
+}  // namespace
+namespace internal {
 /// 对序列化载荷签名，载荷和最终游标分别受限。
 Result<std::string> signCursor(const Json& j, const CursorAuthenticator& auth) {
     auto payload = j.dump();
@@ -216,7 +219,7 @@ Result<std::string> signCursor(const Json& j, const CursorAuthenticator& auth) {
     return out;
 }
 /// 先认证原始字节再解析对象，签名器失败与无效游标分开报告。
-Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth, const std::set<std::string>& names) {
+Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth, const std::set<std::string>& names, int version) {
     if (input.size() > kListingCursorBytes) return ErrorCode::InvalidArgument;
     const auto dot = input.find('.');
     if (dot == std::string_view::npos) return ErrorCode::InvalidArgument;
@@ -245,12 +248,14 @@ Result<Json> readCursor(std::string_view input, const CursorAuthenticator& auth,
     } catch (const Json::exception&) {
         return ErrorCode::InvalidArgument;
     }
-    if (!valid || !j.is_object() || seen != names || !j["v"].is_number_integer() || j["v"] != 2 ||
+    if (!valid || !j.is_object() || seen != names || !j["v"].is_number_integer() || j["v"] != version ||
         !j["limit"].is_number_integer())
         return ErrorCode::InvalidArgument;
     return j;
 }
-}  // namespace
+}  // namespace internal
+using internal::readCursor;
+using internal::signCursor;
 
 template <class F, class Id>
 Result<BoundListingCursor<F, Id>> decodeListingCursor(std::string_view input, const CursorAuthenticator& auth) {

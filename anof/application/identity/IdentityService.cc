@@ -1,5 +1,6 @@
 #include <anof/application/identity/IdentityService.h>
 #include <anof/application/identity/InviteBinding.h>
+#include <anof/application/identity/SessionAuthorization.h>
 #include <anof/application/ports/HistoryDeletion.h>
 #include <anof/application/ports/SessionManagementRepository.h>
 #include <anof/domain/drive/DirectoryPolicy.h>
@@ -8,31 +9,14 @@
 #include <limits>
 
 namespace anof {
+using identity::authorize;
+using identity::recheck;
 namespace {
 /// 将受限的有效秒数换算为过期时刻，拒绝超出持久时间范围的结果。
 Result<UtcTime> later(UtcTime now, std::int64_t seconds) {
     const auto delta = seconds * 1000000;  // 调用者只传至多30天，乘法不会溢出。
     if (now.time_since_epoch().count() > std::numeric_limits<std::int64_t>::max() - delta) return ErrorCode::IntegrityError;
     return UtcTime{ std::chrono::microseconds{ now.time_since_epoch().count() + delta } };
-}
-
-/// 检查当前会话，批次提供原操作者时还须核对账户、代次和角色。
-Result<Principal> authorize(AuthorizationReader& reader, const RequestContext& context, Clock& clock, bool admin = false, const Principal* expected = nullptr) {
-    auto user = reader.requireActiveSession(context.credential, clock.now());
-    if (!user) return user.error();
-    if (expected && (user.value().userId != expected->userId || user.value().authEpoch != expected->authEpoch ||
-                     user.value().role != expected->role)) return ErrorCode::Unauthenticated;
-    if (admin && user.value().role != UserRole::Administrator) return ErrorCode::Forbidden;
-    return user;
-}
-
-/// 在同一个写事务结束前复核最初的身份，不能用另一个有效会话代替。
-Result<void> recheck(MetadataTransaction& tx, const RequestContext& context, Clock& clock, const Principal& initial) {
-    auto user = authorize(tx.authorization(), context, clock);
-    if (!user) return user.error();
-    if (user.value().userId != initial.userId || user.value().authEpoch != initial.authEpoch || user.value().role != initial.role)
-        return ErrorCode::Unauthenticated;
-    return {};
 }
 
 /// 同时核对空间归属和从根到节点的活动路径，避免通过旧标识访问已回收内容。
@@ -98,11 +82,12 @@ Result<LoginResult> IdentityService::completeLogin(RequestId request, const Logi
     auto count = tx->sessions().countActive(snapshot->userId, now);
     if (!count) return count.error();
     if (count.value().value() >= sessions_.maxActivePerUser.value()) return ErrorCode::SessionLimitReached;
+    const LoginFact login{ command.mode, { command.source, command.client } };
     if (auto inserted = tx->sessions().insert(
-            { token.value().digest, snapshot->userId, snapshot->authEpoch, command.mode, now, expiry.value() });
+            { token.value().digest, snapshot->userId, snapshot->authEpoch, command.mode, now, expiry.value(), login.origin });
         !inserted)
         return inserted.error();
-    if (auto audited = tx->identityAudit().append({ request, now, SessionCreated{ snapshot->userId } }); !audited) return audited.error();
+    if (auto audited = tx->identityAudit().append({ request, now, SessionCreated{ snapshot->userId, login } }); !audited) return audited.error();
     LoginResult result{ std::move(token.value().text), expiry.value(), std::move(*user.value()) };
     if (auto committed = tx->commit(); !committed) return committed.error();
     return result;
@@ -190,6 +175,7 @@ Result<void> IdentityService::revoke(const RequestContext& context, std::optiona
     const auto owner = user.value().userId;
     auto* repo = dynamic_cast<SessionManagementRepository*>(&tx->sessions());
     if (!repo) return ErrorCode::InternalError;
+    auto revoked = SessionCount::from(1).value();
     if (target) {
         auto changed = repo->revokeOther(owner, context.credential, *target, now);
         if (!changed) return changed.error();
@@ -198,8 +184,9 @@ Result<void> IdentityService::revoke(const RequestContext& context, std::optiona
         auto count = repo->revokeOthers(owner, context.credential, now);
         if (!count) return count.error();
         if (!count.value().value()) return tx->commit();
+        revoked = count.value();
     }
-    auto audit = tx->identityAudit().append({ context.requestId, now, SessionRevoked{ owner } });
+    auto audit = tx->identityAudit().append({ context.requestId, now, SessionRevoked{ owner, target ? RevocationKind::Single : RevocationKind::Others, revoked } });
     if (!audit) return audit.error();
     return tx->commit();
 }
@@ -224,7 +211,7 @@ Result<void> IdentityService::execute(const RequestContext& context, LogoutComma
     auto changed = tx->sessions().revoke(context.credential, user.value().userId, clock_.now());
     if (!changed) return changed.error();
     if (changed.value()) {
-        if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), SessionRevoked{ user.value().userId } }); !audited) return audited.error();
+        if (auto audited = tx->identityAudit().append({ context.requestId, clock_.now(), SessionRevoked{ user.value().userId, RevocationKind::Logout, SessionCount::from(1).value() } }); !audited) return audited.error();
     }
     return tx->commit();
 }

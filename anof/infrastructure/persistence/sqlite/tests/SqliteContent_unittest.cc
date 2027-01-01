@@ -2,6 +2,7 @@
 
 #define BOOST_TEST_MODULE SqliteContent
 #include <anof/application/maintenance/InitializeInstance.h>
+#include <anof/application/ports/ActivityRepository.h>
 #include <anof/application/ports/ContentMaintenance.h>
 #include <anof/application/ports/ContentPatchCleanup.h>
 #include <anof/application/transfer/ContentTransfer.h>
@@ -474,6 +475,43 @@ struct Pipeline : Fixture {
         return b;
     }
 };
+/// 借用真实上传实例的快照，读取与文件层共享绑定的物理计量。
+StorageComposition composition(Pipeline& f) {
+    auto read = take(f.db->beginRead());
+    return take(dynamic_cast<ActivityReader&>(*read).storageComposition(f.now, {}));
+}
+BOOST_AUTO_TEST_CASE(storage_tracks_real_plain_and_encrypted_contents) {
+    for (bool encrypted : { false, true }) {
+        auto confirm = [](Pipeline& upload, std::int64_t end) {
+            std::unique_ptr<ContentFile> handle;
+            auto receipt = upload.commitPatch(end, handle);
+            take(dynamic_cast<ContentAppendFile&>(*handle).finishCommittedPatch(receipt));
+        };
+        Pipeline f(encrypted, 10);
+        confirm(f, 4);
+        auto progress = composition(f);
+        BOOST_CHECK_EQUAL(progress.uploads.active.value(), 1);
+        BOOST_CHECK_EQUAL(progress.uploads.confirmed.value(), 4);
+        BOOST_CHECK_EQUAL(progress.uploads.unwritten.value(), 6);
+        BOOST_CHECK_EQUAL(progress.ledger.reserved.value(), encrypted ? 299 : 10);
+        BOOST_CHECK_EQUAL(progress.content.uniqueObjects.value(), 0);
+        confirm(f, 10);
+        f.publish();
+        auto done = composition(f);
+        BOOST_CHECK_EQUAL(done.live.logicalBytes.value(), 10);
+        BOOST_CHECK_EQUAL(done.content.envelopeBytes.value(), encrypted ? 216 : 0);
+        BOOST_CHECK_EQUAL(done.content.indexBytes.value(), encrypted ? 24 : 0);
+        BOOST_CHECK_EQUAL(done.ledger.retained.value(), encrypted ? 250 : 10);
+        BOOST_CHECK_EQUAL(done.uploads.active.value(), 0);
+        Pipeline multi(encrypted, 32769);
+        confirm(multi, 32769);
+        multi.publish();
+        auto block = composition(multi);
+        BOOST_CHECK_EQUAL(block.content.envelopeBytes.value(), encrypted ? 256 : 0);
+        BOOST_CHECK_EQUAL(block.content.indexBytes.value(), encrypted ? 48 : 0);
+        BOOST_CHECK_EQUAL(block.ledger.retained.value(), encrypted ? 33073 : 32769);
+    }
+}
 /// 从真实发布对象创建成员分享。目标为另一账户的个人根目录。
 struct SharedSource : Pipeline {
     NodeId folder = u.target.parentId;
@@ -1522,6 +1560,10 @@ BOOST_AUTO_TEST_CASE(empty_files_and_history_pruning_preserve_sealed_identity) {
         f.reopen();
         auto point = take(dynamic_cast<ContentReader&>(*take(f.db->beginTransferRead())).checkpoint(f.blob));
         BOOST_CHECK(point.content.id == b.contentId && point.seal == digest(""));
+        auto stats = composition(f);
+        BOOST_CHECK_EQUAL(stats.live.files.value(), 1);
+        BOOST_CHECK_EQUAL(stats.content.uniqueBytes.value(), 0);
+        BOOST_CHECK_EQUAL(stats.content.envelopeBytes.value(), encrypted ? 176 : 0);
         BOOST_CHECK_EQUAL(fs::file_size(f.root / ".anof" / b.storageKey()), encrypted ? 176u : 0u);
         take(f.files->openContent(ObjectFile{ f.blob }, point, ContentAccess::Read, f.empty));
     }
@@ -1630,6 +1672,9 @@ BOOST_AUTO_TEST_CASE(cleanup_releases_reservations_and_index_exactly_once) {
     BOOST_CHECK(page.items[1].slot == TailSlot::A && page.items[2].slot == TailSlot::B);
     f.reopen();
     BOOST_CHECK(take(dynamic_cast<ContentReader&>(*take(f.db->beginTransferRead())).unwrittenPhysicalBytes()) == f.charge.reservation);
+    auto pending = composition(f);
+    BOOST_CHECK_EQUAL(pending.uploads.active.value(), 0);
+    BOOST_CHECK(pending.ledger.reserved == f.charge.reservation);
     for (int i = 0; i < 2; ++i) take(f.files->removeContent(TemporaryFile{ f.id }, f.desc));
     tx = take(f.db->beginDriveWrite());
     BOOST_REQUIRE(dynamic_cast<ContentRepository&>(*tx).releaseContent(f.id, f.u.generation));
@@ -1722,6 +1767,10 @@ BOOST_AUTO_TEST_CASE(gc_preserves_index_until_physical_deletion_is_confirmed) {
         BOOST_REQUIRE(tx.commit());
     }
     f.reopen();
+    auto pending = composition(f);
+    BOOST_CHECK_EQUAL(pending.content.uniqueObjects.value(), 0);
+    BOOST_CHECK_EQUAL(pending.gc.pendingObjects.value(), 1);
+    BOOST_CHECK(pending.gc.pendingBytes == f.charge.retained);
     BOOST_CHECK_EQUAL(f.window({ 0, 1 }).versions.size(), 1);
     auto record = take(take(f.db->beginDriveRead())->blobLifecycle().record(f.blob));
     BOOST_REQUIRE(record && record->chargedBytes == f.charge.retained);
@@ -1858,6 +1907,9 @@ BOOST_AUTO_TEST_CASE(encrypted_length_damage_keeps_physical_charge_and_restorati
         BOOST_CHECK_EQUAL(record->chargedBytes.value(), f.charge.retained.value() + (step ? 0 : 5));
         BOOST_CHECK(take(read->storage().get()).retained == record->chargedBytes);
         read.reset();
+        auto stats = composition(f);
+        BOOST_CHECK_EQUAL(stats.gc.unavailableBytes.value(), step ? 0 : f.charge.retained.value() + 5);
+        BOOST_CHECK_EQUAL(stats.live.logicalBytes.value(), 41);
         f.db.reset();
     }
 }

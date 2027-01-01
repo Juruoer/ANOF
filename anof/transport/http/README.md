@@ -16,6 +16,8 @@ transport 把 HTTP 请求转换为应用命令，再把异步完成结果转换�
 | 调整新成员的默认配额或查看实例传输限制 | [管理员资源](WIRE.md#管理员资源)、[权限与条件](SECURITY.md#管理员资源的授权顺序) |
 | 核对加密实例的续传、Range 和存储用量 | [内容加密与传输](STREAMS.md#内容加密与传输)、[上传与存储](WIRE.md#上传与存储) |
 | 排查上传登记失败、并发拒绝或传输等待 | [上传登记容量](WIRE.md#上传登记容量)、[传输策略](WIRE.md#传输策略)、[字节额度](STREAMS.md#正文如何等待账户速率额度) |
+| 查看登录来源、历史安全记录或管理操作 | [登录来源](SECURITY.md#登录来源)、[安全记录与管理审计](WIRE.md#安全记录与管理审计)、[查询测试](TESTING.md#安全记录与存储统计) |
+| 核对文件引用、加密开销和在途上传 | [存储统计](WIRE.md#存储统计)、[实例内容预算](WIRE.md#实例内容预算) |
 | 判断服务支持哪些功能或退出其他设备的登录 | [服务器能力](WIRE.md#服务器能力)、[管理本人登录](WIRE.md#管理本人登录)、[验证入口](TESTING.md#会话管理与服务器能力) |
 | 排查登录失败、邀请码回看或删除 | [登录与邀请](WIRE.md#登录与邀请)、[回看与审计](STREAMS.md#回看邀请码与审计提交)、[回归测试](TESTING.md#登录失败与邀请历史) |
 | 调整凭据或代理接入 | [凭据与同源保护](SECURITY.md) |
@@ -35,7 +37,8 @@ HttpApi api(codec, requestIdentity, ready, handler.stream(),
             browseDispatcher, managementBatchDispatcher, driveBatchDispatcher,
             transferPolicyDispatcher, transferCapacityDispatcher, adminResourceDispatcher,
             shareDispatcher, shareActionDispatcher, historyDeletionDispatcher, overviewDispatcher,
-            cursorAuthenticator, instanceConfiguration, sessionManagementDispatcher, serverInfo, httpObservation);
+            cursorAuthenticator, instanceConfiguration, sessionManagementDispatcher,
+            activityDispatcher, serverInfo, httpObservation);
 api.configure(server);
 ```
 
@@ -52,6 +55,8 @@ api.configure(server);
 [HttpApi.cc](HttpApi.cc) 注册路由并选择处理方式。[BrowserSecurity](BrowserSecurity.h) 与 [RequestCredentials](RequestCredentials.h) 完成同步入口检查；请求格式由 `IdentityRequest`、`AccountRequest`、`DriveRequest`、`TransferRequest`、`BrowseProtocol` 和对应的 Response 文件转换。公共值和命令来自[应用端口](../../application/ports/README.md)，HTTP 类型不进入业务用例。
 
 生产服务通过 [InstanceServer](../../runtime/InstanceServer.h) 的 `sessionManagementDispatcher()` 借用 [IdentityExecutor](../../runtime/IdentityExecutor.h)，通过 `serverInfo()` 按值传入[公开能力](../../application/ports/ServerInfo.h)。HTTP 用前者查询和撤销登录，用后者直接回答能力查询。装配时应按实际启用的功能填写能力，尤其要让 `cookieLogin` 与 `webEnabled` 一致。
+
+[ActivityHandler](internal/ActivityHandler.cc) 通过 [ActivityDispatcher](../../application/ports/ActivityDispatcher.h) 查询安全记录、管理审计和存储统计。生产装配的 `activityDispatcher()` 与管理员资源共用执行器。事件翻页复用已有游标签名器，见[事件查询与统计](STREAMS.md#事件查询与统计)。
 
 邀请回看只走 [InviteHistoryDispatcher](../../application/ports/InviteHistoryDispatcher.h)。单项邀请撤销由身份端口处理，批量撤销交给管理批次端口。删除邀请和上传历史共用 [HistoryDeletionDispatcher](../../application/ports/HistoryDeletionDispatcher.h)。删除后如何核对结果见[登录与邀请](WIRE.md#登录与邀请)和[上传表示与续传](WIRE.md#上传表示与续传)。
 

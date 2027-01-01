@@ -32,7 +32,7 @@ struct Scenario {
             auto created = now - std::chrono::seconds(i == 1 ? 1 : 2);
             const auto mode = i == 1 ? CredentialMode::Cookie : CredentialMode::Bearer;
             const auto expiry = i == 5 ? now : now + std::chrono::hours(1);
-            const NewSession row{ SessionDigest({ i }), i == 4 ? other : owner, AuthEpoch{}, mode, created, expiry };
+            const NewSession row{ SessionDigest({ i }), i == 4 ? other : owner, AuthEpoch{}, mode, created, expiry, LoginOrigin{ AuthenticationSource::ipv4({ 192, 0, 2, 1 }), {} } };
             BOOST_REQUIRE(tx->sessions().insert(row));
         }
         BOOST_REQUIRE(tx->commit());

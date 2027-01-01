@@ -42,7 +42,7 @@ InstanceServer::InstanceServer(muduox::net::EventLoop& loop, PreparedInstance pr
       disk_(loop),
       uploads_(loop, runtime_.metadataExecutor(), disk_, prepared_.configuration.diskSafety, prepared_.configuration.transferPolicy, prepared_.configuration.uploads),
       shares_(identity_, uploads_, runtime_.metadataExecutor()),
-      adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration), &uploads_),
+      adminResources_(loop, runtime_.metadataExecutor(), transferLimits(prepared_.configuration), &uploads_, prepared_.configuration.auditRetentionDays),
       maintenance_(loop, runtime_.metadataExecutor(), disk_, uploads_.blobAccess()),
       auditRetention_(loop, runtime_.metadataExecutor(), prepared_.configuration.auditRetentionDays, prepared_.configuration.auditBatchSize) {
     loop_.assertInLoopThread();
@@ -142,7 +142,7 @@ void InstanceServer::listen() {
             browseDispatcher(), managementBatchDispatcher(), driveBatchDispatcher(), transferPolicyDispatcher(),
             transferCapacityDispatcher(), adminResourceDispatcher(), shareDispatcher(), shareActionDispatcher(),
             historyDeletionDispatcher(), overviewDispatcher(), cursorAuthenticator(), prepared_.configuration,
-            sessionManagementDispatcher(), serverInfo(), httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
+            sessionManagementDispatcher(), activityDispatcher(), serverInfo(), httpObservation_, http::HttpApiOptions{ prepared_.configuration.httpInFlight, 15, 30 });
         server_ = std::make_unique<muduox::net::HttpServer>(
             muduox::net::HttpServer::DeferredListen{}, &loop_,
             muduox::net::InetAddress(prepared_.configuration.listenAddress, prepared_.configuration.port,

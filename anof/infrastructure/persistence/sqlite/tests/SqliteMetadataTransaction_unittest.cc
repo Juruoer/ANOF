@@ -341,6 +341,15 @@ BOOST_AUTO_TEST_CASE(commit_persists_and_constraint_failure_closes_transaction) 
     BOOST_REQUIRE(next.commit());
 }
 
+// STRICT 表在写入时就拒绝文本过期时间，关闭 CHECK 也无法绕过列类型。
+BOOST_AUTO_TEST_CASE(session_expiry_requires_integer_storage) {
+    Database database;
+    database.seed();
+    auto connection = database.raw();
+    BOOST_REQUIRE(connection->execute("PRAGMA ignore_check_constraints=ON"));
+    BOOST_CHECK(!connection->execute("UPDATE sessions SET expires_at='invalid'"));
+}
+
 // 损坏的授权字段须与普通凭据失效区分。
 BOOST_AUTO_TEST_CASE(corrupt_authentication_values_are_integrity_errors) {
     const std::string changes[] = {
@@ -348,7 +357,7 @@ BOOST_AUTO_TEST_CASE(corrupt_authentication_values_are_integrity_errors) {
         "UPDATE users SET enabled=7 WHERE id=" + quoted(kUser),
         "UPDATE users SET auth_epoch=-1 WHERE id=" + quoted(kUser),
         "UPDATE sessions SET revoked=7",
-        "UPDATE sessions SET expires_at='invalid'",
+        "UPDATE sessions SET expires_at=created_at",
         "UPDATE sessions SET auth_epoch=-1",
         "DELETE FROM users WHERE id=" + quoted(kUser)
     };

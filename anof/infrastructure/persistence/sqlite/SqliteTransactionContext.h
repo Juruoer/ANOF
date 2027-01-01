@@ -32,6 +32,10 @@ public:
     Error fail(Error error);
     /// 从错误码构造失败结果，同时标记当前活动事务失败。
     Error fail(ErrorCode code) { return fail(Error{ code }); }
+    /// 只读查询被预算回调中断后，仍持有原快照时允许后续查询。写事务不能从失败中恢复。
+    void finishInterruptedRead() {
+        if (open_ && readOnly_ && connection_.usable() && connection_.inTransaction()) failed_ = false;
+    }
     /// 借用底层连接，调用者仍须先确认当前作用域有效。
     SqliteConnection& connection() { return connection_; }
 
